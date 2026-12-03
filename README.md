@@ -151,9 +151,10 @@ rua run doc\examples\all.rua
 │   ├── crates/              10 个 crate
 │   ├── examples/            示例脚本
 │   └── bench/               基准
-├── Rua-完整设计文档.md       唯一权威规格
-├── Rua-项目架构.md           各 crate 职责与关键决策
-├── Rua-ADR-*.md             设计决策记录（ADR-002 ~ ADR-010）
+├── others/                  设计与决策文档
+│   ├── Rua-完整设计文档.md    唯一权威规格
+│   ├── Rua-项目架构.md        各 crate 职责与关键决策
+│   └── Rua-ADR-*.md          设计决策记录（ADR-002 ~ ADR-010）
 ├── LICENSE-MIT
 └── LICENSE-APACHE
 ```
@@ -168,7 +169,7 @@ rua run doc\examples\all.rua
 | [doc/04-嵌入宿主.md](doc/04-嵌入宿主.md) | 在 Rust 程序里嵌入 Rua |
 | [doc/05-能力边界.md](doc/05-能力边界.md) | 已经能做什么、还不能做什么 |
 
-设计层面的文档（规格、架构、ADR）在仓库根目录，面向改编译器的人。
+设计层面的文档（规格、架构、ADR）在 `others/` 目录，面向改编译器的人。
 
 ## 已知限制
 
