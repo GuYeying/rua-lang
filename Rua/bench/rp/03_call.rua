@@ -1,0 +1,13 @@
+fn f(a: int, b: int) -> int {
+    a + b
+}
+
+fn main(n: int) -> int {
+    let s = 0;
+    let i = 0;
+    while i < n {
+        s = f(s, i);
+        i += 1;
+    }
+    s
+}

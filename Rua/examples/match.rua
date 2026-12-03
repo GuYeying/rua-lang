@@ -1,0 +1,57 @@
+// 模式匹配：struct 解构 / or / guard（ADR-010）
+
+struct Point {
+    x: int,
+    y: int,
+}
+
+struct Wrap {
+    inner: Point,
+    tag: string,
+}
+
+fn classify(p: Point) -> string {
+    match p {
+        Point { x: 0, y: 0 } => "原点",       // 字段写常量
+        Point { x: 0, .. } => "y 轴上",        // `..` 忽略其余
+        Point { y: 0, .. } => "x 轴上",
+        Point { .. } => "普通点",
+    }
+}
+
+fn bucket(n: int) -> string {
+    match n {
+        1 | 2 | 3 => "小",                     // or 模式
+        4 | 5 => "中",
+        _ => "大",
+    }
+}
+
+fn sign(n: int) -> string {
+    match n {
+        v if v > 0 => "正",                    // guard
+        v if v < 0 => "负",
+        _ => "零",
+    }
+}
+
+fn main() {
+    print(classify(Point { x: 0, y: 0 }));
+    print(classify(Point { x: 0, y: 5 }));
+    print(classify(Point { x: 3, y: 4 }));
+
+    print(bucket(2));
+    print(bucket(4));
+    print(bucket(9));
+
+    print(sign(7));
+    print(sign(-3));
+    print(sign(0));
+
+    // 嵌套解构 + 字段上的 guard
+    let w = Wrap { inner: Point { x: 7, y: 8 }, tag: "box" };
+    match w {
+        Wrap { inner: Point { x, .. }, .. } if x > 5 => print("嵌套：x 大于 5"),
+        _ => print("嵌套：其它"),
+    }
+}

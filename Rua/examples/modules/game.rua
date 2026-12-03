@@ -1,0 +1,8 @@
+// 模块本体：game.rua。子模块放在同名目录 game/ 里。
+pub fn start() -> int {
+    1
+}
+
+fn internal() -> int {
+    2
+}

@@ -1,0 +1,16 @@
+use a::Shape;
+
+struct Circle {
+    r: float,
+}
+
+impl Shape for Circle {
+    fn area() -> float {
+        3.14
+    }
+
+    // 多出来的方法：trait 里没有 `perimeter`
+    fn perimeter() -> float {
+        6.28
+    }
+}

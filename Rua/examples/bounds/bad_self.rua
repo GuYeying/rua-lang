@@ -1,0 +1,17 @@
+trait Shape {
+    fn area(self) -> float
+}
+
+struct Circle {
+    r: float
+}
+
+// 故意漏掉 self
+impl Shape for Circle {
+    fn area() -> float {
+        3.14 * self.r * self.r
+    }
+}
+
+fn main() {
+}

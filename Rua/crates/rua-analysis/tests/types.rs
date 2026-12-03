@@ -1,0 +1,319 @@
+//! 类型推导的验收测试。
+//!
+//! 两条主线：**该报的报**、**不该报的不报**。后者同样重要 ——
+//! 假错误会训练用户忽略诊断。
+
+use rua_analysis::{analyze_source, Ty};
+
+fn errors(src: &str) -> Vec<String> {
+    analyze_source(src)
+        .diagnostics
+        .iter()
+        .filter(|d| d.severity == rua_syntax::Severity::Error)
+        .map(|d| d.message.clone())
+        .collect()
+}
+
+#[test]
+fn annotated_function_is_clean() {
+    let src = "\
+fn add(a: int, b: int) -> int {
+    a + b
+}
+
+fn main() -> None {
+    print(add(1, 2));
+}
+";
+    assert!(errors(src).is_empty(), "{:?}", errors(src));
+}
+
+#[test]
+fn wrong_return_type_is_reported() {
+    let e = errors("fn f() -> int {\n    true\n}\n");
+    assert_eq!(e.len(), 1, "{e:?}");
+    assert!(e[0].contains("返回值类型不匹配"), "{e:?}");
+    assert!(e[0].contains("int"), "{e:?}");
+}
+
+#[test]
+fn if_requires_bool() {
+    // 没有 truthiness：`if 1` 是类型错误
+    let e = errors("fn f() {\n    if 1 { print(1); }\n}\n");
+    assert_eq!(e.len(), 1, "{e:?}");
+    assert!(e[0].contains("必须是 bool"), "{e:?}");
+}
+
+#[test]
+fn annotated_local_mismatch_is_reported() {
+    let e = errors("fn f() {\n    let x: int = \"s\";\n}\n");
+    assert_eq!(e.len(), 1, "{e:?}");
+    assert!(e[0].contains("局部变量类型不匹配"), "{e:?}");
+}
+
+#[test]
+fn unannotated_local_is_dynamic() {
+    // 未标注变量不参与强检查：这里 `x` 是动态的，`x + 1` 不报错
+    assert!(errors("fn f() {\n    let x = \"s\";\n    let y = x + 1;\n}\n").is_empty());
+}
+
+#[test]
+fn call_argument_mismatch_is_reported() {
+    let e = errors(
+        "fn take(a: int) {}\nfn main() {\n    take(\"s\");\n}\n",
+    );
+    assert_eq!(e.len(), 1, "{e:?}");
+    assert!(e[0].contains("参数类型不匹配"), "{e:?}");
+}
+
+#[test]
+fn call_arity_mismatch_is_reported() {
+    let e = errors("fn take(a: int, b: int) {}\nfn main() {\n    take(1);\n}\n");
+    assert_eq!(e.len(), 1, "{e:?}");
+    assert!(e[0].contains("需要 2 个参数"), "{e:?}");
+}
+
+#[test]
+fn arithmetic_on_bool_is_reported() {
+    let e = errors("fn f() -> int {\n    true + 1\n}\n");
+    assert!(e.iter().any(|m| m.contains("`+` 不能用于")), "{e:?}");
+}
+
+#[test]
+fn int_and_float_mix_is_allowed() {
+    assert!(errors("fn f() -> float {\n    1 + 2.0\n}\n").is_empty());
+}
+
+#[test]
+fn return_type_propagates_through_let() {
+    // 规则 2：返回类型沿调用链借给未标注变量 —— 记录在标注表里，供 JIT 用
+    let p = analyze_source(
+        "fn make() -> int {\n    1\n}\nfn main() {\n    let x = make();\n    print(x);\n}\n",
+    );
+    let f = p.types.function("main").expect("main 有标注");
+    let x = f.locals.iter().find(|l| l.name == "x").expect("记着 x");
+    assert_eq!(x.ty.ty, Ty::Int);
+    assert!(!x.annotated);
+}
+
+#[test]
+fn match_arms_must_agree() {
+    let e = errors(
+        "fn f(n: int) -> int {\n    match n {\n        0 => 1,\n        _ => \"s\",\n    }\n}\n",
+    );
+    assert!(e.iter().any(|m| m.contains("`match` 分支类型不一致")), "{e:?}");
+}
+
+#[test]
+fn match_on_enum_and_int_is_clean() {
+    let src = "\
+enum Suit {
+    Hearts,
+    Spades,
+}
+
+fn f(n: int) -> string {
+    match n {
+        0 => \"zero\",
+        _ => \"other\",
+    }
+}
+";
+    assert!(errors(src).is_empty(), "{:?}", errors(src));
+}
+
+#[test]
+fn non_bool_not_operand_is_reported() {
+    let e = errors("fn f() -> bool {\n    !1\n}\n");
+    assert!(e.iter().any(|m| m.contains("必须是 bool")), "{e:?}");
+}
+
+#[test]
+fn dynamic_chain_is_not_guessed() {
+    // 导入 / 未知函数 → Dynamic，一律放行（§3.1 第 4 条）
+    assert!(errors("fn f() {\n    let v = something_unknown();\n    if v { print(v); }\n}\n").is_empty());
+}
+
+// ---------------------------------------------------------------- 函数类型注解
+
+#[test]
+fn function_signature_is_annotation_not_contract() {
+    // `function(int) -> int` 里的形状不参与检查：传一个 `(string) -> bool` 也不报。
+    // 它不是契约，是给人读的注解（设计文档 §3.7.1）。
+    let src = "\
+fn wrong_shape(s: string) -> bool {
+    true
+}
+
+fn apply(cb: function(int) -> int) -> int {
+    0
+}
+
+fn main() {
+    print(apply(wrong_shape));
+}
+";
+    assert!(errors(src).is_empty(), "{:?}", errors(src));
+}
+
+#[test]
+fn string_annotation_checks_nothing() {
+    // `f: "..."` 是纯注解：连"这是函数"都不假设，什么实参都能接
+    let src = "\
+fn map(f: \"function(int) -> int\", xs: array) -> array {
+    xs
+}
+
+fn main() {
+    print(map(1, [1]));
+}
+";
+    assert!(errors(src).is_empty(), "{:?}", errors(src));
+}
+
+#[test]
+fn function_param_still_rejects_non_function() {
+    // 注解不检查，但 `function` 本身是类型：给函数形参传 int 要报
+    let src = "\
+fn apply(cb: function(int) -> int) -> int {
+    0
+}
+
+fn main() {
+    print(apply(1));
+}
+";
+    let e = errors(src);
+    assert!(e.iter().any(|m| m.contains("期望 function")), "{e:?}");
+}
+
+#[test]
+fn nullable_annotation_suppresses_check() {
+    assert!(errors("fn f(a: int?) -> int? {\n    a\n}\n").is_empty());
+}
+
+// ---------------------------------------------------------------- trait 约束
+
+#[test]
+fn impl_bound_accepts_type_that_implements() {
+    let src = "\
+trait Shape {
+    fn area() -> float
+}
+
+struct Circle { r: float }
+
+impl Shape for Circle {
+    fn area() -> float {
+        1.0
+    }
+}
+
+fn show(s: impl Shape) {
+    print(1);
+}
+
+fn main() {
+    let c = Circle { r: 1.0 };
+    show(c);
+}
+";
+    assert!(errors(src).is_empty(), "{:?}", errors(src));
+}
+
+#[test]
+fn impl_bound_rejects_type_without_impl() {
+    let src = "\
+trait Shape {
+    fn area() -> float
+}
+
+struct Circle { r: float }
+
+impl Shape for Circle {
+    fn area() -> float {
+        1.0
+    }
+}
+
+struct Square { side: float }
+
+fn show(s: impl Shape) {
+    print(1);
+}
+
+fn main() {
+    let q = Square { side: 1.0 };
+    show(q);
+}
+";
+    let e = errors(src);
+    assert!(e.iter().any(|m| m.contains("`Square` 没有实现 trait `Shape`")), "{e:?}");
+}
+
+#[test]
+fn impl_bound_is_silent_on_builtin_and_dynamic() {
+    // int / 动态值不属于 trait 体系，静态上无从判断 → 一律放行
+    let src = "\
+trait Shape {
+    fn area() -> float
+}
+
+fn show(s: impl Shape) {
+    print(1);
+}
+
+fn main() {
+    show(1);
+    show(unknown_value());
+}
+";
+    assert!(errors(src).is_empty(), "{:?}", errors(src));
+}
+
+#[test]
+fn self_mismatch_gets_its_own_message() {
+    // 单独的提示：报"参数个数不符"会把人带偏
+    let src = "\
+trait Shape {
+    fn area(self) -> float
+}
+
+struct Circle {
+    r: float
+}
+
+impl Shape for Circle {
+    fn area() -> float {
+        3.14
+    }
+}
+";
+    let e = errors(src);
+    assert!(
+        e.iter().any(|m| m.contains("接收者不一致")),
+        "{:?}",
+        e
+    );
+}
+
+#[test]
+fn associated_fn_matching_trait_associated_fn_is_clean() {
+    // 两边都没有 self → 关联函数，不算错
+    let src = "\
+trait Factory {
+    fn make(n: int) -> int
+}
+
+struct S {
+    n: int
+}
+
+impl Factory for S {
+    fn make(n: int) -> int {
+        n
+    }
+}
+";
+    assert!(errors(src).is_empty(), "{:?}", errors(src));
+}

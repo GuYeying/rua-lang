@@ -1,0 +1,11 @@
+[package]
+name = "rua-compile"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+rua-core.workspace = true
+rua-bytecode.workspace = true
+rua-syntax.workspace = true
+rua-analysis.workspace = true

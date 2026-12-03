@@ -1,0 +1,4 @@
+fn main() {
+    let name = "Rua";
+    print("hello, {name}");
+}

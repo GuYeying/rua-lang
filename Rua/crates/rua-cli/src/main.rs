@@ -1,0 +1,554 @@
+//! `rua` 命令行入口：检查、反汇编、跑脚本。
+//!
+//! 开发期工具，不追求功能完整。M2：`check`（含模块图）/ `parse` / `run` / `disasm`。
+//!
+//! 包布局约定（设计文档 §6.0）——**两个目录都是可选的，有就用，没有就当空**：
+//!
+//! ```text
+//! main.rua        入口
+//! game.rua        模块本体
+//! game/            子模块目录
+//! ruai/            接口声明：`ruai/*.ruai` 全部自动加载，不必一个个 `--stub`
+//! ruac/            编译缓存：`--cache` 时启用（落盘格式待 M3）
+//! ```
+//!
+//! `.ruai` 收进目录是为了它一多也不散：一个宿主绑定一个文件，文件名只给人看，
+//! 解析上全部并入同一张 prelude 表（它们本来就不带模块名）。
+
+use std::path::{Path, PathBuf};
+use std::process::ExitCode;
+
+use rua::{ExternalSymbols, Severity};
+
+/// 接口声明目录。
+const RUAI_DIR: &str = "ruai";
+/// 编译缓存目录。`--cache` 时确认它存在（v1 只在内存，落盘待 M3）。
+const RUAC_DIR: &str = "ruac";
+
+fn main() -> ExitCode {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    match args.first().map(String::as_str) {
+        Some("--version") | Some("-V") => {
+            println!("rua {}", rua::VERSION);
+            ExitCode::SUCCESS
+        }
+        Some("check") => check(&args[1..]),
+        Some("parse") => parse(args.get(1).map(String::as_str)),
+        Some("run") => run(&args[1..]),
+        Some("disasm") => disasm(&args[1..]),
+        Some("bench") => bench(&args[1..]),
+        Some(cmd) => {
+            eprintln!("rua: 未知子命令 `{cmd}`（可用：check / parse / run / disasm）");
+            ExitCode::from(2)
+        }
+        None => {
+            println!("rua {} — 前端 + 模块图 + 字节码", rua::VERSION);
+            println!("用法:");
+            println!("  rua check <file.rua> [--stub <file.ruai>] [--cache]");
+            println!("  rua run <file.rua> [--stub <file.ruai>] [--cache]");
+            println!("  rua disasm <file.rua> [--stub <file.ruai>]");
+            println!("  rua bench <file.rua> [--n <次数>] [--iters <轮数>]");
+            println!("  rua parse <file.rua>");
+            println!();
+            println!("`ruai/` 下的 `.ruai` 自动加载；`ruac/` 是缓存目录（`--cache`）");
+            ExitCode::SUCCESS
+        }
+    }
+}
+
+// ---------------------------------------------------------------- 参数与包根
+
+/// 三个子命令共用的参数。`--stub` 可重复，追加在自动发现的 `ruai/` 之后。
+struct Invocation {
+    path: String,
+    stubs: Vec<String>,
+    cache: bool,
+}
+
+fn parse_args(cmd: &str, args: &[String]) -> Option<Invocation> {
+    let mut path: Option<String> = None;
+    let mut stubs = Vec::new();
+    let mut cache = false;
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--stub" => {
+                i += 1;
+                match args.get(i) {
+                    Some(s) => stubs.push(s.clone()),
+                    None => {
+                        eprintln!("rua {cmd}: --stub 后面要跟 .ruai 路径");
+                        return None;
+                    }
+                }
+            }
+            "--cache" => cache = true,
+            other if path.is_none() => path = Some(other.to_string()),
+            other => {
+                eprintln!("rua {cmd}: 多余的参数 `{other}`");
+                return None;
+            }
+        }
+        i += 1;
+    }
+
+    let Some(path) = path else {
+        eprintln!("rua {cmd}: 缺少文件路径");
+        return None;
+    };
+    if !Path::new(&path).exists() {
+        eprintln!("rua: 找不到文件 `{path}`");
+        return None;
+    }
+    Some(Invocation {
+        path,
+        stubs,
+        cache,
+    })
+}
+
+/// 入口文件所在目录就是**包根**，也是模块根。
+fn package_root(path: &str) -> (PathBuf, String) {
+    let root = Path::new(path)
+        .parent()
+        .map(Path::to_path_buf)
+        .unwrap_or_default();
+    let entry = Path::new(path)
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or("main")
+        .to_string();
+    (root, entry)
+}
+
+// ---------------------------------------------------------------- .ruai 加载
+
+/// 收集包的接口声明：`ruai/*.ruai` 全部加载，再追加显式 `--stub`。
+///
+/// 返回 `(外部表, 错误数)`。`.ruai` 自身语法错误**算失败**：它是接口真相，
+/// 错了就是错了，不能"忽略继续"——那会让检查结论建立在一张缺了东西的表上。
+fn load_external(root: &Path, extra: &[String]) -> (ExternalSymbols, usize) {
+    let mut external = ExternalSymbols::default();
+    let mut errors = 0usize;
+
+    let mut files: Vec<PathBuf> = std::fs::read_dir(root.join(RUAI_DIR))
+        .into_iter()
+        .flatten()
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| p.extension().and_then(|s| s.to_str()) == Some("ruai"))
+        .collect();
+    // 排序：诊断顺序稳定，重复声明时"取第一个"也可预期
+    files.sort();
+    files.extend(extra.iter().map(PathBuf::from));
+
+    for file in files {
+        let shown = file.display().to_string();
+        let Some(text) = read(&shown) else {
+            errors += 1;
+            continue;
+        };
+        let (ext, bag) = ExternalSymbols::from_stub_source(&text);
+        for d in &bag {
+            if d.severity == Severity::Error {
+                errors += 1;
+            }
+            eprintln!("{}", rua::syntax::render(d, &text, &shown));
+        }
+        merge_stub(&mut external, ext, &shown);
+    }
+
+    (external, errors)
+}
+
+/// 把一份 `.ruai` 表并进总表。
+///
+/// 名字冲突只警告不报错：两个文件声明同一个 trait，多半是复制粘贴留下的，
+/// 修法明确（删一个），而它的副作用只是"方法集合取先到的那份"。
+fn merge_stub(into: &mut ExternalSymbols, from: ExternalSymbols, from_path: &str) {
+    into.assume_complete |= from.assume_complete;
+    into.prelude.extend(from.prelude);
+
+    for (name, info) in from.traits {
+        if into.traits.contains_key(&name) {
+            eprintln!("warning: trait `{name}` 在多个 `.ruai` 里重复声明（{from_path}），取先声明的那份");
+        } else {
+            into.traits.insert(name, info);
+        }
+    }
+    for (name, span) in from.structs {
+        into.structs.entry(name).or_insert(span);
+    }
+    for (name, sig) in from.fns {
+        into.fns.entry(name).or_insert(sig);
+    }
+}
+
+// ---------------------------------------------------------------- check
+
+/// 语法 + 语义检查（含模块图）。
+fn check(args: &[String]) -> ExitCode {
+    let Some(inv) = parse_args("check", args) else {
+        return ExitCode::from(2);
+    };
+    let (root, entry) = package_root(&inv.path);
+
+    let (external, stub_errors) = load_external(&root, &inv.stubs);
+    if stub_errors > 0 {
+        eprintln!("\n检查失败：{stub_errors} 个 `.ruai` 错误");
+        return ExitCode::FAILURE;
+    }
+
+    let loader = rua::core::FsLoader::new(root);
+    let graph = rua::load_module_graph_with(&entry, &loader, &external);
+    report(&graph, &entry, &inv.path)
+}
+
+/// 把模块图的诊断打出来并汇总。
+fn report(graph: &rua::ModuleGraph, entry: &str, path: &str) -> ExitCode {
+    let mut errors = 0usize;
+    let mut warnings = 0usize;
+
+    for &idx in &graph.order {
+        let m = &graph.modules[idx];
+        let label = if m.logical == entry {
+            path.to_string()
+        } else {
+            m.display_path()
+        };
+        for d in &m.diagnostics {
+            match d.severity {
+                Severity::Error => errors += 1,
+                Severity::Warning => warnings += 1,
+                Severity::Note => {}
+            }
+            eprintln!("{}", rua::syntax::render(d, &m.src, &label));
+        }
+    }
+
+    let modules = graph.modules.len();
+    let cycles = graph.cycles.len();
+    if errors > 0 {
+        eprintln!("\n检查失败：{errors} error(s), {warnings} warning(s)，{modules} 个模块");
+        ExitCode::FAILURE
+    } else {
+        if cycles > 0 {
+            println!("检查通过：{modules} 个模块，{warnings} warning(s)，{cycles} 个声明环（已按 SCC 检查）");
+        } else {
+            println!("检查通过：{modules} 个模块，{warnings} warning(s)");
+        }
+        ExitCode::SUCCESS
+    }
+}
+
+// ---------------------------------------------------------------- run / disasm
+
+/// 编译入口模块所在的**整个模块图**。返回 `Unit` 或 `None`（诊断已打印）。
+///
+/// `check` 和 `run` 走**同一张**外部表、同一张模块图：否则会出现"check 通过、
+/// run 报未知函数"这种两边语义不一致的裂缝。
+fn build(inv: &Invocation) -> Option<std::sync::Arc<rua::Unit>> {
+    let (root, entry) = package_root(&inv.path);
+
+    let (external, stub_errors) = load_external(&root, &inv.stubs);
+    if stub_errors > 0 {
+        eprintln!("编译失败：{stub_errors} 个 `.ruai` 错误");
+        return None;
+    }
+
+    let graph = rua::load_module_graph_with(&entry, &rua::core::FsLoader::new(root.clone()), &external);
+    let mut errors = 0usize;
+    for &idx in &graph.order {
+        let m = &graph.modules[idx];
+        let label = if m.logical == entry {
+            inv.path.clone()
+        } else {
+            m.display_path()
+        };
+        for d in &m.diagnostics {
+            if d.severity == Severity::Error {
+                errors += 1;
+            }
+            eprintln!("{}", rua::syntax::render(d, &m.src, &label));
+        }
+    }
+    if errors > 0 {
+        eprintln!("编译失败：{errors} error(s)");
+        return None;
+    }
+
+    let mut compiler = rua::Compiler::new(Box::new(rua::core::FsLoader::new(root.clone())));
+    if inv.cache {
+        // `ruac/` 是这个包的缓存位置：定死它，缓存就永远是"这一份"，不会散
+        let dir = root.join(RUAC_DIR);
+        if let Err(e) = std::fs::create_dir_all(&dir) {
+            eprintln!("warning: 建不了缓存目录 `{}`：{e}", dir.display());
+        }
+        compiler = compiler.with_cache(rua::CompileCache::new());
+    }
+
+    match compiler.compile_graph(&graph) {
+        Ok(unit) => Some(unit),
+        Err(e) => {
+            eprintln!("编译失败：{}", e.message);
+            None
+        }
+    }
+}
+
+fn run(args: &[String]) -> ExitCode {
+    let Some(inv) = parse_args("run", args) else {
+        return ExitCode::from(2);
+    };
+    let Some(unit) = build(&inv) else {
+        return ExitCode::FAILURE;
+    };
+
+    let mut vm = rua::Vm::new();
+    // 函数名带模块前缀：`main.rua` 的入口是 `main::main`
+    let entry_fn = format!("{}::main", package_root(&inv.path).1);
+    match vm.call(&unit, &entry_fn) {
+        Ok(_) => ExitCode::SUCCESS,
+        Err(e) => {
+            eprintln!("运行时错误：{e}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+fn disasm(args: &[String]) -> ExitCode {
+    let Some(inv) = parse_args("disasm", args) else {
+        return ExitCode::from(2);
+    };
+    let Some(unit) = build(&inv) else {
+        return ExitCode::FAILURE;
+    };
+    for f in &unit.functions {
+        print!("{}", rua::disasm::disassemble(f));
+    }
+    ExitCode::SUCCESS
+}
+
+// ---------------------------------------------------------------- 基准
+
+/// 一次基准的原始样本。
+struct Sample {
+    ns: u128,
+    steps: u64,
+}
+
+/// `rua bench <file.rua> [--n N] [--iters K]`。
+///
+/// 约定：脚本的 `main` 接受**一个** `int`（内层次数），返回一个值。
+/// 计时只包住 `vm.run`，编译、`Vm::new` 都在计时之外。
+fn bench(args: &[String]) -> ExitCode {
+    let mut path: Option<String> = None;
+    let mut stubs = Vec::new();
+    let mut cache = false;
+    let mut n: i64 = 1_000_000;
+    let mut iters: u32 = 5;
+
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--n" => {
+                i += 1;
+                match args.get(i).and_then(|s| s.parse::<i64>().ok()) {
+                    Some(v) => n = v,
+                    None => {
+                        eprintln!("rua bench: --n 后面要跟整数");
+                        return ExitCode::from(2);
+                    }
+                }
+            }
+            "--iters" => {
+                i += 1;
+                match args.get(i).and_then(|s| s.parse::<u32>().ok()) {
+                    Some(v) if v > 0 => iters = v,
+                    _ => {
+                        eprintln!("rua bench: --iters 后面要跟正整数");
+                        return ExitCode::from(2);
+                    }
+                }
+            }
+            "--stub" => {
+                i += 1;
+                match args.get(i) {
+                    Some(s) => stubs.push(s.clone()),
+                    None => {
+                        eprintln!("rua bench: --stub 后面要跟 .ruai 路径");
+                        return ExitCode::from(2);
+                    }
+                }
+            }
+            "--cache" => cache = true,
+            other if path.is_none() => path = Some(other.to_string()),
+            other => {
+                eprintln!("rua bench: 多余的参数 `{other}`");
+                return ExitCode::from(2);
+            }
+        }
+        i += 1;
+    }
+
+    let Some(path) = path else {
+        eprintln!("rua bench: 缺少文件路径");
+        return ExitCode::from(2);
+    };
+    if !Path::new(&path).exists() {
+        eprintln!("rua: 找不到文件 `{path}`");
+        return ExitCode::from(2);
+    }
+
+    let inv = Invocation {
+        path: path.clone(),
+        stubs,
+        cache,
+    };
+    let Some(unit) = build(&inv) else {
+        return ExitCode::FAILURE;
+    };
+
+    let (_, module) = package_root(&path);
+    let entry = format!("{module}::main");
+    let Some(idx) = rua::Vm::find(&unit, &entry) else {
+        eprintln!("rua bench: `{path}` 里没有 `fn main`");
+        return ExitCode::FAILURE;
+    };
+    let want = unit.functions[idx].params;
+    if want != 1 {
+        eprintln!(
+            "rua bench: `{entry}` 需要 1 个 int 参数（内层次数），实际声明了 {want} 个\n\
+             \x20 约定写法：`fn main(n: int) -> int {{ ... }}`"
+        );
+        return ExitCode::from(2);
+    }
+
+    // 一轮预热：让 arena / interner 受热，避免第一轮把分配开销算进去
+    if let Err(e) = rua::Vm::new().run(&unit, idx, vec![rua::Value::Int(n)]) {
+        eprintln!("运行时错误：{e}");
+        return ExitCode::FAILURE;
+    }
+
+    if cfg!(debug_assertions) {
+        eprintln!(
+            "警告：这是 debug 构建，数字没有参考价值。用 `cargo run --release -p rua-cli -- bench ...`"
+        );
+    }
+
+    let mut samples = Vec::with_capacity(iters as usize);
+    for _ in 0..iters {
+        let mut vm = rua::Vm::new();
+        let t0 = std::time::Instant::now();
+        let out = vm.run(&unit, idx, vec![rua::Value::Int(n)]);
+        let ns = t0.elapsed().as_nanos();
+        match out {
+            Ok(_) => samples.push(Sample {
+                ns,
+                steps: vm.steps(),
+            }),
+            Err(e) => {
+                eprintln!("运行时错误：{e}");
+                return ExitCode::FAILURE;
+            }
+        }
+    }
+
+    let mut order: Vec<usize> = (0..samples.len()).collect();
+    order.sort_by_key(|&i| samples[i].ns);
+    let best = &samples[order[0]];
+    let median = &samples[order[order.len() / 2]];
+
+    println!("{path}  n={n}  iters={iters}");
+    println!(
+        "{:>4}  {:>12}  {:>14}  {:>12}  {:>10}",
+        "轮", "耗时", "指令/秒", "ns/指令", "ns/次"
+    );
+    for (i, s) in samples.iter().enumerate() {
+        let (ips, nsi, nsc) = rates(s, n);
+        println!(
+            "{:>4}  {:>12}  {:>14}  {:>12}  {:>10}",
+            i + 1,
+            ms(s.ns),
+            ips,
+            nsi,
+            nsc
+        );
+    }
+    println!();
+    for (label, s) in [("best", best), ("median", median)] {
+        let (ips, nsi, nsc) = rates(s, n);
+        println!(
+            "{label:<7}{:>12}  {:>14}  {:>12}  {:>10}",
+            ms(s.ns),
+            ips,
+            nsi,
+            nsc
+        );
+    }
+
+    ExitCode::SUCCESS
+}
+
+fn ms(ns: u128) -> String {
+    format!("{:>8.2} ms", ns as f64 / 1_000_000.0)
+}
+
+/// 返回 (百万指令/秒, ns/指令, ns/次)。
+fn rates(s: &Sample, n: i64) -> (String, String, String) {
+    let secs = s.ns as f64 / 1e9;
+    let mips = if secs > 0.0 {
+        s.steps as f64 / secs / 1e6
+    } else {
+        0.0
+    };
+    let nsi = if s.steps > 0 {
+        s.ns as f64 / s.steps as f64
+    } else {
+        0.0
+    };
+    let nsc = if n > 0 { s.ns as f64 / n as f64 } else { 0.0 };
+    (
+        format!("{mips:>10.1} M/s"),
+        format!("{nsi:>8.1}"),
+        format!("{nsc:>6.1}"),
+    )
+}
+
+/// 把 AST 的形状打出来。调语法时用，不是给最终用户的功能。
+fn parse(path: Option<&str>) -> ExitCode {
+    let Some(path) = path else {
+        eprintln!("rua parse: 缺少文件路径");
+        return ExitCode::from(2);
+    };
+    let Some(src) = read(path) else {
+        return ExitCode::from(2);
+    };
+
+    let (module, bag) = rua::parse_source(&src);
+    for d in bag.items() {
+        if d.severity == Severity::Error {
+            eprintln!("{}", rua::syntax::render(d, &src, path));
+        }
+    }
+    println!("{module:#?}");
+    if bag.has_errors() {
+        ExitCode::FAILURE
+    } else {
+        ExitCode::SUCCESS
+    }
+}
+
+fn read(path: &str) -> Option<String> {
+    if !Path::new(path).exists() {
+        eprintln!("rua: 找不到文件 `{path}`");
+        return None;
+    }
+    match std::fs::read_to_string(path) {
+        Ok(s) => Some(s),
+        Err(e) => {
+            eprintln!("rua: 读不了 `{path}`：{e}");
+            None
+        }
+    }
+}

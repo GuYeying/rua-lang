@@ -1,0 +1,20 @@
+# Rust
+**/target/
+
+# Rua 编译缓存
+**/ruac/
+*.ruac
+
+# 第三方参考源码：Rune 0.15.0（仅本地对照，不随仓库分发）
+rune-main/
+
+# 编辑器与系统
+.vs/
+.idea/
+.vscode/
+*.swp
+Thumbs.db
+.DS_Store
+
+# VS Code 统计缓存
+.VSCodeCounter/

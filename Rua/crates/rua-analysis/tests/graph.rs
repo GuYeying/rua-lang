@@ -1,0 +1,477 @@
+//! 模块图验收测试：多文件加载、拓扑序、循环检测、跨模块 trait 解析。
+
+use rua_analysis::{load_module_graph, ExternalSymbols};
+use rua_core::MemoryLoader;
+
+fn loader(files: &[(&str, &str)]) -> MemoryLoader {
+    MemoryLoader::new(
+        files
+            .iter()
+            .map(|(p, t)| (p.to_string(), t.to_string()))
+            .collect::<Vec<_>>(),
+    )
+}
+
+const ENTITY: &str = r#"
+pub struct Entity { id: int }
+
+pub trait Damageable {
+    fn take(dmg: int)
+}
+
+fn damage(target: Entity, amount: int) -> None {
+    target.id = target.id - amount;
+}
+"#;
+
+const SHAPES: &str = r#"
+use game::entity::{ Entity, Damageable };
+
+struct Player { hp: int }
+
+impl Damageable for Player {
+    fn take(dmg: int) {
+        self.hp = self.hp - dmg;
+    }
+}
+
+fn main() {
+    let p = Player { hp: 100 };
+    p.take(5);
+}
+"#;
+
+#[test]
+fn two_modules_load_in_topological_order() {
+    let g = load_module_graph(
+        "shapes",
+        &loader(&[("shapes", SHAPES), ("game.entity", ENTITY)]),
+    );
+
+    assert_eq!(g.modules.len(), 2);
+    assert!(!g.has_errors(), "{:?}", g.modules[0].diagnostics);
+    // 被依赖的 entity 必须排在 shapes 前面
+    let names: Vec<&str> = g.order.iter().map(|&i| g.modules[i].logical.as_str()).collect();
+    assert_eq!(names, vec!["game.entity", "shapes"]);
+}
+
+#[test]
+fn cross_module_trait_is_resolved_and_checked() {
+    // Damageable 来自另一个模块：现在必须真的查，而不是放行
+    let g = load_module_graph(
+        "shapes",
+        &loader(&[("shapes", SHAPES), ("game.entity", ENTITY)]),
+    );
+    assert!(!g.has_errors(), "{:?}", g.modules[1].diagnostics);
+
+    let bad = r#"
+use game::entity::{ Damageable };
+
+struct Player { hp: int }
+
+impl Damageable for Player {
+    fn take() { }
+}
+"#;
+    let g = load_module_graph("shapes", &loader(&[("shapes", bad), ("game.entity", ENTITY)]));
+    assert!(g.has_errors(), "参数个数不符跨模块也要报");
+    let msgs: Vec<&str> = g
+        .modules
+        .iter()
+        .flat_map(|m| m.diagnostics.iter())
+        .map(|d| d.message.as_str())
+        .collect();
+    assert!(
+        msgs.iter().any(|m| m.contains("参数个数不符")),
+        "{msgs:?}"
+    );
+}
+
+#[test]
+fn missing_module_is_reported_with_span() {
+    let g = load_module_graph("shapes", &loader(&[("shapes", SHAPES)]));
+    assert!(g.has_errors());
+    let d = g.modules[0]
+        .diagnostics
+        .iter()
+        .find(|d| d.message.contains("未找到"))
+        .expect("应报模块未找到");
+    assert_eq!(d.span.line, 2, "位置应指向 use 那一行");
+    assert!(d.message.contains("game.entity"));
+}
+
+#[test]
+fn declaration_cycle_is_allowed() {
+    // 只有声明的环：函数体是惰性的，加载期没有东西要执行，环是安全的
+    let a = "use b;\nfn a() { }\n";
+    let b = "use a;\nfn b() { }\n";
+    let g = load_module_graph("a", &loader(&[("a", a), ("b", b)]));
+
+    assert!(!g.has_errors(), "{:?}", g.modules[0].diagnostics);
+    assert_eq!(g.cycles.len(), 1, "图里应记下这个环");
+    let mut names = g.cycles[0].clone();
+    names.sort();
+    assert_eq!(names, vec!["a", "b"]);
+    // 两个模块都要加载到，不能因为环而丢一个
+    assert_eq!(g.modules.len(), 2);
+    assert_eq!(g.order.len(), 2);
+}
+
+#[test]
+fn cycle_with_cross_module_trait_and_impl_is_checked() {
+    // a 声明 trait，b 实现它，两边互相 use —— 允许，而且要实现得查得出来
+    let a = "\
+use b;
+
+pub trait Shape {
+    fn area() -> float
+}
+
+fn helper() -> int { 1 }
+";
+    let b = "\
+use a::Shape;
+
+struct Circle { r: float }
+
+impl Shape for Circle {
+    fn area() -> float { 3.0 }
+}
+";
+    let g = load_module_graph("a", &loader(&[("a", a), ("b", b)]));
+    assert!(!g.has_errors(), "{:?}", g.modules[0].diagnostics);
+    assert_eq!(g.cycles.len(), 1);
+
+    // 方法写错（多一个）时，环里照样能查出来：符号是 SCC 内联合可见的
+    let bad = "\
+use a::Shape;
+
+struct Circle { r: float }
+
+impl Shape for Circle {
+    fn area() -> float { 3.0 }
+    fn nope() { }
+}
+";
+    let g = load_module_graph("a", &loader(&[("a", a), ("b", bad)]));
+    assert!(g.has_errors(), "环内 trait 检查不能因为环而被跳过");
+}
+
+#[test]
+fn three_module_cycle_is_allowed_and_recorded() {
+    let a = "use b;\nfn a() { }\n";
+    let b = "use c;\nfn b() { }\n";
+    let c = "use a;\nfn c() { }\n";
+    let g = load_module_graph("a", &loader(&[("a", a), ("b", b), ("c", c)]));
+
+    assert!(!g.has_errors(), "{:?}", g.modules[0].diagnostics);
+    assert_eq!(g.cycles.len(), 1);
+    assert_eq!(g.cycles[0].len(), 3, "三节点应是一个 SCC");
+}
+
+#[test]
+fn self_import_is_recorded_as_a_cycle() {
+    let a = "use a;\nfn a() { }\n";
+    let g = load_module_graph("a", &loader(&[("a", a)]));
+    assert!(!g.has_errors(), "{:?}", g.modules[0].diagnostics);
+    assert_eq!(g.cycles.len(), 1);
+    assert_eq!(g.cycles[0], vec!["a"]);
+}
+
+#[test]
+fn acyclic_graph_has_no_cycles() {
+    let g = load_module_graph(
+        "shapes",
+        &loader(&[("shapes", SHAPES), ("game.entity", ENTITY)]),
+    );
+    assert!(g.cycles.is_empty());
+}
+
+#[test]
+fn std_namespace_is_not_loaded_from_disk() {
+    let src = "use std::reflect;\nuse std::gc;\nfn main() { }\n";
+    let g = load_module_graph("main", &loader(&[("main", src)]));
+    assert!(!g.has_errors(), "{:?}", g.modules[0].diagnostics);
+    assert_eq!(g.modules.len(), 1, "std.* 不应触发加载");
+}
+
+#[test]
+fn names_from_unused_modules_are_not_visible() {
+    // entity 没有 use 进来 → Entity 应当是未定义的名字
+    let src = "struct S { e: Entity }\nimpl Damageable for S { fn take(dmg: int) { } }\n";
+    let g = load_module_graph(
+        "main",
+        &loader(&[("main", src), ("game.entity", ENTITY)]),
+    );
+    let msgs: Vec<&str> = g
+        .modules
+        .iter()
+        .flat_map(|m| m.diagnostics.iter())
+        .map(|d| d.message.as_str())
+        .collect();
+    assert!(
+        msgs.iter().any(|m| m.contains("trait `Damageable` 未定义")),
+        "{msgs:?}"
+    );
+}
+
+#[test]
+fn stub_and_module_can_coexist() {
+    // 宿主绑定（.ruai）与源码模块一起提供声明
+    let (ext, _) = ExternalSymbols::from_stub_source("fn host_log(msg: string)\n");
+    let src = "use std::reflect;\nfn main() { host_log(\"hi\"); }\n";
+    let g = load_module_graph("main", &loader(&[("main", src)]));
+    assert!(!g.has_errors(), "{:?}", g.modules[0].diagnostics);
+    assert!(ext.fns.contains_key("host_log"));
+}
+
+// ---------------------------------------------------------------- use 的可见性
+
+const TRAIT_MODULE: &str = "\
+pub trait Shape {
+    fn area() -> float
+}
+";
+
+fn diag_text(g: &rua_analysis::ModuleGraph) -> Vec<String> {
+    g.modules
+        .iter()
+        .flat_map(|m| m.diagnostics.iter())
+        .map(|d| d.message.clone())
+        .collect()
+}
+
+#[test]
+fn use_module_does_not_leak_its_symbols() {
+    // `use a;` 只绑模块名，a 里的 trait 裸名依旧不可见
+    let main = "\
+use a;
+
+struct S { }
+
+impl Shape for S {
+    fn area() -> float { 1.0 }
+}
+";
+    let g = load_module_graph(
+        "main",
+        &loader(&[("main", main), ("a", TRAIT_MODULE)]),
+    );
+    assert!(
+        diag_text(&g).iter().any(|m| m.contains("trait `Shape` 未定义")),
+        "{:?}",
+        diag_text(&g)
+    );
+}
+
+#[test]
+fn use_item_makes_the_name_visible() {
+    let main = "\
+use a::Shape;
+
+struct S { }
+
+impl Shape for S {
+    fn area() -> float { 1.0 }
+}
+";
+    let g = load_module_graph(
+        "main",
+        &loader(&[("main", main), ("a", TRAIT_MODULE)]),
+    );
+    assert!(!g.has_errors(), "{:?}", diag_text(&g));
+}
+
+#[test]
+fn qualified_name_after_use_module_is_visible() {
+    // `use a;` 之后写 `a::Shape`：限定名自带出处，等价于已引入
+    let main = "\
+use a;
+
+struct S { }
+
+impl a::Shape for S {
+    fn area() -> float { 1.0 }
+}
+";
+    let g = load_module_graph(
+        "main",
+        &loader(&[("main", main), ("a", TRAIT_MODULE)]),
+    );
+    assert!(!g.has_errors(), "{:?}", diag_text(&g));
+}
+
+#[test]
+fn missing_impl_method_is_still_caught_with_qualified_name() {
+    // 限定名不能绕过方法检查
+    let main = "\
+use a;
+
+struct S { }
+
+impl a::Shape for S {
+    fn area() -> float { 1.0 }
+    fn nope() { }
+}
+";
+    let g = load_module_graph(
+        "main",
+        &loader(&[("main", main), ("a", TRAIT_MODULE)]),
+    );
+    assert!(
+        diag_text(&g).iter().any(|m| m.contains("没有声明方法 `nope`")),
+        "{:?}",
+        diag_text(&g)
+    );
+}
+
+#[test]
+fn use_alias_binds_the_local_name() {
+    let main = "\
+use a::Shape as Form;
+
+struct S { }
+
+impl Form for S {
+    fn area() -> float { 1.0 }
+}
+";
+    let g = load_module_graph(
+        "main",
+        &loader(&[("main", main), ("a", TRAIT_MODULE)]),
+    );
+    assert!(!g.has_errors(), "{:?}", diag_text(&g));
+}
+
+// ---------------------------------------------------------------- pub
+
+#[test]
+fn private_item_cannot_be_imported() {
+    let lib = "struct Secret { id: int }\n";
+    let main = "use lib::Secret;\n\nfn main() { }\n";
+    let g = load_module_graph("main", &loader(&[("main", main), ("lib", lib)]));
+    let msgs = diag_text(&g);
+    assert!(
+        msgs.iter().any(|m| m.contains("`lib::Secret` 是私有的")),
+        "{msgs:?}"
+    );
+}
+
+#[test]
+fn impl_written_in_third_module_still_counts() {
+    // impl 表是全程序的：impl 写在 impls 模块里，main 只看得到 lib 也得算数
+    let lib = "pub trait Shape { fn area() -> float }\npub struct Circle { r: float }\n";
+    let impls = "use lib::{Shape, Circle};\n\nimpl Shape for Circle {\n    fn area() -> float { 1.0 }\n}\n";
+    let main = "\
+use lib::{Shape, Circle};
+use impls;
+
+fn show(s: impl Shape) {
+    print(s);
+}
+
+fn main() {
+    let c = Circle { r: 1.0 };
+    show(c);
+}
+";
+    let g = load_module_graph(
+        "main",
+        &loader(&[("main", main), ("lib", lib), ("impls", impls)]),
+    );
+    assert!(!g.has_errors(), "{:?}", diag_text(&g));
+}
+
+#[test]
+fn typo_says_module_has_no_such_name() {
+    // 名字压根不存在 vs 存在但私有：两种错因必须说不同的话
+    let lib = "pub struct Shared { id: int }\n";
+    let main = "use lib::Sharedd;\n\nfn main() { }\n";
+    let g = load_module_graph("main", &loader(&[("main", main), ("lib", lib)]));
+    let msgs = diag_text(&g);
+    assert!(msgs.iter().any(|m| m.contains("模块 `lib` 里没有 `Sharedd`")), "{msgs:?}");
+    assert!(!msgs.iter().any(|m| m.contains("是私有的")), "{msgs:?}");
+}
+
+#[test]
+fn pub_item_can_be_imported() {
+    let lib = "pub struct Shared { id: int }\n\npub fn helper() -> int { 1 }\n";
+    let main = "use lib::{ Shared, helper };\n\nfn main() { }\n";
+    let g = load_module_graph("main", &loader(&[("main", main), ("lib", lib)]));
+    assert!(!g.has_errors(), "{:?}", diag_text(&g));
+}
+
+#[test]
+fn pub_on_impl_is_rejected() {
+    let src = "pub impl Shape for Circle { }\n";
+    let g = load_module_graph("main", &loader(&[("main", src)]));
+    let msgs = diag_text(&g);
+    assert!(
+        msgs.iter().any(|m| m.contains("`impl` 不需要 `pub`")),
+        "{msgs:?}"
+    );
+}
+
+#[test]
+fn module_scope_still_sees_its_own_private_items() {
+    // 私有只限制跨模块：本模块里照样能用
+    let src = "\
+struct Local { id: int }
+
+fn helper() -> Local { Local { id: 1 } }
+
+fn main() { helper(); }
+";
+    let g = load_module_graph("main", &loader(&[("main", src)]));
+    assert!(!g.has_errors(), "{:?}", diag_text(&g));
+}
+
+// ---------------------------------------------------------------- 模块布局
+
+#[test]
+fn module_file_and_folder_coexist() {
+    // game.rua 是模块本体，game/entity.rua 是子模块 —— 不需要任何 `mod` 声明
+    let game = "pub fn start() -> int { 1 }\n";
+    let entity = "pub struct Entity { id: int }\n";
+    let main = "use game;\nuse game::entity::Entity;\n\nfn main() { }\n";
+    let g = load_module_graph(
+        "main",
+        &loader(&[("main", main), ("game", game), ("game.entity", entity)]),
+    );
+    assert!(!g.has_errors(), "{:?}", diag_text(&g));
+    assert_eq!(g.modules.len(), 3, "game 与 game.entity 都要加载");
+    assert!(g.cycles.is_empty());
+}
+
+#[test]
+fn submodule_does_not_require_parent_file() {
+    // 没有 game.rua，只有 game/entity.rua 也能用：模块按路径寻址，不靠父模块挂载
+    let entity = "pub struct Entity { id: int }\n";
+    let main = "use game::entity::Entity;\n\nfn main() { }\n";
+    let g = load_module_graph(
+        "main",
+        &loader(&[("main", main), ("game.entity", entity)]),
+    );
+    assert!(!g.has_errors(), "{:?}", diag_text(&g));
+}
+
+#[test]
+fn mod_rs_layout_gets_a_targeted_hint() {
+    // 写了 Rust 风格的 game/mod.rua：报缺失，并告诉他改名
+    let src = "use game;\nfn main() { }\n";
+    let g = load_module_graph(
+        "main",
+        &loader(&[("main", src), ("game.mod", "pub fn f() { }\n")]),
+    );
+    let notes: Vec<&str> = g
+        .modules
+        .iter()
+        .flat_map(|m| m.diagnostics.iter())
+        .flat_map(|d| d.notes.iter())
+        .map(|s| s.as_str())
+        .collect();
+    assert!(
+        notes.iter().any(|n| n.contains("Rua 没有 `mod.rs`")),
+        "{notes:?}"
+    );
+}

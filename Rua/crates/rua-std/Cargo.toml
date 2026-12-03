@@ -1,0 +1,14 @@
+[package]
+name = "rua-std"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[features]
+default = []
+ffi = []
+std-time = []
+
+[dependencies]
+rua-core.workspace = true
+rua-bytecode.workspace = true

@@ -1,0 +1,15 @@
+// 函数调用密集：每轮一次带 2 个参数的静态 `Call`。
+// 与 arith.rua 的差就是"压帧 + 跳转 + 返回"的单价。
+fn mix(a: int, b: int) -> int {
+    a * 3 + b
+}
+
+fn main(n: int) -> int {
+    let i = 0;
+    let s = 0;
+    while i < n {
+        s = s + mix(1, i);
+        i = i + 1;
+    }
+    return s;
+}

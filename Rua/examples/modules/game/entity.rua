@@ -1,0 +1,9 @@
+// 子模块：game/entity.rua，逻辑路径 game.entity
+pub struct Entity {
+    id: int,
+}
+
+// 没有 pub：只能在本模块里用
+struct Hidden {
+    token: string,
+}

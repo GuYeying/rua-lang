@@ -1,0 +1,9 @@
+use util::{ bump };
+
+pub fn add(a: int, b: int) -> int {
+    a + b
+}
+
+pub fn twice(n: int) -> int {
+    add(bump(n), n)
+}

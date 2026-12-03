@@ -1,0 +1,23 @@
+// `impl Shape` 是 trait 约束（§3.6.1）：实参必须是"实现了 Shape 的具名类型"。
+trait Shape {
+    fn area(self) -> float
+}
+
+struct Square {
+    side: float
+}
+
+impl Shape for Square {
+    fn area(self) -> float {
+        self.side * self.side
+    }
+}
+
+// 只接受 Shape：传 int 会报「`int` 没有实现 trait `Shape`」
+fn total(s: impl Shape) -> float {
+    return s.area() * 2.0;
+}
+
+fn main() {
+    print(total(Square { side: 3.0 }));
+}

@@ -1,0 +1,10 @@
+// 数组 push。测的是 `Vec` 的 2 倍增长 + 每次 `ArrayPush` 的指令成本。
+fn main(n: int) -> int {
+    let xs = [];
+    let i = 0;
+    while i < n {
+        xs.push(i);
+        i = i + 1;
+    }
+    xs.len()
+}

@@ -1,0 +1,225 @@
+//! 编译期建"名字表 + 类型描述表"。
+//!
+//! 这两张表都是**全程序**的，和函数表一样是跨模块联合编译的产物：
+//! 指令里只能放 32 位下标，名字与布局必须在编译期定死。
+//!
+//! descriptor 的寿命是进程级（`Box::leak`，设计文档 §6.5）：模块卸载不释放它，
+//! 旧对象才能一直解释自己的字段布局。代价是每次编译泄漏几十字节 × 类型数，
+//! 换来的是"热重载时旧对象不会读错字段"。
+
+use std::collections::HashMap;
+
+use rua_bytecode::CompileError;
+use rua_core::descriptor::{
+    ClassDescriptor, FieldDesc, GcLayout, MethodDesc, TypeKind,
+};
+use rua_core::span::{ModuleId, SymbolId};
+use rua_core::value::{FuncRef, Kind, TypeId};
+
+const NO_REF_SLOTS: &[u32] = &[];
+const NO_TRAITS: &[rua_core::descriptor::TraitImpl] = &[];
+const NO_FINALIZER: Option<FuncRef> = None;
+
+/// 名字表：字符串 → `SymbolId`。
+///
+/// 一次编译一张，全程序共用。`SymbolId` 是纯下标，所以这张表的顺序
+/// 就是 `Unit.symbols` 的顺序 —— 两者必须一起产出。
+#[derive(Default)]
+pub struct Names {
+    list: Vec<&'static str>,
+    index: HashMap<String, u32>,
+}
+
+impl Names {
+    /// 同名复用同一下标；新名字泄漏进进程（见模块文档）。
+    pub fn intern(&mut self, name: &str) -> SymbolId {
+        if let Some(&i) = self.index.get(name) {
+            return SymbolId(i);
+        }
+        let leaked: &'static str = Box::leak(name.to_string().into_boxed_str());
+        let i = self.list.len() as u32;
+        self.list.push(leaked);
+        self.index.insert(name.to_string(), i);
+        SymbolId(i)
+    }
+
+    pub fn get(&self, name: &str) -> Option<SymbolId> {
+        self.index.get(name).map(|&i| SymbolId(i))
+    }
+
+    pub fn name_of(&self, id: SymbolId) -> Option<&'static str> {
+        self.list.get(id.0 as usize).copied()
+    }
+
+    pub fn into_vec(self) -> Vec<&'static str> {
+        self.list
+    }
+}
+
+/// 类型表：`模块::类型` 与裸类型名都能查到描述。
+pub struct Types {
+    pub descs: Vec<&'static ClassDescriptor>,
+    /// key 有两种：`"game::entity::Player"` 与 `"Player"`。
+    /// 裸名在跨模块重名时以后到者覆盖 —— v1 允许（重名本来就该避免）。
+    index: HashMap<String, usize>,
+}
+
+impl Types {
+    pub fn resolve(&self, path: &[String]) -> Option<usize> {
+        self.index.get(&path.join("::")).copied().or_else(|| {
+            (path.len() == 1)
+                .then(|| self.index.get(&path[0]).copied())
+                .flatten()
+        })
+    }
+
+    pub fn by_name(&self, name: &str) -> Option<usize> {
+        self.index.get(name).copied()
+    }
+
+    pub fn len(&self) -> usize {
+        self.descs.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.descs.is_empty()
+    }
+}
+
+/// 布局哈希：字段名 + 顺序 + 标注。
+///
+/// v1 只算不校验（热重载还没做），但字段一旦进表就再也改不了算法，
+/// 所以先按最终形态写：FNV-1a 逐字节。
+fn layout_hash(fields: &[(String, String)]) -> u64 {
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    for (name, ty) in fields {
+        for b in name.as_bytes().iter().chain(ty.as_bytes()).chain(b"\0") {
+            h ^= *b as u64;
+            h = h.wrapping_mul(0x1000_0000_01b3);
+        }
+    }
+    h
+}
+
+fn kind_of(type_name: &str) -> Kind {
+    match type_name {
+        "bool" => Kind::Bool,
+        "int" => Kind::Int,
+        "float" => Kind::Float,
+        "number" => Kind::Number,
+        "string" => Kind::Str,
+        "array" => Kind::Array,
+        "dict" => Kind::Dict,
+        // 用户类型与未标注：都可能是引用，GC 会保守扫描。
+        _ => Kind::Object,
+    }
+}
+
+/// 建全程序类型表。
+///
+/// 顺序很重要：`impl` 方法要先有全局函数下标，所以调用方必须先把函数表定下来。
+/// `modules` 是 `(逻辑路径, 符号表)`；单模块编译时路径传空串。
+pub fn build(
+    modules: &[(&str, &rua_analysis::Symbols)],
+    by_module: &HashMap<(String, String), usize>,
+) -> Result<(Types, Names), CompileError> {
+    let mut names = Names::default();
+    let mut descs: Vec<&'static ClassDescriptor> = Vec::new();
+    let mut index: HashMap<String, usize> = HashMap::new();
+    let mut next_type_id = 0u32;
+
+    // 全程序 impl 表：`目标末段 = 类型名` → [(方法名, 全局下标, 是否带 self)]
+    let mut methods: HashMap<String, Vec<(String, usize, bool)>> = HashMap::new();
+    for (logical, symbols) in modules {
+        for imp in &symbols.impls {
+            let last = imp
+                .target
+                .rsplit("::")
+                .next()
+                .unwrap_or(&imp.target)
+                .to_string();
+            for md in &imp.methods {
+                let key = (logical.to_string(), format!("{}::{}", imp.target, md.name));
+                if let Some(&idx) = by_module.get(&key) {
+                    methods
+                        .entry(last.clone())
+                        .or_default()
+                        .push((md.name.clone(), idx, md.has_self));
+                }
+            }
+        }
+    }
+
+    // 第一遍：只登记名字与下标，好让字段类型能引用到别的类型。
+    //
+    // 下标必须是"这个类型最终会在 descs 里的位置"，也就是 == pending 的当前长度；
+    // 用 `descs.len()` 会全是 0（descs 要到第二遍才填），那是很难查的错位。
+    let mut pending = Vec::new();
+    for (mi, (logical, symbols)) in modules.iter().enumerate() {
+        for (name, info) in &symbols.structs {
+            let full = if logical.is_empty() {
+                name.clone()
+            } else {
+                format!("{logical}::{name}")
+            };
+            let at = pending.len();
+            index.insert(full.clone(), at);
+            index.insert(name.clone(), at);
+            pending.push((mi, logical.to_string(), name.clone(), full, info));
+        }
+    }
+
+    // 第二遍：真正建 descriptor
+    for (mi, _logical, short, full, info) in pending {
+        let fields: Vec<FieldDesc> = info
+            .fields
+            .iter()
+            .enumerate()
+            .map(|(i, f)| FieldDesc {
+                name: names.intern(&f.name),
+                offset: (i as u32) * 16,
+                kind: kind_of(&f.ty.name),
+            })
+            .collect();
+
+        let ms: Vec<MethodDesc> = methods
+            .get(&short)
+            .map(|list| {
+                list.iter()
+                    .map(|(n, idx, has_self)| MethodDesc {
+                        name: names.intern(n),
+                        func: FuncRef(*idx as u32),
+                        has_self: *has_self,
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+
+        let raw: Vec<(String, String)> = info
+            .fields
+            .iter()
+            .map(|f| (f.name.clone(), f.ty.name.clone()))
+            .collect();
+
+        let desc = ClassDescriptor {
+            type_id: TypeId(next_type_id),
+            kind: TypeKind::Struct,
+            name: names.intern(&full),
+            size: (fields.len() as u32) * 16,
+            layout_hash: layout_hash(&raw),
+            module: ModuleId(mi as u32),
+            fields: Box::leak(fields.into_boxed_slice()),
+            methods: Box::leak(ms.into_boxed_slice()),
+            traits: NO_TRAITS,
+            gc_layout: GcLayout {
+                may_cycle: true,
+                ref_slots: NO_REF_SLOTS,
+            },
+            finalizer: NO_FINALIZER,
+        };
+        next_type_id += 1;
+        descs.push(Box::leak(Box::new(desc)));
+    }
+
+    Ok((Types { descs, index }, names))
+}

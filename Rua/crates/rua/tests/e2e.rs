@@ -1,0 +1,1069 @@
+//! 端到端：源码 → 分析 → 字节码 → VM。
+//!
+//! 这一组测试是"整条流水线真的接上了"的唯一证据。单元测试各自绿、
+//! 拼起来跑不出结果，是这类项目最常见的失败方式。
+
+use rua::core::MemoryLoader;
+use rua::{Compiler, Value, Vm};
+
+fn unit_of(src: &str) -> std::sync::Arc<rua::Unit> {
+    let program = rua::analyze_source(src);
+    assert!(
+        program.is_clean(),
+        "分析阶段不该有错：{:?}",
+        program
+            .diagnostics
+            .iter()
+            .map(|d| d.message.clone())
+            .collect::<Vec<_>>()
+    );
+    Compiler::new(Box::new(MemoryLoader::new(Vec::new())))
+        .compile(&program)
+        .unwrap_or_else(|e| panic!("编译失败：{}", e.message))
+}
+
+fn run_src(src: &str) -> (Vm, Value) {
+    let unit = unit_of(src);
+    let mut vm = Vm::new();
+    let v = vm.call(&unit, "main").expect("运行时不该报错");
+    (vm, v)
+}
+
+fn run_int(src: &str) -> i64 {
+    let (_, v) = run_src(src);
+    match v {
+        Value::Int(i) => i,
+        other => panic!("期望 int，实际 {other:?}"),
+    }
+}
+
+#[test]
+fn arithmetic_precedence() {
+    assert_eq!(run_int("fn main() -> int {\n    1 + 2 * 3\n}\n"), 7);
+}
+
+#[test]
+fn recursion_works() {
+    let src = "\
+fn fib(n: int) -> int {
+    if n < 2 { n } else { fib(n - 1) + fib(n - 2) }
+}
+fn main() -> int {
+    fib(15)
+}
+";
+    assert_eq!(run_int(src), 610);
+}
+
+#[test]
+fn if_else_is_an_expression() {
+    let src = "\
+fn pick(n: int) -> int {
+    if n < 0 { -1 } else if n == 0 { 0 } else { 1 }
+}
+fn main() -> int {
+    pick(-5) * 100 + pick(0) * 10 + pick(9)
+}
+";
+    // -1*100 + 0*10 + 1 = -99
+    assert_eq!(run_int(src), -99);
+}
+
+#[test]
+fn match_picks_the_right_arm() {
+    let src = "\
+fn classify(n: int) -> int {
+    match n {
+        0 => 10,
+        1 => 20,
+        _ => 30,
+    }
+}
+fn main() -> int {
+    classify(0) + classify(1) + classify(5)
+}
+";
+    assert_eq!(run_int(src), 60);
+}
+
+#[test]
+fn while_and_break_and_continue() {
+    let src = "\
+fn main() -> int {
+    let i = 0;
+    let total = 0;
+    while i < 10 {
+        i += 1;
+        if i == 3 { continue; }
+        if i == 6 { break; }
+        total += i;
+    }
+    total
+}
+";
+    // 1+2+4+5 = 12
+    assert_eq!(run_int(src), 12);
+}
+
+#[test]
+fn for_over_array() {
+    let src = "\
+fn sum(xs: array) -> int {
+    let t = 0;
+    for x in xs {
+        t += x;
+    }
+    t
+}
+fn main() -> int {
+    sum([1, 2, 3, 4, 5])
+}
+";
+    assert_eq!(run_int(src), 15);
+}
+
+#[test]
+fn strings_concat_and_interpolate() {
+    let src = "\
+fn main() -> string {
+    let name = \"Rua\";
+    \"hello, {name}!\"
+}
+";
+    let (vm, v) = run_src(src);
+    assert_eq!(vm.display_value(&v), "hello, Rua!");
+}
+
+#[test]
+fn short_circuit_does_not_evaluate_rhs() {
+    // 右边会除零：短路没生效就会炸
+    let src = "\
+fn main() -> bool {
+    false && (1 / 0 == 1)
+}
+";
+    let (_, v) = run_src(src);
+    assert!(matches!(v, Value::Bool(false)));
+}
+
+#[test]
+fn early_return_exits_the_function() {
+    let src = "\
+fn f(n: int) -> int {
+    if n > 10 { return 100; }
+    n
+}
+fn main() -> int {
+    f(50) + f(1)
+}
+";
+    assert_eq!(run_int(src), 101);
+}
+
+#[test]
+fn divide_by_zero_is_a_runtime_error() {
+    let unit = unit_of("fn main() -> int {\n    1 / 0\n}\n");
+    let mut vm = Vm::new();
+    let e = vm.call(&unit, "main").expect_err("应该报错");
+    assert_eq!(e.kind, rua::ErrorKind::DivideByZero);
+}
+
+#[test]
+fn dynamic_mismatch_is_a_runtime_error() {
+    // `x` 未标注 → 动态，静态不报；运行期才炸
+    let unit = unit_of("fn main() {\n    let x = \"s\";\n    print(x + 1);\n}\n");
+    let mut vm = Vm::new();
+    let e = vm.call(&unit, "main").expect_err("应该报错");
+    assert_eq!(e.kind, rua::ErrorKind::TypeMismatch);
+}
+
+#[test]
+fn array_index_out_of_bounds_is_reported() {
+    let unit = unit_of("fn main() -> int {\n    let a = [1, 2];\n    a[5]\n}\n");
+    let mut vm = Vm::new();
+    let e = vm.call(&unit, "main").expect_err("应该报错");
+    assert_eq!(e.kind, rua::ErrorKind::IndexOutOfBounds);
+}
+
+#[test]
+fn frame_slots_follow_need_not_a_fixed_cap() {
+    // 小函数的小帧：确认"按需分配"没有偷偷给 128 槽
+    let unit = unit_of("fn main() -> int {\n    1\n}\n");
+    let f = &unit.functions[Vm::find(&unit, "main").unwrap()];
+    assert!(f.frame_slots <= 3, "frame_slots = {}", f.frame_slots);
+}
+
+#[test]
+fn function_value_can_be_called() {
+    // 函数是一等公民：`let g = add; g(1, 2)` 走 `CallDyn`，其余与 `Call` 同一条压帧路径
+    let src = "\
+fn add(a: int, b: int) -> int { a + b }
+
+fn main() -> int {
+    let g = add;
+    g(20, 22)
+}
+";
+    assert_eq!(run_int(src), 42);
+}
+
+#[test]
+fn function_value_passes_through_params() {
+    let src = "\
+fn add(a: int, b: int) -> int { a + b }
+
+fn apply(f: function, x: int) -> int { f(x, x) }
+
+fn main() -> int {
+    apply(add, 21)
+}
+";
+    assert_eq!(run_int(src), 42);
+}
+
+#[test]
+fn calling_a_non_function_is_a_runtime_error() {
+    let unit = unit_of("fn main() {\n    let x = 1;\n    x(2);\n}\n");
+    let mut vm = Vm::new();
+    let e = vm.call(&unit, "main").expect_err("应该报错");
+    assert_eq!(e.kind, rua::ErrorKind::TypeMismatch);
+}
+
+#[test]
+fn dynamic_call_checks_arity() {
+    let unit = unit_of("fn add(a: int, b: int) -> int { a + b }\n\nfn main() {\n    let g = add;\n    g(1);\n}\n");
+    let mut vm = Vm::new();
+    let e = vm.call(&unit, "main").expect_err("应该报错");
+    assert_eq!(e.kind, rua::ErrorKind::Arity);
+}
+
+#[test]
+fn associated_fn_and_explicit_self() {
+    // 没有 self 就是关联函数，有 self 就是方法；两者都是普通函数，
+    // `Player::take(p, 1)` 与 `p.take(1)` 编出同样的字节码。
+    let src = "\
+struct P {
+    hp: int
+}
+
+impl P {
+    fn new(hp: int) -> P {
+        P { hp: hp }
+    }
+
+    fn hurt(self, dmg: int) -> int {
+        self.hp = self.hp - dmg;
+        self.hp
+    }
+}
+
+fn main() -> int {
+    let p = P::new(100);
+    p.hurt(30);
+    P::hurt(p, 20)
+}
+";
+    assert_eq!(run_int(src), 50);
+}
+
+#[test]
+fn method_receiver_and_first_param_are_the_same_slot() {
+    // 接收者就是第 0 个参数：这条不成立，`Type::method(obj, ..)` 全盘错位
+    let unit = unit_of(
+        "struct P { x: int }\n\nimpl P {\n    fn get(self, k: int) -> int { self.x + k }\n}\n\nfn main() -> int {\n    let p = P { x: 1 };\n    p.get(41)\n}\n",
+    );
+    let f = &unit.functions[Vm::find(&unit, "P::get").unwrap()];
+    assert_eq!(f.params, 2, "self + k");
+    assert_eq!(run_int(
+        "struct P { x: int }\n\nimpl P {\n    fn get(self, k: int) -> int { self.x + k }\n}\n\nfn main() -> int {\n    let p = P { x: 1 };\n    P::get(p, 41)\n}\n"
+    ), 42);
+}
+
+#[test]
+fn struct_fields_and_methods_run() {
+    // 对象模型最小闭环：字面量 → 字段读 → 字段写 → 方法（静态分派）
+    let src = "\
+struct Counter {
+    n: int
+}
+
+impl Counter {
+    fn bump(self) {
+        self.n = self.n + 1;
+    }
+}
+
+fn main() -> int {
+    let c = Counter { n: 41 };
+    c.bump();
+    c.n + 1
+}
+";
+    assert_eq!(run_int(src), 43);
+}
+
+#[test]
+fn method_gets_receiver_as_arg0() {
+    // 接收者是隐式 arg0，显式参数排在它后面 —— 这条错了就是整片方法调用全错
+    let src = "\
+struct P {
+    x: int
+}
+
+impl P {
+    fn plus(self, y: int, z: int) -> int {
+        self.x + y + z
+    }
+}
+
+fn main() -> int {
+    let p = P { x: 1 };
+    p.plus(20, 300)
+}
+";
+    assert_eq!(run_int(src), 321);
+}
+
+#[test]
+fn method_on_unknown_receiver_is_dynamic() {
+    // 数组元素只剩"是个对象"这一条信息，方法只能运行期按 descriptor 找
+    let src = "\
+struct A {
+    n: int
+}
+
+impl A {
+    fn twice(self) -> int {
+        self.n * 2
+    }
+}
+
+fn total(xs: array) -> int {
+    let s = 0;
+    for x in xs {
+        s = s + x.twice();
+    }
+    s
+}
+
+fn main() -> int {
+    total([A { n: 10 }, A { n: 11 }])
+}
+";
+    assert_eq!(run_int(src), 42);
+    let unit = unit_of(src);
+    assert!(
+        unit.functions
+            .iter()
+            .any(|f| rua::disasm::disassemble(f).contains("CallMethodDyn")),
+        "应当走动态分派"
+    );
+}
+
+#[test]
+fn associated_fn_cannot_be_called_as_a_method() {
+    let program = rua::analyze_source(
+        "struct P {\n    x: int\n}\n\nimpl P {\n    fn new(x: int) -> P {\n        P { x: x }\n    }\n}\n\nfn main() -> int {\n    let p = P::new(1);\n    p.new(2)\n}\n",
+    );
+    let e = Compiler::new(Box::new(MemoryLoader::new(Vec::new())))
+        .compile(&program)
+        .err()
+        .expect("关联函数当方法调应当在编译期报");
+    assert!(e.message.contains("关联函数"), "{}", e.message);
+}
+
+#[test]
+fn reflect_lists_fields_and_reads_by_name() {
+    // 一条函数覆盖所有 struct：字段名从 descriptor 来，值按名字查
+    let src = "\
+use std::reflect;
+
+struct P {
+    name: string,
+    hp: int
+}
+
+fn main() -> string {
+    let p = P { name: \"Kai\", hp: 70 };
+    let t = reflect::type_of(p);
+    let names = \"\";
+    for f in reflect::fields(t) {
+        names = names + f + \",\";
+    }
+    names + to_string(reflect::get(p, \"hp\")) + \"/\" + reflect::name(t)
+}
+";
+    let (vm, v) = run_src(src);
+    let s = vm.display_value(&v);
+    assert!(s.starts_with("name,hp,"), "{s}");
+    assert!(s.contains(",70/"), "{s}");
+    // 单模块编译（`compile`）不知道模块名，类型名就是短名；
+    // 图编译（`compile_graph`）是 `模块::类型`（见 `examples/reflect.rua`）
+    assert!(s.ends_with("/P"), "{s}");
+}
+
+#[test]
+fn reflect_get_missing_field_is_none() {
+    // 和 `Dict` 缺键一致：读不到不报错
+    let src = "\
+use std::reflect;
+
+struct P { hp: int }
+
+fn main() -> string {
+    let p = P { hp: 1 };
+    to_string(reflect::get(p, \"nope\"))
+}
+";
+    let (vm, v) = run_src(src);
+    assert_eq!(vm.display_value(&v), "None");
+}
+
+#[test]
+fn reflect_get_on_non_object_is_an_error() {
+    // 但"传进来的不是对象"是类型 bug，必须报出来
+    let unit = unit_of("use std::reflect;\n\nfn main() {\n    reflect::get(42, \"x\");\n}\n");
+    let mut vm = Vm::new();
+    let e = vm.call(&unit, "main").expect_err("应该报错");
+    assert_eq!(e.kind, rua::ErrorKind::TypeMismatch);
+}
+
+#[test]
+fn reflect_name_requires_a_type() {
+    let unit = unit_of("use std::reflect;\n\nfn main() {\n    reflect::name(\"nope\");\n}\n");
+    let mut vm = Vm::new();
+    let e = vm.call(&unit, "main").expect_err("应该报错");
+    assert_eq!(e.kind, rua::ErrorKind::TypeMismatch);
+}
+
+#[test]
+fn to_string_matches_print() {
+    let src = "fn main() -> string {\n    to_string(1.5)\n}\n";
+    let (vm, v) = run_src(src);
+    assert_eq!(vm.display_value(&v), "1.5");
+}
+
+#[test]
+fn dict_literal_lookup_and_update() {
+    let src = "\
+fn main() -> int {
+    let d = #{ \"a\": 1, \"b\": 2 };
+    d[\"c\"] = 3;
+    d[\"a\"] = 10;
+    d[\"a\"] + d[\"b\"] + d[\"c\"]
+}
+";
+    assert_eq!(run_int(src), 15);
+}
+
+#[test]
+fn dict_missing_key_is_none() {
+    // 和 §5.4 一致：缺键不报错，返回 None；要区分用 `has`
+    let src = "\
+fn main() -> string {
+    let d = #{ \"a\": 1 };
+    let a = to_string(d[\"nope\"]);
+    let b = to_string(d.has(\"nope\"));
+    let c = to_string(d.has(\"a\"));
+    a + \"/\" + b + \"/\" + c
+}
+";
+    let (vm, v) = run_src(src);
+    assert_eq!(vm.display_value(&v), "None/false/true");
+}
+
+#[test]
+fn dict_keeps_insertion_order() {
+    let src = "\
+fn main() -> string {
+    let d = #{};
+    d[\"z\"] = 1;
+    d[\"a\"] = 2;
+    d[\"m\"] = 3;
+    to_string(d.keys())
+}
+";
+    let (vm, v) = run_src(src);
+    assert_eq!(vm.display_value(&v), r#"["z", "a", "m"]"#);
+}
+
+#[test]
+fn dict_rejects_float_key() {
+    // float 键会让"哈希相等"与"== 相等"不一致（§5.4 排除原因）
+    let unit = unit_of("fn main() {\n    let d = #{};\n    d[1.5] = 1;\n}\n");
+    let mut vm = Vm::new();
+    let e = vm.call(&unit, "main").expect_err("应该报错");
+    assert_eq!(e.kind, rua::ErrorKind::TypeMismatch);
+}
+
+#[test]
+fn dict_true_and_one_are_different_keys() {
+    let src = "\
+fn main() -> int {
+    let d = #{ 1: 10, true: 20 };
+    d.len()
+}
+";
+    assert_eq!(run_int(src), 2);
+}
+
+#[test]
+fn array_methods_run() {
+    let src = "\
+fn main() -> string {
+    let xs = [3, 1];
+    xs.push(2);
+    xs.insert(0, 7);
+    let removed = xs.remove(1);
+    let popped = xs.pop();
+    to_string(xs) + \"/\" + to_string(removed) + \"/\" + to_string(popped) + \"/\" + to_string(xs.len())
+}
+";
+    let (vm, v) = run_src(src);
+    // [3,1] → push 2 → [3,1,2] → insert(0,7) → [7,3,1,2]
+    // remove(1)=3 → [7,1,2] → pop=2 → [7,1]
+    assert_eq!(vm.display_value(&v), "[7, 1]/3/2/2");
+}
+
+#[test]
+fn array_contains_uses_shallow_equality() {
+    let src = "\
+fn main() -> bool {
+    let xs = [\"a\", 1, true];
+    xs.contains(\"a\") && xs.contains(1) && xs.contains(true)
+}
+";
+    let unit = unit_of(src);
+    let mut vm = Vm::new();
+    let v = vm.call(&unit, "main").unwrap();
+    assert_eq!(vm.display_value(&v), "true");
+}
+
+#[test]
+fn array_method_arity_is_checked() {
+    let unit = unit_of("fn main() {\n    let xs = [];\n    xs.push(1, 2);\n}\n");
+    let mut vm = Vm::new();
+    let e = vm.call(&unit, "main").expect_err("应该报错");
+    assert_eq!(e.kind, rua::ErrorKind::Arity);
+}
+
+#[test]
+fn object_model_sees_type_table() {
+    // 类型表与函数表是同一份编译产物；对象里存的是 &'static descriptor
+    let unit = unit_of("struct S { a: int }\n\nfn main() { let s = S { a: 1 }; }\n");
+    assert_eq!(unit.types.len(), 1);
+    assert_eq!(unit.types[0].fields.len(), 1);
+    assert_eq!(unit.symbol(unit.types[0].name), "S");
+}
+
+#[test]
+fn missing_field_is_a_compile_error() {
+    let program = rua::analyze_source("struct S { a: int }\n\nfn main() { let s = S { b: 1 }; }\n");
+    let e = Compiler::new(Box::new(MemoryLoader::new(Vec::new())))
+        .compile(&program)
+        .err()
+        .expect("缺字段应当在编译期报");
+    assert!(e.message.contains("没有字段"), "{}", e.message);
+}
+
+#[test]
+fn cross_module_call_runs() {
+    // 三模块链：main → math → util。跨模块调用在字节码里就是普通 `Call`，
+    // 下标指的是整个 Unit 的函数数组，VM 完全不知道模块的存在。
+    let loader = MemoryLoader::new(vec![
+        (
+            "main".to_string(),
+            "use math::{ twice };\n\nfn main() -> int {\n    twice(21)\n}\n".to_string(),
+        ),
+        (
+            "math".to_string(),
+            "use util::{ bump };\n\npub fn add(a: int, b: int) -> int {\n    a + b\n}\n\npub fn twice(n: int) -> int {\n    add(bump(n), n)\n}\n".to_string(),
+        ),
+        (
+            "util".to_string(),
+            "pub fn bump(n: int) -> int {\n    n + 1\n}\n".to_string(),
+        ),
+    ]);
+
+    let graph = rua::load_module_graph("main", &loader);
+    assert!(!graph.has_errors(), "{:?}", graph.modules.iter().flat_map(|m| &m.diagnostics).map(|d| d.message.clone()).collect::<Vec<_>>());
+
+    let unit = Compiler::new(Box::new(MemoryLoader::new(Vec::new())))
+        .compile_graph(&graph)
+        .unwrap_or_else(|e| panic!("编译失败：{}", e.message));
+    assert_eq!(unit.functions.len(), 4, "三个模块四个函数（math 两个）");
+
+    let mut vm = Vm::new();
+    let v = vm.call(&unit, "main::main").expect("跨模块调用应当跑通");
+    match v {
+        Value::Int(i) => assert_eq!(i, 43),
+        other => panic!("期望 int，实际 {other:?}"),
+    }
+}
+
+#[test]
+fn cross_module_private_fn_is_not_callable() {
+    // 私有函数压根不进跨模块可见表：check 拦一次，编译期再拦一次
+    let loader = MemoryLoader::new(vec![
+        (
+            "main".to_string(),
+            "use util::{ bump };\n\nfn main() -> int {\n    bump(1)\n}\n".to_string(),
+        ),
+        ("util".to_string(), "fn bump(n: int) -> int { n + 1 }\n".to_string()),
+    ]);
+    let graph = rua::load_module_graph("main", &loader);
+    assert!(graph.has_errors(), "私有函数不该能被 use");
+}
+
+#[test]
+fn type_meta_is_emitted_for_annotated_params() {
+    let unit = unit_of("fn f(a: int, b: float, c: string) -> int {\n    a\n}\n");
+    let f = &unit.functions[Vm::find(&unit, "f").unwrap()];
+    assert_eq!(f.type_meta.len(), 3, "{:?}", f.type_meta);
+    assert_eq!(f.type_meta[0].slot, 0);
+    assert!(!f.type_meta[0].nullable);
+}
+
+// ---------------------------------------------------------------- GC
+
+#[test]
+fn gc_reclaims_dead_arrays() {
+    let src = "\
+fn main() -> int {
+    let i = 0;
+    let n = 0;
+    while i < 20000 {
+        let junk = [1, 2, 3];
+        n = n + junk.len();
+        i = i + 1;
+    }
+    n
+}
+";
+    let (vm, v) = run_src(src);
+    match v { Value::Int(i) => assert_eq!(i, 60000), other => panic!("期望 int，实际 {other:?}") }
+    assert!(vm.gc_runs() > 0, "应当触发过回收");
+    let (_, arr, _, _) = vm.heap_stats();
+    assert!(arr < 5000, "死数组应被回收，实际活着 {}", arr);
+}
+
+#[test]
+fn gc_keeps_reachable_values() {
+    let src = "\
+fn main() -> int {
+    let keep = [10, 20, 30];
+    let i = 0;
+    while i < 20000 {
+        let junk = [i, i, i];
+        i = i + 1;
+    }
+    keep[0] + keep[2]
+}
+";
+    assert_eq!(run_int(src), 40);
+}
+
+#[test]
+fn gc_collects_cycles() {
+    let src = "\
+fn main() -> int {
+    let i = 0;
+    while i < 20000 {
+        let a = [1];
+        a.push(a);
+        i = i + 1;
+    }
+    i
+}
+";
+    let (vm, v) = run_src(src);
+    match v { Value::Int(i) => assert_eq!(i, 20000), other => panic!("期望 int，实际 {other:?}") }
+    let (_, arr, _, _) = vm.heap_stats();
+    assert!(arr < 5000, "自引用环也该被回收，实际 {}", arr);
+}
+
+#[test]
+fn gc_keeps_string_literals() {
+    // 字面量走 interned 表，它是根 —— 回收之后同一个字面量仍要能加载。
+    let src = "\
+fn main() -> int {
+    let i = 0;
+    let n = 0;
+    while i < 20000 {
+        let s = \"hello\";
+        if s == \"hello\" { n = n + 1; }
+        i = i + 1;
+    }
+    n
+}
+";
+    assert_eq!(run_int(src), 20000);
+}
+
+#[test]
+fn explicit_collect_is_safe() {
+    let src = "\
+fn main() -> int {
+    let a = [1, 2, 3];
+    let d = #{ \"k\": a };
+    a[0] + d.len()
+}
+";
+    let unit = unit_of(src);
+    let mut vm = Vm::new();
+    let v = vm.call(&unit, "main").expect("不该报错");
+    match &v { Value::Int(i) => assert_eq!(*i, 2), other => panic!("期望 int，实际 {other:?}") }
+    vm.collect();
+    let v = vm.call(&unit, "main").expect("回收后重跑不该报错");
+    match v { Value::Int(i) => assert_eq!(i, 2), other => panic!("期望 int，实际 {other:?}") }
+}
+
+// ---------------------------------------------------------------- `?`（ADR-007）
+
+#[test]
+fn try_operator_unwraps_on_success() {
+    let src = "\
+fn f(x: int) -> Result {
+    return Ok(x * 2);
+}
+fn g(x: int) -> Result {
+    let a = f(x)?;
+    return Ok(a + 1);
+}
+fn main() -> int {
+    let r = g(3);
+    r[\"value\"]
+}
+";
+    assert_eq!(run_int(src), 7);
+}
+
+#[test]
+fn try_operator_propagates_err() {
+    let src = "\
+fn f(x: int) -> Result {
+    if x < 0 { return Err(\"neg\"); }
+    return Ok(x);
+}
+fn g(x: int) -> Result {
+    let a = f(x)?;
+    return Ok(a + 100);
+}
+fn main() -> int {
+    let r = g(-1);
+    if r[\"ok\"] { 1 } else { 0 }
+}
+";
+    assert_eq!(run_int(src), 0);
+}
+
+#[test]
+fn try_operator_propagates_through_three_levels() {
+    let src = "\
+fn lvl1() -> Result { return Err(\"deep\"); }
+fn lvl2() -> Result { let v = lvl1()?; return Ok(v); }
+fn lvl3() -> Result { let v = lvl2()?; return Ok(v); }
+fn main() -> int {
+    let r = lvl3();
+    if r[\"ok\"] { 1 } else { 0 }
+}
+";
+    assert_eq!(run_int(src), 0);
+}
+
+#[test]
+fn try_operator_propagates_none() {
+    let src = "\
+fn f() -> Option { return None; }
+fn g() -> Option { let v = f()?; return v; }
+fn main() -> int {
+    let r = g();
+    if r == None { 1 } else { 0 }
+}
+";
+    assert_eq!(run_int(src), 1);
+}
+
+#[test]
+fn ok_and_err_carry_payload() {
+    let src = "\
+fn main() -> int {
+    let a = Ok(41);
+    let b = Err(\"boom\");
+    if a[\"ok\"] == false { return 0; }
+    if b[\"ok\"] == true { return 0; }
+    a[\"value\"] + 1
+}
+";
+    assert_eq!(run_int(src), 42);
+}
+
+// ---------------------------------------------------------------- 匿名函数（ADR-008，无捕获）
+
+#[test]
+fn lambda_is_callable() {
+    let src = "\
+fn main() -> int {
+    let double = |x| x * 2;
+    double(21)
+}
+";
+    assert_eq!(run_int(src), 42);
+}
+
+#[test]
+fn lambda_can_be_passed_as_argument() {
+    let src = "\
+fn apply(f: function(int) -> int, x: int) -> int {
+    return f(x);
+}
+fn main() -> int {
+    let add7 = |x| x + 7;
+    apply(add7, 35)
+}
+";
+    assert_eq!(run_int(src), 42);
+}
+
+#[test]
+fn zero_arg_lambda() {
+    let src = "\
+fn main() -> int {
+    let f = || 42;
+    f()
+}
+";
+    assert_eq!(run_int(src), 42);
+}
+
+// ---------------------------------------------------------------- 可调用对象（ADR-008 替代捕获）
+
+#[test]
+fn object_with_call_method_is_callable() {
+    let src = "\
+trait Fn1 { fn call(self, x: int) -> int }
+struct Adder { n: int }
+impl Fn1 for Adder { fn call(self, x: int) -> int { return self.n + x; } }
+fn main() -> int {
+    let a = Adder { n: 10 };
+    a(32)
+}
+";
+    assert_eq!(run_int(src), 42);
+}
+
+// ---------------------------------------------------------------- 字符串插值 / Display（ADR-009）
+
+/// 回归：`ConcatN` 曾经读段槽时不加 `frame_base`，顶层帧（base=0）掩盖了它，
+/// 所有函数内部的插值都读到别人的槽。
+#[test]
+fn interpolation_inside_function_frame() {
+    let src = "\
+fn wrap(a: int) -> string {
+    return \"[{a}]\";
+}
+fn main() -> string {
+    return wrap(7);
+}
+";
+    let (vm, v) = run_src(src);
+    assert_eq!(vm.display_value(&v), "[7]");
+}
+
+#[test]
+fn fmt_is_an_ordinary_method() {
+    let src = "\
+struct Point { x: int, y: int }
+impl Point {
+    fn fmt(self) -> string { return \"({self.x}, {self.y})\"; }
+}
+fn main() -> string {
+    let p = Point { x: 1, y: 2 };
+    return p.fmt();
+}
+";
+    let (vm, v) = run_src(src);
+    assert_eq!(vm.display_value(&v), "(1, 2)");
+}
+
+/// `print(p)` 会先调 `p.fmt()`，中间要占用调用窗口的 `dst+1`。
+/// 这条测的是特化没有踩坏调用者后面的变量。
+#[test]
+fn print_specialization_does_not_clobber_slots() {
+    let src = "\
+struct P { x: int }
+impl P {
+    fn fmt(self) -> string { return \"P\"; }
+}
+fn main() -> int {
+    let p = P { x: 1 };
+    print(p);
+    print(p.fmt());
+    print(p);
+    return p.x + 41;
+}
+";
+    assert_eq!(run_int(src), 42);
+}
+
+#[test]
+fn callable_object_passes_as_param() {
+    let src = "\
+trait Fn1 { fn call(self, x: int) -> int }
+struct Scale { k: int }
+impl Fn1 for Scale { fn call(self, x: int) -> int { return self.k * x; } }
+fn apply(f: Fn1, x: int) -> int { return f(x); }
+fn main() -> int {
+    let s = Scale { k: 6 };
+    apply(s, 7)
+}
+";
+    assert_eq!(run_int(src), 42);
+}
+
+// ---------------------------------------------------------------- 模式匹配（ADR-010）
+
+#[test]
+fn match_destructures_struct_fields() {
+    let src = "\
+struct P { x: int, y: int }
+fn main() -> int {
+    let p = P { x: 3, y: 4 };
+    match p {
+        P { x, y } => { return x * 10 + y; }
+    }
+}
+";
+    assert_eq!(run_int(src), 34);
+}
+
+#[test]
+fn match_destructure_with_literal_field_and_rest() {
+    let src = "\
+struct P { x: int, y: int }
+fn pick(p: P) -> int {
+    match p {
+        P { x: 0, .. } => 100,
+        P { x: 1, y: 9 } => 200,
+        P { .. } => 300,
+    }
+}
+fn main() -> int {
+    let a = pick(P { x: 0, y: 7 });
+    let b = pick(P { x: 1, y: 9 });
+    let c = pick(P { x: 5, y: 5 });
+    a + b + c
+}
+";
+    assert_eq!(run_int(src), 600);
+}
+
+#[test]
+fn match_nested_destructure() {
+    let src = "\
+struct In { v: int }
+struct Out { inner: In, tag: int }
+fn main() -> int {
+    let o = Out { inner: In { v: 7 }, tag: 1 };
+    match o {
+        Out { inner: In { v }, .. } => v,
+        _ => 0,
+    }
+}
+";
+    assert_eq!(run_int(src), 7);
+}
+
+#[test]
+fn match_or_pattern() {
+    let src = "\
+fn kind(n: int) -> int {
+    match n {
+        1 | 2 | 3 => 1,
+        4 | 5 => 2,
+        _ => 3,
+    }
+}
+fn main() -> int {
+    kind(2) * 100 + kind(4) * 10 + kind(9)
+}
+";
+    assert_eq!(run_int(src), 123);
+}
+
+#[test]
+fn match_guard() {
+    let src = "\
+fn grade(n: int) -> int {
+    match n {
+        v if v > 90 => 3,
+        v if v > 60 => 2,
+        _ => 1,
+    }
+}
+fn main() -> int {
+    grade(95) * 100 + grade(70) * 10 + grade(10)
+}
+";
+    assert_eq!(run_int(src), 321);
+}
+
+#[test]
+fn match_guard_on_destructured_field() {
+    let src = "\
+struct P { x: int, y: int }
+fn main() -> int {
+    let p = P { x: 9, y: 1 };
+    match p {
+        P { x, .. } if x > 5 => x,
+        _ => 0,
+    }
+}
+";
+    assert_eq!(run_int(src), 9);
+}
+
+fn compile_message(src: &str) -> String {
+    let program = rua::analyze_source(src);
+    match Compiler::new(Box::new(MemoryLoader::new(Vec::new()))).compile(&program) {
+        Ok(_) => panic!("这条应该编译失败"),
+        Err(e) => e.message,
+    }
+}
+
+#[test]
+fn or_pattern_rejects_binding() {
+    let src = "\
+fn main() -> int {
+    let n = 1;
+    match n { a | 2 => 0, _ => 1 }
+}
+";
+    assert!(compile_message(src).contains("不能绑定"));
+}
+
+#[test]
+fn destructure_rejects_unknown_field() {
+    let src = "\
+struct P { x: int }
+fn main() -> int {
+    let p = P { x: 1 };
+    match p { P { z } => 0, _ => 1 }
+}
+";
+    assert!(compile_message(src).contains("没有字段"));
+}
+
+#[test]
+fn bare_type_path_is_not_a_pattern() {
+    let src = "\
+struct P { x: int }
+fn main() -> int {
+    let p = P { x: 1 };
+    match p { P => 0, _ => 1 }
+}
+";
+    assert!(compile_message(src).contains("没有枚举"));
+}
+
+

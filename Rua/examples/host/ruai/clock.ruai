@@ -1,0 +1,4 @@
+// 宿主提供的时钟 trait
+pub trait Clock {
+    fn now() -> int
+}

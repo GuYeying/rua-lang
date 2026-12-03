@@ -1,0 +1,8 @@
+// 反例：环 + 模块级初始化。当前语言还没有顶层 `let`，
+// 所以这份代码会先被 parser 拦下；等顶层初始化项引入后，
+// 才轮到 `check_init_cycles` 报"初始化环"。
+use b;
+
+let seed = 1;
+
+fn a() -> int { seed }

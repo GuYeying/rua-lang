@@ -1,0 +1,28 @@
+// 动态分派：数组元素只剩"是个对象"，每次 `.get()` 都是一条
+// `CallMethodDyn` —— 运行期按 descriptor 里的方法名线性找。
+// 与 method.rua 的差就是这次查表的钱。
+struct Item {
+    v: int
+}
+
+impl Item {
+    fn get(self) -> int {
+        self.v
+    }
+}
+
+fn spin(xs: array, n: int) -> int {
+    let i = 0;
+    let s = 0;
+    while i < n {
+        for x in xs {
+            s = s + x.get();
+        }
+        i = i + 1;
+    }
+    return s;
+}
+
+fn main(n: int) -> int {
+    spin([Item { v: 1 }, Item { v: 2 }, Item { v: 3 }], n)
+}

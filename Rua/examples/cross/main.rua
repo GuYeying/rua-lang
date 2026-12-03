@@ -1,0 +1,5 @@
+use math::{ twice };
+
+fn main() {
+    print(twice(21));
+}

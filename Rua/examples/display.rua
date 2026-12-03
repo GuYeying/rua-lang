@@ -1,0 +1,36 @@
+// Display：print 的编译期特化（ADR-009）
+//
+// 默认不实现 Display，print 打 `<类型#槽号>`。
+// 写了 `fn fmt(self) -> string` 的类型，print 会自动先调 fmt。
+
+struct Point {
+    x: int,
+    y: int,
+}
+
+impl Display for Point {
+    fn fmt(self) -> string {
+        return "({self.x}, {self.y})";
+    }
+}
+
+struct Plain {
+    v: int,
+}
+
+fn main() {
+    let p = Point { x: 1, y: 2 };
+    let q = Plain { v: 9 };
+
+    print(p);            // (1, 2)      —— 有 fmt
+    print(q);            // <display::Plain#N> —— 没有 fmt，默认格式
+    print(42);           // 42
+    print("hello");      // hello
+
+    // print(p.fmt()) 不会重复调 fmt：特化只在"实参本身是对象"时触发
+    print(p.fmt());      // (1, 2)
+
+    // 插值里的对象不走 fmt（ADR-009 §7），永远是默认格式
+    let s = "raw={q}";
+    print(s);
+}

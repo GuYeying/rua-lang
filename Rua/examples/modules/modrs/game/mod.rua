@@ -1,0 +1,4 @@
+// Rust 肌肉记忆的写法：这里是 game/mod.rua，Rua 不认识它
+pub fn start() -> int {
+    1
+}

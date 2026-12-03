@@ -1,0 +1,84 @@
+//! 类型描述表。
+//!
+//! descriptor 的生命周期是**进程级**：模块卸载不释放它。这是热重载能工作的前提
+//! （设计文档 §6.5）：旧对象始终能通过 descriptor 解释自己的字段布局。
+
+use crate::span::{ModuleId, SymbolId};
+use crate::value::{FuncRef, Kind, TypeId};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TypeKind {
+    /// 用户 `struct`。
+    Struct,
+    /// `trait` 声明本身也是一等类型值。
+    Trait,
+    /// 内建类型（int / string / array …）。
+    Builtin,
+}
+
+/// 字段描述。`offset` 是相对字段区起点的字节偏移。
+#[derive(Debug)]
+pub struct FieldDesc {
+    pub name: SymbolId,
+    pub offset: u32,
+    pub kind: Kind,
+}
+
+/// 方法描述。`name` 只用于诊断与 `reflect`。
+#[derive(Debug)]
+pub struct MethodDesc {
+    pub name: SymbolId,
+    pub func: FuncRef,
+    /// 这个方法要不要接收者。
+    ///
+    /// 动态分派（`CallMethodDyn`）只能调带 `self` 的方法 —— 关联函数没有接收者，
+    /// 走动态调用点就是把第一个参数当成了接收者，必须报错而不是猜。
+    pub has_self: bool,
+}
+
+/// `impl Trait for Type` 的一条记录。
+#[derive(Debug)]
+pub struct TraitImpl {
+    pub trait_id: TypeId,
+    pub vtbl: &'static [FuncRef],
+}
+
+/// GC 扫描信息。`ref_slots` 是引用类型字段的相对偏移表。
+#[derive(Debug)]
+pub struct GcLayout {
+    /// 是否可能成环 → 是否进环检测链表。只有 true 的类型参与 tracing。
+    pub may_cycle: bool,
+    pub ref_slots: &'static [u32],
+}
+
+#[derive(Debug)]
+pub struct ClassDescriptor {
+    pub type_id: TypeId,
+    pub kind: TypeKind,
+    pub name: SymbolId,
+    /// 字段区字节数。
+    pub size: u32,
+    /// 字段名 + 顺序 + 类型的哈希。热重载时比形状，不符则旧对象报 `StaleObject`。
+    pub layout_hash: u64,
+    pub module: ModuleId,
+    pub fields: &'static [FieldDesc],
+    pub methods: &'static [MethodDesc],
+    pub traits: &'static [TraitImpl],
+    pub gc_layout: GcLayout,
+    /// `Drop::drop` 的实现；None 表示无 finalizer。
+    pub finalizer: Option<FuncRef>,
+}
+
+impl ClassDescriptor {
+    pub fn field(&self, name: SymbolId) -> Option<&FieldDesc> {
+        self.fields.iter().find(|f| f.name == name)
+    }
+
+    pub fn trait_impl(&self, trait_id: TypeId) -> Option<&TraitImpl> {
+        self.traits.iter().find(|t| t.trait_id == trait_id)
+    }
+
+    pub fn implements(&self, trait_id: TypeId) -> bool {
+        self.trait_impl(trait_id).is_some()
+    }
+}

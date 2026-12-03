@@ -1,0 +1,946 @@
+//! 表达式级类型推导。
+//!
+//! 目标只有两个，都来自设计文档 §3.1：
+//!
+//! 1. **在编译期报出"静态可证"的类型错误**，不猜、不传播假错误。
+//! 2. **给 JIT 留一份标注**：每个函数的参数、局部变量推导出的类型，
+//!    由后端落成 `SlotType`（§11.2）。这里只给"名字 → 类型"，槽号是后端的事
+//!    —— 槽号由寄存器分配决定，和类型无关。
+//!
+//! 四条规则逐条落地：
+//!
+//! | 规则 | 实现 |
+//! | --- | --- |
+//! | 函数签名强类型 | 标注的参数 / 返回 / 局部变量参与检查 |
+//! | 返回类型链式传播 | `let x = f()` 里 `x` 拿到 `f` 的标注返回类型 |
+//! | 变量不标注即动态 | 未标注变量记录推导结果（给 JIT），但**不做**赋值一致性检查 |
+//! | 类型链断裂即放行 | 任一侧是 `Dynamic` → 结果 `Dynamic`，不报错 |
+//!
+//! 一条纪律：**不因为"推导不出来"报错**。只有两侧都静态可证且确实不相容时才报。
+//! 假错误比没有检查更伤 —— 用户会学会忽略诊断。
+
+use std::collections::HashMap;
+
+use rua_syntax::ast::{
+    Block, Expr, ExprKind, FnDecl, Item, Module, PatternKind, Stmt, TypeRef,
+};
+use rua_syntax::{Diagnostic, Span};
+
+use crate::{MethodSig, Symbols, StructInfo};
+
+// ---------------------------------------------------------------- 类型
+
+/// 名字的末段：`a::Shape` → `Shape`。跨模块比较只认末段。
+fn last_seg(name: &str) -> &str {
+    name.rsplit("::").next().unwrap_or(name)
+}
+
+/// 静态类型。
+///
+/// `Dynamic` 是唯一的"不知道"，不是错误 —— 它对应设计文档 §3.1 第 3、4 条。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Ty {
+    None,
+    Bool,
+    Int,
+    Float,
+    Number,
+    Str,
+    Array,
+    Dict,
+    Object,
+    Func,
+    Type,
+    /// 用户定义的 struct / enum / 外部类型名。
+    Named(String),
+    Dynamic,
+}
+
+impl Ty {
+    pub fn from_name(name: &str) -> Ty {
+        match name {
+            // 空名字 = `f: "任意文字"` 这种纯注解（§3.7.1）：
+            // 编译器不知道它是什么，所有检查一律放行
+            "" => Ty::Dynamic,
+            "None" => Ty::None,
+            "bool" => Ty::Bool,
+            "int" => Ty::Int,
+            "float" => Ty::Float,
+            "number" => Ty::Number,
+            "string" => Ty::Str,
+            "array" => Ty::Array,
+            "dict" => Ty::Dict,
+            "object" => Ty::Object,
+            "function" => Ty::Func,
+            _ => Ty::Named(name.to_string()),
+        }
+    }
+
+    pub fn is_dynamic(&self) -> bool {
+        matches!(self, Ty::Dynamic | Ty::Named(_))
+    }
+
+    /// 是否数值（`int` / `float` / `number`）—— 算术快路径的判定。
+    pub fn is_numeric(&self) -> bool {
+        matches!(self, Ty::Int | Ty::Float | Ty::Number)
+    }
+
+    /// 诊断里显示的名字。
+    pub fn display(&self) -> String {
+        match self {
+            Ty::None => "None".into(),
+            Ty::Bool => "bool".into(),
+            Ty::Int => "int".into(),
+            Ty::Float => "float".into(),
+            Ty::Number => "number".into(),
+            Ty::Str => "string".into(),
+            Ty::Array => "array".into(),
+            Ty::Dict => "dict".into(),
+            Ty::Object => "object".into(),
+            Ty::Func => "function".into(),
+            Ty::Type => "type".into(),
+            Ty::Named(n) => n.clone(),
+            Ty::Dynamic => "动态".into(),
+        }
+    }
+
+    /// 值的 `type_id`（JIT 标注用）。用户类型先给 0，等描述符表落地再补。
+    pub fn type_id(&self) -> u32 {
+        match self {
+            Ty::None => 1,
+            Ty::Bool => 2,
+            Ty::Int => 3,
+            Ty::Float => 4,
+            Ty::Number => 5,
+            Ty::Str => 6,
+            Ty::Array => 7,
+            Ty::Dict => 8,
+            Ty::Object => 9,
+            Ty::Func => 10,
+            _ => 0,
+        }
+    }
+
+    /// 两个类型是否可能相容。`Dynamic` 与 `Named` 一律视为相容（放行）。
+    fn compatible(&self, other: &Ty) -> bool {
+        if self.is_dynamic() || other.is_dynamic() {
+            return true;
+        }
+        if self == other {
+            return true;
+        }
+        // int / float 在算术与比较里互相提升，`number` 是兜底盒
+        self.is_numeric() && other.is_numeric()
+    }
+}
+
+/// 带可空位的类型：`Player?` 的 `nullable` 为真。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TyRef {
+    pub ty: Ty,
+    pub nullable: bool,
+}
+
+impl TyRef {
+    pub const fn new(ty: Ty) -> Self {
+        Self {
+            ty,
+            nullable: false,
+        }
+    }
+
+    pub fn from_opt(r: &Option<TypeRef>) -> Self {
+        match r {
+            Some(t) => Self::from_ref(t),
+            None => Self::new(Ty::Dynamic),
+        }
+    }
+
+    pub fn from_ref(r: &TypeRef) -> Self {
+        // `impl Shape` 是 trait 约束，静态上只知道"某个对象"
+        let ty = if r.is_impl {
+            Ty::Object
+        } else {
+            Ty::from_name(&r.name)
+        };
+        Self {
+            ty,
+            nullable: r.nullable,
+        }
+    }
+
+    pub fn is_dynamic(&self) -> bool {
+        self.ty.is_dynamic()
+    }
+}
+
+// ---------------------------------------------------------------- 标注表
+
+/// 一个局部变量（或参数）的推导结果。
+#[derive(Clone, Debug)]
+pub struct LocalTy {
+    pub name: String,
+    pub ty: TyRef,
+    /// 源码里写了标注。未标注的变量不进强检查，但仍记录推导类型给 JIT。
+    pub annotated: bool,
+    pub span: Span,
+}
+
+/// 一个函数的类型信息。
+#[derive(Clone, Debug)]
+pub struct FnTypes {
+    /// 顶层函数名；impl 方法是 `Type::method`。
+    pub name: String,
+    pub params: Vec<LocalTy>,
+    pub locals: Vec<LocalTy>,
+    pub ret: TyRef,
+    /// 函数体尾表达式的类型（`None` 表示不产出值）。
+    pub tail: Ty,
+}
+
+/// 整模块的标注表。
+#[derive(Debug, Default)]
+pub struct TypeTable {
+    fns: HashMap<String, FnTypes>,
+}
+
+impl TypeTable {
+    pub fn function(&self, name: &str) -> Option<&FnTypes> {
+        self.fns.get(name)
+    }
+
+    pub fn functions(&self) -> impl Iterator<Item = &FnTypes> {
+        self.fns.values()
+    }
+
+    pub fn len(&self) -> usize {
+        self.fns.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.fns.is_empty()
+    }
+
+    fn insert(&mut self, f: FnTypes) {
+        self.fns.insert(f.name.clone(), f);
+    }
+}
+
+// ---------------------------------------------------------------- 入口
+
+/// 对整个模块做类型推导。
+///
+/// 需要符号表（struct 字段、函数签名）已经建好，所以必须在 `collect` 之后跑。
+/// `impls` 是**全程序**的 `(trait, 目标类型)` 表：`impl A for T` 写在别的模块里
+/// 也算数，只看本模块会假报（§3.6.1）。
+pub fn infer_module(
+    module: &Module,
+    symbols: &Symbols,
+    impls: &[(Option<String>, String)],
+    impls_complete: bool,
+) -> (TypeTable, Vec<Diagnostic>) {
+    let mut inf = Infer {
+        symbols,
+        impls,
+        impls_complete,
+        table: TypeTable::default(),
+        diags: Vec::new(),
+    };
+    for item in &module.items {
+        match item {
+            Item::Fn(f) => inf.function(f, f.name.clone()),
+            Item::Impl(i) => {
+                for f in &i.fns {
+                    let name = format!("{}::{}", i.target, f.name);
+                    inf.function(f, name);
+                }
+            }
+            _ => {}
+        }
+    }
+    (inf.table, inf.diags)
+}
+
+struct Infer<'a> {
+    symbols: &'a Symbols,
+    /// 全程序 impl 表，用来回答"这个具名类型实现了 trait 吗"
+    impls: &'a [(Option<String>, String)],
+    /// impl 表是否可信：有依赖没加载成功时为 `false`，此时不做 trait 断言
+    impls_complete: bool,
+    table: TypeTable,
+    diags: Vec<Diagnostic>,
+}
+
+impl<'a> Infer<'a> {
+    fn error(&mut self, msg: impl Into<String>, span: Span) {
+        self.diags.push(Diagnostic::error(msg, span));
+    }
+
+    fn function(&mut self, f: &FnDecl, key: String) {
+        let Some(body) = &f.body else { return };
+
+        let ret = TyRef::from_opt(&f.ret);
+        let params: Vec<LocalTy> = f
+            .params
+            .iter()
+            .map(|p| LocalTy {
+                name: p.name.clone(),
+                ty: TyRef::from_opt(&p.ty),
+                annotated: p.ty.is_some(),
+                span: p.span,
+            })
+            .collect();
+
+        let mut fns = FnScope {
+            owner: self,
+            scopes: vec![HashMap::new()],
+            locals: Vec::new(),
+            ret: ret.clone(),
+        };
+        for p in &params {
+            fns.define(p.name.clone(), p.ty.clone(), p.annotated, p.span);
+        }
+        let tail = fns.block(body);
+        // 尾表达式就是返回值（§2.8）：类型必须对得上。
+        //
+        // 只在"尾表达式确实产出值"时验：
+        // - 尾是 `return …` / `print(…)` 这类 `None` 值表达式 → 交给 `check_returns`，
+        //   这里再报一次就是重复；
+        // - 没有尾表达式（末尾是 `let`）同理。
+        if let Some(last) = last_value_expr(body) {
+            if tail.ty != Ty::None {
+                let want = ret.clone();
+                fns.check_value(&tail, &want, last.span, "函数返回值");
+            }
+        }
+        let locals = std::mem::take(&mut fns.locals);
+        drop(fns);
+
+        self.table.insert(FnTypes {
+            name: key,
+            params,
+            locals,
+            ret,
+            tail: tail.ty,
+        });
+    }
+
+    /// 已知类型名时取 struct 字段类型。
+    fn field_type(&self, ty: &Ty, field: &str) -> Ty {
+        let Ty::Named(name) = ty else {
+            return Ty::Dynamic;
+        };
+        match self.symbols.structs.get(name) {
+            Some(StructInfo { fields, .. }) => fields
+                .iter()
+                .find(|f| f.name == field)
+                .map(|f| TyRef::from_ref(&f.ty).ty)
+                .unwrap_or(Ty::Dynamic),
+            None => Ty::Dynamic,
+        }
+    }
+
+    fn struct_field_tys(&self, name: &str) -> Option<Vec<(String, TyRef)>> {
+        let s = self.symbols.structs.get(name)?;
+        Some(
+            s.fields
+                .iter()
+                .map(|f| (f.name.clone(), TyRef::from_ref(&f.ty)))
+                .collect(),
+        )
+    }
+
+    /// 找 `impl 目标 { fn 方法 }` 的签名。
+    ///
+    /// `target` 用末段比对（`game::entity::Player` 与 `Player` 是一回事），
+    /// 与 §3.6.1 的 trait 检查同一套约定。
+    fn method_sig(&self, target: &str, method: &str) -> Option<MethodSig> {
+        let want = target.rsplit("::").next().unwrap_or(target);
+        self.symbols
+            .impls
+            .iter()
+            .filter(|i| i.target.rsplit("::").next().unwrap_or(&i.target) == want)
+            .flat_map(|i| i.methods.iter())
+            .find(|m| m.name == method)
+            .cloned()
+    }
+}
+
+/// 块尾的无分号值语句（它就是块的值）。
+fn last_value_expr(body: &Block) -> Option<&Expr> {
+    match body.stmts.last() {
+        Some(Stmt::Value { expr, semi: false }) => Some(expr),
+        _ => None,
+    }
+}
+
+/// 单函数推导上下文。
+struct FnScope<'a, 'b> {
+    owner: &'b mut Infer<'a>,
+    scopes: Vec<HashMap<String, TyRef>>,
+    locals: Vec<LocalTy>,
+    ret: TyRef,
+}
+
+impl FnScope<'_, '_> {
+    fn define(&mut self, name: String, ty: TyRef, annotated: bool, span: Span) {
+        let _ = (annotated, span);
+        if let Some(top) = self.scopes.last_mut() {
+            top.insert(name, ty);
+        }
+    }
+
+    /// 记一条 JIT 标注（未标注变量也记，值来自推导）。
+    fn record_local(&mut self, name: String, ty: TyRef, span: Span) {
+        self.locals.push(LocalTy {
+            name,
+            ty,
+            annotated: false,
+            span,
+        });
+    }
+
+    fn lookup(&self, name: &str) -> TyRef {
+        for scope in self.scopes.iter().rev() {
+            if let Some(t) = scope.get(name) {
+                return t.clone();
+            }
+        }
+        TyRef::new(Ty::Dynamic)
+    }
+
+    fn push(&mut self) {
+        self.scopes.push(HashMap::new());
+    }
+
+    fn pop(&mut self) {
+        self.scopes.pop();
+    }
+
+    /// 块的值的类型（§2.8）：末尾无分号的值语句才是块的值。
+    fn block(&mut self, block: &Block) -> TyRef {
+        self.push();
+        let mut last = TyRef::new(Ty::None);
+        for (idx, stmt) in block.stmts.iter().enumerate() {
+            let is_last = idx + 1 == block.stmts.len();
+            match stmt {
+                Stmt::Let(l) => {
+                    let declared = TyRef::from_opt(&l.ty);
+                    let value = self.expr(&l.value);
+                    if l.ty.is_some() {
+                        self.check_value(&value, &declared, l.value.span, "局部变量");
+                        self.define(l.name.clone(), declared, true, l.span);
+                    } else {
+                        // 未标注 = 动态（§3.1 第 3 条）：推导结果只给 JIT 记着，
+                        // 不参与强检查。
+                        //
+                        // 唯一的例外是**具名类型**（对象）：它不参与任何强检查
+                        // （算术、条件、赋值对 `Named` 一律放行），但保留它才能回答
+                        // "这个值实现了 trait 吗"（§3.6.1），也才能给 JIT 更准的标注。
+                        self.record_local(l.name.clone(), value.clone(), l.span);
+                        let kept = match value.ty {
+                            Ty::Named(_) => value,
+                            _ => TyRef::new(Ty::Dynamic),
+                        };
+                        self.define(l.name.clone(), kept, false, l.span);
+                    }
+                    last = TyRef::new(Ty::None);
+                }
+                Stmt::Value { expr, semi } => {
+                    let ty = self.expr(expr);
+                    last = if is_last && !*semi {
+                        ty
+                    } else {
+                        TyRef::new(Ty::None)
+                    };
+                }
+            }
+        }
+        self.pop();
+        last
+    }
+
+    fn expr(&mut self, e: &Expr) -> TyRef {
+        match &e.kind {
+            ExprKind::Int(_) => TyRef::new(Ty::Int),
+            ExprKind::Float(_) => TyRef::new(Ty::Float),
+            ExprKind::Str(_) => TyRef::new(Ty::Str),
+            ExprKind::Interp(_) => TyRef::new(Ty::Str),
+            ExprKind::Lit(lit) => match lit {
+                rua_syntax::lexer::Lit::Bool(_) => TyRef::new(Ty::Bool),
+                rua_syntax::lexer::Lit::None => TyRef::new(Ty::None),
+            },
+
+            // 名字：先局部变量，再顶层函数（函数值），否则动态（可能是导入项）
+            ExprKind::Path(p) => {
+                if p.segments.len() == 1 {
+                    let name = p.last();
+                    let local = self.lookup(name);
+                    // 只有"真动态"才继续往下猜；具名类型带出去（它同样不参与强检查，
+                    // 只用来回答 trait 约束与给 JIT 标注）
+                    if local.ty != Ty::Dynamic {
+                        return local;
+                    }
+                    if let Some(_sig) = self.owner.symbols.function(name) {
+                        return TyRef::new(Ty::Func);
+                    }
+                }
+                TyRef::new(Ty::Dynamic)
+            }
+            ExprKind::SelfValue => TyRef::new(Ty::Dynamic),
+
+            // `e?`：内层是 Result（无静态类型）就退化成 Dynamic，否则保持内层的类型
+            // —— `Option<T>?` 之后是 `T`，但 Rua 的 `T?` 只写在标注里，表达式上没有
+            // 静态区分，所以保守返回内层类型（ADR-007 §5）。
+            ExprKind::Try(inner) => self.expr(inner),
+
+            ExprKind::Unary { op, rhs } => {
+                let t = self.expr(rhs);
+                match op {
+                    rua_syntax::ast::UnOp::Neg => {
+                        if !t.ty.is_numeric() && !t.ty.is_dynamic() {
+                            self.owner.error(
+                                format!("一元 `-` 不能用于 {} 类型", t.ty.display()),
+                                e.span,
+                            );
+                            return TyRef::new(Ty::Dynamic);
+                        }
+                        TyRef::new(t.ty)
+                    }
+                    rua_syntax::ast::UnOp::Not => {
+                        self.expect_bool(&t, rhs.span, "`!` 的操作数");
+                        TyRef::new(Ty::Bool)
+                    }
+                }
+            }
+
+            ExprKind::Binary { op, lhs, rhs } => {
+                use rua_syntax::ast::BinOp as B;
+                let l = self.expr(lhs);
+                let r = self.expr(rhs);
+                match op {
+                    B::Add | B::Sub | B::Mul | B::Div | B::Rem => {
+                        self.arithmetic(*op, &l, &r, e.span);
+                        if l.ty.is_dynamic() || r.ty.is_dynamic() {
+                            return TyRef::new(Ty::Dynamic);
+                        }
+                        if *op == B::Add && l.ty == Ty::Str && r.ty == Ty::Str {
+                            return TyRef::new(Ty::Str);
+                        }
+                        if l.ty == Ty::Float || r.ty == Ty::Float || l.ty == Ty::Number || r.ty == Ty::Number
+                        {
+                            TyRef::new(Ty::Float)
+                        } else {
+                            TyRef::new(Ty::Int)
+                        }
+                    }
+                    B::And | B::Or => {
+                        self.expect_bool(&l, lhs.span, "`&&` / `||` 的操作数");
+                        self.expect_bool(&r, rhs.span, "`&&` / `||` 的操作数");
+                        TyRef::new(Ty::Bool)
+                    }
+                    _ => {
+                        self.comparable(&l, &r, lhs.span);
+                        TyRef::new(Ty::Bool)
+                    }
+                }
+            }
+
+            ExprKind::Assign { target, value, .. } => {
+                let v = self.expr(value);
+                // 只有"标注过的"变量才验赋值（§3.1 第 3 条：未标注不参与强检查）
+                if let ExprKind::Path(p) = &target.kind {
+                    let declared = self.lookup(p.last());
+                    if !declared.is_dynamic() {
+                        self.check_value(&v, &declared, value.span, "赋值");
+                    }
+                }
+                TyRef::new(Ty::None)
+            }
+
+            ExprKind::Range { .. } => TyRef::new(Ty::Dynamic),
+
+            ExprKind::Field { obj, name, .. } => {
+                let t = self.expr(obj);
+                let ty = self.owner.field_type(&t.ty, name);
+                TyRef::new(ty)
+            }
+
+            ExprKind::Index { obj, index } => {
+                let o = self.expr(obj);
+                let i = self.expr(index);
+                // 下标类型看**容器**：数组 / 字符串要 int，字典接受
+                // `None | bool | int | string`（§5.4）。容器类型未知时，
+                // int 和 string 都合法（可能是个 array，也可能是个 dict），
+                // 只拦明确不可能的 —— 半强类型：类型链一断就不拦。
+                let bad_index = match o.ty {
+                    Ty::Dict => {
+                        !matches!(i.ty, Ty::None | Ty::Bool | Ty::Int | Ty::Str)
+                            && !i.ty.is_dynamic()
+                    }
+                    Ty::Array | Ty::Str => !matches!(i.ty, Ty::Int) && !i.ty.is_dynamic(),
+                    _ => {
+                        !matches!(i.ty, Ty::Int | Ty::Str | Ty::None | Ty::Bool)
+                            && !i.ty.is_dynamic()
+                    }
+                };
+                if bad_index {
+                    let want = if o.ty == Ty::Dict {
+                        "None / bool / int / string"
+                    } else {
+                        "int"
+                    };
+                    self.owner.error(
+                        format!("下标必须是 {want}，实际是 {}", i.ty.display()),
+                        index.span,
+                    );
+                }
+                match o.ty {
+                    Ty::Array => TyRef::new(Ty::Dynamic),
+                    Ty::Dict => TyRef::new(Ty::Dynamic),
+                    Ty::Str => TyRef::new(Ty::Str),
+                    _ => TyRef::new(Ty::Dynamic),
+                }
+            }
+
+            ExprKind::Call { callee, args } => {
+                let arg_tys: Vec<TyRef> = args.iter().map(|a| self.expr(a)).collect();
+                // 静态调用：单段查顶层函数，多段 `类型::方法` 查 impl 表
+                let ExprKind::Path(p) = &callee.kind else {
+                    self.expr(callee);
+                    return TyRef::new(Ty::Dynamic);
+                };
+                if p.segments.len() >= 2 {
+                    let method = p.last().to_string();
+                    let target = p.segments[p.segments.len() - 2].clone();
+                    if let Some(sig) = self.owner.method_sig(&target, &method) {
+                        // 带 self 的方法用 `类型::方法(接收者, ...)` 调用，
+                        // 所以显式实参数量要加上接收者
+                        let need = sig.arity + sig.has_self as usize;
+                        if need != args.len() {
+                            self.owner.error(
+                                format!(
+                                    "`{target}::{method}` 需要 {need} 个参数，实际传了 {} 个",
+                                    args.len()
+                                ),
+                                e.span,
+                            );
+                            return TyRef::new(Ty::Dynamic);
+                        }
+                        return TyRef::from_opt(&sig.ret);
+                    }
+                    return TyRef::new(Ty::Dynamic);
+                }
+                let Some(sig) = self.owner.symbols.function(p.last()).cloned() else {
+                    // 内建 / 导入函数：不猜
+                    return TyRef::new(Ty::Dynamic);
+                };
+                if sig.params.len() != args.len() {
+                    self.owner.error(
+                        format!(
+                            "函数 `{}` 需要 {} 个参数，实际传了 {} 个",
+                            p.last(),
+                            sig.params.len(),
+                            args.len()
+                        ),
+                        e.span,
+                    );
+                    return TyRef::new(Ty::Dynamic);
+                }
+                for (i, a) in args.iter().enumerate() {
+                    let Some(pt) = &sig.params[i].ty else { continue };
+                    if pt.is_impl {
+                        // `impl Shape` 是约束：具名类型才查，其余放行
+                        self.impl_bound(&pt.name, &arg_tys[i], a.span);
+                    } else {
+                        let want = TyRef::from_ref(pt);
+                        self.check_value(&arg_tys[i], &want, a.span, "参数");
+                    }
+                }
+                TyRef::from_opt(&sig.ret)
+            }
+
+            ExprKind::MethodCall { recv, name, args, .. } => {
+                let r = self.expr(recv);
+                for a in args {
+                    self.expr(a);
+                }
+                // 接收者类型已知就查方法的返回类型；trait 方法全虚，不猜（§3.5）
+                if let Ty::Named(target) = &r.ty {
+                    if let Some(sig) = self.owner.method_sig(target, name) {
+                        return TyRef::from_opt(&sig.ret);
+                    }
+                }
+                TyRef::new(Ty::Dynamic)
+            }
+
+            ExprKind::StructLit { path, fields } => {
+                let name = path.last().to_string();
+                if let Some(decl) = self.owner.struct_field_tys(&name) {
+                    for f in fields {
+                        let v = self.expr(&f.value);
+                        match decl.iter().find(|(n, _)| n == &f.name) {
+                            Some((_, want)) => {
+                                self.check_value(&v, want, f.value.span, "字段");
+                            }
+                            None => self.owner.error(
+                                format!("struct `{name}` 没有字段 `{}`", f.name),
+                                f.span,
+                            ),
+                        }
+                    }
+                } else {
+                    for f in fields {
+                        self.expr(&f.value);
+                    }
+                }
+                TyRef::new(Ty::Named(name))
+            }
+
+            ExprKind::Array(items) => {
+                for i in items {
+                    self.expr(i);
+                }
+                TyRef::new(Ty::Array)
+            }
+
+            ExprKind::Block(b) => self.block(b),
+
+            ExprKind::If { cond, then, else_ } => {
+                let c = self.expr(cond);
+                self.expect_bool(&c, cond.span, "`if` 的条件");
+                let t = self.block(then);
+                let ety = match else_ {
+                    Some(e) => self.expr(e),
+                    None => TyRef::new(Ty::None),
+                };
+                if !t.ty.compatible(&ety.ty) {
+                    self.owner.error(
+                        format!(
+                            "`if` 两个分支类型不一致：{} / {}",
+                            t.ty.display(),
+                            ety.ty.display()
+                        ),
+                        e.span,
+                    );
+                    return TyRef::new(Ty::Dynamic);
+                }
+                if t.is_dynamic() || ety.is_dynamic() {
+                    return TyRef::new(Ty::Dynamic);
+                }
+                TyRef::new(t.ty)
+            }
+
+            ExprKind::Match { scrutinee, arms } => {
+                let s = self.expr(scrutinee);
+                let mut out: Option<Ty> = None;
+                for arm in arms {
+                    self.push();
+                    self.pattern(&arm.pattern, &s);
+                    let t = self.expr(&arm.body);
+                    self.pop();
+                    out = Some(match out {
+                        None => t.ty,
+                        Some(prev) if prev.compatible(&t.ty) => {
+                            if prev.is_dynamic() {
+                                prev
+                            } else {
+                                t.ty
+                            }
+                        }
+                        Some(prev) => {
+                            self.owner.error(
+                                format!(
+                                    "`match` 分支类型不一致：{} / {}",
+                                    prev.display(),
+                                    t.ty.display()
+                                ),
+                                arm.span,
+                            );
+                            Ty::Dynamic
+                        }
+                    });
+                }
+                TyRef::new(out.unwrap_or(Ty::None))
+            }
+
+            ExprKind::While { cond, body } => {
+                let c = self.expr(cond);
+                self.expect_bool(&c, cond.span, "`while` 的条件");
+                self.block(body);
+                TyRef::new(Ty::None)
+            }
+
+            ExprKind::Loop { body } => {
+                self.block(body);
+                TyRef::new(Ty::None)
+            }
+
+            ExprKind::For { bind, iter, body } => {
+                self.expr(iter);
+                self.push();
+                self.define(bind.clone(), TyRef::new(Ty::Dynamic), false, e.span);
+                self.block(body);
+                self.pop();
+                TyRef::new(Ty::None)
+            }
+
+            ExprKind::Return(v) => {
+                let ty = match v {
+                    Some(v) => self.expr(v),
+                    None => TyRef::new(Ty::None),
+                };
+                let want = self.ret.clone();
+                self.check_value(&ty, &want, e.span, "返回值");
+                TyRef::new(Ty::None)
+            }
+            ExprKind::Break(v) => {
+                if let Some(v) = v {
+                    self.expr(v);
+                }
+                TyRef::new(Ty::None)
+            }
+            ExprKind::Continue => TyRef::new(Ty::None),
+
+            // 字典：键与值都是动态的，v1 不做"键必须是可哈希类型"的静态检查
+            // （运行期 `Dict` 会拒 float / object 键，报的是清晰错误）。
+            ExprKind::Dict(pairs) => {
+                for (k, v) in pairs {
+                    self.expr(k);
+                    self.expr(v);
+                }
+                TyRef::new(Ty::Dict)
+            }
+
+            ExprKind::Closure { params, body } => {
+                // 匿名函数自成作用域；返回类型未标注 → 动态
+                self.push();
+                for p in params {
+                    self.define(p.name.clone(), TyRef::from_opt(&p.ty), p.ty.is_some(), p.span);
+                }
+                self.expr(body);
+                self.pop();
+                TyRef::new(Ty::Func)
+            }
+        }
+    }
+
+    fn pattern(&mut self, p: &rua_syntax::ast::Pattern, scrutinee: &TyRef) {
+        match &p.kind {
+            PatternKind::Binding(name) => {
+                self.define(name.clone(), scrutinee.clone(), false, p.span);
+            }
+            PatternKind::Int(_) => {}
+            PatternKind::Float(_) => {}
+            PatternKind::Str(_) => {}
+            PatternKind::Lit(_) => {}
+            PatternKind::Wild | PatternKind::Path(_) => {}
+            // 解构出来的字段类型不追（descriptor 有布局，但分析层不建类型表），一律 Dynamic
+            PatternKind::Struct { fields, .. } => {
+                let unk = TyRef::new(Ty::Dynamic);
+                for f in fields {
+                    match &f.pat {
+                        None => self.define(f.name.clone(), unk.clone(), false, f.span),
+                        Some(sub) => self.pattern(sub, &unk),
+                    }
+                }
+            }
+            PatternKind::Or(alts) => {
+                for a in alts {
+                    self.pattern(a, scrutinee);
+                }
+            }
+        }
+    }
+
+    // ------------------------------------------------------------ 检查
+
+    fn expect_bool(&mut self, t: &TyRef, span: Span, what: &str) {
+        if !t.ty.is_dynamic() && t.ty != Ty::Bool {
+            self.owner.error(
+                format!(
+                    "{what}必须是 bool，实际是 {}（Rua 没有 truthiness）",
+                    t.ty.display()
+                ),
+                span,
+            );
+        }
+    }
+
+    /// "这个值实现了 trait 吗"（设计文档 §3.6.1）。
+    ///
+    /// 只在**具名类型**上下结论：`int` / `array` / 动态值静态上无从判断，
+    /// 一律放行。不做"A 且 B"式交集约束 —— 那需要类型系统级 bound，Rua 没有
+    /// 类型参数，用空复合 trait 表达就够了。
+    fn impl_bound(&mut self, trait_name: &str, got: &TyRef, span: Span) {
+        // impl 表不全（有依赖没加载成功）时不下结论：宁可漏报，不能假报
+        if !self.owner.impls_complete {
+            return;
+        }
+        let Ty::Named(target) = &got.ty else {
+            return;
+        };
+        let tr = last_seg(trait_name);
+        let tg = last_seg(target);
+        let ok = self
+            .owner
+            .impls
+            .iter()
+            .any(|(t, target)| t.as_deref().map(last_seg) == Some(tr) && last_seg(target) == tg);
+        if !ok {
+            self.owner.diags.push(
+                Diagnostic::error(format!("`{tg}` 没有实现 trait `{tr}`"), span).with_note(
+                    format!("`impl {tr} for {tg}` 写在任一模块里都算数；也可以换成更宽的形参类型"),
+                ),
+            );
+        }
+    }
+
+    fn check_value(&mut self, got: &TyRef, want: &TyRef, span: Span, what: &str) {
+        if got.is_dynamic() || want.is_dynamic() {
+            return;
+        }
+        if want.nullable || got.nullable {
+            return;
+        }
+        if !got.ty.compatible(&want.ty) {
+            self.owner.error(
+                format!(
+                    "{what}类型不匹配：期望 {}，实际 {}",
+                    want.ty.display(),
+                    got.ty.display()
+                ),
+                span,
+            );
+        }
+    }
+
+    fn arithmetic(&mut self, op: rua_syntax::ast::BinOp, l: &TyRef, r: &TyRef, span: Span) {
+        if l.is_dynamic() || r.is_dynamic() {
+            return;
+        }
+        let str_add = op == rua_syntax::ast::BinOp::Add && l.ty == Ty::Str && r.ty == Ty::Str;
+        if l.ty.is_numeric() && r.ty.is_numeric() || str_add {
+            return;
+        }
+        self.owner.error(
+            format!(
+                "`{}` 不能用于 {} 和 {}",
+                op.as_str(),
+                l.ty.display(),
+                r.ty.display()
+            ),
+            span,
+        );
+    }
+
+    fn comparable(&mut self, l: &TyRef, r: &TyRef, span: Span) {
+        if l.is_dynamic() || r.is_dynamic() || l.ty.compatible(&r.ty) {
+            return;
+        }
+        self.owner.error(
+            format!("无法比较 {} 和 {}", l.ty.display(), r.ty.display()),
+            span,
+        );
+    }
+}

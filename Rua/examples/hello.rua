@@ -1,0 +1,40 @@
+fn fib(n: int) -> int {
+    if n < 2 {
+        n
+    } else {
+        fib(n - 1) + fib(n - 2)
+    }
+}
+
+fn classify(n: int) -> string {
+    match n {
+        0 => "zero",
+        1 => "one",
+        _ => "many",
+    }
+}
+
+fn sum(values: array) -> int {
+    let total = 0;
+    for v in values {
+        total += v;
+    }
+    total
+}
+
+fn main() -> None {
+    print("fib(10) = {fib(10)}");
+    print(classify(0));
+    print(classify(1));
+    print(classify(7));
+    print(sum([1, 2, 3, 4]));
+
+    let i = 0;
+    while i < 3 {
+        print("loop {i}");
+        i += 1;
+    }
+
+    let name = "Rua";
+    print("hello, {name}!");
+}

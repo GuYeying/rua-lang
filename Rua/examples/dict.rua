@@ -1,0 +1,29 @@
+// 字典：`#{ k: v }`，键限 None / bool / int / string（§5.4）。
+// 插入顺序就是迭代顺序 —— 底层是 Python 3.6 那套 compact dict。
+fn main() {
+    let d = #{ "a": 1, "b": 2 };
+
+    print(d);                   // {"a": 1, "b": 2}
+    print(d["a"]);              // 1
+    print(d["zzz"]);            // None —— 缺键不报错，和 Dict 缺键一致
+
+    d["c"] = 3;                 // 新增
+    d["a"] = 10;                // 覆盖，位置不动
+    print(d);                   // {"a": 10, "b": 2, "c": 3}
+
+    // 区分"没有这个键"和"存了 None"：用 has，不是看 get 的结果
+    print(d.has("c"));          // true
+    print(d.has("nope"));       // false
+    print(d.len());             // 3
+
+    // 按插入顺序导出
+    print(d.keys());            // ["a", "b", "c"]
+    print(d.values());          // [10, 2, 3]
+
+    // 键类型可以混，但 bool 和 int 不是同一个键
+    let mixed = #{ 1: "one", true: "yes", None: "none" };
+    print(mixed[1]);            // one
+    print(mixed[true]);         // yes
+    print(mixed[None]);         // none
+    print(mixed.len());         // 3
+}

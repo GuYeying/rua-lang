@@ -1,0 +1,1024 @@
+//! 语义分析：AST + 模块图 → 语义模型 + 诊断。
+//!
+//! 这个 crate 存在的理由，是把"检查"和"产码"切开：
+//!
+//! ```text
+//! rua-syntax   文本 → AST（只有语法错误）
+//! rua-analysis AST + 模块图 → 符号表 / 类型标注 / trait 表 / 诊断   ← 本 crate
+//! rua-compile  语义模型 → Unit（字节码）
+//! ```
+//!
+//! 三个消费者都只需要前两段：`rua check`、编辑器诊断、`.ruai` 导出。
+//!
+//! **关键约束**：分析结果必须是**可传递的数据**，不能是"检查时顺手算出来、产码时再算一遍"。
+//! 两边各算一遍是这套拆分唯一会失败的方式 —— 一旦不一致，检查说没问题、运行却炸。
+//!
+//! 当前覆盖（M1 收尾）：顶层符号收集、重名、struct 字段重名、impl 与 trait 的一致性。
+//! 未覆盖：表达式级类型检查（M2）、模块图与跨模块符号（M2）。
+//!
+//! 一条贯穿全文件的规则，来自设计文档 §3.1 第 4 条"**类型链断裂即放行**"：
+//! 拿不到签名的东西（导入的外部 trait、宿主注册的函数）**不猜**，直接放弃检查，
+//! 而不是报一个可能是假的错。假错误比没有检查更伤。
+
+pub mod graph;
+pub mod types;
+
+pub use graph::{
+    load as load_module_graph, load_with as load_module_graph_with, LoadedModule, ModuleGraph,
+};
+pub use types::{FnTypes, LocalTy, Ty, TyRef, TypeTable};
+
+use std::collections::{HashMap, HashSet};
+
+use rua_syntax::ast::{
+    Expr, ExprKind, FnDecl, ImplDecl, Item, Module, Param, Stmt, TraitDecl, TypeRef, VariantKind,
+};
+use rua_syntax::{Diagnostic, Severity, Span};
+
+// ---------------------------------------------------------------- 产物
+
+/// 一次分析的全部产物：语义模型 + 诊断。
+///
+/// 语义模型的具体形状随 M2 落地（表达式类型标注、模块拓扑序）。
+/// 现在固定的是：**诊断与模型同属一个结构、一起传递**。
+pub struct AnalyzedProgram {
+    pub module: Module,
+    pub symbols: Symbols,
+    pub diagnostics: Vec<Diagnostic>,
+    /// 表达式级类型标注（JIT 元数据的来源，§11.2）。
+    pub types: TypeTable,
+}
+
+impl AnalyzedProgram {
+    pub fn is_clean(&self) -> bool {
+        !self.has_errors()
+    }
+
+    pub fn has_errors(&self) -> bool {
+        self.diagnostics
+            .iter()
+            .any(|d| d.severity == Severity::Error)
+    }
+
+    pub fn error_count(&self) -> usize {
+        self.diagnostics
+            .iter()
+            .filter(|d| d.severity == Severity::Error)
+            .count()
+    }
+}
+
+#[derive(Debug, Default)]
+pub struct Symbols {
+    /// 顶层函数。脚本侧调用按名字查这张表。
+    pub functions: HashMap<String, FnSig>,
+    pub structs: HashMap<String, StructInfo>,
+    pub enums: HashMap<String, EnumInfo>,
+    pub traits: HashMap<String, TraitInfo>,
+    pub impls: Vec<ImplInfo>,
+    /// `use` 引入的名字。M1 只用来判断"这是外部名字，别报未定义"。
+    pub imports: Vec<Import>,
+    /// 带 `pub` 的顶层名字：**只有这些能跨模块使用**。
+    ///
+    /// 默认私有。`impl` 不占名字，所以不在这里 —— impl 是类型的能力，
+    /// 跨模块分派时要把所有模块的 impl 表合并（M3），不靠可见性过滤。
+    pub pub_names: HashSet<String>,
+}
+
+#[derive(Debug, Clone)]
+pub struct FnSig {
+    pub params: Vec<ParamSig>,
+    pub ret: Option<TypeRef>,
+    pub has_body: bool,
+    pub span: Span,
+}
+
+#[derive(Debug, Clone)]
+pub struct ParamSig {
+    pub name: String,
+    pub ty: Option<TypeRef>,
+}
+
+#[derive(Debug)]
+pub struct StructInfo {
+    pub fields: Vec<FieldInfo>,
+    pub span: Span,
+}
+
+#[derive(Debug)]
+pub struct FieldInfo {
+    pub name: String,
+    pub ty: TypeRef,
+    pub span: Span,
+}
+
+#[derive(Debug)]
+pub struct EnumInfo {
+    pub variants: Vec<String>,
+    pub span: Span,
+}
+
+#[derive(Debug, Clone)]
+pub struct TraitInfo {
+    pub methods: Vec<MethodSig>,
+    pub builtin: bool,
+    pub span: Span,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct MethodSig {
+    pub name: String,
+    /// **显式**参数个数，**不含 `self`**。
+    ///
+    /// `self` 单独记在 `has_self` 里：这样 trait 声明与实现比对时只看"要不要接收者"
+    /// 和"显式参数几个"，内置 trait（`Display::fmt`）也不必知道 self 占不占位。
+    pub arity: usize,
+    /// 第一个参数是不是 `self`。方法的接收者槽位就是 `r0`。
+    pub has_self: bool,
+    pub ret: Option<TypeRef>,
+}
+
+impl MethodSig {
+    /// 从声明直接推出签名。`self` 只认第一个位置 —— `fn f(a, self)` 不算方法。
+    pub fn of(f: &rua_syntax::ast::FnDecl) -> Self {
+        Self::from_parts(&f.name, &f.params, f.ret.as_ref())
+    }
+
+    /// `trait` 里的方法声明没有函数体，走这条路。
+    pub fn of_trait_method(m: &rua_syntax::ast::TraitMethod) -> Self {
+        Self::from_parts(&m.name, &m.params, m.ret.as_ref())
+    }
+
+    fn from_parts(
+        name: &str,
+        params: &[rua_syntax::ast::Param],
+        ret: Option<&TypeRef>,
+    ) -> Self {
+        let has_self = params.first().is_some_and(|p| p.name == "self");
+        Self {
+            name: name.to_string(),
+            arity: params.len() - has_self as usize,
+            has_self,
+            ret: ret.cloned(),
+        }
+    }
+}
+
+#[derive(Debug)]
+pub struct ImplInfo {
+    pub trait_name: Option<String>,
+    pub target: String,
+    pub methods: Vec<MethodSig>,
+    pub span: Span,
+}
+
+#[derive(Debug)]
+pub struct Import {
+    /// 模块路径，`game::entity`
+    pub module: Vec<String>,
+    /// `(本地绑定名, 模块里的原名)`。别名只改左边，查外部表用右边。
+    pub names: Vec<(String, String)>,
+    /// `use a;` —— 绑定的是模块名本身，模块里的符号**不会**进作用域。
+    pub binds_module: bool,
+    pub span: Span,
+}
+
+// ---------------------------------------------------------------- 外部声明
+
+/// 来自 `.ruai` 的外部声明表。
+///
+/// 这是"外部 trait / 外部类型"的唯一可查来源。没有它就等于名字未定义：
+/// 宿主注册的 trait 在 Rua 侧本来没有源码，`.ruai` 是它的接口投影（ADR-006）。
+#[derive(Debug, Default)]
+pub struct ExternalSymbols {
+    pub traits: HashMap<String, TraitInfo>,
+    pub structs: HashMap<String, Span>,
+    pub fns: HashMap<String, FnSig>,
+    /// 外部表是否"完备"。
+    ///
+    /// - `false`（默认）：导入但查不到声明的 trait 只报 **warning** 并跳过方法检查
+    ///   —— 模块图还没建立时，编译器无法区分"真不存在"和"还没加载"。
+    /// - `true`：调用方已经加载完模块/读完 `.ruai`，查不到就是**真不存在**，报 error。
+    pub assume_complete: bool,
+    /// 无需 `use` 即可见的名字（`.ruai` / 宿主注册的 prelude）。
+    ///
+    /// 与"依赖模块导出的表"共用 `traits` / `structs` / `fns` 三张表，用这个集合区分
+    /// 可见性：在里面的是 prelude（预先加载好的声明），不在里面的必须被 `use` 引入。
+    pub prelude: HashSet<String>,
+    /// 已加载模块的逻辑名（`game.entity`）。`use` 的名字解析要靠它判断
+    /// "这一段是模块还是项"。
+    pub modules: HashSet<String>,
+    /// 依赖模块里**没带 `pub`** 的名字。查不到且命中这里时，报"是私有的"
+    /// 而不是"不存在" —— 两种错因的修法完全不同。
+    pub private: HashSet<String>,
+    /// 每个依赖模块的导出面：`模块逻辑名 → (pub 名, 私有名)`。
+    ///
+    /// 只有它才能回答"`a` 里到底有没有 `X`"。`traits` / `structs` / `fns`
+    /// 是按名字合并的视图，回答不了归属问题。
+    pub exports: HashMap<String, ModuleExports>,
+    /// **全程序**的 impl 表：`(trait 名, 目标类型名)`。
+    ///
+    /// 不受 `pub` 过滤 —— impl 是类型的能力，不是名字（§3.6.1）。
+    /// 之所以是"全程序"而不是"依赖合并"，是因为 `impl A for T` 可以写在
+    /// 第三个模块里；只看直接依赖会漏，漏了就会对合法代码报错。
+    pub impls: Vec<(Option<String>, String)>,
+}
+
+/// 一个模块对外暴露了什么。
+///
+/// 分成两个集合是为了让诊断说清错因：**有但私有** vs **压根没有**，
+/// 一个是忘了开 `pub`，一个是拼错了名字。
+#[derive(Debug, Default, Clone)]
+pub struct ModuleExports {
+    /// 带 `pub` 的名字（可跨模块使用）。
+    pub names: HashSet<String>,
+    /// 不带 `pub` 的名字（存在，但出不来）。
+    pub private: HashSet<String>,
+}
+
+impl ExternalSymbols {
+    /// 从 `.ruai` 源码建表。语法是 `.rua` 的子集：只有声明，没有函数体。
+    pub fn from_stub_source(src: &str) -> (Self, Vec<Diagnostic>) {
+        let (tokens, mut bag) = rua_syntax::Lexer::tokenize(src);
+        let (module, pbag) = rua_syntax::Parser::stub(&tokens).parse_module();
+        bag.extend(pbag.into_items());
+
+        let mut out = ExternalSymbols {
+            assume_complete: true,
+            ..Default::default()
+        };
+        for item in &module.items {
+            match item {
+                Item::Trait(t) => {
+                    out.traits.insert(
+                        t.name.clone(),
+                        TraitInfo {
+                            methods: t
+                                .methods
+                                .iter()
+                                .map(MethodSig::of_trait_method)
+                                .collect(),
+                            builtin: false,
+                            span: t.span,
+                        },
+                    );
+                }
+                Item::Struct(s) => {
+                    out.structs.insert(s.name.clone(), s.span);
+                }
+                Item::Fn(f) => {
+                    out.fns.insert(
+                        f.name.clone(),
+                        FnSig {
+                            params: params_of(&f.params),
+                            ret: f.ret.clone(),
+                            has_body: false,
+                            span: f.span,
+                        },
+                    );
+                }
+                Item::Enum(_) | Item::Impl(_) | Item::Use(_) => {}
+            }
+        }
+        // `.ruai` 的声明是"预先加载好的"：源码里不需要再 `use` 一次
+        out.prelude.extend(out.traits.keys().cloned());
+        out.prelude.extend(out.structs.keys().cloned());
+        out.prelude.extend(out.fns.keys().cloned());
+        (out, bag.into_items())
+    }
+}
+
+// ---------------------------------------------------------------- 入口
+
+/// 分析一个已解析的模块（不带外部声明）。
+pub fn analyze(module: Module) -> AnalyzedProgram {
+    analyze_with(module, &ExternalSymbols::default())
+}
+
+/// 带外部声明表分析。
+pub fn analyze_with(module: Module, external: &ExternalSymbols) -> AnalyzedProgram {
+    let (symbols, types, diagnostics) = analyze_parts(&module, external);
+    AnalyzedProgram {
+        module,
+        symbols,
+        diagnostics,
+        types,
+    }
+}
+
+/// 只借用 AST 做分析，产出"符号表 + 类型标注 + 诊断"。
+///
+/// 模块图要对同一棵树跑两遍（先收集导出、再带跨模块外部表复查），
+/// 所以这里不能吃掉 `Module`。
+pub fn analyze_parts(
+    module: &Module,
+    external: &ExternalSymbols,
+) -> (Symbols, TypeTable, Vec<Diagnostic>) {
+    let mut a = Analyzer {
+        symbols: Symbols::default(),
+        external,
+        diags: Vec::new(),
+    };
+    a.collect(module);
+    a.check_impls();
+    // 类型推导必须等符号表齐了再跑：它要查 struct 字段与函数签名
+    let mut impls = external.impls.clone();
+    for i in &a.symbols.impls {
+        let pair = (i.trait_name.clone(), i.target.clone());
+        if !impls.contains(&pair) {
+            impls.push(pair);
+        }
+    }
+    // 没有任何依赖模块时 impl 表天然完备（单文件）；有依赖且加载失败才不可信
+    let complete = external.assume_complete || external.modules.is_empty();
+    let (types, tdiags) = types::infer_module(module, &a.symbols, &impls, complete);
+    a.diags.extend(tdiags);
+    (a.symbols, types, a.diags)
+}
+
+/// 一步到底：源码 → 分析结果（语法错误也会进诊断）。
+pub fn analyze_source(src: &str) -> AnalyzedProgram {
+    analyze_source_with(src, &ExternalSymbols::default())
+}
+
+pub fn analyze_source_with(src: &str, external: &ExternalSymbols) -> AnalyzedProgram {
+    let (module, mut bag) = rua_syntax::parse_source(src);
+    let out = analyze_with(module, external);
+    bag.extend(out.diagnostics.iter().cloned());
+    AnalyzedProgram {
+        diagnostics: bag.into_items(),
+        ..out
+    }}
+
+struct Analyzer<'a> {
+    symbols: Symbols,
+    external: &'a ExternalSymbols,
+    diags: Vec<Diagnostic>,
+}
+
+impl Analyzer<'_> {
+    fn error(&mut self, msg: impl Into<String>, span: Span) {
+        self.diags.push(Diagnostic::error(msg, span));
+    }
+
+    fn error_note(&mut self, msg: impl Into<String>, span: Span, note: &str) {
+        self.diags
+            .push(Diagnostic::error(msg, span).with_note(note));
+    }
+
+    // ------------------------------------------------------------ 收集
+
+    /// 判定一条 `use` 到底在绑什么。
+    ///
+    /// * 有花括号列表 → `path` 是模块，列表是项
+    /// * 无列表且整条路径是一个**已加载模块** → 绑模块名（`use a::b;` 里的 b 是模块）
+    /// * 无列表且整条路径不是模块 → 最后一段是项（`use a::Shape;`）
+    ///
+    /// 后两种必须靠模块表区分，语法层做不到 —— 这也正是"同名模块 / 同名项"的歧义来源，
+    /// 规定"模块优先"，写项的时候自然是多数情况。
+    fn resolve_use(&self, u: &rua_syntax::ast::UseDecl) -> (Vec<String>, Vec<(String, String)>, bool) {
+        if let Some(items) = &u.items {
+            let names = items
+                .iter()
+                .map(|i| {
+                    (
+                        i.alias.clone().unwrap_or_else(|| i.name.clone()),
+                        i.name.clone(),
+                    )
+                })
+                .collect();
+            return (u.path.clone(), names, false);
+        }
+
+        let full = u.path.join("::");
+        if self.external.modules.contains(&full) {
+            return (u.path.clone(), Vec::new(), true);
+        }
+
+        // 叶子是项
+        let mut module = u.path.clone();
+        let leaf = module.pop().unwrap_or_default();
+        let bound = u.alias.clone().unwrap_or_else(|| leaf.clone());
+        (module, vec![(bound, leaf)], false)
+    }
+
+    /// `use` 处就把问题说清：名字不存在，还是存在但私有。
+    ///
+    /// 两件事都只能在"该模块确实加载成功"时判断 —— 没加载成功时，缺的名字可能
+    /// 只是还没读到（那时的诊断由模块图的"未找到"负责）。
+    fn check_use_exists(
+        &mut self,
+        u: &rua_syntax::ast::UseDecl,
+        module: &[String],
+        names: &[(String, String)],
+    ) {
+        let logical = module.join(".");
+        let Some(face) = self.external.exports.get(&logical) else {
+            return;
+        };
+        let from = module.join("::");
+
+        for (_, orig) in names {
+            if face.names.contains(orig) {
+                continue;
+            }
+            if face.private.contains(orig) {
+                self.error(
+                    format!("`{from}::{orig}` 是私有的（定义处没有 `pub`）"),
+                    u.span,
+                );
+            } else {
+                self.error_note(
+                    format!("模块 `{logical}` 里没有 `{orig}`"),
+                    u.span,
+                    "检查名字拼写；模块里只有带 `pub` 的声明能跨模块使用",
+                );
+            }
+        }
+    }
+
+    fn collect(&mut self, module: &Module) {
+        for item in &module.items {
+            match item {
+                Item::Use(u) => {
+                    let (module, names, binds_module) = self.resolve_use(u);
+                    self.check_use_exists(u, &module, &names);
+                    self.symbols.imports.push(Import {
+                        module,
+                        names,
+                        binds_module,
+                        span: u.span,
+                    });
+                }
+                Item::Fn(f) => self.collect_fn(f),
+                Item::Struct(s) => {
+                    if self.symbols.structs.contains_key(&s.name) {
+                        self.error(format!("struct `{}` 重复定义", s.name), s.span);
+                    }
+                    let mut fields: Vec<FieldInfo> = Vec::new();
+                    for f in &s.fields {
+                        if fields.iter().any(|x| x.name == f.name) {
+                            self.error(
+                                format!("struct `{}` 的字段 `{}` 重复定义", s.name, f.name),
+                                f.span,
+                            );
+                        }
+                        fields.push(FieldInfo {
+                            name: f.name.clone(),
+                            ty: f.ty.clone(),
+                            span: f.span,
+                        });
+                    }
+                    self.symbols.structs.insert(
+                        s.name.clone(),
+                        StructInfo {
+                            fields,
+                            span: s.span,
+                        },
+                    );
+                    if s.is_pub {
+                        self.symbols.pub_names.insert(s.name.clone());
+                    }
+                }
+                Item::Enum(e) => {
+                    if self.symbols.enums.contains_key(&e.name) {
+                        self.error(format!("enum `{}` 重复定义", e.name), e.span);
+                    }
+                    let mut variants = Vec::new();
+                    for v in &e.variants {
+                        if variants.iter().any(|x| x == &v.name) {
+                            self.error(
+                                format!("enum `{}` 的变体 `{}` 重复定义", e.name, v.name),
+                                v.span,
+                            );
+                        }
+                        if let VariantKind::Struct(fields) = &v.kind {
+                            let mut seen: Vec<&str> = Vec::new();
+                            for f in fields {
+                                if seen.contains(&f.name.as_str()) {
+                                    self.error(
+                                        format!(
+                                            "enum `{}` 的变体 `{}` 里字段 `{}` 重复定义",
+                                            e.name, v.name, f.name
+                                        ),
+                                        f.span,
+                                    );
+                                }
+                                seen.push(&f.name);
+                            }
+                        }
+                        variants.push(v.name.clone());
+                    }
+                    self.symbols.enums.insert(
+                        e.name.clone(),
+                        EnumInfo {
+                            variants,
+                            span: e.span,
+                        },
+                    );
+                    if e.is_pub {
+                        self.symbols.pub_names.insert(e.name.clone());
+                    }
+                }
+                Item::Trait(t) => self.collect_trait(t),
+                Item::Impl(i) => self.collect_impl(i),
+            }
+        }
+    }
+
+    fn collect_fn(&mut self, f: &FnDecl) {
+        if self.symbols.functions.contains_key(&f.name) {
+            self.error(format!("函数 `{}` 重复定义", f.name), f.span);
+            return;
+        }
+        let sig = FnSig {
+            params: params_of(&f.params),
+            ret: f.ret.clone(),
+            has_body: f.body.is_some(),
+            span: f.span,
+        };
+        self.symbols.functions.insert(f.name.clone(), sig);
+        if f.is_pub {
+            self.symbols.pub_names.insert(f.name.clone());
+        }
+        self.check_fn_body(f);
+    }
+
+    /// 函数体内的本地检查。
+    ///
+    /// 两件事：参数重名；**返回值缺失**（Rust 式隐式返回的配套检查，见设计文档 §2.8）。
+    fn check_fn_body(&mut self, f: &FnDecl) {
+        let mut seen: Vec<&str> = Vec::new();
+        for p in &f.params {
+            if seen.contains(&p.name.as_str()) {
+                self.error(
+                    format!("函数 `{}` 的参数 `{}` 重复", f.name, p.name),
+                    p.span,
+                );
+            }
+            seen.push(&p.name);
+        }
+        self.check_returns(f);
+    }
+
+    /// 声明了非 `None` 返回类型的函数，必须有一条能产出值的出口。
+    ///
+    /// 判定故意**保守**：只要末尾是块状表达式（`if` / `match` / `{ }`），就认为
+    /// 它可能产出值，放行。宁可漏报也不假报 —— 精确的"所有路径都返回"要靠
+    /// 控制流分析，放在 M2 的类型检查里做。
+    fn check_returns(&mut self, f: &FnDecl) {
+        let wants_value = match &f.ret {
+            Some(t) => t.name != "None",
+            None => false,
+        };
+        if !wants_value {
+            return;
+        }
+        let Some(body) = &f.body else { return };
+        let ret_name = f.ret.as_ref().map(|t| t.name.as_str()).unwrap_or("");
+
+        if body.stmts.is_empty() {
+            self.diags.push(
+                Diagnostic::error(
+                    format!("函数 `{}` 声明返回 `{ret_name}`，但函数体是空的", f.name),
+                    body.span,
+                )
+                .with_note("末尾写一个表达式，或用 `return`"),
+            );
+            return;
+        }
+
+        // 有显式 return 就放行（可能不是所有路径都覆盖，那是运行期的事）
+        let has_return = body.stmts.iter().any(stmt_has_early_return);
+        if has_return {
+            return;
+        }
+
+        match body.stmts.last() {
+            // 末尾是 `let`：一定不产出值
+            Some(Stmt::Let(l)) => {
+                let span = l.span;
+                self.diags.push(
+                    Diagnostic::error(
+                        format!("函数 `{}` 缺少返回值（末尾是 `let` 语句）", f.name),
+                        span,
+                    )
+                    .with_note(
+                        "把最后一个表达式的值作为返回值（去掉末尾的 `;`），或显式 `return`",
+                    ),
+                );
+            }
+            // 末尾是值语句：有分号 → 值被丢弃 → 缺返回；无分号 → 是块的值，放行
+            Some(Stmt::Value { semi, .. }) => {
+                if *semi {
+                    let span = body.stmts.last().map(|s| s.span()).unwrap_or(body.span);
+                    self.diags.push(
+                        Diagnostic::error(
+                            format!("函数 `{}` 缺少返回值（末尾表达式后面有 `;`）", f.name),
+                            span,
+                        )
+                        .with_note("去掉末尾的 `;`，值才是返回值；或显式 `return`"),
+                    );
+                }
+            }
+            None => {}
+        }
+    }
+
+    fn collect_trait(&mut self, t: &TraitDecl) {
+        if self.symbols.traits.contains_key(&t.name) {
+            self.error(format!("trait `{}` 重复定义", t.name), t.span);
+            return;
+        }
+        let mut methods: Vec<MethodSig> = Vec::new();
+        for m in &t.methods {
+            if methods.iter().any(|x| x.name == m.name) {
+                self.error(
+                    format!("trait `{}` 的方法 `{}` 重复声明", t.name, m.name),
+                    m.span,
+                );
+            }
+            methods.push(MethodSig::of_trait_method(m));
+        }
+        self.symbols.traits.insert(
+            t.name.clone(),
+            TraitInfo {
+                methods,
+                builtin: false,
+                span: t.span,
+            },
+        );
+        if t.is_pub {
+            self.symbols.pub_names.insert(t.name.clone());
+        }
+    }
+
+    fn collect_impl(&mut self, i: &ImplDecl) {
+        let methods: Vec<MethodSig> = i.fns.iter().map(MethodSig::of).collect();
+        self.symbols.impls.push(ImplInfo {
+            trait_name: i.trait_name.clone(),
+            target: i.target.clone(),
+            methods,
+            span: i.span,
+        });
+        // 方法体的返回值检查与普通函数一致
+        for f in &i.fns {
+            self.check_returns(f);
+        }
+    }
+
+    // ------------------------------------------------------------ 检查
+
+    fn check_impls(&mut self) {
+        let impls = self.symbols.impls.len();
+        for idx in 0..impls {
+            self.check_one_impl(idx);
+        }
+    }
+
+    fn check_one_impl(&mut self, idx: usize) {
+        let (trait_name, target, methods, span) = {
+            let i = &self.symbols.impls[idx];
+            (
+                i.trait_name.clone(),
+                i.target.clone(),
+                i.methods.clone(),
+                i.span,
+            )
+        };
+
+        // 目标类型必须存在；导入的名字放行（跨模块类型 M2 才查）
+        if !self.is_known_type(&target) && !self.is_imported(short_name(&target)) {
+            if self.external.private.contains(short_name(&target)) {
+                let msg = format!("类型 `{target}` 在定义它的模块里是私有的");
+                self.error_note(msg, span, "默认私有：在声明处加 `pub` 才能跨模块使用");
+            } else {
+                self.error(format!("impl 的目标类型 `{target}` 未定义"), span);
+            }
+        }
+
+        let Some(tname) = trait_name else {
+            // 固有 impl：只查方法名重复
+            self.check_duplicate_methods(&methods, &target, span);
+            return;
+        };
+
+        // 同一 trait 对同一类型只能有一个 impl；只在后出现的那个上报，避免重复
+        let dup = self
+            .symbols
+            .impls
+            .iter()
+            .enumerate()
+            .filter(|(j, other)| {
+                *j < idx
+                    && other.trait_name.as_deref() == Some(tname.as_str())
+                    && other.target == target
+            })
+            .count();
+        if dup > 0 {
+            self.error(
+                format!("`{tname} for {target}` 重复实现（一个类型只能实现一次）"),
+                span,
+            );
+        }
+
+        self.check_duplicate_methods(&methods, &target, span);
+
+        // 外部 trait 拿不到声明 → 按外部表的完备程度决定报 warning 还是 error
+        let Some(tinfo) = self.lookup_trait(&tname) else {
+            if self.is_imported(short_name(&tname)) && !self.external.assume_complete {
+                self.diags.push(
+                    Diagnostic::warning(
+                        format!("无法确认 trait `{tname}` 的声明，跳过方法检查"),
+                        span,
+                    )
+                    .with_note("该名字来自 `use`，但对应模块尚未加载成功")
+                    .with_note("宿主绑定的 trait 请提供 `.ruai` 声明，检查才能生效"),
+                );
+            } else if self.external.private.contains(short_name(&tname)) {
+                let msg = format!("trait `{tname}` 在定义它的模块里是私有的");
+                self.error_note(msg, span, "默认私有：在声明处加 `pub` 才能跨模块使用");
+            } else {
+                self.error(
+                    format!("trait `{tname}` 未定义（既没有本文件声明，也没有 `.ruai` 声明）"),
+                    span,
+                );
+            }
+            return;
+        };
+
+        // trait 的方法必须全部实现，且签名一致
+        for decl in &tinfo.methods {
+            match methods.iter().find(|m| m.name == decl.name) {
+                None => self.error(
+                    format!("`impl {tname} for {target}` 缺少方法 `{}`", decl.name),
+                    span,
+                ),
+                Some(actual) => {
+                    // `self` 不一致单独报：这条错了，"参数个数不符"的提示会把人带偏
+                    if actual.has_self != decl.has_self {
+                        let how = if decl.has_self {
+                            "trait 声明是方法（有 `self`），实现里没有"
+                        } else {
+                            "trait 声明是关联函数（没有 `self`），实现里却带了"
+                        };
+                        self.error_note(
+                            format!("`{}` 的接收者不一致：{how}", decl.name),
+                            span,
+                            if decl.has_self {
+                                "第一个参数补上 `self`"
+                            } else {
+                                "去掉第一个 `self` 参数"
+                            },
+                        );
+                        continue;
+                    }
+                    if actual.arity != decl.arity {
+                        self.error(
+                            format!(
+                                "`{}` 的参数个数不符：trait 声明 {} 个，实现 {} 个",
+                                decl.name, decl.arity, actual.arity
+                            ),
+                            span,
+                        );
+                    }
+                }
+            }
+        }
+
+        // 实现里多出来的方法：不在 trait 声明中
+        for actual in &methods {
+            if !tinfo.methods.iter().any(|m| m.name == actual.name) {
+                self.error(
+                    format!("`{tname}` 没有声明方法 `{}`", actual.name),
+                    span,
+                );
+            }
+        }
+    }
+
+    fn check_duplicate_methods(&mut self, methods: &[MethodSig], target: &str, span: Span) {
+        let mut seen: Vec<&str> = Vec::new();
+        for m in methods {
+            if seen.contains(&m.name.as_str()) {
+                self.error(
+                    format!("`{target}` 的方法 `{}` 重复实现", m.name),
+                    span,
+                );
+            }
+            seen.push(&m.name);
+        }
+    }
+
+    fn is_known_type(&self, name: &str) -> bool {
+        let short = short_name(name);
+        if is_builtin_type(short)
+            || self.symbols.structs.contains_key(short)
+            || self.symbols.enums.contains_key(short)
+        {
+            return true;
+        }
+        self.external_visible(name)
+            && self
+                .external_name(short, name)
+                .is_some_and(|orig| self.external.structs.contains_key(orig))
+    }
+
+    /// 名字是否被显式引入（`use a::Shape`，或 `use a;` 之后写 `a::Shape`）。
+    fn is_imported(&self, name: &str) -> bool {
+        self.symbols
+            .imports
+            .iter()
+            .any(|i| i.names.iter().any(|(local, _)| local == name))
+    }
+
+    /// 本地写法 → 模块里的原名。
+    ///
+    /// * prelude 的名字原样返回
+    /// * `use a::Shape as Form` → `Form` 映射到 `Shape`
+    /// * `use a;` + `a::Shape` → 限定名，原名就是最后一段
+    fn external_name<'a>(&'a self, local: &'a str, full: &'a str) -> Option<&'a str> {
+        if self.external.prelude.contains(local) {
+            return Some(local);
+        }
+        if let Some((_, orig)) = self
+            .symbols
+            .imports
+            .iter()
+            .find_map(|i| i.names.iter().find(|(l, _)| l == local))
+        {
+            return Some(orig.as_str());
+        }
+        if self.qualifier_bound(full) {
+            return Some(local);
+        }
+        None
+    }
+
+    /// 外部名字的可见性判定 —— 三种来源，缺一不可：
+    ///
+    /// 1. `.ruai` / 宿主 prelude：无需 `use` 即可见（它就是"预先加载好的声明"）
+    /// 2. `use a::Shape;`：按名引入
+    /// 3. `use a;` 之后写 `a::Shape`：限定名自带出处，等价于已引入
+    fn external_visible(&self, name: &str) -> bool {
+        let short = short_name(name);
+        self.is_imported(short) || self.external.prelude.contains(short) || self.qualifier_bound(name)
+    }
+
+    /// `a::Shape` 里的 `a` 是否被 `use a;` 绑定过。
+    fn qualifier_bound(&self, name: &str) -> bool {
+        let Some((prefix, _)) = name.rsplit_once("::") else {
+            return false;
+        };
+        self.symbols
+            .imports
+            .iter()
+            .any(|i| i.binds_module && i.module.join("::") == prefix)
+    }
+
+    fn lookup_trait(&self, name: &str) -> Option<TraitInfo> {
+        let short = short_name(name);
+        if let Some(t) = self.symbols.traits.get(short) {
+            return Some(TraitInfo {
+                methods: t.methods.clone(),
+                builtin: false,
+                span: t.span,
+            });
+        }
+        // 内建 trait（Display / Add / ...）始终可见，不需要 use
+        if let Some(t) = builtin_trait(short) {
+            return Some(t);
+        }
+        if self.external_visible(name) {
+            if let Some(orig) = self.external_name(short, name) {
+                if let Some(t) = self.external.traits.get(orig) {
+                    return Some(t.clone());
+                }
+            }
+        }
+        None
+    }
+}
+
+fn params_of(params: &[rua_syntax::Param]) -> Vec<ParamSig> {
+    params
+        .iter()
+        .map(|p: &Param| ParamSig {
+            name: p.name.clone(),
+            ty: p.ty.clone(),
+        })
+        .collect()
+}
+
+/// 语句里有没有 `return`（含嵌套在块 / `if` / `match` 里的）。
+///
+/// 不进入匿名函数：那里的 `return` 属于它自己。
+fn stmt_has_early_return(s: &Stmt) -> bool {
+    match s {
+        Stmt::Let(l) => expr_has_return(&l.value),
+        Stmt::Value { expr, .. } => expr_has_return(expr),
+    }
+}
+
+fn expr_has_return(e: &Expr) -> bool {
+    match &e.kind {
+        ExprKind::Return(_) => true,
+        ExprKind::Block(b) => b.stmts.iter().any(stmt_has_early_return),
+        ExprKind::If { cond, then, else_ } => {
+            expr_has_return(cond)
+                || then.stmts.iter().any(stmt_has_early_return)
+                || else_.as_ref().is_some_and(|e| expr_has_return(e))
+        }
+        ExprKind::Match { scrutinee, arms } => {
+            expr_has_return(scrutinee) || arms.iter().any(|a| expr_has_return(&a.body))
+        }
+        ExprKind::While { cond, body } => {
+            expr_has_return(cond) || body.stmts.iter().any(stmt_has_early_return)
+        }
+        ExprKind::Loop { body } | ExprKind::For { body, .. } => {
+            body.stmts.iter().any(stmt_has_early_return)
+        }
+        ExprKind::Binary { lhs, rhs, .. } => expr_has_return(lhs) || expr_has_return(rhs),
+        ExprKind::Unary { rhs, .. } => expr_has_return(rhs),
+        ExprKind::Assign { target, value, .. } => {
+            expr_has_return(target) || expr_has_return(value)
+        }
+        ExprKind::Call { callee, args } => {
+            expr_has_return(callee) || args.iter().any(expr_has_return)
+        }
+        ExprKind::MethodCall { recv, args, .. } => {
+            expr_has_return(recv) || args.iter().any(expr_has_return)
+        }
+        ExprKind::Field { obj, .. } | ExprKind::Index { obj, .. } => expr_has_return(obj),
+        // 匿名函数的 return 不算外层的
+        ExprKind::Closure { .. } => false,
+        _ => false,
+    }
+}
+
+/// `a::Shape` → `Shape`。符号表按短名建，限定名只用于可见性判定。
+pub(crate) fn short_name(name: &str) -> &str {
+    name.rsplit("::").next().unwrap_or(name)
+}
+
+/// 内建类型名（设计文档 §3.2）。
+pub fn is_builtin_type(name: &str) -> bool {
+    matches!(
+        name,
+        "None"
+            | "bool"
+            | "int"
+            | "float"
+            | "number"
+            | "string"
+            | "array"
+            | "dict"
+            | "object"
+            | "function"
+    )
+}
+
+/// 内建 trait（设计文档 §3.6）。没实现不报错，但实现时按这里的签名查。
+///
+/// 全部方法都带 `self` —— 内建 trait 描述的是"这个类型自己能做什么"，
+/// 没有关联函数形态。
+pub fn builtin_trait(name: &str) -> Option<TraitInfo> {
+    let sig = |name: &str, arity: usize| MethodSig {
+        name: name.into(),
+        arity,
+        has_self: true,
+        ret: None,
+    };
+    let methods: Vec<MethodSig> = match name {
+        "Display" => vec![sig("fmt", 0)],
+        "Drop" => vec![sig("drop", 0)],
+        "Add" => vec![sig("add", 1)],
+        "Sub" => vec![sig("sub", 1)],
+        "Mul" => vec![sig("mul", 1)],
+        "Div" => vec![sig("div", 1)],
+        "Rem" => vec![sig("rem", 1)],
+        "Neg" => vec![sig("neg", 0)],
+        _ => return None,
+    };
+    Some(TraitInfo {
+        methods,
+        builtin: true,
+        span: Span::empty(),
+    })
+}
+
+// ---------------------------------------------------------------- 便捷查询
+
+impl Symbols {
+    /// 顶层函数签名。
+    pub fn function(&self, name: &str) -> Option<&FnSig> {
+        self.functions.get(name)
+    }
+
+    /// 类型是否有这个方法（结构匹配，设计文档 §3.4）。
+    pub fn find_method(&self, type_name: &str, method: &str) -> Option<&ImplInfo> {
+        self.impls
+            .iter()
+            .find(|i| i.target == type_name && i.methods.iter().any(|m| m.name == method))
+    }
+}

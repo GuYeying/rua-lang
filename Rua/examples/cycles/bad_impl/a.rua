@@ -1,0 +1,7 @@
+// 反例：结构上完全合法的环，但 impl 里多写了一个 trait 没有的方法
+// → 环被放行，检查一步都不放过
+use b;
+
+pub trait Shape {
+    fn area() -> float
+}

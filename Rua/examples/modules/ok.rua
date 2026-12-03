@@ -1,0 +1,7 @@
+// 正例：两个模块本体 + 子模块，各自按路径访问
+use game;
+use game::entity::Entity;
+
+fn main() -> int {
+    0
+}

@@ -1,0 +1,12 @@
+// 这一行就是环的闭合边：a 用 b、b 用 a
+use a::Shape;
+
+struct Circle {
+    r: float,
+}
+
+impl Shape for Circle {
+    fn area() -> float {
+        3.14
+    }
+}

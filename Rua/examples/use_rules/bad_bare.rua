@@ -1,0 +1,8 @@
+// 反例：`use shape;` 只绑模块名，trait 不进作用域
+use shape;
+
+impl Shape for Circle {
+    fn area() -> float {
+        3.14
+    }
+}

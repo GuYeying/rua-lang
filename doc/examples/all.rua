@@ -1,0 +1,58 @@
+// 一个能跑通的完整例子：结构体 + trait + Display + Result + match + 数组
+
+struct Point {
+    x: int,
+    y: int,
+}
+
+trait Shape {
+    fn area(self) -> int
+}
+
+impl Shape for Point {
+    fn area(self) -> int {
+        return self.x * self.y;
+    }
+}
+
+impl Display for Point {
+    fn fmt(self) -> string {
+        return "Point({self.x}, {self.y})";
+    }
+}
+
+fn divide(a: int, b: int) -> Result {
+    if b == 0 {
+        return Err("除以零");
+    }
+    return Ok(a / b);
+}
+
+// `?` 只能用在返回 Result / Option / 可空类型的函数里
+fn half(a: int) -> Result {
+    let q = divide(a, 2)?;
+    return Ok(q);
+}
+
+fn main() {
+    let p = Point { x: 3, y: 4 };
+    print(p);            // Point(3, 4)   —— 走了自定义 Display
+    print(p.area());     // 12
+
+    print(half(10));     // {"ok": true, "value": 5}
+    print(half(3));      // {"ok": true, "value": 1}
+    print(divide(1, 0)); // {"ok": false, "value": "除以零"}
+
+    match p {
+        Point { x: 0, .. } => print("x 为 0"),
+        Point { x, .. } if x > 2 => print("x 大于 2"),
+        _ => print("其它"),
+    }
+
+    let nums = [1, 2, 3];
+    let total = 0;
+    for n in nums {
+        total += n;
+    }
+    print(total);        // 6
+}

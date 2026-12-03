@@ -1,0 +1,14 @@
+//! 示例依赖模块：`use game::entity` 加载的就是这个文件。
+//! 对应路径 `examples/game/entity.rua`，逻辑路径 `game.entity`。
+
+pub struct Entity {
+    id: int,
+}
+
+pub trait Damageable {
+    fn take(self, dmg: int)
+}
+
+fn damage(target: Entity, amount: int) -> None {
+    target.id = target.id - amount;
+}

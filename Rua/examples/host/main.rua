@@ -1,0 +1,11 @@
+struct Timer { id: int }
+
+impl Clock for Timer {
+    fn now() -> int {
+        0
+    }
+}
+
+fn main() {
+    print(1);
+}

@@ -1,0 +1,14 @@
+use shape::{Shape, Circle, Square};
+
+fn show(s: impl Shape) {
+    print(s);
+}
+
+fn main() {
+    let c = Circle { r: 1.0 };
+    show(c);
+
+    // Square 没有 `impl Shape`：静态可证，编译期报
+    let q = Square { side: 1.0 };
+    show(q);
+}

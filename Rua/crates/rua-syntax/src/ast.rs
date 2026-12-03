@@ -1,0 +1,465 @@
+//! 语法树。
+//!
+//! 只有一棵树：解析、类型检查、代码生成共用它 + 侧表（符号表、标注表、trait 表）。
+//! 不引入 HIR —— v1 的降糖太少，两棵树只会让"改一处、同步两处"变成常态。
+//!
+//! 一条硬约束：**每个 `Expr` 自带 span**。诊断要定位到行、JIT 要回映射，
+//! 都靠它；等到后面再补等于把所有构造点改一遍。
+
+use rua_core::Span;
+
+use crate::lexer::{Lit, StrLit};
+
+#[derive(Debug, Default)]
+pub struct Module {
+    pub items: Vec<Item>,
+    pub span: Span,
+}
+
+#[derive(Debug)]
+pub enum Item {
+    Use(UseDecl),
+    Fn(FnDecl),
+    Struct(StructDecl),
+    Enum(EnumDecl),
+    Trait(TraitDecl),
+    Impl(ImplDecl),
+}
+
+impl Item {
+    pub fn span(&self) -> Span {
+        match self {
+            Self::Use(u) => u.span,
+            Self::Fn(f) => f.span,
+            Self::Struct(s) => s.span,
+            Self::Enum(e) => e.span,
+            Self::Trait(t) => t.span,
+            Self::Impl(i) => i.span,
+        }
+    }
+}
+
+// ---------------------------------------------------------------- use
+
+#[derive(Debug)]
+pub struct UseDecl {
+    /// 完整路径段：`game::entity::Entity` → `["game", "entity", "Entity"]`。
+    ///
+    /// 最后一段到底是模块还是项，语法层不判断 —— 同一个写法 `use a::b;` 两种都可能，
+    /// 交给名字解析（模块表）决定。见 `rua-analysis` 的 `Import`。
+    pub path: Vec<String>,
+    /// 花括号形态的项列表（`use a::{ X, Y }`）；非花括号形态为 `None`。
+    pub items: Option<Vec<UseItem>>,
+    /// `use a::Shape as S;`
+    pub alias: Option<String>,
+    pub span: Span,
+}
+
+#[derive(Debug)]
+pub struct UseItem {
+    pub name: String,
+    pub alias: Option<String>,
+    pub span: Span,
+}
+
+// ---------------------------------------------------------------- fn
+
+#[derive(Debug)]
+pub struct FnDecl {
+    /// `pub fn` —— 跨模块可见。默认私有。
+    pub is_pub: bool,
+    pub name: String,
+    pub params: Vec<Param>,
+    /// `None` 表示未标注。
+    pub ret: Option<TypeRef>,
+    /// trait 里的方法声明没有函数体；`.ruai` 的声明也没有。
+    pub body: Option<Block>,
+    pub span: Span,
+}
+
+#[derive(Debug)]
+pub struct Param {
+    pub name: String,
+    pub ty: Option<TypeRef>,
+    pub span: Span,
+}
+
+/// 类型引用（标注的语法形态）。解析成 `TypeId` 是 resolver 的事。
+#[derive(Debug, Clone, PartialEq)]
+pub struct TypeRef {
+    /// 类型名或路径拼成的短名：`int` `float?` `Player` `array`
+    pub name: String,
+    /// `T?`
+    pub nullable: bool,
+    /// `impl Shape`：trait 约束的参数
+    pub is_impl: bool,
+    pub span: Span,
+}
+
+// ---------------------------------------------------------------- struct / enum
+
+#[derive(Debug)]
+pub struct StructDecl {
+    pub is_pub: bool,
+    pub name: String,
+    pub fields: Vec<FieldDecl>,
+    pub span: Span,
+}
+
+#[derive(Debug)]
+pub struct FieldDecl {
+    pub name: String,
+    pub ty: TypeRef,
+    /// 字段默认值。v1 parser 认，语义层暂不使用。
+    pub default: Option<Expr>,
+    pub span: Span,
+}
+
+#[derive(Debug)]
+pub struct EnumDecl {
+    pub is_pub: bool,
+    pub name: String,
+    pub variants: Vec<Variant>,
+    pub span: Span,
+}
+
+#[derive(Debug)]
+pub struct Variant {
+    pub name: String,
+    pub kind: VariantKind,
+    pub span: Span,
+}
+
+#[derive(Debug)]
+pub enum VariantKind {
+    /// `A`
+    Unit,
+    /// `B(int, string)`
+    Tuple(Vec<TypeRef>),
+    /// `C { x: int }`
+    Struct(Vec<FieldDecl>),
+}
+
+// ---------------------------------------------------------------- trait / impl
+
+#[derive(Debug)]
+pub struct TraitDecl {
+    pub is_pub: bool,
+    pub name: String,
+    pub methods: Vec<TraitMethod>,
+    pub span: Span,
+}
+
+#[derive(Debug)]
+pub struct TraitMethod {
+    pub name: String,
+    pub params: Vec<Param>,
+    pub ret: Option<TypeRef>,
+    pub span: Span,
+}
+
+#[derive(Debug)]
+pub struct ImplDecl {
+    /// `impl Shape for Circle` 的 `Shape`；`impl Circle` 时为 `None`。
+    pub trait_name: Option<String>,
+    pub target: String,
+    pub fns: Vec<FnDecl>,
+    pub span: Span,
+}
+
+// ---------------------------------------------------------------- 语句与块
+
+#[derive(Debug)]
+pub enum Stmt {
+    Let(LetStmt),
+    /// 值语句。`semi` 记录**源码里有没有分号** —— 这不是装饰：
+    /// 无分号的末尾值语句是块的值（§2.8），有分号则是丢弃。
+    /// AST 不记它，类型检查和代码生成就只能靠猜。
+    Value { expr: Expr, semi: bool },
+}
+
+impl Stmt {
+    pub fn span(&self) -> Span {
+        match self {
+            Self::Let(l) => l.span,
+            Self::Value { expr, .. } => expr.span,
+        }
+    }
+}
+
+#[derive(Debug)]
+pub struct LetStmt {
+    pub name: String,
+    pub ty: Option<TypeRef>,
+    pub value: Expr,
+    pub span: Span,
+}
+
+#[derive(Debug)]
+pub struct Block {
+    pub stmts: Vec<Stmt>,
+    pub span: Span,
+}
+
+// ---------------------------------------------------------------- 表达式
+
+#[derive(Debug)]
+pub struct Expr {
+    pub kind: ExprKind,
+    pub span: Span,
+}
+
+impl Expr {
+    pub fn new(kind: ExprKind, span: Span) -> Self {
+        Self { kind, span }
+    }
+}
+
+#[derive(Debug)]
+pub enum ExprKind {
+    Lit(Lit),
+    Int(i64),
+    Float(f64),
+    /// 无插值的字符串。
+    Str(StrLit),
+    /// 带插值的字符串。
+    Interp(Vec<StrPiece>),
+    Path(Path),
+    SelfValue,
+    Unary {
+        op: UnOp,
+        rhs: Box<Expr>,
+    },
+    Binary {
+        op: BinOp,
+        lhs: Box<Expr>,
+        rhs: Box<Expr>,
+    },
+    Assign {
+        op: AssignOp,
+        target: Box<Expr>,
+        value: Box<Expr>,
+    },
+    /// `a..b` / `a..=b`
+    Range {
+        start: Option<Box<Expr>>,
+        end: Option<Box<Expr>>,
+        inclusive: bool,
+    },
+    Field {
+        obj: Box<Expr>,
+        name: String,
+        name_span: Span,
+    },
+    Index {
+        obj: Box<Expr>,
+        index: Box<Expr>,
+    },
+    Call {
+        callee: Box<Expr>,
+        args: Vec<Expr>,
+    },
+    /// `recv.name(args)` —— 与 `Call` 分开，因为分派规则不同（走 descriptor 查方法）。
+    MethodCall {
+        recv: Box<Expr>,
+        name: String,
+        args: Vec<Expr>,
+        name_span: Span,
+    },
+    /// `Circle { r: 2.0 }`
+    StructLit {
+        path: Path,
+        fields: Vec<FieldInit>,
+    },
+    Array(Vec<Expr>),
+    Block(Block),
+    If {
+        cond: Box<Expr>,
+        then: Block,
+        /// `else` 分支：可能是 `If`（else if）或 `Block`。
+        else_: Option<Box<Expr>>,
+    },
+    Match {
+        scrutinee: Box<Expr>,
+        arms: Vec<MatchArm>,
+    },
+    While {
+        cond: Box<Expr>,
+        body: Block,
+    },
+    Loop {
+        body: Block,
+    },
+    For {
+        bind: String,
+        iter: Box<Expr>,
+        body: Block,
+    },
+    Return(Option<Box<Expr>>),
+    Break(Option<Box<Expr>>),
+    Continue,
+    /// 字典字面量 `#{ k: v, ... }`。用 `#{}` 而不是 `{}`：后者已经是块表达式，
+    /// 让 parser 去猜"这个 `{` 是块还是字典"要看到第一个 `:` 才知道，回退代价太大。
+    Dict(Vec<(Expr, Expr)>),
+    /// 匿名函数，**无捕获**（ADR-001 §2）。
+    Closure {
+        params: Vec<Param>,
+        body: Box<Expr>,
+    },
+    /// `e?` —— 失败（`Err`）或为空（`None`）时提前返回，否则取出里面的值（ADR-007）。
+    Try(Box<Expr>),
+}
+
+#[derive(Debug)]
+pub enum StrPiece {
+    Text(String),
+    Expr(Expr),
+}
+
+#[derive(Debug)]
+pub struct FieldInit {
+    pub name: String,
+    pub value: Expr,
+    pub span: Span,
+}
+
+#[derive(Debug)]
+pub struct MatchArm {
+    pub pattern: Pattern,
+    /// `pat if cond => body`
+    pub guard: Option<Expr>,
+    pub body: Expr,
+    pub span: Span,
+}
+
+#[derive(Debug)]
+pub struct Pattern {
+    pub kind: PatternKind,
+    pub span: Span,
+}
+
+#[derive(Debug)]
+pub enum PatternKind {
+    /// `_`
+    Wild,
+    Lit(Lit),
+    Int(i64),
+    Float(f64),
+    Str(StrLit),
+    /// 大写开头但不是 struct 解构：类型常量。Rua v1 没有枚举，编译期报错。
+    Path(Path),
+    /// 小写开头：绑定。
+    Binding(String),
+    /// `Point { x, y: inner, .. }`：struct 解构（ADR-010）。
+    Struct {
+        path: Path,
+        fields: Vec<FieldPat>,
+        /// 写了 `..`
+        rest: bool,
+    },
+    /// `1 | 2 | 3`：任一分支匹配即命中。
+    Or(Vec<Pattern>),
+}
+
+/// struct 解构里的一个字段。
+#[derive(Debug)]
+pub struct FieldPat {
+    pub name: String,
+    /// `None` 表示简写 `Point { x }`，等价 `x: x`（绑定同名变量）。
+    pub pat: Option<Pattern>,
+    pub span: Span,
+}
+
+// ---------------------------------------------------------------- 运算符
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BinOp {
+    Add,
+    Sub,
+    Mul,
+    Div,
+    Rem,
+    Eq,
+    Ne,
+    Lt,
+    Le,
+    Gt,
+    Ge,
+    And,
+    Or,
+}
+
+impl BinOp {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Add => "+",
+            Self::Sub => "-",
+            Self::Mul => "*",
+            Self::Div => "/",
+            Self::Rem => "%",
+            Self::Eq => "==",
+            Self::Ne => "!=",
+            Self::Lt => "<",
+            Self::Le => "<=",
+            Self::Gt => ">",
+            Self::Ge => ">=",
+            Self::And => "&&",
+            Self::Or => "||",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum UnOp {
+    Neg,
+    Not,
+}
+
+impl UnOp {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Neg => "-",
+            Self::Not => "!",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AssignOp {
+    Assign,
+    AddAssign,
+    SubAssign,
+    MulAssign,
+    DivAssign,
+    RemAssign,
+}
+
+impl AssignOp {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Assign => "=",
+            Self::AddAssign => "+=",
+            Self::SubAssign => "-=",
+            Self::MulAssign => "*=",
+            Self::DivAssign => "/=",
+            Self::RemAssign => "%=",
+        }
+    }
+}
+
+/// 路径：`a` / `a.b`（模块或类型限定）。
+#[derive(Debug)]
+pub struct Path {
+    pub segments: Vec<String>,
+    pub span: Span,
+}
+
+impl Path {
+    pub fn last(&self) -> &str {
+        self.segments.last().map(String::as_str).unwrap_or("")
+    }
+
+    pub fn display(&self) -> String {
+        self.segments.join(".")
+    }
+}

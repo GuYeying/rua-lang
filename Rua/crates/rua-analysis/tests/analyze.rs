@@ -1,0 +1,318 @@
+//! 语义分析验收测试。
+//!
+//! 一组正例（不能有假错误）+ 一组反例（必须报出来且只报该报的）。
+
+use rua_analysis::{analyze_source, builtin_trait};
+
+fn errors(src: &str) -> Vec<String> {
+    let p = analyze_source(src);
+    p.diagnostics
+        .iter()
+        .filter(|d| d.severity == rua_syntax::Severity::Error)
+        .map(|d| d.message.clone())
+        .collect()
+}
+
+const EXAMPLE: &str = r#"
+use std::reflect;
+use game::entity::{ Entity, Damageable };
+
+trait Shape {
+    fn area(self) -> float
+}
+
+struct Circle {
+    r: float
+}
+
+impl Shape for Circle {
+    fn area(self) -> float {
+        return 3.14159265 * self.r * self.r;
+    }
+}
+
+impl Display for Circle {
+    fn fmt(self) -> string {
+        return "Circle(r={self.r})";
+    }
+}
+
+struct Player {
+    name: string,
+    hp: int,
+}
+
+impl Damageable for Player {
+    fn take(self, dmg: int) {
+        self.hp = self.hp - dmg;
+    }
+}
+
+fn total_area(shapes: array) -> float {
+    let sum = 0.0;
+    for s in shapes {
+        sum = sum + s.area();
+    }
+    return sum;
+}
+
+fn main() {
+    let c = Circle { r: 2.0 };
+    print(c);
+}
+"#;
+
+#[test]
+fn design_doc_example_has_no_diagnostics() {
+    let p = analyze_source(EXAMPLE);
+    for d in &p.diagnostics {
+        eprintln!("{} @{}:{}", d.message, d.span.line, d.span.col);
+    }
+    assert!(p.is_clean(), "示例不应有诊断：{:?}", errors(EXAMPLE));
+}
+
+#[test]
+fn symbols_are_collected() {
+    let p = analyze_source(EXAMPLE);
+    assert!(p.symbols.structs.contains_key("Circle"));
+    assert!(p.symbols.structs.contains_key("Player"));
+    assert!(p.symbols.traits.contains_key("Shape"));
+    assert_eq!(p.symbols.impls.len(), 3);
+    assert_eq!(p.symbols.function("main").map(|f| f.params.len()), Some(0));
+    assert_eq!(p.symbols.function("total_area").map(|f| f.params.len()), Some(1));
+    // struct 字段顺序必须稳定（JIT 按槽号读写）
+    let names: Vec<_> = p.symbols.structs["Player"]
+        .fields
+        .iter()
+        .map(|f| f.name.as_str())
+        .collect();
+    assert_eq!(names, vec!["name", "hp"]);
+}
+
+#[test]
+fn duplicate_function_is_reported() {
+    let e = errors("fn f() {}\nfn f() {}\n");
+    assert_eq!(e.len(), 1, "{e:?}");
+    assert!(e[0].contains("重复定义"));
+}
+
+#[test]
+fn duplicate_field_is_reported() {
+    let e = errors("struct S {\n a: int,\n a: int,\n}\n");
+    assert_eq!(e.len(), 1, "{e:?}");
+    assert!(e[0].contains("字段 `a` 重复定义"));
+}
+
+#[test]
+fn missing_trait_method_is_reported() {
+    let e = errors(
+        "trait Shape {\n fn area(self) -> float\n fn scale(k: float)\n}\n\
+         struct C { r: float }\n\
+         impl Shape for C {\n fn area(self) -> float { return 0.0 }\n}\n",
+    );
+    assert_eq!(e.len(), 1, "{e:?}");
+    assert!(e[0].contains("缺少方法 `scale`"), "{e:?}");
+}
+
+#[test]
+fn extra_method_is_reported() {
+    let e = errors(
+        "trait Shape {\n fn area(self) -> float\n}\n\
+         struct C { r: float }\n\
+         impl Shape for C {\n fn area(self) -> float { return 0.0 }\n fn nope() { }\n}\n",
+    );
+    assert_eq!(e.len(), 1, "{e:?}");
+    assert!(e[0].contains("没有声明方法 `nope`"), "{e:?}");
+}
+
+#[test]
+fn arity_mismatch_is_reported() {
+    let e = errors(
+        "trait Shape {\n fn scale(k: float)\n}\n\
+         struct C { r: float }\n\
+         impl Shape for C {\n fn scale() { }\n}\n",
+    );
+    assert_eq!(e.len(), 1, "{e:?}");
+    assert!(e[0].contains("参数个数不符"), "{e:?}");
+}
+
+#[test]
+fn duplicate_impl_is_reported() {
+    let e = errors(
+        "trait T { fn f() }\nstruct S { a: int }\n\
+         impl T for S { fn f() {} }\n\
+         impl T for S { fn f() {} }\n",
+    );
+    assert_eq!(e.len(), 1, "{e:?}");
+    assert!(e[0].contains("重复实现"), "{e:?}");
+}
+
+#[test]
+fn unknown_trait_is_reported() {
+    let e = errors("struct S { a: int }\nimpl Nope for S { }\n");
+    assert_eq!(e.len(), 1, "{e:?}");
+    assert!(e[0].contains("trait `Nope` 未定义"), "{e:?}");
+}
+
+#[test]
+fn unknown_target_type_is_reported() {
+    let e = errors("trait T { fn f() }\nimpl T for Missing { fn f() {} }\n");
+    assert!(e.iter().any(|m| m.contains("目标类型 `Missing` 未定义")), "{e:?}");
+}
+
+/// 关键的正例：导入的外部 trait 拿不到声明时必须放行，而不是报错。
+/// 这条是"类型链断裂即放行"的直接测试 —— 假错误比没有检查更伤。
+#[test]
+fn imported_trait_is_not_checked() {
+    let e = errors(
+        "use game::entity::{ Damageable };\n\
+         struct Player { hp: int }\n\
+         impl Damageable for Player {\n fn whatever_we_like() { }\n}\n",
+    );
+    assert!(e.is_empty(), "外部 trait 应放行，实际报了：{e:?}");
+}
+
+#[test]
+fn builtin_traits_are_known() {
+    assert!(builtin_trait("Display").is_some());
+    assert!(builtin_trait("Drop").is_some());
+    assert!(builtin_trait("Add").is_some());
+    assert_eq!(builtin_trait("Add").unwrap().methods[0].arity, 1);
+    assert!(builtin_trait("Nope").is_none());
+}
+
+#[test]
+fn display_impl_must_have_fmt() {
+    let e = errors("struct C { r: float }\nimpl Display for C { }\n");
+    assert_eq!(e.len(), 1, "{e:?}");
+    assert!(e[0].contains("缺少方法 `fmt`"), "{e:?}");
+}
+
+#[test]
+fn duplicate_param_is_reported() {
+    let e = errors("fn f(a: int, a: int) {}\n");
+    assert_eq!(e.len(), 1, "{e:?}");
+    assert!(e[0].contains("参数 `a` 重复"));
+}
+
+// ---------------------------------------------------------------- 隐式返回（Rust 式）
+
+#[test]
+fn tail_expression_is_the_return_value() {
+    assert!(errors("fn f() -> int {\n    let a = 1;\n    a\n}\n").is_empty());
+
+    // 配合 match：每个分支一个值，末尾没有 `return`
+    let src = "\
+fn classify(n: int) -> string {
+    match n {
+        0 => \"zero\",
+        _ => \"other\",
+    }
+}
+";
+    assert!(errors(src).is_empty(), "{:?}", errors(src));
+}
+
+#[test]
+fn missing_return_is_reported() {
+    let e = errors("fn f() -> int {\n    let a = 1;\n}\n");
+    assert_eq!(e.len(), 1, "{e:?}");
+    assert!(e[0].contains("缺少返回值"), "{e:?}");
+}
+
+#[test]
+fn empty_body_with_return_type_is_reported() {
+    let e = errors("fn f() -> int { }\n");
+    assert_eq!(e.len(), 1, "{e:?}");
+    assert!(e[0].contains("函数体是空的"), "{e:?}");
+}
+
+#[test]
+fn none_return_needs_no_value() {
+    // `-> None` 不需要返回值；空体也合法
+    assert!(errors("fn f() -> None { }\n").is_empty());
+    assert!(errors("fn f() { print(1); }\n").is_empty());
+}
+
+#[test]
+fn early_return_anywhere_satisfies_the_check() {
+    // 保守判定：有 `return` 就放行（是否所有路径覆盖留给运行期 / 类型检查）
+    assert!(errors("fn f() -> int {\n    if true { return 1; }\n}\n").is_empty());
+}
+
+#[test]
+fn impl_method_missing_return_is_reported() {
+    let src = "\
+trait T { fn f() -> int }
+struct S { a: int }
+impl T for S {
+    fn f() -> int {
+        let x = 1;
+    }
+}
+";
+    let e = errors(src);
+    assert!(e.iter().any(|m| m.contains("缺少返回值")), "{e:?}");
+}
+
+// ---------------------------------------------------------------- 外部声明（.ruai）
+
+#[test]
+fn imported_trait_without_declaration_is_only_a_warning() {
+    let src = "use game::entity::{ Damageable };\n\
+               struct P { hp: int }\n\
+               impl Damageable for P { fn take() { } }\n";
+    let p = analyze_source(src);
+    assert!(p.is_clean(), "未加载模块时不应报错：{:?}", p.diagnostics);
+    assert!(
+        p.diagnostics
+            .iter()
+            .any(|d| d.severity == rua_syntax::Severity::Warning),
+        "应给一条 warning 说明跳过了检查：{:?}",
+        p.diagnostics
+    );
+}
+
+#[test]
+fn stub_declares_trait_so_methods_get_checked() {
+    let (ext, bag) = rua_analysis::ExternalSymbols::from_stub_source(
+        "trait Damageable {\n    fn take(self, dmg: int)\n}\n",
+    );
+    assert!(bag.is_empty(), "stub 本身应能解析：{bag:?}");
+
+    // 参数个数不符 → 报错（接收者一致，只差显式参数）
+    let bad = "use game::entity::{ Damageable };\n\
+               struct P { hp: int }\n\
+               impl Damageable for P { fn take(self) { } }\n";
+    let p = rua_analysis::analyze_source_with(bad, &ext);
+    assert!(p.has_errors(), "有 stub 时就必须查：{:?}", p.diagnostics);
+    assert!(p.diagnostics.iter().any(|d| d.message.contains("参数个数不符")));
+
+    // 实现对了 → 干净
+    let good = "use game::entity::{ Damageable };\n\
+                struct P { hp: int }\n\
+                impl Damageable for P { fn take(self, dmg: int) { } }\n";
+    let p = rua_analysis::analyze_source_with(good, &ext);
+    assert!(p.is_clean(), "{:?}", p.diagnostics);
+}
+
+#[test]
+fn complete_externals_turn_missing_trait_into_error() {
+    let (ext, _) = rua_analysis::ExternalSymbols::from_stub_source("trait Known { fn f() }\n");
+    let src = "use game::entity::{ Missing };\n\
+               struct P { a: int }\n\
+               impl Missing for P { }\n";
+    let p = rua_analysis::analyze_source_with(src, &ext);
+    assert!(p.has_errors(), "外部表完备时，查不到就是真不存在");
+}
+
+#[test]
+fn stub_struct_counts_as_known_type() {
+    let (ext, _) = rua_analysis::ExternalSymbols::from_stub_source(
+        "trait Spawn { fn spawn() }\nstruct Entity { id: int }\n",
+    );
+    let src = "use game::entity::{ Entity, Spawn };\n\
+               impl Spawn for Entity { fn spawn() { } }\n";
+    let p = rua_analysis::analyze_source_with(src, &ext);
+    assert!(p.is_clean(), "{:?}", p.diagnostics);
+}

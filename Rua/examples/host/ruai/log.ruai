@@ -1,0 +1,2 @@
+// 宿主注入的日志函数：只进 check，不进发行包
+pub fn host_log(msg: string)

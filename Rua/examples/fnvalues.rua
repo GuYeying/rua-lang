@@ -1,0 +1,20 @@
+// 函数是一等公民：`let g = add` 得到值，`g(1, 2)` 走 `CallDyn`。
+// 注意 `apply(f: function, x: int)` —— `function` 只说"它是函数值"，
+// 签名形状是给人看的注解（§3.7.1），参数对不对运行期才知道。
+
+fn add(a: int, b: int) -> int {
+    a + b
+}
+
+fn apply(f: function, x: int) -> int {
+    f(x, x)
+}
+
+fn main() {
+    let g = add;
+    print(g(1, 2));          // 3
+    print(apply(add, 21));   // 42
+
+    let fs = [add];
+    print(fs[0](3, 4));      // 7：数组里的函数也能调
+}

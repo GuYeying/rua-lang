@@ -1,0 +1,1761 @@
+//! 指令发射：AST → `Function`。
+//!
+//! 三条纪律，全部来自设计文档 §8：
+//!
+//! 1. **槽号 = 变量**（§8.4）。v1 不做复用分析：变量占一个槽一直到函数结束，
+//!    临时值用"栈式归还"（`free_to`）复用，所以 `frame_slots` 是历史最高水位。
+//!    代价是最坏 2~3 倍槽位，换来的是槽号能直接对回源码变量 —— 调试时省一半时间。
+//! 2. **调用点 = 寄存器窗口**（§8.3）。实参就摆在 `dst+1..dst+argc`，
+//!    `Call` 之后那个窗口就是被调帧的 `r0..`。所以参数槽号必须等于参数序号。
+//! 3. **跳转是相对的、以指令条数为单位**。`ip` 在取指后已经指向下一条，
+//!    所以 `rel = target - (at + 1)`。
+
+use std::collections::HashMap;
+use std::sync::Arc;
+
+use rua_analysis::{AnalyzedProgram, LoadedModule, ModuleGraph, TyRef, TypeTable};
+use rua_bytecode::{
+    call_builtin, unit::LineEntry, CompileError, Const, ConstantPool, Function, Instr, Op,
+    SlotType, Unit,
+};
+use rua_syntax::ast::{
+    BinOp, Block, Expr, ExprKind, FnDecl, MatchArm, Path, Pattern, PatternKind, Stmt, UnOp,
+};
+use rua_syntax::lexer::Lit;
+use rua_syntax::Span;
+
+/// 函数表：**全局下标** + 本模块可见名。
+///
+/// `Call` 的 `aux` 存的是整个 `Unit` 函数数组的下标，所以跨模块编译时每个模块
+/// 拿到的是一张"本模块可见的短名 → 全局下标"的小表，外加一张全程序的
+/// `(模块路径, 原名) → 全局下标` 表用来解析 `a::foo` 这种限定调用。
+///
+/// 为什么不把模块与函数编码进指令：调用点是热路径，一次查表就够，且这样
+/// `Unit` 仍然是扁平函数数组，VM 不需要认识模块。
+pub struct FnIndex {
+    visible: HashMap<String, usize>,
+    by_module: HashMap<(String, String), usize>,
+    /// 本模块的 `类型::方法 → 下标`。让 `Player::take(p, 30)` 这种写法可用 ——
+    /// 方法就是普通函数，只是第一个参数恰好是接收者。
+    methods: HashMap<String, usize>,
+}
+
+impl FnIndex {
+    /// 单模块：所有函数都可以裸调（既有行为）。
+    fn single(names: impl Iterator<Item = String>) -> Self {
+        let mut visible = HashMap::new();
+        for (i, name) in names.enumerate() {
+            visible.insert(name, i);
+        }
+        Self {
+            visible,
+            by_module: HashMap::new(),
+            methods: HashMap::new(),
+        }
+    }
+
+    /// 解析一个调用/函数引用目标。
+    ///
+    /// 三种形态，按顺序试：
+    /// 1. 单段 = 本模块短名（本模块函数或 `use a::foo` 引入的）
+    /// 2. 多段 = 限定名。从最长的模块前缀开始试（`a::Player::take` 要能落到
+    ///    `模块 a` 的 `Player::take`），逐段缩短
+    /// 3. 落到本模块的 `类型::方法`（`Player::take`）
+    fn resolve(&self, path: &Path) -> Option<usize> {
+        let n = path.segments.len();
+        if n == 1 {
+            return self.visible.get(path.last()).copied();
+        }
+        for k in (1..n).rev() {
+            let module = path.segments[..k].join("::");
+            let local = path.segments[k..].join("::");
+            if let Some(&idx) = self.by_module.get(&(module, local)) {
+                return Some(idx);
+            }
+        }
+        self.methods.get(&path.segments.join("::")).copied()
+    }
+}
+
+/// 编译整个模块（单模块入口，保持既有行为）。
+pub fn compile_program(program: &AnalyzedProgram) -> Result<Unit, CompileError> {
+    // 1. 收集有函数体的函数；impl 方法按 `Type::method` 命名（与类型标注表一致）
+    let mut decls: Vec<(String, &FnDecl, bool)> = Vec::new();
+    for item in &program.module.items {
+        match item {
+            rua_syntax::ast::Item::Fn(f) if f.body.is_some() => {
+                decls.push((f.name.clone(), f, false));
+            }
+            rua_syntax::ast::Item::Impl(i) => {
+                for f in &i.fns {
+                    if f.body.is_some() {
+                        decls.push((
+                            format!("{}::{}", i.target, f.name),
+                            f,
+                            f.params.first().is_some_and(|p| p.name == "self"),
+                        ));
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    let index = FnIndex::single(decls.iter().map(|(n, _, _)| n.clone()));
+
+    // 单模块没有模块前缀，但 `Type::method` 仍要能限定调用
+    let mut index = index;
+    for (i, (name, _, _)) in decls.iter().enumerate() {
+        if name.contains("::") {
+            index.methods.insert(name.clone(), i);
+        }
+    }
+
+    // 类型表与函数表同一套下标规则，只是单模块时逻辑路径为空
+    let mut by_module = HashMap::new();
+    for (i, (name, _, _)) in decls.iter().enumerate() {
+        by_module.insert((String::new(), name.clone()), i);
+    }
+    let (types, mut names) = crate::types::build(&[("", &program.symbols)], &by_module)?;
+    intern_builtin_methods(&mut names);
+
+    // 2. 逐个编译
+    let mut functions = Vec::with_capacity(decls.len());
+    let mut lambda_buffer: Vec<Function> = Vec::new();
+    for (name, decl, has_self) in &decls {
+        let (mut f, lambdas, fixups) = compile_fn(
+            name,
+            decl,
+            *has_self,
+            &index,
+            &program.types,
+            &types,
+            &names,
+        )?;
+        let base = decls.len() + lambda_buffer.len();
+        for (cidx, k) in fixups {
+            f.consts.set(cidx, rua_bytecode::Const::Func((base + k) as u32));
+        }
+        lambda_buffer.extend(lambdas);
+        functions.push(Arc::new(f));
+    }
+    for l in lambda_buffer {
+        functions.push(Arc::new(l));
+    }
+
+    Ok(Unit {
+        name: "module".to_string(),
+        functions,
+        symbols: names.into_vec(),
+        types: types.descs,
+    })
+}
+
+/// 编译整个模块图（跨模块联合编译）。
+///
+/// **为什么必须整图编**：`Call` 存的是 `Unit` 内的函数下标，而且调用可以指向
+/// 任何一个已加载模块里的 `pub fn`。只编入口模块的话，`use b::odd` 编出来就是
+/// "未知函数"——这正是 M2 的阶段缺口。
+///
+/// 命名规则：`Function.name` 用 `模块路径::函数名`（`game.entity::spawn`），
+/// 好处是反汇编和运行时错误能直接看出函数属于谁；下标表另存，指令里不留模块。
+/// `array` / `dict` 的方法名。它们没有 `impl`，符号表建好后又是只读的，
+/// 所以必须在两个编译入口里各登记一次。
+///
+/// **加内建方法时同步这里**，否则报"方法名不在符号表里"。
+const BUILTIN_METHODS: &[&str] = &[
+    "len", "push", "pop", "contains", "insert", "remove", "has", "keys", "values",
+];
+
+fn intern_builtin_methods(names: &mut crate::types::Names) {
+    for m in BUILTIN_METHODS {
+        names.intern(m);
+    }
+}
+
+pub fn compile_graph(graph: &ModuleGraph) -> Result<Unit, CompileError> {
+    struct Job<'a> {
+        qualified: String,
+        decl: &'a FnDecl,
+        has_self: bool,
+        module: &'a LoadedModule,
+    }
+
+    // 1. 全程序收集，先定下标
+    let mut jobs: Vec<Job> = Vec::new();
+    for m in &graph.modules {
+        for item in &m.module.items {
+            match item {
+                rua_syntax::ast::Item::Fn(f) if f.body.is_some() => jobs.push(Job {
+                    qualified: format!("{}::{}", m.logical, f.name),
+                    decl: f,
+                    has_self: false,
+                    module: m,
+                }),
+                rua_syntax::ast::Item::Impl(i) => {
+                    for f in &i.fns {
+                        if f.body.is_some() {
+                            jobs.push(Job {
+                                qualified: format!("{}::{}::{}", m.logical, i.target, f.name),
+                                decl: f,
+                                has_self: f.params.first().is_some_and(|p| p.name == "self"),
+                                module: m,
+                            });
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
+    let mut by_module: HashMap<(String, String), usize> = HashMap::new();
+    for (idx, job) in jobs.iter().enumerate() {
+        // 去掉模块前缀 = 模块内原名；impl 方法是 `Type::method`
+        let local = job.qualified[job.module.logical.len() + 2..].to_string();
+        by_module.insert((job.module.logical.clone(), local), idx);
+    }
+
+    // 2. 类型描述表：方法表要函数下标，所以必须排在函数表之后
+    let mods: Vec<(&str, &rua_analysis::Symbols)> = graph
+        .modules
+        .iter()
+        .map(|m| (m.logical.as_str(), &m.symbols))
+        .collect();
+    let (types, mut names) = crate::types::build(&mods, &by_module)?;
+
+    // 内建方法名先登记：`array` / `dict` 没有 impl，`xs.push(..)` 的方法名
+    // 不会出现在任何 impl 里，等编译到那一句再查就晚了（符号表是只读的）。
+    intern_builtin_methods(&mut names);
+
+    // 3. 每个模块编译时只看"它自己 + 它 use 进来的"
+    let mut functions = Vec::with_capacity(jobs.len());
+    // 匿名函数要排在所有具名函数之后（函数下标即数组下标），所以先攒着
+    let mut lambda_buffer: Vec<Function> = Vec::new();
+    for job in &jobs {
+        let mut visible: HashMap<String, usize> = HashMap::new();
+        for (name, _) in &job.module.symbols.functions {
+            if let Some(&idx) = by_module.get(&(job.module.logical.clone(), name.clone())) {
+                visible.insert(name.clone(), idx);
+            }
+        }
+        for imp in &job.module.symbols.imports {
+            if imp.binds_module {
+                continue; // `use a;` 只绑模块名，裸名不可用
+            }
+            let from = imp.module.join("::");
+            for (local, orig) in &imp.names {
+                if let Some(&idx) = by_module.get(&(from.clone(), orig.clone())) {
+                    visible.insert(local.clone(), idx);
+                }
+            }
+        }
+
+        let mut methods: HashMap<String, usize> = HashMap::new();
+        for ((from, local), &idx) in &by_module {
+            if from == &job.module.logical {
+                if local.contains("::") {
+                    methods.insert(local.clone(), idx);
+                }
+            }
+        }
+
+        let index = FnIndex {
+            visible,
+            by_module: by_module.clone(),
+            methods,
+        };
+        let (mut f, lambdas, fixups) = compile_fn(
+            &job.qualified,
+            job.decl,
+            job.has_self,
+            &index,
+            &job.module.types,
+            &types,
+            &names,
+        )?;
+        // 回填匿名函数的真实下标：具名函数占 `0..jobs.len()`，其余按出现顺序排在后面
+        let base = jobs.len() + lambda_buffer.len();
+        for (cidx, k) in fixups {
+            f.consts.set(cidx, rua_bytecode::Const::Func((base + k) as u32));
+        }
+        lambda_buffer.extend(lambdas);
+        functions.push(Arc::new(f));
+    }
+
+    for l in lambda_buffer {
+        functions.push(Arc::new(l));
+    }
+
+    Ok(Unit {
+        name: graph.entry.clone(),
+        functions,
+        symbols: names.into_vec(),
+        types: types.descs,
+    })
+}
+
+fn compile_fn(
+    name: &str,
+    decl: &FnDecl,
+    has_self: bool,
+    index: &FnIndex,
+    types_table: &TypeTable,
+    types: &crate::types::Types,
+    names: &crate::types::Names,
+) -> Result<(Function, Vec<Function>, Vec<(u32, usize)>), CompileError> {
+    let mut c = FnCompiler::new(index, types, names);
+    c.fn_name = name.to_string();
+    c.types_table = Some(types_table);
+    // `?`（ADR-007 §5）：只有返回 `Result`、`Option`、或可空标注（`T?`）的函数才允许。
+    // 没写返回类型就不限制 —— 半强类型的约定是"标了才管"。
+    c.ret_try_ok = match &decl.ret {
+        None => true,
+        Some(t) => t.name == "Result" || t.name == "Option" || t.nullable,
+    };
+    c.scope();
+    // `self` 占槽 0：方法调用的接收者就是这个位置（与 `Call` 窗口 arg0 对齐）
+    if has_self {
+        let slot = c.alloc()?;
+        c.bind("self".to_string(), slot);
+        c.slot_types
+            .push((slot, "self".to_string(), TyRef::new(rua_analysis::Ty::Object)));
+    }
+    // 参数占 `0..argc` —— 这是调用约定的一半（另一半在 `Call` 的窗口上）。
+    // `self` 就是第 0 个参数，没有特殊槽位，只是绑定名固定。
+    for (i, p) in decl.params.iter().enumerate() {
+        if has_self && i == 0 {
+            continue; // 上面已经绑过
+        }
+        let slot = c.alloc()?;
+        if slot as usize != i {
+            return Err(CompileError::new("参数槽位未从 0 连续分配"));
+        }
+        c.bind(p.name.clone(), slot);
+        c.slot_types
+            .push((slot, p.name.clone(), TyRef::from_opt(&p.ty)));
+    }
+
+    let body = decl.body.as_ref().expect("调用方已过滤无体函数");
+    let ret = c.alloc()?;
+    c.block_value(body, ret, true)?;
+    c.emit(Instr::unary(Op::Return, ret, 0), decl.span);
+
+    let mut type_meta = Vec::new();
+    if let Some(types) = types_table.function(name) {
+        for (slot, var, ty) in &c.slot_types {
+            let resolved = if ty.is_dynamic() {
+                types
+                    .locals
+                    .iter()
+                    .chain(types.params.iter())
+                    .find(|l| &l.name == var)
+                    .map(|l| l.ty.clone())
+                    .unwrap_or_else(|| ty.clone())
+            } else {
+                ty.clone()
+            };
+            if resolved.ty.is_dynamic() {
+                continue;
+            }
+            type_meta.push(SlotType {
+                slot: *slot as u16,
+                type_id: resolved.ty.type_id(),
+                nullable: resolved.nullable,
+                checked_at: 0,
+            });
+        }
+    }
+
+    Ok((
+        Function {
+            name: name.to_string(),
+            params: decl.params.len() as u8,
+            frame_slots: c.high_water,
+            code: c.code,
+            consts: c.consts,
+            lines: c.lines,
+            type_meta,
+            profile: Vec::new(),
+        },
+        c.lambdas,
+        c.lambda_fixups,
+    ))
+}
+
+struct LoopCtx {
+    breaks: Vec<usize>,
+    continues: Vec<usize>,
+}
+
+struct FnCompiler<'a> {
+    index: &'a FnIndex,
+    types: &'a crate::types::Types,
+    names: &'a crate::types::Names,
+    /// 本函数在类型标注表里的名字（`模块::fn` / `Type::method`），用来查推导类型
+    fn_name: String,
+    types_table: Option<&'a TypeTable>,
+    code: Vec<Instr>,
+    consts: ConstantPool,
+    lines: Vec<LineEntry>,
+    /// 下一个可用槽号；临时值用 `free_to` 回退复用。
+    next: u8,
+    high_water: u16,
+    scopes: Vec<HashMap<String, u8>>,
+    loops: Vec<LoopCtx>,
+    /// 槽号 → 变量名 + 标注类型（生成 `SlotType` 用）
+    slot_types: Vec<(u8, String, TyRef)>,
+    /// 槽号 → 推导类型，只记**表达式结果**里能确定的那些（变量、struct 字面量）。
+    /// 方法分派查这张表；`free_to` 会清掉失效的槽，避免槽复用后误判。
+    expr_tys: HashMap<u8, rua_analysis::Ty>,
+    /// 当前位置的表达式值没人要（语句带分号）。只用来省掉赋值表达式末尾
+    /// 那条纯装饰的 `LoadNone` —— 循环里每轮能省两条。
+    discard: bool,
+    /// 本函数是否允许 `?`（返回 `Result` / `Option` / 可空标注时才允许）。
+    ret_try_ok: bool,
+    /// 本函数里出现的匿名函数编译结果（ADR-008）。由 `compile_fn` 收集，
+    /// 统一 append 到函数表尾部。
+    lambdas: Vec<Function>,
+    /// 占位常量回填表：`(consts 下标, 该 lambda 的全局序号)`。
+    lambda_fixups: Vec<(u32, usize)>,
+}
+
+impl<'a> FnCompiler<'a> {
+    fn new(index: &'a FnIndex, types: &'a crate::types::Types, names: &'a crate::types::Names) -> Self {
+        Self {
+            index,
+            types,
+            names,
+            fn_name: String::new(),
+            types_table: None,
+            code: Vec::new(),
+            consts: ConstantPool::new(),
+            lines: Vec::new(),
+            next: 0,
+            high_water: 0,
+            scopes: Vec::new(),
+            loops: Vec::new(),
+            slot_types: Vec::new(),
+            expr_tys: HashMap::new(),
+            discard: false,
+            ret_try_ok: false,
+            lambdas: Vec::new(),
+            lambda_fixups: Vec::new(),
+        }
+    }
+
+    /// 收尾：把编译结果打包成 `Function`。匿名函数用它；主函数在 `compile_fn`
+    /// 末尾还要生成 `type_meta`，所以不走这里。
+    fn finish(&mut self, name: &str, params: u8) -> Function {
+        Function {
+            name: name.to_string(),
+            params,
+            frame_slots: self.high_water,
+            code: std::mem::take(&mut self.code),
+            consts: std::mem::take(&mut self.consts),
+            lines: std::mem::take(&mut self.lines),
+            type_meta: Vec::new(),
+            profile: Vec::new(),
+        }
+    }
+
+    /// 表达式**静态**能确定的类型（不求值）。只认两种：单段变量名、struct 字面量。
+    ///
+    /// 为什么要专门写一个：`print(p.fmt())` 这类实参的类型要**求值前**判断，
+    /// 求值后再看槽类型，拿到的是"方法返回值"的类型，会把字符串误当对象。
+    fn static_ty_of(&self, e: &Expr) -> Option<rua_analysis::Ty> {
+        match &e.kind {
+            ExprKind::Path(p) if p.segments.len() == 1 => {
+                let slot = self.lookup(p.last())?;
+                self.slot_ty(slot)
+            }
+            ExprKind::StructLit { path, .. } => {
+                Some(rua_analysis::Ty::Named(path.segments.join("::")))
+            }
+            _ => None,
+        }
+    }
+
+    /// 这个表达式如果有 `fmt` 方法（`impl Display for T` / `impl T { fn fmt }`），
+    /// 返回它的函数下标。`print` 靠它决定要不要先调 `fmt`（ADR-009）。
+    fn fmt_of_expr(&self, e: &Expr) -> Option<u32> {
+        let Some(rua_analysis::Ty::Named(name)) = self.static_ty_of(e) else {
+            return None;
+        };
+        let short = name.rsplit("::").next().unwrap_or(&name).to_string();
+        let ti = self
+            .types
+            .by_name(&name)
+            .or_else(|| self.types.by_name(&short))?;
+        let desc = self.types.descs[ti];
+        desc.methods
+            .iter()
+            .find(|m| m.has_self && self.names.name_of(m.name) == Some("fmt"))
+            .map(|m| m.func.0)
+    }
+
+    /// 某槽里变量的**推导**类型（不是标注）。方法分派靠它做单态化。
+    fn slot_ty(&self, slot: u8) -> Option<rua_analysis::Ty> {
+        if let Some(t) = self.expr_tys.get(&slot) {
+            return Some(t.clone());
+        }
+        let (_, var, _) = self.slot_types.iter().find(|(s, _, _)| *s == slot)?;
+        self.var_ty(var)
+    }
+
+    fn var_ty(&self, var: &str) -> Option<rua_analysis::Ty> {
+        let (_, _, annotated) = self.slot_types.iter().find(|(_, n, _)| n == var)?;
+        if !annotated.is_dynamic() {
+            return Some(annotated.ty.clone());
+        }
+        let t = self.types_table?;
+        // 类型表里的键不带模块前缀（`main` / `Circle::area`），这里要对齐
+        let local = self
+            .fn_name
+            .split_once("::")
+            .map(|(_, rest)| rest)
+            .unwrap_or(&self.fn_name);
+        let f = t.function(&self.fn_name).or_else(|| t.function(local))?;
+        f.locals
+            .iter()
+            .chain(f.params.iter())
+            .find(|l| &l.name == var)
+            .map(|l| l.ty.ty.clone())
+    }
+
+    fn symbol(&self, name: &str) -> Result<rua_core::span::SymbolId, CompileError> {
+        self.names.get(name).ok_or_else(|| {
+            CompileError::new(format!("名字 `{name}` 不在符号表里（编译器内部错误）"))
+        })
+    }
+
+    // ------------------------------------------------------------ 槽与作用域
+
+    fn alloc(&mut self) -> Result<u8, CompileError> {
+        if self.next == u8::MAX {
+            return Err(CompileError::new(
+                "寄存器溢出：单函数超过 255 个槽（M3 引入槽复用后解开）",
+            ));
+        }
+        let slot = self.next;
+        self.next += 1;
+        self.high_water = self.high_water.max(self.next as u16);
+        Ok(slot)
+    }
+
+    /// 回退到 `mark`。只会被用来释放临时值 —— 变量的槽不复用。
+    fn free_to(&mut self, mark: u8) {
+        if mark < self.next {
+            self.next = mark;
+        }
+        // 被释放的槽里那个值已经没人要了，类型标注也要一起丢
+        self.expr_tys.retain(|slot, _| *slot < mark);
+    }
+
+    fn bind(&mut self, name: String, slot: u8) {
+        self.scopes
+            .last_mut()
+            .expect("作用域已打开")
+            .insert(name, slot);
+    }
+
+    fn lookup(&self, name: &str) -> Option<u8> {
+        for s in self.scopes.iter().rev() {
+            if let Some(&slot) = s.get(name) {
+                return Some(slot);
+            }
+        }
+        None
+    }
+
+    fn scope(&mut self) {
+        self.scopes.push(HashMap::new());
+    }
+
+    fn drop_scope(&mut self) {
+        self.scopes.pop();
+    }
+
+    // ------------------------------------------------------------ 发射
+
+    fn emit(&mut self, i: Instr, span: Span) {
+        if self
+            .lines
+            .last()
+            .is_none_or(|e| e.line != span.line || e.col != span.col)
+        {
+            self.lines.push(LineEntry {
+                ip: self.code.len() as u32,
+                line: span.line,
+                col: span.col,
+            });
+        }
+        self.code.push(i);
+    }
+
+    fn here(&self) -> usize {
+        self.code.len()
+    }
+
+    /// 发一条待回填的相对跳转，返回它在 `code` 里的下标。
+    fn jump(&mut self, op: Op, cond: u8, span: Span) -> usize {
+        let at = self.code.len();
+        self.emit(Instr::jump(op, cond, 0), span);
+        at
+    }
+
+    /// 把 `at` 处的跳转指向当前位置。
+    fn patch(&mut self, at: usize) {
+        let rel = self.code.len() as i32 - (at as i32 + 1);
+        self.code[at].aux = rel as u32;
+    }
+
+    fn push_const(&mut self, c: Const) -> u32 {
+        self.consts.push(c)
+    }
+
+    fn load_const(&mut self, dst: u8, c: Const, span: Span) {
+        let idx = self.push_const(c);
+        self.emit(Instr::unary(Op::LoadConst, dst, idx), span);
+    }
+
+    // ------------------------------------------------------------ 块
+
+    /// 块的值写进 `dst`；块尾不是无分号值语句时写 `None`。
+    ///
+    /// `want_value == false` 时连那个 `None` 都不写 —— 调用方根本不会读这个槽
+    /// （`block_void` 就是），而它每个块都要花掉一条 `LoadNone`。
+    fn block_value(&mut self, b: &Block, dst: u8, want_value: bool) -> Result<(), CompileError> {
+        self.scope();
+        let n = b.stmts.len();
+        for (i, stmt) in b.stmts.iter().enumerate() {
+            let is_last = i + 1 == n;
+            match stmt {
+                Stmt::Let(l) => {
+                    // 变量槽先占住，再把值算进去 —— 顺序反了会把变量槽
+                    // 当成临时值一起回收掉
+                    let slot = self.alloc()?;
+                    let v = self.expr(&l.value)?;
+                    self.emit(Instr::three(Op::Move, slot, v, 0), l.span);
+                    self.bind(l.name.clone(), slot);
+                    self.slot_types
+                        .push((slot, l.name.clone(), TyRef::from_opt(&l.ty)));
+                    self.free_to(slot + 1);
+                }
+                Stmt::Value { expr, semi } => {
+                    let mark = self.next;
+                    // 只有"块尾 + 无分号"这一种情况，这个值才是块的值。
+                    // 其余位置（循环体里的 `if`、带分号的语句）值没人读。
+                    let need = is_last && !*semi;
+                    let old = self.discard;
+                    self.discard = !need;
+                    let v = self.expr(expr)?;
+                    self.discard = old;
+                    if need {
+                        self.emit(Instr::three(Op::Move, dst, v, 0), expr.span);
+                    }
+                    self.free_to(mark);
+                }
+            }
+        }
+        if want_value && (n == 0 || !ends_with_value(b)) {
+            self.emit(Instr::unary(Op::LoadNone, dst, 0), b.span);
+        }
+        self.drop_scope();
+        Ok(())
+    }
+
+    /// 只要副作用、不要值。
+    fn block_void(&mut self, b: &Block) -> Result<(), CompileError> {
+        let mark = self.next;
+        let tmp = self.alloc()?;
+        self.block_value(b, tmp, false)?;
+        self.free_to(mark);
+        Ok(())
+    }
+
+    // ------------------------------------------------------------ 表达式
+
+    /// 读一个**只读操作数**：局部变量与 `self` 直接返回它已经占着的槽，
+    /// 不复制、不推进 `next`。
+    ///
+    /// 这是寄存器机省指令的关键：`i < n` 应该是 `Lt r5 r3 r0`，而不是
+    /// `Move r6 r3; Move r7 r0; Lt r5 r6 r7`。
+    ///
+    /// **只用于值只读的位置**（二元运算两侧、条件判断）。调用参数绝对不能用
+    /// —— 那里依赖 `expr` 的"返回槽之后 next 紧邻"不变量来拼调用窗口。
+    ///
+    /// 保守起见只认 `Path` 与 `self`，其它一切退化成 `expr`。
+    fn operand(&mut self, e: &Expr) -> Result<u8, CompileError> {
+        match &e.kind {
+            ExprKind::Path(p) if p.segments.len() == 1 => {
+                if let Some(slot) = self.lookup(p.last()) {
+                    return Ok(slot);
+                }
+            }
+            ExprKind::SelfValue => {
+                if let Some(slot) = self.lookup("self") {
+                    return Ok(slot);
+                }
+            }
+            _ => {}
+        }
+        self.expr(e)
+    }
+
+    /// 求值到"新分配的一个槽"并返回它。返回后 `next == 结果槽 + 1`
+    /// —— 这个不变量让连续调用 `expr` 天然得到连续槽（调用窗口依赖它）。
+    fn expr(&mut self, e: &Expr) -> Result<u8, CompileError> {
+        let dst = self.alloc()?;
+        let mark = dst + 1;
+        match &e.kind {
+            ExprKind::Int(v) => self.load_const(dst, Const::Int(*v), e.span),
+            ExprKind::Float(v) => self.load_const(dst, Const::Float(*v), e.span),
+            ExprKind::Str(s) => {
+                if let Some(text) = single_text(s) {
+                    let idx = self.consts.intern_str(&text);
+                    self.load_const(dst, Const::Str(idx), e.span);
+                } else {
+                    self.interp(s, dst, e.span)?;
+                }
+            }
+            ExprKind::Lit(lit) => match lit {
+                Lit::Bool(b) => {
+                    self.emit(Instr::new(Op::LoadBool, dst, *b as u8, 0, 0), e.span)
+                }
+                Lit::None => self.emit(Instr::unary(Op::LoadNone, dst, 0), e.span),
+            },
+            ExprKind::Interp(pieces) => {
+                self.interp_pieces(pieces, dst, e.span)?;
+            }
+
+            ExprKind::Path(p) => {
+                let name = p.last();
+                if p.segments.len() == 1 {
+                    if let Some(slot) = self.lookup(name) {
+                        self.emit(Instr::three(Op::Move, dst, slot, 0), e.span);
+                        if let Some(t) = self.var_ty(name) {
+                            self.expr_tys.insert(dst, t);
+                        }
+                        return Ok(dst);
+                    }
+                }
+                // 函数名 → 函数值（一等公民，§8.5 的 `Const::Func`）
+                let Some(idx) = self.index.resolve(p) else {
+                    return Err(CompileError::new(format!(
+                        "未知的名字 `{}`（既不是局部变量，也不是可见的函数）",
+                        p.segments.join("::")
+                    )));
+                };
+                self.load_const(dst, Const::Func(idx as u32), e.span);
+            }
+            ExprKind::SelfValue => {
+                let slot = self
+                    .lookup("self")
+                    .ok_or_else(|| CompileError::new("`self` 只出现在 impl 方法里"))?;
+                self.emit(Instr::three(Op::Move, dst, slot, 0), e.span);
+            }
+
+            ExprKind::Unary { op, rhs } => {
+                let v = self.expr(rhs)?;
+                let o = match op {
+                    UnOp::Neg => Op::Neg,
+                    UnOp::Not => Op::Not,
+                };
+                self.emit(Instr::three(o, dst, v, 0), e.span);
+            }
+
+            ExprKind::Binary { op, lhs, rhs } => match op {
+                BinOp::And | BinOp::Or => {
+                    let l = self.expr(lhs)?;
+                    self.emit(Instr::three(Op::Move, dst, l, 0), e.span);
+                    let skip = if *op == BinOp::And {
+                        self.jump(Op::JumpIfNot, dst, e.span)
+                    } else {
+                        self.jump(Op::JumpIf, dst, e.span)
+                    };
+                    let r = self.expr(rhs)?;
+                    self.emit(Instr::three(Op::Move, dst, r, 0), e.span);
+                    self.patch(skip);
+                }
+                _ => {
+                    // 两侧都"纯"（不读堆、不写任何槽）时可以直接引用操作数槽。
+                    // 只要有一侧有副作用就必须都走 `expr`：`x + (x = 1)` 这种
+                    // 写法里，直接引用会让左边的 `x` 读到右边执行之后的新值。
+                    let l = if pure_operand(lhs) {
+                        self.operand(lhs)?
+                    } else {
+                        self.expr(lhs)?
+                    };
+                    let r = if pure_operand(rhs) {
+                        self.operand(rhs)?
+                    } else {
+                        self.expr(rhs)?
+                    };
+                    let o = bin_op(*op);
+                    self.emit(Instr::three(o, dst, l, r), e.span);
+                }
+            },
+
+            ExprKind::Assign { op, target, value } => {
+                // 字段赋值走 `SetFieldDyn`：不经过"槽"，直接写对象里那一格
+                if let ExprKind::Field { obj, name, .. } = &target.kind {
+                    if *op != rua_syntax::ast::AssignOp::Assign {
+                        return Err(CompileError::new("字段的复合赋值（`x.f += 1`）暂未支持"));
+                    }
+                    let o = self.expr(obj)?;
+                    let v = self.expr(value)?;
+                    let sid = self.symbol(name)?;
+                    self.emit(Instr::new(Op::SetFieldDyn, o, v, 0, sid.0), e.span);
+                    self.emit(Instr::unary(Op::LoadNone, dst, 0), e.span);
+                    self.free_to(mark);
+                    return Ok(dst);
+                }
+                // 下标赋值走 `ArraySet`（运行期按 tag 分派 array / dict）：
+                // `ArraySet a=容器, b=下标, c=值`
+                if let ExprKind::Index { obj, index } = &target.kind {
+                    if *op != rua_syntax::ast::AssignOp::Assign {
+                        return Err(CompileError::new("下标的复合赋值（`x[i] += 1`）暂未支持"));
+                    }
+                    let o = self.expr(obj)?;
+                    let i = self.expr(index)?;
+                    let v = self.expr(value)?;
+                    self.emit(Instr::three(Op::ArraySet, o, i, v), e.span);
+                    self.emit(Instr::unary(Op::LoadNone, dst, 0), e.span);
+                    self.free_to(mark);
+                    return Ok(dst);
+                }
+                let slot = self.assign_target(target)?;
+                let v = if pure_operand(value) {
+                    self.operand(value)?
+                } else {
+                    self.expr(value)?
+                };
+                match op {
+                    rua_syntax::ast::AssignOp::Assign => {
+                        self.emit(Instr::three(Op::Move, slot, v, 0), e.span);
+                    }
+                    other => {
+                        let o = assign_op(*other);
+                        // 读改写同一个槽：VM 的算术指令先读 `a`、再写 `dst`，
+                        // 所以 `dst == a` 安全，省掉一次临时槽 + `Move`。
+                        self.emit(Instr::three(o, slot, slot, v), e.span);
+                    }
+                }
+                if !self.discard {
+                    self.emit(Instr::unary(Op::LoadNone, dst, 0), e.span);
+                }
+            }
+
+            ExprKind::Index { obj, index } => {
+                let a = self.expr(obj)?;
+                let i = self.expr(index)?;
+                self.emit(Instr::three(Op::ArrayGet, dst, a, i), e.span);
+            }
+
+            ExprKind::Call { callee, args } => {
+                self.call(dst, callee, args, e.span)?;
+            }
+
+            ExprKind::Array(items) => {
+                self.emit(
+                    Instr::new(Op::NewArray, dst, items.len() as u8, 0, 0),
+                    e.span,
+                );
+                for it in items {
+                    let v = self.expr(it)?;
+                    self.emit(Instr::three(Op::ArrayPush, dst, v, 0), e.span);
+                }
+            }
+
+            // `#{ k: v }`：`NewDict` 一次，然后逐对 `DictSet`。
+            // 顺序就是源码顺序，所以打印 / 迭代都按写的顺序来。
+            ExprKind::Dict(pairs) => {
+                self.emit(
+                    Instr::new(Op::NewDict, dst, pairs.len() as u8, 0, 0),
+                    e.span,
+                );
+                for (k, v) in pairs {
+                    let kk = self.expr(k)?;
+                    let vv = self.expr(v)?;
+                    self.emit(Instr::three(Op::DictSet, dst, kk, vv), e.span);
+                }
+            }
+
+            ExprKind::Block(b) => self.block_value(b, dst, true)?,
+
+            ExprKind::If { cond, then, else_ } => {
+                let c = self.operand(cond)?;
+                let to_else = self.jump(Op::JumpIfNot, c, e.span);
+                // 整个 `if` 的值没人要时（`if c { s = ...; }` 这种语句），
+                // 两个分支都别写值 —— 每个分支能省一条 `LoadNone` / `Move`。
+                if self.discard {
+                    let old = self.discard;
+                    self.block_void(then)?;
+                    let to_end = self.jump(Op::Jump, 0, e.span);
+                    self.patch(to_else);
+                    if let Some(el) = else_ {
+                        self.expr(el)?;
+                    }
+                    self.discard = old;
+                    self.patch(to_end);
+                } else {
+                    self.block_value(then, dst, true)?;
+                    let to_end = self.jump(Op::Jump, 0, e.span);
+                    self.patch(to_else);
+                    match else_ {
+                        Some(el) => {
+                            let v = self.expr(el)?;
+                            self.emit(Instr::three(Op::Move, dst, v, 0), e.span);
+                        }
+                        None => self.emit(Instr::unary(Op::LoadNone, dst, 0), e.span),
+                    }
+                    self.patch(to_end);
+                }
+            }
+
+            ExprKind::Match { scrutinee, arms } => {
+                self.match_expr(scrutinee, arms, dst, e.span)?;
+            }
+
+            ExprKind::While { cond, body } => {
+                let start = self.here();
+                let c = self.operand(cond)?;
+                let to_end = self.jump(Op::JumpIfNot, c, e.span);                self.loops.push(LoopCtx {
+                    breaks: Vec::new(),
+                    continues: Vec::new(),
+                });
+                self.block_void(body)?;
+                let ctx = self.loops.pop().expect("刚 push");
+                for at in ctx.continues {
+                    self.patch(at);
+                }
+                // 循环回边：GC 的 gen0 检查点（§8.5 `GcCheck`）
+                self.emit(Instr::unary(Op::GcCheck, 0, 0), e.span);
+                let back = self.jump(Op::Jump, 0, e.span);
+                self.code[back].aux = (start as i32 - (back as i32 + 1)) as u32;
+                self.patch(to_end);
+                for at in ctx.breaks {
+                    self.patch(at);
+                }
+                self.emit(Instr::unary(Op::LoadNone, dst, 0), e.span);
+            }
+
+            ExprKind::Loop { body } => {
+                let start = self.here();
+                self.loops.push(LoopCtx {
+                    breaks: Vec::new(),
+                    continues: Vec::new(),
+                });
+                self.block_void(body)?;
+                let ctx = self.loops.pop().expect("刚 push");
+                for at in ctx.continues {
+                    self.patch(at);
+                }
+                self.emit(Instr::unary(Op::GcCheck, 0, 0), e.span);
+                let back = self.jump(Op::Jump, 0, e.span);
+                self.code[back].aux = (start as i32 - (back as i32 + 1)) as u32;
+                for at in ctx.breaks {
+                    self.patch(at);
+                }
+                self.emit(Instr::unary(Op::LoadNone, dst, 0), e.span);
+            }
+
+            ExprKind::For { bind, iter, body } => {
+                // 降糖成索引循环；`break` / `continue` 走同一套补丁表
+                let arr = self.expr(iter)?;
+                let idx = self.alloc()?;
+                self.load_const(idx, Const::Int(0), e.span);
+                let one = self.alloc()?;
+                self.load_const(one, Const::Int(1), e.span);
+                let start = self.here();
+                let len = self.alloc()?;
+                self.emit(Instr::three(Op::ArrayLen, len, arr, 0), e.span);
+                let cond = self.alloc()?;
+                self.emit(Instr::three(Op::Lt, cond, idx, len), e.span);
+                let to_end = self.jump(Op::JumpIfNot, cond, e.span);
+
+                self.loops.push(LoopCtx {
+                    breaks: Vec::new(),
+                    continues: Vec::new(),
+                });
+                self.scope();
+                let elem = self.alloc()?;
+                self.emit(Instr::three(Op::ArrayGet, elem, arr, idx), e.span);
+                let b = self.alloc()?;
+                self.emit(Instr::three(Op::Move, b, elem, 0), e.span);
+                self.bind(bind.clone(), b);
+                self.slot_types
+                    .push((b, bind.clone(), TyRef::new(rua_analysis::Ty::Dynamic)));
+                self.block_void(body)?;
+                self.drop_scope();
+                let ctx = self.loops.pop().expect("刚 push");
+                for at in ctx.continues {
+                    self.patch(at);
+                }
+
+                self.emit(Instr::unary(Op::GcCheck, 0, 0), e.span);
+                self.emit(Instr::three(Op::Add, idx, idx, one), e.span);
+                let back = self.jump(Op::Jump, 0, e.span);
+                self.code[back].aux = (start as i32 - (back as i32 + 1)) as u32;
+                self.patch(to_end);
+                for at in ctx.breaks {
+                    self.patch(at);
+                }
+                self.emit(Instr::unary(Op::LoadNone, dst, 0), e.span);
+            }
+
+            ExprKind::Return(v) => {
+                match v {
+                    Some(v) => {
+                        let s = self.expr(v)?;
+                        self.emit(Instr::unary(Op::Return, s, 0), e.span);
+                    }
+                    None => self.emit(Instr::new(Op::ReturnNone, 0, 0, 0, 0), e.span),
+                }
+            }
+            ExprKind::Break(v) => {
+                if let Some(v) = v {
+                    self.expr(v)?;
+                }
+                let at = self.jump(Op::Jump, 0, e.span);
+                self.loops
+                    .last_mut()
+                    .ok_or_else(|| CompileError::new("`break` 不在循环里"))?
+                    .breaks
+                    .push(at);
+            }
+            ExprKind::Continue => {
+                let at = self.jump(Op::Jump, 0, e.span);
+                self.loops
+                    .last_mut()
+                    .ok_or_else(|| CompileError::new("`continue` 不在循环里"))?
+                    .continues
+                    .push(at);
+            }
+
+            ExprKind::Range { .. } => {
+                return Err(CompileError::new("`..` 区间暂未接入指令（M3）"));
+            }
+            ExprKind::Field { obj, name, .. } => {
+                let o = self.expr(obj)?;
+                let sid = self.symbol(name)?;
+                self.emit(
+                    Instr::new(Op::GetFieldDyn, dst, o, 0, sid.0),
+                    e.span,
+                );
+            }
+            ExprKind::MethodCall { recv, name, args, .. } => {
+                self.method_call(dst, recv, name, args, e.span)?;
+            }
+            ExprKind::StructLit { path, fields } => {
+                self.struct_lit(dst, path, fields, e.span)?;
+            }
+            ExprKind::Try(inner) => {
+                if !self.ret_try_ok {
+                    return Err(CompileError::new(
+                        "`?` 只能用在返回 `Result`、`Option` 或可空标注（`T?`）的函数里",
+                    ));
+                }
+                let t = self.expr(inner)?;
+                self.emit(Instr::new(Op::TryPropagate, dst, t, 0, 0), e.span);
+            }
+            ExprKind::Closure { params, body } => {
+                // 匿名函数 = 一个隐藏的具名函数 + 一个 `Func` 常量（ADR-008）。
+                // 无捕获版：函数体只能引用自己的参数与模块级名字，看不见外层局部变量。
+                let k = self.lambdas.len();
+                let lname = format!("{}::__lambda_{k}", self.fn_name);
+                let mut sub = FnCompiler::new(self.index, self.types, self.names);
+                sub.fn_name = lname.clone();
+                sub.scope();
+                for p in params {
+                    let slot = sub.alloc()?;
+                    sub.bind(p.name.clone(), slot);
+                    sub.slot_types
+                        .push((slot, p.name.clone(), TyRef::from_opt(&p.ty)));
+                }
+                let r = sub.expr(body)?;
+                sub.emit(Instr::unary(Op::Return, r, 0), body.span);
+                if !sub.lambdas.is_empty() {
+                    return Err(CompileError::new("匿名函数里暂不支持再嵌套匿名函数"));
+                }
+                let f = sub.finish(&lname, params.len() as u8);
+                self.lambdas.push(f);
+                // 函数下标要等所有具名函数排定才知道，先放哨兵，由 `compile_graph` 回填
+                let c = self.consts.push_raw(Const::Func(u32::MAX));
+                self.lambda_fixups.push((c, k));
+                self.emit(Instr::new(Op::LoadConst, dst, 0, 0, c), e.span);
+            }
+        }
+        self.free_to(mark);
+        Ok(dst)
+    }
+
+    fn assign_target(&mut self, target: &Expr) -> Result<u8, CompileError> {
+        match &target.kind {
+            ExprKind::Path(p) => self
+                .lookup(p.last())
+                .ok_or_else(|| CompileError::new(format!("赋值目标 `{}` 未定义", p.last()))),
+            _ => Err(CompileError::new(
+                "只支持给变量赋值（字段 / 下标赋值随对象模型落地）",
+            )),
+        }
+    }
+
+    // ------------------------------------------------------------ 调用
+
+    /// 调用分三种，优先级从高到低：
+    ///
+    /// 1. **静态**：名字能解析到函数表 → 一条 `Call`，`aux` 是全局下标。
+    /// 2. **内建**：裸名命中 `Builtin` → 一条 `Call`，`aux` 是内建编码。
+    /// 3. **动态**：其余（变量里装着的函数值、返回函数值的表达式）→ `CallDyn`。
+    ///
+    /// 第 3 种是"函数是一等公民"的代价，也是它的全部实现：`CallDyn` 多读一个槽，
+    /// 其余与 `Call` 完全一样（同一个窗口、同一个压帧路径）。
+    fn call(
+        &mut self,
+        dst: u8,
+        callee: &Expr,
+        args: &[Expr],
+        span: Span,
+    ) -> Result<(), CompileError> {
+        if let ExprKind::Path(path) = &callee.kind {
+            if let Some(idx) = self.index.resolve(path) {
+                // 实参按窗口连续摆放：dst+1, dst+2, ...
+                for a in args {
+                    let v = self.expr(a)?;
+                    debug_assert_eq!(v, self.next - 1);
+                }
+                self.emit(
+                    Instr::new(Op::Call, dst, args.len() as u8, 0, idx as u32),
+                    span,
+                );
+                return Ok(());
+            }
+            // 内建只认裸名：`a::print` 这种写法没有意义
+            let bare = (path.segments.len() == 1).then(|| path.last());
+            if let Some(b) = bare.and_then(rua_bytecode::Builtin::by_name) {
+                if b.arity() as usize != args.len() {
+                    return Err(CompileError::new(format!(
+                        "内建 `{}` 需要 {} 个参数",
+                        path.last(),
+                        b.arity()
+                    )));
+                }
+                // `print(x)`：静态知道 x 的类型、且这个类型有带 self 的 `fmt`，
+                // 就先调 `fmt` 再打印它的返回值（ADR-009）。
+                //
+                // 为什么在编译期特化而不是在 VM 里现查：内建函数是同步返回值的，
+                // 要调脚本函数就得压帧，而主循环没法在内建里同步跑完一个帧。
+                // 特化的代价是"动态类型（trait 对象）传进来的对象走默认格式"，
+                // 这在半强类型的约定里可以接受 —— 标注了类型就按标注来。
+                if matches!(b, rua_bytecode::Builtin::Print) && args.len() == 1 {
+                    if let Some(fmt) = self.fmt_of_expr(&args[0]) {
+                        let v = self.expr(&args[0])?;
+                        // `Call dst, 1` 的参数窗口固定是 `dst+1`；`dst` 是刚分配的
+                        // 返回值槽，所以 `dst+1` 是空闲临时区。
+                        if v != dst + 1 {
+                            self.emit(Instr::new(Op::Move, dst + 1, v, 0, 0), span);
+                        }
+                        self.emit(Instr::new(Op::Call, dst, 1, 0, fmt), span);
+                        self.emit(Instr::new(Op::Move, dst + 1, dst, 0, 0), span);
+                        self.emit(call_builtin(dst, 1, rua_bytecode::Builtin::Print), span);
+                        return Ok(());
+                    }
+                    for a in args {
+                        let v = self.expr(a)?;
+                        debug_assert_eq!(v, self.next - 1);
+                    }
+                    self.emit(call_builtin(dst, 1, b), span);
+                    return Ok(());
+                }
+                for a in args {
+                    let v = self.expr(a)?;
+                    debug_assert_eq!(v, self.next - 1);
+                }
+                self.emit(call_builtin(dst, args.len() as u8, b), span);
+                return Ok(());
+            }
+            // 路径形式的内建：`reflect.name(x)` / `std::reflect::name(x)`。
+            // 放在 `resolve` 之后，所以用户真有个 `reflect` 模块时不会被抢走 ——
+            // 和 `print` 的优先级规则一致。
+            if let Some(b) = rua_bytecode::Builtin::by_path(&path.segments) {
+                if b.arity() as usize != args.len() {
+                    return Err(CompileError::new(format!(
+                        "内建 `{}` 需要 {} 个参数，实际传了 {}",
+                        b.name(),
+                        b.arity(),
+                        args.len()
+                    )));
+                }
+                for a in args {
+                    let v = self.expr(a)?;
+                    debug_assert_eq!(v, self.next - 1);
+                }
+                self.emit(call_builtin(dst, args.len() as u8, b), span);
+                return Ok(());
+            }
+            if self.lookup(path.last()).is_some() {
+                return self.call_dyn(dst, callee, args, span);
+            }
+            return Err(CompileError::new(format!(
+                "未知函数 `{}`（检查名字拼写、`use` 是否引入，以及 `pub`）",
+                path.segments.join("::")
+            )));
+        }
+        // 不是名字：先把被调值算出来（`arr[0](1)` / `f()(2)`）
+        self.call_dyn(dst, callee, args, span)
+    }
+
+    /// 动态调用：先把被调值放到 `dst`，实参排 `dst+1..`，再一条 `CallDyn`。
+    fn call_dyn(
+        &mut self,
+        dst: u8,
+        callee: &Expr,
+        args: &[Expr],
+        span: Span,
+    ) -> Result<(), CompileError> {
+        let f = self.expr(callee)?;
+        if f != dst {
+            self.emit(Instr::three(Op::Move, dst, f, 0), span);
+            // 被调值已经搬走，中间那些临时槽全部作废，实参才能从 dst+1 连续排起
+            self.free_to(dst + 1);
+        }
+        for a in args {
+            let v = self.expr(a)?;
+            debug_assert_eq!(v, self.next - 1);
+        }
+        self.emit(
+            Instr::new(Op::CallDyn, dst, args.len() as u8, dst, 0),
+            span,
+        );
+        Ok(())
+    }
+
+    // ------------------------------------------------------------ 对象
+
+    /// `Circle { r: 2.0 }` → `NewObject` + 每个字段一条 `InitField`。
+    ///
+    /// 字段顺序跟着源码写，不跟 descriptor —— 所以对象创建完之前不会有人读它，
+    /// 顺序自由。缺字段 / 多字段都在编译期报，不留到运行期。
+    fn struct_lit(
+        &mut self,
+        dst: u8,
+        path: &Path,
+        fields: &[rua_syntax::ast::FieldInit],
+        span: Span,
+    ) -> Result<(), CompileError> {
+        let ti = self.types.resolve(&path.segments).ok_or_else(|| {
+            CompileError::new(format!("未知类型 `{}`（是 struct 吗？拼写对吗？）", path.display()))
+        })?;
+        let desc = self.types.descs[ti];
+
+        self.emit(Instr::unary(Op::NewObject, dst, ti as u32), span);
+        self.expr_tys
+            .insert(dst, rua_analysis::Ty::Named(path.last().to_string()));
+
+        for f in fields {
+            let known = desc
+                .fields
+                .iter()
+                .any(|d| self.names.name_of(d.name) == Some(f.name.as_str()));
+            if !known {
+                let have: Vec<&str> = desc
+                    .fields
+                    .iter()
+                    .filter_map(|d| self.names.name_of(d.name))
+                    .collect();
+                return Err(CompileError::new(format!(
+                    "`{}` 没有字段 `{}`（它有：{}）",
+                    path.last(),
+                    f.name,
+                    have.join(", ")
+                )));
+            }
+            let v = self.expr(&f.value)?;
+            let sid = self.symbol(&f.name)?;
+            self.emit(Instr::new(Op::InitField, dst, v, 0, sid.0), f.span);
+        }
+
+        let missing: Vec<&str> = desc
+            .fields
+            .iter()
+            .filter_map(|d| self.names.name_of(d.name))
+            .filter(|n| !fields.iter().any(|f| f.name == *n))
+            .collect();
+        if !missing.is_empty() {
+            return Err(CompileError::new(format!(
+                "`{}` 缺少字段 {}",
+                path.last(),
+                missing.join(", ")
+            )));
+        }
+        Ok(())
+    }
+
+    /// `c.area()` → 两条路：
+    ///
+    /// * 接收者推导出具体 struct → 一条 `Call`，编译期就把函数定死；
+    /// * 推不出来（`array` 元素、`impl Trait` 参数、动态值）→ 一条 `CallMethodDyn`，
+    ///   运行期拿接收者的 descriptor 按名字查方法。
+    ///
+    /// 平凡路径永远是前者：脚本里绝大多数方法调用的接收者类型编译期就定，
+    /// 每个调用都过 vtbl 等于白扔单态化的机会。
+    fn method_call(
+        &mut self,
+        dst: u8,
+        recv: &Expr,
+        name: &str,
+        args: &[Expr],
+        span: Span,
+    ) -> Result<(), CompileError> {
+        // 接收者落在 `dst+1`：它就是 arg0。`dst` 本身留给返回值槽，
+        // 后面的实参自然排在 `dst+2..`（调用窗口约定，§8.3）。
+        // 快速路径：`xs.push(v)`，`xs` 是已绑定且类型已知为 array 的变量。
+        // 连接收者那一份 `Move` 都省掉 —— 一行就是一条 `ArrayPush`。
+        if name == "push" && args.len() == 1 && self.discard {
+            if let ExprKind::Path(p) = &recv.kind {
+                if p.segments.len() == 1 {
+                    if let Some(slot) = self.lookup(p.last()) {
+                        if matches!(self.slot_ty(slot), Some(rua_analysis::Ty::Array)) {
+                            let v = if pure_operand(&args[0]) {
+                                self.operand(&args[0])?
+                            } else {
+                                self.expr(&args[0])?
+                            };
+                            self.emit(Instr::three(Op::ArrayPush, slot, v, 0), span);
+                            return Ok(());
+                        }
+                    }
+                }
+            }
+        }
+
+        let r = self.expr(recv)?;
+        debug_assert_eq!(r, dst + 1);
+
+        // 静态已知接收者是 array 时，`len` / `push` 直接落到专有指令：
+        // 省掉接收者与实参的两次 `Move`，也省掉运行期按名字查表。
+        // `push` 只在值没人要时才这么做 —— `ArrayPush` 不写返回值。
+        if matches!(self.slot_ty(r), Some(rua_analysis::Ty::Array)) {
+            if name == "len" && args.is_empty() {
+                self.emit(Instr::three(Op::ArrayLen, dst, r, 0), span);
+                return Ok(());
+            }
+            if name == "push" && args.len() == 1 && self.discard {
+                let v = if pure_operand(&args[0]) {
+                    self.operand(&args[0])?
+                } else {
+                    self.expr(&args[0])?
+                };
+                self.emit(Instr::three(Op::ArrayPush, r, v, 0), span);
+                return Ok(());
+            }
+        }
+
+        for a in args {
+            let v = self.expr(a)?;
+            debug_assert_eq!(v, self.next - 1);
+        }
+
+        let ty = self.slot_ty(r);
+        let Some(rua_analysis::Ty::Named(type_name)) = ty else {
+            // 动态分派：方法名进 `aux`，接收者的 descriptor 在运行期决定。
+            //
+            // 方法名可能在符号表里（impl 里的方法），也可能是内建方法
+            // （`xs.push`）—— 后者已经在 `compile_graph` 里预登记过。
+            let sid = self.names.get(name).ok_or_else(|| {
+                CompileError::new(format!(
+                    "方法名 `{name}` 不在符号表里（加内建方法时要同步 `compile_graph` 的预登记表）"
+                ))
+            })?;
+            self.emit(
+                Instr::new(Op::CallMethodDyn, dst, args.len() as u8 + 1, 0, sid.0),
+                span,
+            );
+            return Ok(());
+        };
+
+        let short = type_name.rsplit("::").next().unwrap_or(&type_name).to_string();
+        let ti = self
+            .types
+            .by_name(&type_name)
+            .or_else(|| self.types.by_name(&short));
+        let Some(ti) = ti else {
+            // 类型名不是 struct —— 可能是 trait 名（`f: Fn1`），也可能是纯注解。
+            // 半强类型的约定是"静态解析不到就退到运行期"，**不是报错**：
+            // trait 对象的方法调用本来就该按 descriptor 现查（ADR-004 的 CallMethodDyn）。
+            let sid = self.names.get(name).ok_or_else(|| {
+                CompileError::new(format!("方法名 `{name}` 不在符号表里"))
+            })?;
+            self.emit(
+                Instr::new(Op::CallMethodDyn, dst, args.len() as u8 + 1, 0, sid.0),
+                span,
+            );
+            return Ok(());
+        };
+        let desc = self.types.descs[ti];
+        let m = desc
+            .methods
+            .iter()
+            .find(|m| self.names.name_of(m.name) == Some(name))
+            .ok_or_else(|| {
+                CompileError::new(format!("`{short}` 没有方法 `{name}`（impl 里没写？）"))
+            })?;
+        if !m.has_self {
+            return Err(CompileError::new(format!(
+                "`{short}::{name}` 是关联函数（没有 `self`），不能当方法调：\
+                 写成 `{short}::{name}(...)`"
+            )));
+        }
+
+        self.emit(
+            Instr::new(Op::Call, dst, args.len() as u8 + 1, 0, m.func.0),
+            span,
+        );
+        Ok(())
+    }
+
+    // ------------------------------------------------------------ match
+
+    fn match_expr(
+        &mut self,
+        scrutinee: &Expr,
+        arms: &[MatchArm],
+        dst: u8,
+        span: Span,
+    ) -> Result<(), CompileError> {
+        let s = self.expr(scrutinee)?;
+        let mut ends: Vec<usize> = Vec::new();
+        let mut has_default = false;
+
+        for arm in arms {
+            let mut misses: Vec<usize> = Vec::new();
+            self.pat_test(&arm.pattern, s, &mut misses)?;
+            if let Some(g) = &arm.guard {
+                let c = self.operand(g)?;
+                misses.push(self.jump(Op::JumpIfNot, c, g.span));
+            }
+
+            let v = self.expr(&arm.body)?;
+            self.emit(Instr::three(Op::Move, dst, v, 0), arm.body.span);
+            ends.push(self.jump(Op::Jump, 0, arm.span));
+
+            for at in misses {
+                self.patch(at);
+            }
+            if arm.guard.is_none()
+                && matches!(arm.pattern.kind, PatternKind::Wild | PatternKind::Binding(_))
+            {
+                has_default = true;
+                break;
+            }
+        }
+
+        if !has_default {
+            self.emit(Instr::unary(Op::LoadNone, dst, 0), span);
+        }
+        for at in ends {
+            self.patch(at);
+        }
+        Ok(())
+    }
+
+    /// 一个模式的"测试 + 绑定"。**不命中时把跳转追加到 `misses`**，命中则顺序往下走。
+    ///
+    /// 之所以不在这里 patch：`A | B` 需要"某个分支命中就跳过其余分支"，
+    /// 只有调用方（`match_expr` / `Or` 本身）知道失败跳转该落到哪。
+    fn pat_test(
+        &mut self,
+        p: &Pattern,
+        s: u8,
+        misses: &mut Vec<usize>,
+    ) -> Result<(), CompileError> {
+        let sp = p.span;
+        match &p.kind {
+            PatternKind::Wild => Ok(()),
+
+            PatternKind::Binding(name) => {
+                let slot = self.alloc()?;
+                self.emit(Instr::three(Op::Move, slot, s, 0), sp);
+                self.bind(name.clone(), slot);
+                self.slot_types
+                    .push((slot, name.clone(), TyRef::new(rua_analysis::Ty::Dynamic)));
+                Ok(())
+            }
+
+            PatternKind::Int(v) => {
+                let c = self.alloc()?;
+                self.load_const(c, Const::Int(*v), sp);
+                self.emit_eq_miss(s, c, sp, misses)
+            }
+            PatternKind::Float(v) => {
+                let c = self.alloc()?;
+                self.load_const(c, Const::Float(*v), sp);
+                self.emit_eq_miss(s, c, sp, misses)
+            }
+            PatternKind::Lit(Lit::Bool(b)) => {
+                let c = self.alloc()?;
+                self.emit(Instr::new(Op::LoadBool, c, *b as u8, 0, 0), sp);
+                self.emit_eq_miss(s, c, sp, misses)
+            }
+            PatternKind::Lit(Lit::None) => {
+                let c = self.alloc()?;
+                self.emit(Instr::unary(Op::LoadNone, c, 0), sp);
+                self.emit_eq_miss(s, c, sp, misses)
+            }
+            PatternKind::Str(text) => {
+                let c = self.alloc()?;
+                let idx = self.consts.intern_str(single_text(text).as_deref().unwrap_or(""));
+                self.load_const(c, Const::Str(idx), sp);
+                self.emit_eq_miss(s, c, sp, misses)
+            }
+
+            PatternKind::Path(path) => Err(CompileError::new(format!(
+                "`{}` 不能作为模式：Rua 没有枚举。模式只支持字面量、绑定、`圆形 {{ x, y }}` 解构和 `A | B`",
+                path.display()
+            ))),
+
+            PatternKind::Or(alts) => {
+                if alts.iter().any(pat_has_binding) {
+                    return Err(CompileError::new(
+                        "`A | B` 模式里不能绑定变量：各分支绑定的名字对不上，读到的槽是脏的",
+                    ));
+                }
+                let mut oks: Vec<usize> = Vec::new();
+                let last = alts.len().saturating_sub(1);
+                for (i, alt) in alts.iter().enumerate() {
+                    let mut local: Vec<usize> = Vec::new();
+                    self.pat_test(alt, s, &mut local)?;
+                    if i < last {
+                        // 命中 → 跳过后面所有分支
+                        oks.push(self.jump(Op::Jump, 0, sp));
+                        for at in local {
+                            self.patch(at);
+                        }
+                    } else {
+                        misses.extend(local);
+                    }
+                }
+                for at in oks {
+                    self.patch(at);
+                }
+                Ok(())
+            }
+
+            PatternKind::Struct { path, fields, .. } => {
+                let name = path.display();
+                let short = name.rsplit("::").next().unwrap_or(&name).to_string();
+                let ti = self
+                    .types
+                    .by_name(&name)
+                    .or_else(|| self.types.by_name(&short))
+                    .ok_or_else(|| CompileError::new(format!("解构模式里的 `{name}` 不是已知类型")))?;
+                let desc = self.types.descs[ti];
+
+                // 字段名写错要在编译期报，不能等 `GetFieldDyn` 在运行期炸
+                for f in fields {
+                    if !desc
+                        .fields
+                        .iter()
+                        .any(|d| self.names.name_of(d.name) == Some(f.name.as_str()))
+                    {
+                        return Err(CompileError::new(format!(
+                            "类型 `{short}` 没有字段 `{}`",
+                            f.name
+                        )));
+                    }
+                }
+
+                let t = self.alloc()?;
+                self.emit(Instr::new(Op::IsType, t, s, 0, desc.type_id.0), sp);
+                misses.push(self.jump(Op::JumpIfNot, t, sp));
+
+                for f in fields {
+                    let sid = self.symbol(&f.name)?;
+                    let fv = self.alloc()?;
+                    self.emit(Instr::new(Op::GetFieldDyn, fv, s, 0, sid.0), f.span);
+                    match &f.pat {
+                        // 简写 `{ x }` 就是 `x: x`
+                        None => {
+                            let slot = self.alloc()?;
+                            self.emit(Instr::three(Op::Move, slot, fv, 0), f.span);
+                            self.bind(f.name.clone(), slot);
+                            self.slot_types.push((
+                                slot,
+                                f.name.clone(),
+                                TyRef::new(rua_analysis::Ty::Dynamic),
+                            ));
+                        }
+                        Some(sub) => self.pat_test(sub, fv, misses)?,
+                    }
+                }
+                Ok(())
+            }
+        }
+    }
+
+    /// `Eq` 之后跟一条"不等就跳"。
+    fn emit_eq_miss(
+        &mut self,
+        s: u8,
+        c: u8,
+        sp: Span,
+        misses: &mut Vec<usize>,
+    ) -> Result<(), CompileError> {
+        let t = self.alloc()?;
+        self.emit(Instr::three(Op::Eq, t, s, c), sp);
+        misses.push(self.jump(Op::JumpIfNot, t, sp));
+        Ok(())
+    }
+
+
+    // ------------------------------------------------------------ 字符串插值
+
+    fn interp(&mut self, s: &rua_syntax::lexer::StrLit, dst: u8, span: Span) -> Result<(), CompileError> {
+        // `StrLit` 里存的是源码片段；插值表达式由 parser 展开过时走 `Interp`
+        let text = single_text(s).unwrap_or_default();
+        let idx = self.consts.intern_str(&text);
+        self.load_const(dst, Const::Str(idx), span);
+        Ok(())
+    }
+
+    /// `"r={v}"` → 各段求值到连续槽，一条 `ConcatN` 拼出结果。
+    ///
+    /// 这是设计文档 §2.7 承诺的"编译期分段 + 单次分配"：`Add` 链要分配
+    /// N-1 次并重拷中间结果，`ConcatN` 只分配一次。
+    fn interp_pieces(
+        &mut self,
+        pieces: &[rua_syntax::ast::StrPiece],
+        dst: u8,
+        span: Span,
+    ) -> Result<(), CompileError> {
+        let base = self.next;
+        let n = pieces.len();
+        // 单段不走 `ConcatN`：那会先造一次段的字符串、再造一次结果，
+        // 比直接 `ToString` 多一倍分配。`"{i}"` 这种在循环里很常见。
+        if n == 1 {
+            match &pieces[0] {
+                rua_syntax::ast::StrPiece::Text(t) => {
+                    let idx = self.consts.intern_str(t);
+                    self.load_const(dst, Const::Str(idx), span);
+                }
+                rua_syntax::ast::StrPiece::Expr(e) => {
+                    let s = if pure_operand(e) {
+                        self.operand(e)?
+                    } else {
+                        self.expr(e)?
+                    };
+                    self.emit(Instr::three(Op::ToString, dst, s, 0), e.span);
+                }
+            }
+            return Ok(());
+        }
+        for p in pieces {
+            // 每段占一个槽，段与段严格相邻 —— `ConcatN` 按 `base..base+n` 读。
+            let slot = self.alloc()?;
+            match p {
+                rua_syntax::ast::StrPiece::Text(t) => {
+                    let idx = self.consts.intern_str(t);
+                    self.load_const(slot, Const::Str(idx), span);
+                }
+                rua_syntax::ast::StrPiece::Expr(e) => {
+                    let s = if pure_operand(e) {
+                        self.operand(e)?
+                    } else {
+                        self.expr(e)?
+                    };
+                    self.emit(Instr::three(Op::ToString, slot, s, 0), e.span);
+                }
+            }
+            // 归还本段里 `expr` 用过的临时槽，保证下一段紧接在后面。
+            self.free_to(slot + 1);
+        }
+        let n = pieces.len();
+        if n == 0 {
+            let idx = self.consts.intern_str("");
+            self.load_const(dst, Const::Str(idx), span);
+        } else {
+            self.emit(
+                Instr::three(Op::ConcatN, dst, base, n.min(255) as u8),
+                span,
+            );
+        }
+        self.free_to(base);
+        Ok(())
+    }
+}
+
+// ---------------------------------------------------------------- 辅助
+
+/// 这个模式里有没有绑定。`A | B` 里有绑定就拒绝 —— 各分支的槽对不上。
+fn pat_has_binding(p: &Pattern) -> bool {
+    match &p.kind {
+        PatternKind::Binding(_) => true,
+        PatternKind::Or(alts) => alts.iter().any(pat_has_binding),
+        PatternKind::Struct { fields, .. } => fields.iter().any(|f| match &f.pat {
+            // 简写 `{ x }` 本身就是绑定
+            None => true,
+            Some(sub) => pat_has_binding(sub),
+        }),
+        _ => false,
+    }
+}
+
+fn ends_with_value(b: &Block) -> bool {
+    matches!(b.stmts.last(), Some(Stmt::Value { semi: false, .. }))
+}
+
+/// 这个表达式能不能被 [`Emitter::operand`] 直接引用，而不会有求值顺序问题。
+///
+/// 判据是"不会写任何已绑定的槽"。满足时二元运算两侧都可以直接读原槽；
+/// 只要一侧不满足（比如 `x + (x = 1)`），两侧都退回 `expr` 走复制，
+/// 保证左边的 `x` 读到的是右边执行**之前**的值。
+fn pure_operand(e: &Expr) -> bool {
+    match &e.kind {
+        ExprKind::Path(p) => p.segments.len() == 1,
+        ExprKind::SelfValue => true,
+        ExprKind::Int(_) | ExprKind::Float(_) | ExprKind::Lit(_) => true,
+        _ => false,
+    }
+}
+
+fn single_text(s: &rua_syntax::lexer::StrLit) -> Option<String> {
+    let mut out = String::new();
+    for p in &s.parts {
+        match p {
+            rua_syntax::lexer::StrPart::Text(t) => out.push_str(t),
+            rua_syntax::lexer::StrPart::Expr(..) => return None,
+        }
+    }
+    Some(out)
+}
+
+fn bin_op(op: BinOp) -> Op {    match op {
+        BinOp::Add => Op::Add,
+        BinOp::Sub => Op::Sub,
+        BinOp::Mul => Op::Mul,
+        BinOp::Div => Op::Div,
+        BinOp::Rem => Op::Rem,
+        BinOp::Eq => Op::Eq,
+        BinOp::Ne => Op::Ne,
+        BinOp::Lt => Op::Lt,
+        BinOp::Le => Op::Le,
+        BinOp::Gt => Op::Gt,
+        BinOp::Ge => Op::Ge,
+        // 短路运算单独降糖，不会走到这里
+        BinOp::And | BinOp::Or => Op::Nop,
+    }
+}
+
+fn assign_op(op: rua_syntax::ast::AssignOp) -> Op {
+    use rua_syntax::ast::AssignOp as A;
+    match op {
+        A::AddAssign => Op::Add,
+        A::SubAssign => Op::Sub,
+        A::MulAssign => Op::Mul,
+        A::DivAssign => Op::Div,
+        A::RemAssign => Op::Rem,
+        A::Assign => Op::Move,
+    }
+}

@@ -1,0 +1,22 @@
+// 静态方法调用：接收者是具体 struct，编出来是普通 `Call`，
+// 接收者落在 arg0。与 call.rua 的差只在于多了一次字段读。
+struct Acc {
+    v: int
+}
+
+impl Acc {
+    fn add(self, x: int) -> int {
+        self.v + x
+    }
+}
+
+fn main(n: int) -> int {
+    let a = Acc { v: 1 };
+    let i = 0;
+    let s = 0;
+    while i < n {
+        s = s + a.add(i);
+        i = i + 1;
+    }
+    return s;
+}

@@ -1,0 +1,14 @@
+// 真正的"我需要环"场景：互递归。a 的 even 调 b 的 odd，b 的 odd 调 a 的 even
+use b::{ odd };
+
+pub fn even(n: int) -> bool {
+    if n == 0 {
+        return true;
+    }
+    odd(n - 1)
+}
+
+fn main() {
+    print(even(10));
+    print(even(7));
+}

@@ -1,0 +1,213 @@
+//! 指令定义。判别值是**约定的一部分**：反汇编、golden test、以后的 JIT 都按它对齐。
+
+#[repr(u8)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Op {
+    // ── 0x00 ──
+    Nop = 0x00,
+
+    // ── 0x01–0x0F 常量与移动 ──
+    LoadConst = 0x01,
+    Move = 0x02,
+    LoadNone = 0x03,
+    LoadBool = 0x04,
+
+    // ── 0x10–0x1F 算术 / 位运算 ──
+    Add = 0x10,
+    Sub = 0x11,
+    Mul = 0x12,
+    Div = 0x13,
+    Rem = 0x14,
+    Neg = 0x15,
+    BitAnd = 0x16,
+    BitOr = 0x17,
+    BitXor = 0x18,
+    Shl = 0x19,
+    Shr = 0x1A,
+
+    // ── 0x20–0x2F 比较 / 逻辑 ──
+    Eq = 0x20,
+    Ne = 0x21,
+    Lt = 0x22,
+    Le = 0x23,
+    Gt = 0x24,
+    Ge = 0x25,
+    Not = 0x26,
+
+    // ── 0x30–0x3F 类型检查与转换 ──
+    CheckType = 0x30,
+    CheckNotNone = 0x31,
+    ToInt = 0x32,
+    ToFloat = 0x33,
+    ToString = 0x34,
+    TypeOf = 0x35,
+    /// `a = dst(bool), b = src, aux = type_id`：对象类型是它吗。不匹配写 `false`，不抛错。
+    /// `match` 的 struct 解构靠它做"不命中"判定（`CheckType` 是抛错的，不能用于模式匹配）。
+    IsType = 0x36,
+
+    // ── 0x40–0x4F 控制流 ──
+    Jump = 0x40,
+    JumpIf = 0x41,
+    JumpIfNot = 0x42,
+    Return = 0x43,
+    ReturnNone = 0x44,
+
+    // ── 0x50–0x5F 函数与调用 ──
+    Call = 0x50,
+    CallDyn = 0x51,
+    /// 保留：v1 无闭包捕获，不生成这条指令。
+    Closure = 0x52,
+
+    // ── 0x60–0x6F 对象与字段 ──
+    NewObject = 0x60,
+    /// 仅用于对象字面量构造，编译期强制与 `NewObject` 同基本块相邻。
+    InitField = 0x61,
+    GetFieldDyn = 0x62,
+    SetFieldDyn = 0x63,
+    CheckLayout = 0x64,
+    /// 按接收者描述符找方法再调。`a`=返回值槽，`b`=argc（含接收者），
+    /// `aux`=方法名 `SymbolId`；接收者必须已经在 `a+1`。
+    CallMethodDyn = 0x65,
+
+    // ── 0x70–0x7F 数组与字典 ──
+    NewArray = 0x70,
+    ArrayGet = 0x71,
+    ArraySet = 0x72,
+    ArrayPush = 0x73,
+    ArrayLen = 0x74,
+    NewDict = 0x75,
+    DictGet = 0x76,
+    DictSet = 0x77,
+    DictLen = 0x78,
+    /// 多段拼接：`a`=目标槽，`b`=起始槽，`c`=段数。逐段 `ToString` 后
+    /// **一次分配**拼出结果（设计文档 §2.7 的"字符串插值单次分配"）。
+    ConcatN = 0x79,
+    /// `?`：`a`=目标槽，`b`=被检查槽。
+    ///
+    /// - 值是失败的 `Result` → 原样上抛（等价 `Return b`）；
+    /// - 值是 `None` → 上抛 `None`（等价 `ReturnNone`）；
+    /// - 否则把载荷（`Result` 取 `value` 字段，普通值取自身）写进 `a`。
+    ///
+    /// 一条指令吃掉 `GetField + JumpIfNot + GetField`（ADR-007 §5）。
+    TryPropagate = 0x7A,
+
+    // ── 0x80–0x8F 模块与全局 ──
+    LoadModule = 0x80,
+    LoadGlobal = 0x81,
+    StoreGlobal = 0x82,
+    LoadMember = 0x83,
+
+    // ── 0x90–0x9F 杂项 ──
+    Panic = 0x90,
+    GcCheck = 0x91,
+}
+
+impl Op {
+    /// 反汇编助记符。与设计文档 §8.5 的表格逐行对应。
+    pub const fn mnemonic(self) -> &'static str {
+        match self {
+            Op::Nop => "Nop",
+            Op::LoadConst => "LoadConst",
+            Op::Move => "Move",
+            Op::LoadNone => "LoadNone",
+            Op::LoadBool => "LoadBool",
+            Op::Add => "Add",
+            Op::Sub => "Sub",
+            Op::Mul => "Mul",
+            Op::Div => "Div",
+            Op::Rem => "Rem",
+            Op::Neg => "Neg",
+            Op::BitAnd => "BitAnd",
+            Op::BitOr => "BitOr",
+            Op::BitXor => "BitXor",
+            Op::Shl => "Shl",
+            Op::Shr => "Shr",
+            Op::Eq => "Eq",
+            Op::Ne => "Ne",
+            Op::Lt => "Lt",
+            Op::Le => "Le",
+            Op::Gt => "Gt",
+            Op::Ge => "Ge",
+            Op::Not => "Not",
+            Op::CheckType => "CheckType",
+            Op::CheckNotNone => "CheckNotNone",
+            Op::ToInt => "ToInt",
+            Op::ToFloat => "ToFloat",
+            Op::ToString => "ToString",
+            Op::TypeOf => "TypeOf",
+            Op::IsType => "IsType",
+            Op::Jump => "Jump",
+            Op::JumpIf => "JumpIf",
+            Op::JumpIfNot => "JumpIfNot",
+            Op::Return => "Return",
+            Op::ReturnNone => "ReturnNone",
+            Op::Call => "Call",
+            Op::CallDyn => "CallDyn",
+            Op::Closure => "Closure",
+            Op::NewObject => "NewObject",
+            Op::InitField => "InitField",
+            Op::GetFieldDyn => "GetFieldDyn",
+            Op::SetFieldDyn => "SetFieldDyn",
+            Op::CheckLayout => "CheckLayout",
+            Op::CallMethodDyn => "CallMethodDyn",
+            Op::NewArray => "NewArray",
+            Op::ArrayGet => "ArrayGet",
+            Op::ArraySet => "ArraySet",
+            Op::ArrayPush => "ArrayPush",
+            Op::ArrayLen => "ArrayLen",
+            Op::NewDict => "NewDict",
+            Op::DictGet => "DictGet",
+            Op::DictSet => "DictSet",
+            Op::DictLen => "DictLen",
+            Op::ConcatN => "ConcatN",
+            Op::TryPropagate => "TryPropagate",
+            Op::LoadModule => "LoadModule",
+            Op::LoadGlobal => "LoadGlobal",
+            Op::StoreGlobal => "StoreGlobal",
+            Op::LoadMember => "LoadMember",
+            Op::Panic => "Panic",
+            Op::GcCheck => "GcCheck",
+        }
+    }
+
+    /// 该指令在 profile 旁表里是否有意义（设计文档 §8.5 末节）。
+    pub const fn profiles(self) -> bool {
+        matches!(
+            self,
+            Op::Add
+                | Op::Sub
+                | Op::Mul
+                | Op::Div
+                | Op::Rem
+                | Op::Eq
+                | Op::Ne
+                | Op::Lt
+                | Op::Le
+                | Op::Gt
+                | Op::Ge
+                | Op::Call
+                | Op::CallDyn
+                | Op::GetFieldDyn
+                | Op::SetFieldDyn
+                | Op::ArrayGet
+                | Op::DictGet
+        )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn opcode_numbers_are_stable() {
+        assert_eq!(Op::Nop as u8, 0x00);
+        assert_eq!(Op::LoadConst as u8, 0x01);
+        assert_eq!(Op::Add as u8, 0x10);
+        assert_eq!(Op::Not as u8, 0x26);
+        assert_eq!(Op::Return as u8, 0x43);
+        assert_eq!(Op::Closure as u8, 0x52);
+        assert_eq!(Op::DictLen as u8, 0x78);
+        assert_eq!(Op::GcCheck as u8, 0x91);
+    }
+}

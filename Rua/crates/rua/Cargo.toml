@@ -1,0 +1,22 @@
+[package]
+name = "rua"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[features]
+default = ["dynamic-module", "std-time"]
+dynamic-module = []
+jit-hooks = ["rua-vm/jit-hooks"]
+ffi = ["rua-std/ffi"]
+std-time = ["rua-std/std-time"]
+
+[dependencies]
+rua-core.workspace = true
+rua-bytecode.workspace = true
+rua-syntax.workspace = true
+rua-analysis.workspace = true
+rua-compile.workspace = true
+rua-vm.workspace = true
+rua-std.workspace = true
+rua-macros.workspace = true

@@ -1,0 +1,6 @@
+// 反例：Hidden 没有 pub，跨模块引入会被拒绝
+use game::entity::{ Entity, Hidden };
+
+fn main() -> int {
+    0
+}

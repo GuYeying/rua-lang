@@ -1,0 +1,24 @@
+struct P {
+    x: int
+}
+
+impl P {
+    fn new(x: int) -> P {
+        P { x: x }
+    }
+
+    fn double(self) -> int {
+        self.x * 2
+    }
+}
+
+fn main(n: int) -> int {
+    let s = 0;
+    let i = 0;
+    while i < n {
+        let p = P::new(i);
+        s += p.double();
+        i += 1;
+    }
+    s
+}

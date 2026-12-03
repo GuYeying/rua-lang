@@ -1,0 +1,14 @@
+// 对应 Python 的 `s = f"{i}:{s}" if i % 10 == 0 else f"{i}"`。\n// Python 版返回 `len(s)`，那是 C 内建、成本可忽略；Rua 的 string 没有 len\n// 方法（只有 array 有），所以返回 `i` —— 都一样只是防止结果被丢掉。
+fn main(n: int) -> int {
+    let s = "";
+    let i = 0;
+    while i < n {
+        if i % 10 == 0 {
+            s = "{i}:{s}";
+        } else {
+            s = "{i}";
+        }
+        i += 1;
+    }
+    i
+}

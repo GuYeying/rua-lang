@@ -1,0 +1,23 @@
+[workspace]
+resolver = "3"
+members = ["crates/*"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+license = "MIT OR Apache-2.0"
+
+[workspace.dependencies]
+rua-core = { path = "crates/rua-core" }
+rua-bytecode = { path = "crates/rua-bytecode" }
+rua-syntax = { path = "crates/rua-syntax" }
+rua-analysis = { path = "crates/rua-analysis" }
+rua-compile = { path = "crates/rua-compile" }
+rua-vm = { path = "crates/rua-vm" }
+rua-std = { path = "crates/rua-std" }
+rua-macros = { path = "crates/rua-macros" }
+rua = { path = "crates/rua" }
+
+[profile.release]
+lto = "thin"
+codegen-units = 1

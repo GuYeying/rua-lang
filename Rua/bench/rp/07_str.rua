@@ -1,0 +1,12 @@
+// Python 版是 `parts.append("item_" + str(i))` 然后 `"_".join(parts)`。
+// `join` 是 CPython 的 C 内建（单次分配），Rua 没有对应物，所以两边只比
+// "构造 + 追加"这一段；Python 侧对照脚本已经把 join 去掉。
+fn main(n: int) -> int {
+    let parts = [];
+    let i = 0;
+    while i < n {
+        parts.push("item_" + to_string(i));
+        i += 1;
+    }
+    parts.len()
+}

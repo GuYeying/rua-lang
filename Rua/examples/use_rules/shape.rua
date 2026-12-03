@@ -1,0 +1,8 @@
+// 被引用的模块：一个 trait + 一个 struct
+pub trait Shape {
+    fn area() -> float
+}
+
+pub struct Circle {
+    r: float,
+}

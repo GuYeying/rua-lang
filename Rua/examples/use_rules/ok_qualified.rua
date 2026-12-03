@@ -1,0 +1,8 @@
+// 正例 2：只绑模块，符号用限定名写 —— `shape::Shape` 自带出处
+use shape;
+
+impl shape::Shape for shape::Circle {
+    fn area() -> float {
+        3.14
+    }
+}

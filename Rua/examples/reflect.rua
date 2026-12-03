@@ -1,0 +1,26 @@
+// 反射的三个用途：类型名、字段名、按名字取值。
+// 一条 `dump` 覆盖所有 struct —— 加字段不用改它。
+use std::reflect;
+
+struct Player {
+    name: string,
+    hp: int
+}
+
+struct Item {
+    id: int,
+    price: float
+}
+
+fn dump(v) {
+    let t = reflect::type_of(v);
+    print("-- " + reflect::name(t));
+    for f in reflect::fields(t) {
+        print(f + " = " + to_string(reflect::get(v, f)));
+    }
+}
+
+fn main() {
+    dump(Player { name: "Kai", hp: 70 });
+    dump(Item { id: 3, price: 9.5 });
+}

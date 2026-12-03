@@ -1,0 +1,3 @@
+pub fn bump(n: int) -> int {
+    n + 1
+}

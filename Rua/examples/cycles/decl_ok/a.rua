@@ -1,0 +1,10 @@
+// 声明环，合法：a 需要 b 的 struct，b 需要 a 的 trait
+use b;
+
+pub trait Shape {
+    fn area() -> float
+}
+
+fn describe() -> str {
+    "shape"
+}

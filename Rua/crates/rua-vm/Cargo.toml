@@ -1,0 +1,13 @@
+[package]
+name = "rua-vm"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[features]
+default = []
+jit-hooks = []
+
+[dependencies]
+rua-core.workspace = true
+rua-bytecode.workspace = true

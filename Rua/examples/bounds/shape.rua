@@ -1,0 +1,13 @@
+pub trait Shape {
+    fn area() -> float
+}
+
+pub struct Circle { r: float }
+
+impl Shape for Circle {
+    fn area() -> float {
+        3.14
+    }
+}
+
+pub struct Square { side: float }

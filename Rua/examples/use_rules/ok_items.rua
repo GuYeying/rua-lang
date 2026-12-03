@@ -1,0 +1,8 @@
+// 正例 1：显式引入项
+use shape::{ Shape, Circle };
+
+impl Shape for Circle {
+    fn area() -> float {
+        3.14
+    }
+}

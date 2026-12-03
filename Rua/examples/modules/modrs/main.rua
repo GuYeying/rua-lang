@@ -1,0 +1,5 @@
+use game;
+
+fn main() -> int {
+    0
+}

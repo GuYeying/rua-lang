@@ -1,0 +1,535 @@
+//! 模块图：`use` → loader → 递归加载 → 拓扑序 → 逐模块分析。
+//!
+//! 这是"多文件项目"那一步。三条规则（设计文档 §6.1）：
+//!
+//! 1. **`use` 是编译期行为**：没有运行时动态导入，加载全部发生在编译前。
+//! 2. **`std` 是内建命名空间**：`use std::gc` 不去磁盘找 `std/gc.rua`，直接放行（由 `rua-std` 提供）。
+//! 3. **环按 SCC 分级**（设计文档 §6.4）：只含声明的环合法；环里出现"加载时必须
+//!    执行"的代码才是错误。判定集中在 [`Loader::check_init_cycles`]。
+//!
+//! 跨模块可见性是**显式**的：模块 B 的符号只有被 A `use` 之后 A 才看得见，
+//! 否则就是未定义的名字 —— 和变量一个待遇。
+
+use std::collections::HashMap;
+
+use rua_core::ModuleLoader;
+use rua_syntax::ast::{Item, Module};
+use rua_syntax::{Diagnostic, Span};
+
+use crate::{analyze_parts, ExternalSymbols, ModuleExports, Symbols, TypeTable};
+
+/// 一个已加载并分析过的模块。
+pub struct LoadedModule {
+    /// 逻辑路径：`game.entity`
+    pub logical: String,
+    /// 交给 loader 的源码（诊断渲染要用它取行）
+    pub src: String,
+    pub module: Module,
+    pub symbols: Symbols,
+    /// 表达式级类型标注（JIT 元数据来源）
+    pub types: TypeTable,
+    /// 语法错误 + 加载错误 + 语义诊断，全部属于这个模块。
+    pub diagnostics: Vec<Diagnostic>,
+}
+
+impl LoadedModule {
+    /// 诊断里显示的路径：`game/entity.rua`
+    pub fn display_path(&self) -> String {
+        format!("{}.rua", self.logical.replace('.', "/"))
+    }
+
+    /// 交给后端编译：转成 `AnalyzedProgram`（**不重算**任何东西）。
+    pub fn into_program(self) -> crate::AnalyzedProgram {
+        crate::AnalyzedProgram {
+            module: self.module,
+            symbols: self.symbols,
+            diagnostics: self.diagnostics,
+            types: self.types,
+        }
+    }
+}
+
+/// 模块图。
+pub struct ModuleGraph {
+    pub entry: String,
+    /// 加载顺序（按下标）；`order` 是拓扑序，被依赖的在前。
+    pub modules: Vec<LoadedModule>,
+    pub order: Vec<usize>,
+    /// 环（强连通分量，size > 1 或自环）。
+    ///
+    /// **有环不等于有错**：环里只要全是声明（`fn` / `struct` / `enum` / `trait` /
+    /// `impl`），就按 SCC 联合检查，合法。只有"初始化环"才是 error。
+    pub cycles: Vec<Vec<String>>,
+}
+
+impl ModuleGraph {
+    pub fn module(&self, logical: &str) -> Option<&LoadedModule> {
+        self.modules.iter().find(|m| m.logical == logical)
+    }
+
+    pub fn has_errors(&self) -> bool {
+        self.modules.iter().any(|m| {
+            m.diagnostics
+                .iter()
+                .any(|d| d.severity == rua_syntax::Severity::Error)
+        })
+    }
+
+    pub fn error_count(&self) -> usize {
+        self.modules
+            .iter()
+            .flat_map(|m| m.diagnostics.iter())
+            .filter(|d| d.severity == rua_syntax::Severity::Error)
+            .count()
+    }
+
+    pub fn diagnostics(&self) -> usize {
+        self.modules.iter().map(|m| m.diagnostics.len()).sum()
+    }
+}
+
+enum Dep {
+    Resolved,
+    Missing,
+    Cycle,
+}
+
+struct Loader<'a> {
+    loader: &'a dyn ModuleLoader,
+    state: HashMap<String, State>,
+    index: HashMap<String, usize>,
+    modules: Vec<LoadedModule>,
+    order: Vec<usize>,
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum State {
+    Visiting,
+    Done,
+}
+
+/// 从入口模块加载整张图。
+///
+/// `entry` 是逻辑路径（`game.main`），不是文件路径 —— 文件怎么找是 loader 的事。
+pub fn load(entry: &str, loader: &dyn ModuleLoader) -> ModuleGraph {
+    load_with(entry, loader, &ExternalSymbols::default())
+}
+
+/// 同上，额外带一份全局外部声明（`.ruai` / 宿主注册），对所有模块可见。
+pub fn load_with(
+    entry: &str,
+    loader: &dyn ModuleLoader,
+    globals: &ExternalSymbols,
+) -> ModuleGraph {
+    let mut l = Loader {
+        loader,
+        state: HashMap::new(),
+        index: HashMap::new(),
+        modules: Vec::new(),
+        order: Vec::new(),
+    };
+
+    l.visit(entry, None, Span::empty());
+
+    // 环在 DFS 阶段只标记不判罚：算出 SCC 才知道"这个环里有没有会执行的东西"
+    let (_scc_of, cycles) = l.compute_sccs();
+    l.check_init_cycles(&cycles);
+    l.analyze_all(globals);
+
+    let cycles: Vec<Vec<String>> = cycles
+        .iter()
+        .map(|c| c.iter().map(|&i| l.modules[i].logical.clone()).collect())
+        .collect();
+
+    ModuleGraph {
+        entry: entry.to_string(),
+        modules: l.modules,
+        order: l.order,
+        cycles,
+    }
+}
+
+impl Loader<'_> {
+    /// 一条 `use` 指向哪个模块。
+    ///
+    /// * 花括号形态（`use a::b::{ X }`）：`path` 必然是模块，直接用
+    /// * 无花括号：取**最长的、真实存在的**前缀 —— `use game::entity::Entity;` 里
+    ///   `game::entity::Entity` 不是模块，`game::entity` 是
+    fn use_module(&self, u: &rua_syntax::ast::UseDecl) -> String {
+        if u.items.is_some() {
+            return u.path.join(".");
+        }
+        for k in (1..=u.path.len()).rev() {
+            let m = u.path[..k].join(".");
+            if is_builtin_namespace(&m) || self.loader.exists(&m) {
+                return m;
+            }
+        }
+        // 一段都不存在：按"最后一段是项"理解，报父路径 —— 让 `visit` 在用户写的那行
+        // `use` 上提示"模块未找到"。只有一段时就报它自己（没有父路径可退）。
+        if u.path.len() <= 1 {
+            return u.path.join(".");
+        }
+        u.path[..u.path.len() - 1].join(".")
+    }
+
+    /// 直接依赖边（只含已成功加载的模块）。
+    fn adjacency(&self) -> Vec<Vec<usize>> {
+        self.modules
+            .iter()
+            .map(|m| {
+                m.module
+                    .items
+                    .iter()
+                    .filter_map(|item| match item {
+                        Item::Use(u) => {
+                            let p = self.use_module(u);
+                            self.index.get(&p).copied()
+                        }
+                        _ => None,
+                    })
+                    .collect()
+            })
+            .collect()
+    }
+
+    /// Tarjan 求强连通分量。返回 `(每个模块的 SCC 编号, 环列表)`。
+    ///
+    /// 环 = size > 1 的 SCC，或带自环的单点 SCC。列表内按模块下标排序，
+    /// 保证同样的输入永远得到同样的顺序（golden test 依赖这点）。
+    fn compute_sccs(&self) -> (Vec<usize>, Vec<Vec<usize>>) {
+        let adj = self.adjacency();
+        let n = adj.len();
+        let mut t = Tarjan {
+            index: vec![u32::MAX; n],
+            low: vec![0; n],
+            on_stack: vec![false; n],
+            stack: Vec::new(),
+            next: 0,
+            scc: vec![0; n],
+            out: Vec::new(),
+        };
+        for v in 0..n {
+            if t.index[v] == u32::MAX {
+                t.dfs(&adj, v);
+            }
+        }
+
+        let mut cycles = Vec::new();
+        for comp in &t.out {
+            let self_loop = adj[comp[0]].contains(&comp[0]);
+            if comp.len() > 1 || self_loop {
+                let mut c = comp.clone();
+                c.sort_unstable();
+                cycles.push(c);
+            }
+        }
+        (t.scc, cycles)
+    }
+
+    /// **唯一**因为环而失败的情形：环里有"模块加载时必须执行"的代码。
+    ///
+    /// 现在 Rua 的顶层只有声明（`fn` / `struct` / `enum` / `trait` / `impl` / `use`），
+    /// 所以这条分支目前不可达 —— 它是给"以后加顶层 `let` / 全局初始化"留的闸门。
+    /// 加顶层项时 `has_init_code` 会因为 match 不穷尽而编译失败，逼着先回答这个问题。
+    fn check_init_cycles(&mut self, cycles: &[Vec<usize>]) {
+        for cyc in cycles {
+            let Some((bad, span)) = cyc
+                .iter()
+                .find_map(|&i| has_init_code(&self.modules[i].module).map(|s| (i, s)))
+            else {
+                continue;
+            };
+            let names: Vec<String> = cyc
+                .iter()
+                .map(|&i| self.modules[i].logical.clone())
+                .collect();
+            let others = names
+                .iter()
+                .filter(|n| **n != self.modules[bad].logical)
+                .cloned()
+                .collect::<Vec<_>>()
+                .join("、");
+
+            let diag = Diagnostic::error(
+                format!(
+                    "初始化环：`{}` 与 {others} 互相依赖，且环内含有模块初始化代码",
+                    self.modules[bad].logical
+                ),
+                span,
+            )
+            .with_note("环内模块在加载时都要先执行初始化，先后顺序无法定义")
+            .with_note("把初始化写进函数、由入口显式调用；或断开这个环");
+            self.modules[bad].diagnostics.push(diag);
+        }
+    }
+    fn visit(&mut self, logical: &str, importer: Option<usize>, span: Span) -> Dep {
+        match self.state.get(logical) {
+            Some(State::Done) => return Dep::Resolved,
+            Some(State::Visiting) => {
+                // 回到栈上的节点 = 找到了一个环。
+                //
+                // **这里不报错**：环本身合不合法，要等整张图加载完、算出 SCC
+                // 之后才能判断（见 `check_init_cycles`）。DFS 阶段只知道"有环"，
+                // 不知道环里有没有模块初始化代码。
+                return Dep::Cycle;
+            }
+            None => {}
+        }
+
+        let src = match self.loader.load(logical) {
+            Ok(s) => s,
+            Err(rua_core::LoaderError::NotFound) => {
+                if let Some(i) = importer {
+                    let rel = logical.replace('.', "/");
+                    let path = format!("{rel}.rua");
+                    let mut d = Diagnostic::error(
+                        format!("模块 `{logical}` 未找到（期望文件 {path}）"),
+                        span,
+                    )
+                    .with_note("检查 `use` 路径拼写，或确认文件在 loader 的根目录下");
+                    // Rust 用户的肌肉记忆是 `mod.rs`，这里给一条能直接照做的提示
+                    if self.loader.exists(&format!("{logical}.mod")) {
+                        d = d.with_note(format!(
+                            "发现 `{rel}/mod.rua`：Rua 没有 `mod.rs`，把它改名为 `{rel}.rua`，\
+                             目录留给子模块"
+                        ));
+                    }
+                    self.modules[i].diagnostics.push(d);
+                }
+                return Dep::Missing;
+            }
+            Err(rua_core::LoaderError::Io(e)) => {
+                if let Some(i) = importer {
+                    self.modules[i].diagnostics.push(Diagnostic::error(
+                        format!("模块 `{logical}` 读取失败：{e}"),
+                        span,
+                    ));
+                }
+                return Dep::Missing;
+            }
+            Err(rua_core::LoaderError::Refused(why)) => {
+                if let Some(i) = importer {
+                    self.modules[i].diagnostics.push(Diagnostic::error(
+                        format!("模块 `{logical}` 被拒绝加载：{why}"),
+                        span,
+                    ));
+                }
+                return Dep::Missing;
+            }
+        };
+
+        self.state.insert(logical.to_string(), State::Visiting);
+
+        let (module, bag) = rua_syntax::parse_source(&src.text);
+        // 先只收集符号，语义检查等依赖到齐后统一做
+        let (symbols, types, _) = analyze_parts(&module, &ExternalSymbols::default());
+
+        let idx = self.modules.len();
+        self.modules.push(LoadedModule {
+            logical: logical.to_string(),
+            src: src.text,
+            module,
+            symbols,
+            types,
+            diagnostics: bag.into_items(),
+        });
+        self.index.insert(logical.to_string(), idx);
+
+        // 依赖清单先取出来，避免边遍历边可变借用
+        let deps: Vec<(String, Span)> = self.modules[idx]
+            .module
+            .items
+            .iter()
+            .filter_map(|item| match item {
+                Item::Use(u) => {
+                    let logical = self.use_module(u);
+                    if is_builtin_namespace(&logical) {
+                        None
+                    } else {
+                        Some((logical, u.span))
+                    }
+                }
+                _ => None,
+            })
+            .collect();
+
+        for (dep, dep_span) in deps {
+            self.visit(&dep, Some(idx), dep_span);
+        }
+
+        self.state.insert(logical.to_string(), State::Done);
+        self.order.push(idx);
+        Dep::Resolved
+    }
+
+    /// 依赖齐了之后再逐模块做语义检查。
+    fn analyze_all(&mut self, globals: &ExternalSymbols) {
+        // 全程序的 impl 表先算出来：`impl A for T` 可以写在第三个模块里，
+        // 只看直接依赖会漏，漏了就会对合法代码报错（§3.6.1）。
+        let program_impls: Vec<(Option<String>, String)> = self
+            .modules
+            .iter()
+            .flat_map(|m| m.symbols.impls.iter())
+            .map(|i| (i.trait_name.clone(), i.target.clone()))
+            .collect();
+
+        for idx in 0..self.modules.len() {
+            let deps: Vec<String> = self.modules[idx]
+                .module
+                .items
+                .iter()
+                .filter_map(|item| match item {
+                    Item::Use(u) => Some(self.use_module(u)),
+                    _ => None,
+                })
+                .filter(|p| !is_builtin_namespace(p))
+                .collect();
+
+            let mut ext = ExternalSymbols::default();
+            merge(globals, &mut ext);
+            let mut complete = true;
+            for dep in &deps {
+                match self.index.get(dep).map(|i| *i) {
+                    Some(dep_idx) => export_into(dep, &self.modules[dep_idx].symbols, &mut ext),
+                    // 依赖没加载成功：不能断言"外部名字不存在"，退化为 warning 档
+                    None => complete = false,
+                }
+            }
+            // `use` 的名字解析要知道"哪些是模块"：`use a::b;` 的 b 是模块还是项靠它判
+            ext.modules = self.index.keys().cloned().collect();
+            ext.assume_complete = complete;
+            ext.impls = program_impls.clone();
+
+            let (symbols, types, diags) = analyze_parts(&self.modules[idx].module, &ext);
+            self.modules[idx].symbols = symbols;
+            self.modules[idx].types = types;
+            self.modules[idx].diagnostics.extend(diags);
+        }
+    }
+}
+
+/// 模块加载时是否要执行代码？要，返回第一条初始化项的 span。
+///
+/// **故意不写通配分支**：新增 `Item` 变体时这里会编译失败，逼着先回答
+/// "它是不是模块加载时要执行的代码"。答错就是初始化顺序 bug，而那种 bug
+/// 只在环出现时才现形，极难查。
+fn has_init_code(module: &Module) -> Option<Span> {
+    module.items.iter().find_map(|item| match item {
+        Item::Use(_) | Item::Fn(_) | Item::Struct(_) | Item::Enum(_) | Item::Trait(_)
+        | Item::Impl(_) => None,
+    })
+}
+
+/// Tarjan 的工作状态。递归实现：模块图深度以百计，不会爆栈。
+struct Tarjan {
+    index: Vec<u32>,
+    low: Vec<u32>,
+    on_stack: Vec<bool>,
+    stack: Vec<usize>,
+    next: u32,
+    scc: Vec<usize>,
+    out: Vec<Vec<usize>>,
+}
+
+impl Tarjan {
+    fn dfs(&mut self, adj: &[Vec<usize>], v: usize) {
+        self.index[v] = self.next;
+        self.low[v] = self.next;
+        self.next += 1;
+        self.stack.push(v);
+        self.on_stack[v] = true;
+
+        for &w in &adj[v] {
+            if self.index[w] == u32::MAX {
+                self.dfs(adj, w);
+                self.low[v] = self.low[v].min(self.low[w]);
+            } else if self.on_stack[w] {
+                self.low[v] = self.low[v].min(self.index[w]);
+            }
+        }
+
+        if self.low[v] == self.index[v] {
+            let id = self.out.len();
+            let mut comp = Vec::new();
+            while let Some(w) = self.stack.pop() {
+                self.on_stack[w] = false;
+                self.scc[w] = id;
+                comp.push(w);
+                if w == v {
+                    break;
+                }
+            }
+            comp.sort_unstable();
+            self.out.push(comp);
+        }
+    }
+}
+
+fn merge(from: &ExternalSymbols, into: &mut ExternalSymbols) {
+    // globals 是宿主 prelude：不需要 `use` 就能见（`.ruai` 的语义）
+    into.prelude.extend(from.prelude.iter().cloned());
+    for (name, info) in &from.traits {
+        into.traits
+            .entry(name.clone())
+            .or_insert_with(|| info.clone());
+    }
+    for (name, span) in &from.structs {
+        into.structs.entry(name.clone()).or_insert(*span);
+    }
+    for (name, sig) in &from.fns {
+        into.fns.entry(name.clone()).or_insert_with(|| sig.clone());
+    }
+}
+
+/// `std` 是内建命名空间，不落盘（设计文档 §6.1）。
+fn is_builtin_namespace(logical: &str) -> bool {
+    logical == "std" || logical.starts_with("std.")
+}
+
+/// 把一个模块导出的东西并进外部表。**只导出带 `pub` 的**；其余记进
+/// `ModuleExports.private`，好让引用方报"是私有的"而不是"不存在"。
+///
+/// `logical` 是模块逻辑名（`game.entity`）：它让引用方能回答
+/// "这个模块到底有没有 X"，而不是拿一张合并表瞎猜。
+fn export_into(logical: &str, sym: &Symbols, into: &mut ExternalSymbols) {
+    let is_pub = |name: &String| sym.pub_names.contains(name);
+    let mut face = ModuleExports::default();
+
+    let all_names = sym
+        .structs
+        .keys()
+        .chain(sym.enums.keys())
+        .chain(sym.traits.keys())
+        .chain(sym.functions.keys());
+    for name in all_names {
+        if is_pub(name) {
+            face.names.insert(name.clone());
+        } else {
+            face.private.insert(name.clone());
+            into.private.insert(name.clone());
+        }
+    }
+    into.exports.insert(logical.to_string(), face);
+
+    for (name, info) in &sym.structs {
+        if is_pub(name) {
+            into.structs.insert(name.clone(), info.span);
+        }
+    }
+    for (name, info) in &sym.enums {
+        if is_pub(name) {
+            into.structs.insert(name.clone(), info.span);
+        }
+    }
+    for (name, info) in &sym.traits {
+        if is_pub(name) {
+            into.traits.insert(name.clone(), info.clone());
+        }
+    }
+    for (name, sig) in &sym.functions {
+        if is_pub(name) {
+            into.fns.insert(name.clone(), sig.clone());
+        }
+    }
+}

@@ -1,0 +1,32 @@
+struct Player {
+    name: string,
+    hp: int
+}
+
+impl Player {
+    // 关联函数：没有 self，靠 `Player::new` 调
+    fn new(name: string, hp: int) -> Player {
+        Player { name: name, hp: hp }
+    }
+
+    // 方法：显式 self
+    fn take(self, dmg: int) {
+        self.hp = self.hp - dmg;
+    }
+
+    fn alive(self) -> bool {
+        self.hp > 0
+    }
+}
+
+fn main() {
+    let p = Player::new("Kai", 100);
+    print(p.name);
+    p.take(30);
+    print(p.hp);
+    // 同一件事的另一种写法：方法就是普通函数，self 是第一个参数
+    Player::take(p, 80);
+    print(p.hp);
+    print(p.alive());
+    print(Player::alive(p));
+}
