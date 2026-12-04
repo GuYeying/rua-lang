@@ -87,6 +87,14 @@ fn prefix_items(items: Vec<Item>, prefix: &str, mod_pub: bool) -> Vec<Item> {
                 Item::Impl(i)
             }
             Item::Use(u) => Item::Use(u),
+            Item::TypeAlias(mut t) => {
+                t.name = format!("{prefix}::{}", t.name);
+                t.is_pub = t.is_pub && mod_pub;
+                // 目标类型的名字**不加前缀**：`mod geo { type P = Point; }` 里的
+                // `Point` 究竟是本层的 `geo::Point` 还是外层的 `Point`，展平后已无法
+                // 区分。要求用户在 mod 内写全限定名，比猜一个更容易解释。
+                Item::TypeAlias(t)
+            }
         })
         .collect()
 }
@@ -266,11 +274,14 @@ impl<'a> Parser<'a> {
                 self.parse_impl().map(|i| vec![Item::Impl(i)])
             }
             TokenKind::Keyword(Kw::Mod) => self.parse_mod(is_pub),
+            TokenKind::Keyword(Kw::Type) => {
+                self.parse_type_alias(is_pub).map(|t| vec![Item::TypeAlias(t)])
+            }
             other => {
                 let sp = self.span();
                 let d = other.describe();
                 self.err(
-                    format!("期望 item（use / fn / struct / enum / trait / impl / mod），实际是 {d}"),
+                    format!("期望 item（use / fn / struct / enum / trait / impl / mod / type），实际是 {d}"),
                     sp,
                 );
                 None
@@ -364,6 +375,7 @@ impl<'a> Parser<'a> {
                     | TokenKind::Keyword(Kw::Trait)
                     | TokenKind::Keyword(Kw::Impl)
                     | TokenKind::Keyword(Kw::Mod)
+                    | TokenKind::Keyword(Kw::Type)
             ) {
                 return;
             }
@@ -749,6 +761,40 @@ impl<'a> Parser<'a> {
             }
         }
         true
+    }
+
+    /// `type A = B;` —— 编译期类型别名（ADR-014）。
+    ///
+    /// 只认这一种形态：没有泛型参数、没有 `where`、没有新类型。别名的全部语义
+    /// 就是"写下这个名字的地方，等于写下目标类型"—— 分析阶段展开，运行期不留痕迹。
+    fn parse_type_alias(&mut self, is_pub: bool) -> Option<TypeAliasDecl> {
+        let start = self.bump().span; // type
+        let (name, _) = self.expect_ident("类型别名")?;
+        if !self.eat_punct(P::Eq) {
+            let sp = self.span();
+            self.err("类型别名必须写 `= 目标类型`", sp);
+            self.skip_to(&[P::Semi]);
+            self.eat_punct(P::Semi);
+            return None;
+        }
+        let ty = match self.parse_type() {
+            Some(t) => t,
+            None => {
+                self.skip_to(&[P::Semi]);
+                self.eat_punct(P::Semi);
+                return None;
+            }
+        };
+        if !self.eat_punct(P::Semi) {
+            let sp = self.span();
+            self.err("类型别名末尾要 `;`", sp);
+        }
+        Some(TypeAliasDecl {
+            is_pub,
+            name,
+            ty,
+            span: start.to(self.prev_span()),
+        })
     }
 
     fn parse_struct(&mut self, is_pub: bool) -> Option<StructDecl> {        let start = self.bump().span; // struct

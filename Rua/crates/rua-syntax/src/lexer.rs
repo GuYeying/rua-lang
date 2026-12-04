@@ -47,6 +47,11 @@ pub enum Keyword {
     Mod,
     /// `as`：运行期类型断言（`x as Point`），不是转换。
     As,
+    /// `type`：编译期类型别名（`type Cells = array<array<int>>;`）。
+    ///
+    /// **纯编译期**：别名在分析阶段展开成目标类型，运行期没有任何痕迹
+    /// —— 没有新类型、没有新 descriptor、没有新指令，见 ADR-014。
+    Type,
 }
 
 impl Keyword {
@@ -79,6 +84,7 @@ impl Keyword {
             "pub" => Self::Pub,
             "mod" => Self::Mod,
             "as" => Self::As,
+            "type" => Self::Type,
             _ => return None,
         })
     }
@@ -112,6 +118,7 @@ impl Keyword {
             Self::Pub => "pub",
             Self::Mod => "mod",
             Self::As => "as",
+            Self::Type => "type",
         }
     }
 

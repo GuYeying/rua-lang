@@ -26,7 +26,7 @@ use rua_syntax::ast::{
 };
 use rua_syntax::{Diagnostic, Span};
 
-use crate::{MethodSig, Symbols, StructInfo};
+use crate::{KnownTypes, MethodSig, Symbols, TypeAliasInfo};
 
 // ---------------------------------------------------------------- 类型
 
@@ -229,6 +229,51 @@ impl TyRef {
     pub fn is_dynamic(&self) -> bool {
         self.ty.is_dynamic()
     }
+
+    /// 展开类型别名后转成 `TyRef`（ADR-014）。
+    ///
+    /// `aliases` 为空时与 [`TyRef::from_ref`] 完全等价。展开是**纯编译期**动作：
+    /// 别名不产生任何运行期表示，所以展开多少次都不影响生成的代码。
+    ///
+    /// 环已经在 `check_alias_cycles` 拦下；这里的深度上限只是防御
+    /// （也挡住 `type A = array<A>;` 这种间接自引用，它不算"环"但同样无解）。
+    pub fn resolve(r: &TypeRef, aliases: &HashMap<String, TypeAliasInfo>) -> TyRef {
+        Self::resolve_depth(r, aliases, 0)
+    }
+
+    fn resolve_depth(r: &TypeRef, aliases: &HashMap<String, TypeAliasInfo>, depth: u8) -> TyRef {
+        if depth > 32 {
+            return Self::new(Ty::Dynamic);
+        }
+        // `impl X` 不是别名位置：它要的是"实现了 X"这个约束，不是 X 本身。
+        if !r.is_impl {
+            if let Some(info) = aliases.get(&r.name) {
+                let mut t = Self::resolve_depth(&info.ty, aliases, depth + 1);
+                // `type X = int;` 之后写 `X?` 仍是可空 —— 可空位挂在**使用处**，
+                // 不随别名走，否则 `type X = int?;` 会让所有 X 都变可空。
+                t.nullable |= r.nullable;
+                return t;
+            }
+        }
+        let ty = if r.is_impl {
+            Ty::Named(r.name.clone())
+        } else if r.name == "array" && r.args.len() == 1 {
+            Ty::ArrayOf(Box::new(
+                Self::resolve_depth(&r.args[0], aliases, depth + 1).ty,
+            ))
+        } else if r.name == "dict" && r.args.len() == 2 {
+            Ty::DictOf(
+                Box::new(Self::resolve_depth(&r.args[0], aliases, depth + 1).ty),
+                Box::new(Self::resolve_depth(&r.args[1], aliases, depth + 1).ty),
+            )
+        } else {
+            Ty::from_name(&r.name)
+        };
+        Self {
+            ty,
+            nullable: r.nullable,
+        }
+    }
 }
 
 // ---------------------------------------------------------------- 标注表
@@ -295,9 +340,12 @@ pub fn infer_module(
     symbols: &Symbols,
     impls: &[(Option<String>, String)],
     impls_complete: bool,
+    known: &KnownTypes,
 ) -> (TypeTable, Vec<Diagnostic>) {
     let mut inf = Infer {
         symbols,
+        aliases: &symbols.aliases,
+        known,
         impls,
         impls_complete,
         table: TypeTable::default(),
@@ -320,6 +368,11 @@ pub fn infer_module(
 
 struct Infer<'a> {
     symbols: &'a Symbols,
+    /// 类型别名表（ADR-014）。展开在每个使用点发生，不在收集期。
+    aliases: &'a HashMap<String, TypeAliasInfo>,
+    /// "这个名字是不是一个真类型"的答案表。没有它，拼错的名字只能落到
+    /// `Named` 然后被当成动态放行 —— 那正是 `Piont` 一直没被拦下的原因。
+    known: &'a KnownTypes,
     /// 全程序 impl 表，用来回答"这个具名类型实现了 trait 吗"
     impls: &'a [(Option<String>, String)],
     /// impl 表是否可信：有依赖没加载成功时为 `false`，此时不做 trait 断言
@@ -333,20 +386,73 @@ impl<'a> Infer<'a> {
         self.diags.push(Diagnostic::error(msg, span));
     }
 
+    /// 解析标注位置上的类型引用：先查名字是否存在，再展开别名。
+    ///
+    /// 顺序有意义：**先查名字**，这样 `p: Piont` 报的是"未定义的类型 Piont"，
+    /// 而不是被展开成一个空的 `Named("Piont")` 悄悄放行。
+    fn resolve_ref(&mut self, r: &TypeRef) -> TyRef {
+        crate::check_type_ref(self.known, r, &mut self.diags);
+        let al = self.aliases;
+        TyRef::resolve(r, al)
+    }
+
+    fn resolve_opt(&mut self, r: &Option<TypeRef>) -> TyRef {
+        match r {
+            Some(t) => self.resolve_ref(t),
+            None => TyRef::new(Ty::Dynamic),
+        }
+    }
+
+    /// 两个具名类型是不是同一个。
+    ///
+    /// 只比末段：`game::Player` 与 `Player` 视为同一个（与全仓库既有的
+    /// 末段比对约定一致）。跨模块同名不同 struct 会被误判相等 —— v1 接受，
+    /// 真正可靠的比较要 `TypeId`，那是 emit 阶段的事。
+    fn same_named(&self, a: &str, b: &str) -> bool {
+        last_seg(a) == last_seg(b)
+    }
+
+    fn struct_fields(&self, name: &str) -> Option<&Vec<crate::FieldInfo>> {
+        if let Some(s) = self.symbols.structs.get(name) {
+            return Some(&s.fields);
+        }
+        let short = last_seg(name);
+        if let Some(s) = self.symbols.structs.get(short) {
+            return Some(&s.fields);
+        }
+        // 末段唯一匹配：`mod geo { struct Point }` 注册的 key 是 `geo::Point`，
+        // 而源码里写的是 `Point`。多个模块同名时返回 None —— 不猜。
+        let mut hit: Option<&Vec<crate::FieldInfo>> = None;
+        for (k, v) in &self.symbols.structs {
+            if last_seg(k) == short {
+                if hit.is_some() {
+                    return None;
+                }
+                hit = Some(&v.fields);
+            }
+        }
+        hit
+    }
+
+    /// 期望的位置上写的是不是一个 trait 名。
+    fn is_known_trait(&self, name: &str) -> bool {
+        self.known.is_trait(name)
+    }
+
     fn function(&mut self, f: &FnDecl, key: String) {
         let Some(body) = &f.body else { return };
 
-        let ret = TyRef::from_opt(&f.ret);
-        let params: Vec<LocalTy> = f
-            .params
-            .iter()
-            .map(|p| LocalTy {
+        let ret = self.resolve_opt(&f.ret);
+        let mut params: Vec<LocalTy> = Vec::new();
+        for p in &f.params {
+            let ty = self.resolve_opt(&p.ty);
+            params.push(LocalTy {
                 name: p.name.clone(),
-                ty: TyRef::from_opt(&p.ty),
+                ty,
                 annotated: p.ty.is_some(),
                 span: p.span,
-            })
-            .collect();
+            });
+        }
 
         let mut fns = FnScope {
             owner: self,
@@ -382,27 +488,46 @@ impl<'a> Infer<'a> {
         });
     }
 
-    /// 已知类型名时取 struct 字段类型。
-    fn field_type(&self, ty: &Ty, field: &str) -> Ty {
+    /// 已知类型名时取 struct 字段类型。**字段不存在就报**（以前静默返回
+    /// `Dynamic`，于是 `p.xx` 拼错也要等运行期才炸）。
+    fn field_type(&mut self, ty: &Ty, field: &str, span: Span) -> Ty {
         let Ty::Named(name) = ty else {
             return Ty::Dynamic;
         };
-        match self.symbols.structs.get(name) {
-            Some(StructInfo { fields, .. }) => fields
+        // 先取再报：`struct_fields` 借 `&self`，`error` 要 `&mut self`，不能同时
+        let found = self.struct_fields(name).map(|fields| {
+            fields
                 .iter()
                 .find(|f| f.name == field)
-                .map(|f| TyRef::from_ref(&f.ty).ty)
-                .unwrap_or(Ty::Dynamic),
+                .map(|f| f.ty.clone())
+        });
+        match found {
+            Some(Some(t)) => {
+                let al = self.aliases;
+                TyRef::resolve(&t, al).ty
+            }
+            Some(None) => {
+                self.error(
+                    format!(
+                        "struct `{}` 没有字段 `{}`",
+                        last_seg(name),
+                        field
+                    ),
+                    span,
+                );
+                Ty::Dynamic
+            }
+            // 不是本模块已知 struct（trait 对象 / 外部类型）：不猜
             None => Ty::Dynamic,
         }
     }
 
     fn struct_field_tys(&self, name: &str) -> Option<Vec<(String, TyRef)>> {
-        let s = self.symbols.structs.get(name)?;
+        let fields = self.struct_fields(name)?;
         Some(
-            s.fields
+            fields
                 .iter()
-                .map(|f| (f.name.clone(), TyRef::from_ref(&f.ty)))
+                .map(|f| (f.name.clone(), TyRef::resolve(&f.ty, self.aliases)))
                 .collect(),
         )
     }
@@ -470,6 +595,15 @@ impl FnScope<'_, '_> {
         self.scopes.push(HashMap::new());
     }
 
+    /// 展开别名并查名字（委托给 `Infer`：它才有别名表与已知类型表）。
+    fn resolve_ref(&mut self, r: &TypeRef) -> TyRef {
+        self.owner.resolve_ref(r)
+    }
+
+    fn resolve_opt(&mut self, r: &Option<TypeRef>) -> TyRef {
+        self.owner.resolve_opt(r)
+    }
+
     fn pop(&mut self) {
         self.scopes.pop();
     }
@@ -482,7 +616,7 @@ impl FnScope<'_, '_> {
             let is_last = idx + 1 == block.stmts.len();
             match stmt {
                 Stmt::Let(l) => {
-                    let declared = TyRef::from_opt(&l.ty);
+                    let declared = self.resolve_opt(&l.ty);
                     let value = self.expr(&l.value);
                     if l.ty.is_some() {
                         self.check_value(&value, &declared, l.value.span, "局部变量");
@@ -559,7 +693,7 @@ impl FnScope<'_, '_> {
             //
             // 内层不求值类型也不报错：`any` 本来就什么都能断言成什么，
             // 运行期才验。但目标类型的名字如果是拼错的，交给 emit 报。
-            ExprKind::Cast { ty, .. } => TyRef::from_ref(ty),
+            ExprKind::Cast { ty, .. } => self.resolve_ref(ty),
 
             ExprKind::Unary { op, rhs } => {
                 let t = self.expr(rhs);
@@ -629,7 +763,7 @@ impl FnScope<'_, '_> {
 
             ExprKind::Field { obj, name, .. } => {
                 let t = self.expr(obj);
-                let ty = self.owner.field_type(&t.ty, name);
+                let ty = self.owner.field_type(&t.ty, name, e.span);
                 TyRef::new(ty)
             }
 
@@ -729,11 +863,14 @@ impl FnScope<'_, '_> {
                         // `impl Shape` 是约束：具名类型才查，其余放行
                         self.impl_bound(&pt.name, &arg_tys[i], a.span);
                     } else {
-                        let want = TyRef::from_ref(pt);
+                        // 只展开、不复查名字：声明处已经报过"未定义类型"，
+                        // 每个调用点再报一次只是噪音
+                        let al = self.owner.aliases;
+                        let want = TyRef::resolve(pt, al);
                         self.check_value(&arg_tys[i], &want, a.span, "参数");
                     }
                 }
-                TyRef::from_opt(&sig.ret)
+                self.resolve_opt(&sig.ret)
             }
 
             ExprKind::MethodCall { recv, name, args, .. } => {
@@ -744,7 +881,7 @@ impl FnScope<'_, '_> {
                 // 接收者类型已知就查方法的返回类型；trait 方法全虚，不猜（§3.5）
                 if let Ty::Named(target) = &r.ty {
                     if let Some(sig) = self.owner.method_sig(target, name) {
-                        return TyRef::from_opt(&sig.ret);
+                        return self.resolve_opt(&sig.ret);
                     }
                 }
                 TyRef::new(Ty::Dynamic)
@@ -892,7 +1029,8 @@ impl FnScope<'_, '_> {
                 // 匿名函数自成作用域；返回类型未标注 → 动态
                 self.push();
                 for p in params {
-                    self.define(p.name.clone(), TyRef::from_opt(&p.ty), p.ty.is_some(), p.span);
+                    let ty = self.resolve_opt(&p.ty);
+                    self.define(p.name.clone(), ty, p.ty.is_some(), p.span);
                 }
                 self.expr(body);
                 self.pop();
@@ -973,6 +1111,26 @@ impl FnScope<'_, '_> {
     }
 
     fn check_value(&mut self, got: &TyRef, want: &TyRef, span: Span, what: &str) {
+        // 具名类型先单独走：`Named` 在 `is_dynamic` 里算"动态"，会在这里被提前
+        // 放行 —— 但它其实**有名字可比**。拼错的名字和传错的 struct 就在这一步拦下。
+        if let (Ty::Named(g), Ty::Named(w)) = (&got.ty, &want.ty) {
+            if !self.owner.same_named(g, w) {
+                if self.owner.is_known_trait(w) {
+                    // 期望 trait：查"这个类型实现了它吗"（§3.6.1）
+                    if self.owner.impls_complete {
+                        self.impl_bound(w, got, span);
+                    }
+                } else if self.owner.known.is_struct(g) && self.owner.known.is_struct(w) {
+                    self.owner.error(
+                        format!("{what}类型不匹配：期望 {w}，实际 {g}"),
+                        span,
+                    );
+                }
+                // 其余（外部类型 / 未知名）不猜：`KnownTypes::opaque` 里的名字
+                // 身份要完整模块表才能定，那是模块图的活
+                return;
+            }
+        }
         if got.is_dynamic() || want.is_dynamic() {
             return;
         }

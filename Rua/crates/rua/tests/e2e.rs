@@ -1264,3 +1264,148 @@ fn main() -> int {
 ";
     assert_eq!(run_int(src), 42);
 }
+
+// ---------------------------------------------------------------- 类型别名（ADR-014）
+
+#[test]
+fn type_alias_expands_in_signature_and_field() {
+    let src = "\
+type Row = array<int>;
+type Grid = array<Row>;
+
+struct Board { cells: Grid }
+
+fn first(r: Row) -> int { r[0] }
+
+fn main() -> int {
+    let b = Board { cells: [[1, 2], [3, 4]] };
+    first(b.cells[1])
+}
+";
+    assert_eq!(run_int(src), 3);
+}
+
+#[test]
+fn type_alias_works_as_cast_target() {
+    let src = "\
+type Row = array<int>;
+fn main() -> int {
+    let x: any = [7, 8];
+    let r = x as Row;
+    r[1]
+}
+";
+    assert_eq!(run_int(src), 8);
+}
+
+#[test]
+fn type_alias_chain_resolves() {
+    let src = "\
+type A = int;
+type B = A;
+type C = B;
+fn main() -> int { let x: C = 5; x + 1 }
+";
+    assert_eq!(run_int(src), 6);
+}
+
+#[test]
+fn type_alias_cycle_is_rejected() {
+    let src = "\
+type A = B;
+type B = A;
+fn main() { print(1); }
+";
+    let e = analyze_errors(src);
+    assert!(e.contains("循环定义"), "实际：{e}");
+}
+
+#[test]
+fn type_alias_conflicts_with_struct_name() {
+    let src = "\
+struct Foo { x: int }
+type Foo = int;
+fn main() { print(1); }
+";
+    let e = analyze_errors(src);
+    assert!(e.contains("重复定义"), "实际：{e}");
+}
+
+// ---------------------------------------------------------------- 静态检查补完
+
+#[test]
+fn misspelled_type_in_annotation_is_rejected() {
+    let src = "\
+struct Point { x: int, y: int }
+fn dist(p: Piont) -> int { p.x }
+fn main() -> int { dist(Point { x: 1, y: 2 }) }
+";
+    let e = analyze_errors(src);
+    assert!(e.contains("未定义的类型 `Piont`"), "实际：{e}");
+}
+
+#[test]
+fn struct_passed_to_another_struct_is_rejected() {
+    let src = "\
+struct Point { x: int, y: int }
+struct Plane { a: int }
+fn dist(p: Point) -> int { p.x }
+fn main() -> int { dist(Plane { a: 1 }) }
+";
+    let e = analyze_errors(src);
+    assert!(e.contains("类型不匹配：期望 Point，实际 Plane"), "实际：{e}");
+}
+
+#[test]
+fn unknown_field_is_rejected() {
+    let src = "\
+struct Point { x: int, y: int }
+fn main() -> int {
+    let p = Point { x: 1, y: 2 };
+    p.xx
+}
+";
+    let e = analyze_errors(src);
+    assert!(e.contains("没有字段 `xx`"), "实际：{e}");
+}
+
+#[test]
+fn field_typo_in_struct_literal_is_rejected() {
+    let src = "\
+struct Point { x: int, y: int }
+fn main() -> int {
+    let p = Point { x: 1, z: 2 };
+    p.x
+}
+";
+    let e = analyze_errors(src);
+    assert!(e.contains("没有字段 `z`"), "实际：{e}");
+}
+
+#[test]
+fn trait_param_still_accepts_implementor() {
+    let src = "\
+trait Shape { fn area(self) -> int }
+struct Sq { s: int }
+impl Shape for Sq {
+    fn area(self) -> int { self.s * self.s }
+}
+fn run(s: impl Shape) -> int { s.area() }
+fn main() -> int { run(Sq { s: 3 }) }
+";
+    assert_eq!(run_int(src), 9);
+}
+
+#[test]
+fn trait_param_still_rejects_non_implementor() {
+    let src = "\
+trait Shape { fn area(self) -> int }
+struct Sq { s: int }
+impl Shape for Sq { fn area(self) -> int { self.s } }
+struct Nope { v: int }
+fn run(s: impl Shape) -> int { s.area() }
+fn main() -> int { run(Nope { v: 1 }) }
+";
+    let e = analyze_errors(src);
+    assert!(e.contains("没有实现 trait `Shape`"), "实际：{e}");
+}

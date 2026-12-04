@@ -68,6 +68,94 @@ impl AnalyzedProgram {
     }
 }
 
+/// 分析期"这个名字是不是一个确定的类型"的答案表。
+///
+/// 必须显式传进类型推导：`Ty` 只记住名字，`Symbols` 只覆盖本模块，
+/// 而推导要同时回答三个问题 —— "本文件有吗""是 `use` 进来的吗"
+/// "是 `.ruai` / 宿主 prelude 吗"。只在 `Ty` 层判，缺的就是后两个。
+#[derive(Debug, Default)]
+pub struct KnownTypes {
+    pub structs: HashSet<String>,
+    pub enums: HashSet<String>,
+    pub traits: HashSet<String>,
+    pub aliases: HashSet<String>,
+    /// 可能是类型、但本层无法确认身份的名字。
+    ///
+    /// `use` 引入的一切、外部模块导出的全部名字、prelude 都在这里。判定它们的
+    /// 真实身份需要完整模块表，那是模块图的活 —— 这里一律放行，
+    /// 宁可漏报，不假报（§3.1 第 4 条）。
+    pub opaque: HashSet<String>,
+}
+
+impl KnownTypes {
+    /// 这个名字能不能作为一个类型使用。
+    ///
+    /// 内建类型与内建 trait 始终算数（`Display` 不需要 `use` 就能写）。
+    pub fn has(&self, name: &str) -> bool {
+        let s = short_name(name);
+        // 三个不成"类型"但必须随时能写的名字：
+        // * `any` / 空串 —— 用户显式放弃标注（§3.7.1），从来不需要声明；
+        // * `Result` / `Option` —— ADR-007 的内建约定名，值就是普通 dict。
+        if s == "any" || s.is_empty() || s == "Result" || s == "Option" {
+            return true;
+        }
+        self.structs.contains(s)
+            || self.enums.contains(s)
+            || self.traits.contains(s)
+            || self.aliases.contains(s)
+            || self.opaque.contains(s)
+            || is_builtin_type(s)
+            || builtin_trait(s).is_some()
+    }
+
+    pub fn is_struct(&self, name: &str) -> bool {
+        let s = short_name(name);
+        self.structs.contains(s) || self.enums.contains(s)
+    }
+
+    pub fn is_trait(&self, name: &str) -> bool {
+        let s = short_name(name);
+        self.traits.contains(s) || builtin_trait(s).is_some()
+    }
+}
+
+fn known_types(symbols: &Symbols, external: &ExternalSymbols) -> KnownTypes {
+    let mut k = KnownTypes::default();
+    for n in symbols.structs.keys() {
+        k.structs.insert(short_name(n).to_string());
+    }
+    for n in symbols.enums.keys() {
+        k.enums.insert(short_name(n).to_string());
+    }
+    for n in symbols.traits.keys() {
+        k.traits.insert(short_name(n).to_string());
+    }
+    for n in symbols.aliases.keys() {
+        k.aliases.insert(short_name(n).to_string());
+    }
+    for i in &symbols.imports {
+        for (local, orig) in &i.names {
+            k.opaque.insert(short_name(local).to_string());
+            k.opaque.insert(short_name(orig).to_string());
+        }
+    }
+    for n in external.structs.keys() {
+        k.opaque.insert(short_name(n).to_string());
+    }
+    for n in external.traits.keys() {
+        k.opaque.insert(short_name(n).to_string());
+    }
+    for n in &external.prelude {
+        k.opaque.insert(short_name(n).to_string());
+    }
+    for e in external.exports.values() {
+        for n in &e.names {
+            k.opaque.insert(short_name(n).to_string());
+        }
+    }
+    k
+}
+
 #[derive(Debug, Default)]
 pub struct Symbols {
     /// 顶层函数。脚本侧调用按名字查这张表。
@@ -76,6 +164,11 @@ pub struct Symbols {
     pub enums: HashMap<String, EnumInfo>,
     pub traits: HashMap<String, TraitInfo>,
     pub impls: Vec<ImplInfo>,
+    /// `type A = B;` 的类型别名表（ADR-014）。
+    ///
+    /// **编译期完全展开**：分析、emit、descriptor 建表都先把它换成目标类型，
+    /// 所以下游任何地方都不该看到别名本身作为类型出现。
+    pub aliases: HashMap<String, TypeAliasInfo>,
     /// `use` 引入的名字。M1 只用来判断"这是外部名字，别报未定义"。
     pub imports: Vec<Import>,
     /// 带 `pub` 的顶层名字：**只有这些能跨模块使用**。
@@ -162,6 +255,16 @@ impl MethodSig {
             ret: ret.cloned(),
         }
     }
+}
+
+/// 一条 `type A = B;`。
+///
+/// 目标存的是**语法层**的 `TypeRef`，不是解析后的 `Ty` —— 因为别名可以指向
+/// 另一个别名，也可以指向当前还没收集完的类型。展开发生在使用点，那时符号表已齐。
+#[derive(Debug, Clone)]
+pub struct TypeAliasInfo {
+    pub ty: TypeRef,
+    pub span: Span,
 }
 
 #[derive(Debug)]
@@ -277,7 +380,10 @@ impl ExternalSymbols {
                         },
                     );
                 }
-                Item::Enum(_) | Item::Impl(_) | Item::Use(_) => {}
+                // `.ruai` 的别名暂不导出：外部侧拿到别名要先展开，而展开表在
+                // 本文件的 `Symbols` 里，`ExternalSymbols` 没有它。v1 的 `.ruai`
+                // 只描述类型与函数，别名写在 `.rua` 里即可。
+                Item::Enum(_) | Item::Impl(_) | Item::Use(_) | Item::TypeAlias(_) => {}
             }
         }
         // `.ruai` 的声明是"预先加载好的"：源码里不需要再 `use` 一次
@@ -320,6 +426,8 @@ pub fn analyze_parts(
         diags: Vec::new(),
     };
     a.collect(module);
+    a.check_alias_cycles();
+    a.check_field_types(module);
     a.check_impls();
     // 类型推导必须等符号表齐了再跑：它要查 struct 字段与函数签名
     let mut impls = external.impls.clone();
@@ -331,7 +439,8 @@ pub fn analyze_parts(
     }
     // 没有任何依赖模块时 impl 表天然完备（单文件）；有依赖且加载失败才不可信
     let complete = external.assume_complete || external.modules.is_empty();
-    let (types, tdiags) = types::infer_module(module, &a.symbols, &impls, complete);
+    let known = known_types(&a.symbols, external);
+    let (types, tdiags) = types::infer_module(module, &a.symbols, &impls, complete, &known);
     a.diags.extend(tdiags);
     (a.symbols, types, a.diags)
 }
@@ -522,6 +631,7 @@ impl Analyzer<'_> {
                 }
                 Item::Trait(t) => self.collect_trait(t),
                 Item::Impl(i) => self.collect_impl(i),
+                Item::TypeAlias(t) => self.collect_type_alias(t),
             }
         }
     }
@@ -651,6 +761,87 @@ impl Analyzer<'_> {
         if t.is_pub {
             self.symbols.pub_names.insert(t.name.clone());
         }
+    }
+
+    /// `type A = B;` —— 只登记，展开发生在使用点（别名可指向还没收集完的类型）。
+    fn collect_type_alias(&mut self, t: &rua_syntax::ast::TypeAliasDecl) {
+        // 类型名字空间是共享的：struct / enum / trait / 别名 四者互斥。
+        // 同名会让 `from_name` 有歧义 —— 到底该展开成哪个，没有正确答案。
+        if self.symbols.structs.contains_key(&t.name)
+            || self.symbols.enums.contains_key(&t.name)
+            || self.symbols.traits.contains_key(&t.name)
+            || self.symbols.aliases.contains_key(&t.name)
+        {
+            self.error(format!("类型 `{}` 重复定义", t.name), t.span);
+            return;
+        }
+        self.symbols.aliases.insert(
+            t.name.clone(),
+            TypeAliasInfo {
+                ty: t.ty.clone(),
+                span: t.span,
+            },
+        );
+        if t.is_pub {
+            self.symbols.pub_names.insert(t.name.clone());
+        }
+    }
+
+    /// 别名环：`type A = B; type B = A;`。展开会无限递归，必须在收集后立刻拦下。    ///
+    /// 每个环上只报一次（取名字字典序最小的那个起点），否则一个 `A ↔ B`
+    /// 会报两条内容相同的错。
+    fn check_alias_cycles(&mut self) {
+        let mut names: Vec<String> = self.symbols.aliases.keys().cloned().collect();
+        names.sort();
+        for start in names {
+            let mut cur: String = start.clone();
+            let mut seen: Vec<String> = Vec::new();
+            loop {
+                // 先取快照再判断：`self.error` 要 `&mut self`，
+                // 不能一边持有别名表的 `&` 引用一边报错
+                let (next, span) = {
+                    let Some(info) = self.symbols.aliases.get(&cur) else { break };
+                    (info.ty.name.clone(), info.span)
+                };
+                // 走一圈回到起点 → 这个环归**环上字典序最小**的那个名字所有，
+                // 否则 `A ↔ B` 会从两个起点各报一次，内容完全一样
+                if next == start {
+                    let ring = std::iter::once(&start).chain(seen.iter());
+                    if ring.min() == Some(&start) && !seen.is_empty() {
+                        self.error(
+                            format!("类型别名 `{start}` 存在循环定义（{}）", seen.join(" → ")),
+                            span,
+                        );
+                    }
+                    break;
+                }
+                if seen.iter().any(|s| s == &next) {
+                    // 撞进了别的环，交给那个环负责
+                    break;
+                }
+                if !self.symbols.aliases.contains_key(&next) {
+                    break;
+                }
+                seen.push(next.clone());
+                cur = next;
+            }
+        }
+    }
+
+    /// struct 字段类型里的名字检查。
+    ///
+    /// 放在收集之后做：字段可以引用后面才定义的别名或类型，收集期查会假报。
+    fn check_field_types(&mut self, module: &Module) {
+        let known = known_types(&self.symbols, self.external);
+        let mut out = Vec::new();
+        for item in &module.items {
+            if let Item::Struct(s) = item {
+                for f in &s.fields {
+                    check_type_ref(&known, &f.ty, &mut out);
+                }
+            }
+        }
+        self.diags.extend(out);
     }
 
     fn collect_impl(&mut self, i: &ImplDecl) {
@@ -963,6 +1154,35 @@ fn expr_has_return(e: &Expr) -> bool {
 /// `a::Shape` → `Shape`。符号表按短名建，限定名只用于可见性判定。
 pub(crate) fn short_name(name: &str) -> &str {
     name.rsplit("::").next().unwrap_or(name)
+}
+
+/// 检查一个类型引用里的名字是否存在。
+///
+/// 只在**标注位置**用：参数、返回、局部变量、字段声明、`as` 目标。
+/// 推导出来的 `Ty` 不检查 —— 那是"我们看到了什么"，不是"用户承诺了什么"。
+pub(crate) fn check_type_ref(k: &KnownTypes, r: &TypeRef, out: &mut Vec<Diagnostic>) {
+    if r.is_impl {
+        if !k.is_trait(&r.name) && !k.has(&r.name) {
+            out.push(
+                Diagnostic::error(format!("未定义的 trait `{}`", r.name), r.span)
+                    .with_note("`impl` 参数要一个 trait：检查拼写，或补一个 `trait` 声明"),
+            );
+        }
+        return;
+    }
+    // 容器的名字是关键字，不是符号：只检查实参
+    if r.name == "array" || r.name == "dict" {
+        for a in &r.args {
+            check_type_ref(k, a, out);
+        }
+        return;
+    }
+    if !k.has(&r.name) {
+        out.push(
+            Diagnostic::error(format!("未定义的类型 `{}`", r.name), r.span)
+                .with_note("检查拼写；跨模块使用要先 `use`，外部类型要在 `.ruai` 里声明"),
+        );
+    }
 }
 
 /// 内建类型名（设计文档 §3.2）。

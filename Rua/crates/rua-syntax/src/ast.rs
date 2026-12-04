@@ -24,6 +24,8 @@ pub enum Item {
     Enum(EnumDecl),
     Trait(TraitDecl),
     Impl(ImplDecl),
+    /// `type A = B;` —— 编译期类型别名（ADR-014）。
+    TypeAlias(TypeAliasDecl),
 }
 
 impl Item {
@@ -35,6 +37,7 @@ impl Item {
             Self::Enum(e) => e.span,
             Self::Trait(t) => t.span,
             Self::Impl(i) => i.span,
+            Self::TypeAlias(t) => t.span,
         }
     }
 }
@@ -59,6 +62,23 @@ pub struct UseDecl {
 pub struct UseItem {
     pub name: String,
     pub alias: Option<String>,
+    pub span: Span,
+}
+
+// ---------------------------------------------------------------- type alias
+
+/// `type Cells = array<array<int>>;` —— 编译期类型别名（ADR-014）。
+///
+/// 别名**只是给类型起的一个名字**：分析阶段把它展开成 `ty` 指的东西，
+/// 之后整条流水线（检查、emit、descriptor）看到的都是目标类型本身。
+/// 运行期不产生任何东西 —— 没有新类型、没有新 descriptor、没有新指令。
+#[derive(Debug)]
+pub struct TypeAliasDecl {
+    /// `pub type` —— 跨模块可见。默认私有。
+    pub is_pub: bool,
+    pub name: String,
+    /// 目标类型。可以再引用别的别名（分析阶段递归展开，有环检测）。
+    pub ty: TypeRef,
     pub span: Span,
 }
 

@@ -101,16 +101,18 @@ fn layout_hash(fields: &[(String, String)]) -> u64 {
     h
 }
 
-fn kind_of(type_name: &str) -> Kind {
-    match type_name {
-        "bool" => Kind::Bool,
-        "int" => Kind::Int,
-        "float" => Kind::Float,
-        "number" => Kind::Number,
-        "string" => Kind::Str,
-        "array" => Kind::Array,
-        "dict" => Kind::Dict,
-        // 用户类型与未标注：都可能是引用，GC 会保守扫描。
+/// 字段的 GC 分类。**必须先展开别名**（ADR-014）：`type I = int; struct S { x: I }`
+/// 里 `x` 不是引用，按名字查会得到 `Object`，让 GC 白扫一遍。
+fn kind_of_ty(ty: &rua_analysis::Ty) -> Kind {
+    use rua_analysis::Ty;
+    match ty {
+        Ty::Bool => Kind::Bool,
+        Ty::Int => Kind::Int,
+        Ty::Float => Kind::Float,
+        Ty::Number => Kind::Number,
+        Ty::Str => Kind::Str,
+        Ty::Array | Ty::ArrayOf(_) => Kind::Array,
+        Ty::Dict | Ty::DictOf(..) => Kind::Dict,
         _ => Kind::Object,
     }
 }
@@ -177,6 +179,7 @@ pub fn build(
 
     // 第二遍：真正建 descriptor
     for (mi, _logical, short, full, info) in pending {
+        let aliases = &modules[mi].1.aliases;
         let fields: Vec<FieldDesc> = info
             .fields
             .iter()
@@ -184,7 +187,8 @@ pub fn build(
             .map(|(i, f)| FieldDesc {
                 name: names.intern(&f.name),
                 offset: (i as u32) * 16,
-                kind: kind_of(&f.ty.name),
+                // 别名先展开再分类：`type I = int; struct S { x: I }` 的 `x` 不是引用
+                kind: kind_of_ty(&rua_analysis::TyRef::resolve(&f.ty, aliases).ty),
             })
             .collect();
 

@@ -148,6 +148,7 @@ pub fn compile_program(program: &AnalyzedProgram) -> Result<Unit, CompileError> 
             &program.types,
             &types,
             &names,
+            &program.symbols.aliases,
         )?;
         let base = decls.len() + lambda_buffer.len();
         for (cidx, k) in fixups {
@@ -290,6 +291,7 @@ pub fn compile_graph(graph: &ModuleGraph) -> Result<Unit, CompileError> {
             &job.module.types,
             &types,
             &names,
+            &job.module.symbols.aliases,
         )?;
         // 回填匿名函数的真实下标：具名函数占 `0..jobs.len()`，其余按出现顺序排在后面
         let base = jobs.len() + lambda_buffer.len();
@@ -312,16 +314,17 @@ pub fn compile_graph(graph: &ModuleGraph) -> Result<Unit, CompileError> {
     })
 }
 
-fn compile_fn(
+fn compile_fn<'a>(
     name: &str,
     decl: &FnDecl,
     has_self: bool,
-    index: &FnIndex,
-    types_table: &TypeTable,
-    types: &crate::types::Types,
-    names: &crate::types::Names,
+    index: &'a FnIndex,
+    types_table: &'a TypeTable,
+    types: &'a crate::types::Types,
+    names: &'a crate::types::Names,
+    aliases: &'a HashMap<String, rua_analysis::TypeAliasInfo>,
 ) -> Result<(Function, Vec<Function>, Vec<(u32, usize)>), CompileError> {
-    let mut c = FnCompiler::new(index, types, names);
+    let mut c = FnCompiler::new(index, types, names, aliases);
     c.fn_name = name.to_string();
     c.types_table = Some(types_table);
     // `?`（ADR-007 §5）：只有返回 `Result`、`Option`、或可空标注（`T?`）的函数才允许。
@@ -349,8 +352,8 @@ fn compile_fn(
             return Err(CompileError::new("参数槽位未从 0 连续分配"));
         }
         c.bind(p.name.clone(), slot);
-        c.slot_types
-            .push((slot, p.name.clone(), TyRef::from_opt(&p.ty)));
+        let st = c.resolve_opt(&p.ty);
+        c.slot_types.push((slot, p.name.clone(), st));
     }
 
     let body = decl.body.as_ref().expect("调用方已过滤无体函数");
@@ -409,6 +412,9 @@ struct FnCompiler<'a> {
     index: &'a FnIndex,
     types: &'a crate::types::Types,
     names: &'a crate::types::Names,
+    /// 类型别名表（ADR-014）。标注里的别名必须在这里展开，否则 `as Cells`
+    /// 会拿到 0 号 type_id（别名不在 `Unit.types` 里）。
+    aliases: &'a HashMap<String, rua_analysis::TypeAliasInfo>,
     /// 本函数在类型标注表里的名字（`模块::fn` / `Type::method`），用来查推导类型
     fn_name: String,
     types_table: Option<&'a TypeTable>,
@@ -438,11 +444,17 @@ struct FnCompiler<'a> {
 }
 
 impl<'a> FnCompiler<'a> {
-    fn new(index: &'a FnIndex, types: &'a crate::types::Types, names: &'a crate::types::Names) -> Self {
+    fn new(
+        index: &'a FnIndex,
+        types: &'a crate::types::Types,
+        names: &'a crate::types::Names,
+        aliases: &'a HashMap<String, rua_analysis::TypeAliasInfo>,
+    ) -> Self {
         Self {
             index,
             types,
             names,
+            aliases,
             fn_name: String::new(),
             types_table: None,
             code: Vec::new(),
@@ -458,6 +470,14 @@ impl<'a> FnCompiler<'a> {
             ret_try_ok: false,
             lambdas: Vec::new(),
             lambda_fixups: Vec::new(),
+        }
+    }
+
+    /// 展开别名后解析一个标注类型（ADR-014）。
+    fn resolve_opt(&self, r: &Option<rua_syntax::ast::TypeRef>) -> TyRef {
+        match r {
+            Some(t) => TyRef::resolve(t, self.aliases),
+            None => TyRef::new(rua_analysis::Ty::Dynamic),
         }
     }
 
@@ -655,8 +675,8 @@ impl<'a> FnCompiler<'a> {
                     let v = self.expr(&l.value)?;
                     self.emit(Instr::three(Op::Move, slot, v, 0), l.span);
                     self.bind(l.name.clone(), slot);
-                    self.slot_types
-                        .push((slot, l.name.clone(), TyRef::from_opt(&l.ty)));
+                    let st = self.resolve_opt(&l.ty);
+                    self.slot_types.push((slot, l.name.clone(), st));
                     self.free_to(slot + 1);
                 }
                 Stmt::Value { expr, semi } => {
@@ -1087,7 +1107,7 @@ impl<'a> FnCompiler<'a> {
             // 没有额外装箱层，断言不改变表示，只改变**编译器看到的类型**。
             ExprKind::Cast { expr, ty } => {
                 let s = self.expr(expr)?;
-                let target = TyRef::from_ref(ty);
+                let target = TyRef::resolve(ty, self.aliases);
 
                 if target.ty.is_dynamic() {
                     // `as any`：无条件通过
@@ -1164,14 +1184,14 @@ impl<'a> FnCompiler<'a> {
                 // 无捕获版：函数体只能引用自己的参数与模块级名字，看不见外层局部变量。
                 let k = self.lambdas.len();
                 let lname = format!("{}::__lambda_{k}", self.fn_name);
-                let mut sub = FnCompiler::new(self.index, self.types, self.names);
+                let mut sub = FnCompiler::new(self.index, self.types, self.names, self.aliases);
                 sub.fn_name = lname.clone();
                 sub.scope();
                 for p in params {
                     let slot = sub.alloc()?;
                     sub.bind(p.name.clone(), slot);
-                    sub.slot_types
-                        .push((slot, p.name.clone(), TyRef::from_opt(&p.ty)));
+                    let st = sub.resolve_opt(&p.ty);
+                    sub.slot_types.push((slot, p.name.clone(), st));
                 }
                 let r = sub.expr(body)?;
                 sub.emit(Instr::unary(Op::Return, r, 0), body.span);

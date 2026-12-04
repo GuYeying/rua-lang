@@ -417,7 +417,7 @@ impl Loader<'_> {
 fn has_init_code(module: &Module) -> Option<Span> {
     module.items.iter().find_map(|item| match item {
         Item::Use(_) | Item::Fn(_) | Item::Struct(_) | Item::Enum(_) | Item::Trait(_)
-        | Item::Impl(_) => None,
+        | Item::Impl(_) | Item::TypeAlias(_) => None,
     })
 }
 
