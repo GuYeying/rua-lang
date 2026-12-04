@@ -1536,8 +1536,10 @@ impl Vm {
             // `reflect.name(t)`：type → 类型名。
             Builtin::ReflectName => {
                 let desc = self.type_arg(unit, base, f, ip, "reflect.name")?;
-                let name = unit.symbol(desc.name);
-                let r = self.intern(name);
+                let full = unit.symbol(desc.name);
+                // `reflect.name` 给短名：全名是编译器内部的身份标识
+                let short = full.rsplit("::").next().unwrap_or(full);
+                let r = self.intern(short);
                 Ok(Value::Str(r))
             }
 
@@ -1889,7 +1891,11 @@ impl Vm {
             Value::Func(FuncRef(i)) => format!("<fn#{i}>"),
             Value::Type(t) => format!("<type#{}>", t.0),
             Value::Object(r) => match self.objects.get(*r) {
-                Some(o) => format!("<{}#{}>", o.name, r.index()),
+                Some(o) => {
+                    // 显示短名：`geo::a::Point` → `Point`（限定名只用于身份比较）
+                    let short = o.name.rsplit("::").next().unwrap_or(o.name);
+                    format!("<{short}#{}>", r.index())
+                },
                 None => "<object?>".into(),
             },
             // 打印按插入顺序：`{"a": 1, "b": 2}`。删过的空洞自然被跳过。

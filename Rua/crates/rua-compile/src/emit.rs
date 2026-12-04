@@ -1529,21 +1529,38 @@ impl<'a> FnCompiler<'a> {
         let Some(rua_analysis::Ty::Named(n)) = ty else {
             return None;
         };
-        let short = n.rsplit("::").next().unwrap_or(n.as_str());
-        let key = format!("{short}::{method}");
-        if let Some(&idx) = self.index.methods.get(&key) {
+        // 本模块直查最快：键就是 `Vec2::add`（单模块时全名本就是短名）
+        if let Some(&idx) = self.index.methods.get(&format!("{n}::{method}")) {
             return Some(idx);
         }
-        let mut best: Option<(&str, usize)> = None;
+        // `by_module` 的键是 `(模块, "目标::方法")`。目标补上模块前缀就是
+        // 类型的全名，能精确区分跨模块同名类型；补不出来（target 是裸名、
+        // 类型在别的模块）时退回末段匹配，与裸名解析一致。
+        let short = n.rsplit("::").next().unwrap_or(n.as_str());
+        let mut exact: Option<usize> = None;
+        let mut loose: Option<(&str, usize)> = None;
         for ((from, local), &idx) in &self.index.by_module {
-            if *local != key {
+            let Some((target, mname)) = local.rsplit_once("::") else {
+                continue;
+            };
+            if mname != method {
                 continue;
             }
-            if best.is_none_or(|(m, _)| from.as_str() < m) {
-                best = Some((from.as_str(), idx));
+            if target.rsplit("::").next().unwrap_or(target) != short {
+                continue;
+            }
+            let full = if from.is_empty() {
+                target.to_string()
+            } else {
+                format!("{from}::{target}")
+            };
+            if full == *n {
+                exact = Some(idx);
+            } else if loose.is_none_or(|(m, _)| from.as_str() < m) {
+                loose = Some((from.as_str(), idx));
             }
         }
-        best.map(|(_, idx)| idx)
+        exact.or_else(|| loose.map(|(_, idx)| idx))
     }
 
     fn call(
@@ -1689,6 +1706,51 @@ impl<'a> FnCompiler<'a> {
     ///
     /// 字段顺序跟着源码写，不跟 descriptor —— 所以对象创建完之前不会有人读它，
     /// 顺序自由。缺字段 / 多字段都在编译期报，不留到运行期。
+    /// 类型名 → 限定名（`geo::a::Point`）。
+    ///
+    /// 与 analysis 的 `qualify` 同一套规则：从当前函数的命名前缀由内向外试，
+    /// 命中类型表就用那一层。`mod` 展平后源码里的 `Point` 靠这一步找回 `a::`。
+    fn qualify_type_name(&self, name: &str) -> String {
+        if name.contains("::") {
+            return name.to_string();
+        }
+        let mut scopes: Vec<String> = vec![String::new()];
+        if let Some((prefix, _)) = self.fn_name.rsplit_once("::") {
+            let segs: Vec<&str> = prefix.split("::").collect();
+            for i in 1..=segs.len() {
+                scopes.push(segs[..i].join("::"));
+            }
+        }
+        for s in scopes.iter().rev() {
+            let cand = if s.is_empty() {
+                name.to_string()
+            } else {
+                format!("{s}::{name}")
+            };
+            if self.types.by_name(&cand).is_some() {
+                return cand;
+            }
+        }
+        // `use geo1::Vec2 as V1;` 之后写 `V1`：别名 → 原模块的全名
+        for imp in &self.symbols.imports {
+            for (local, orig) in &imp.names {
+                if local != name {
+                    continue;
+                }
+                let m = imp.module.join("::");
+                let full = if m.is_empty() {
+                    orig.clone()
+                } else {
+                    format!("{m}::{orig}")
+                };
+                if self.types.by_name(&full).is_some() {
+                    return full;
+                }
+            }
+        }
+        name.to_string()
+    }
+
     fn struct_lit(
         &mut self,
         dst: u8,
@@ -1696,14 +1758,15 @@ impl<'a> FnCompiler<'a> {
         fields: &[rua_syntax::ast::FieldInit],
         span: Span,
     ) -> Result<(), CompileError> {
-        let ti = self.types.resolve(&path.segments).ok_or_else(|| {
+        // 限定名：`mod a` 里写 `Point` 要落到 `a::Point`，不能靠末段名撞
+        let full = self.qualify_type_name(&path.segments.join("::"));
+        let ti = self.types.by_name(&full).ok_or_else(|| {
             CompileError::new(format!("未知类型 `{}`（是 struct 吗？拼写对吗？）", path.display()))
         })?;
         let desc = self.types.descs[ti];
 
         self.emit(Instr::unary(Op::NewObject, dst, ti as u32), span);
-        self.expr_tys
-            .insert(dst, rua_analysis::Ty::Named(path.last().to_string()));
+        self.expr_tys.insert(dst, rua_analysis::Ty::Named(full));
 
         for f in fields {
             let known = desc

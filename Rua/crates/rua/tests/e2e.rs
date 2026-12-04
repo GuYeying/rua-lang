@@ -1979,3 +1979,158 @@ fn use_binding_conflicts_with_local_name() {
         .collect();
     assert!(msgs.iter().any(|m| m.contains("已经被")), "{msgs:?}");
 }
+
+// ------------------------------------------------- 类型身份（ADR-023）
+
+const GEO1_SRC: &str = r#"
+pub trait Big {}
+
+pub struct Vec2 { x: int }
+
+impl Vec2 {
+    fn tag(self) -> int { 1 }
+}
+
+impl Big for Vec2 {}
+
+impl Add for Vec2 {
+    fn add(self, o: Vec2) -> Vec2 { Vec2 { x: self.x + o.x } }
+}
+
+pub fn mk(n: int) -> Vec2 { Vec2 { x: n } }
+"#;
+
+const GEO2_SRC: &str = r#"
+pub trait Small {}
+
+pub struct Vec2 { a: int }
+
+impl Vec2 {
+    fn tag(self) -> int { 2 }
+}
+
+impl Small for Vec2 {}
+
+impl Add for Vec2 {
+    fn add(self, o: Vec2) -> Vec2 { Vec2 { a: self.a * o.a } }
+}
+
+pub fn mk(n: int) -> Vec2 { Vec2 { a: n } }
+"#;
+
+fn graph_of(main: &str, others: &[(&str, &str)]) -> rua::ModuleGraph {
+    let mut files = vec![("main".to_string(), main.to_string())];
+    files.extend(others.iter().map(|(n, s)| (n.to_string(), s.to_string())));
+    let loader = MemoryLoader::new(files);
+    rua::load_module_graph("main", &loader)
+}
+
+fn messages(graph: &rua::ModuleGraph) -> Vec<String> {
+    graph
+        .modules
+        .iter()
+        .flat_map(|m| &m.diagnostics)
+        .map(|d| d.message.clone())
+        .collect()
+}
+
+#[test]
+fn same_type_name_in_two_modules_stays_apart() {
+    // 两个模块各有一个 `Vec2`：字段、方法、`impl Add`、`has` 都各归各的。
+    // 别名 `use ... as` 在 analysis 与 emit 两侧都要解析到全名。
+    let main = "\
+use geo1::Vec2 as V1;
+use geo2::Vec2 as V2;
+use geo1::Big;
+
+fn main() -> int {
+    let p = V1 { x: 3 };
+    let q = V2 { a: 4 };
+    let r = p + p;
+    let s = q + q;
+    let b = p has Big;
+    r.x * 1000 + s.a * 100 + q.tag() * 10 + p.tag()
+}
+";
+    let graph = graph_of(main, &[("geo1", GEO1_SRC), ("geo2", GEO2_SRC)]);
+    assert!(!graph.has_errors(), "{:?}", messages(&graph));
+    let unit = Compiler::new(Box::new(MemoryLoader::new(Vec::new())))
+        .compile_graph(&graph)
+        .unwrap_or_else(|e| panic!("编译失败：{}", e.message));
+    let mut vm = Vm::new();
+    match vm.call(&unit, "main::main").expect("同名类型应当各走各的") {
+        // r.x = 6、s.a = 16、q.tag() = 2、p.tag() = 1
+        Value::Int(i) => assert_eq!(i, 6 * 1000 + 16 * 100 + 2 * 10 + 1),
+        other => panic!("期望 int，实际 {other:?}"),
+    }
+}
+
+#[test]
+fn mod_inner_type_shadows_outer() {
+    // `mod a` 里写 `Point` 先找 `a::Point`：外层也有一个同名类型时不能抢走
+    let src = "\
+struct Point { y: int }
+
+mod a {
+    pub struct Point { x: int }
+    pub fn mk() -> Point { Point { x: 7 } }
+}
+
+fn main() -> int {
+    a::mk().x
+}
+";
+    assert_eq!(run_int(src), 7);
+}
+
+#[test]
+fn duplicate_impl_in_another_module_is_reported() {
+    // `impl Vec2 {}` 只能有一个，写在哪个模块都算 —— 且报在后写的这边
+    let main = "\
+use geo1::Vec2;
+use geo1::Big;
+
+impl Vec2 {
+    fn tag(self) -> int { 99 }
+}
+
+impl Big for Vec2 {}
+
+fn main() -> int { Vec2 { x: 1 }.tag() }
+";
+    let graph = graph_of(main, &[("geo1", GEO1_SRC)]);
+    let msgs = messages(&graph);
+    assert!(
+        msgs.iter().filter(|m| m.contains("已经实现过一次")).count() == 2,
+        "{msgs:?}"
+    );
+    // 报在后写的那边（main），不是定义方
+    let reported_in_main = graph
+        .modules
+        .iter()
+        .filter(|m| m.logical == "main")
+        .flat_map(|m| &m.diagnostics)
+        .any(|d| d.message.contains("已经实现过一次"));
+    assert!(reported_in_main, "{:?}", messages(&graph));
+}
+
+#[test]
+fn display_and_reflect_name_use_short_name() {
+    // 类型身份是全名，但给人看的地方打短名
+    let src = "\
+struct Point { x: int }
+
+fn main() -> string {
+    let p = Point { x: 1 };
+    print(p);
+    reflect::name(reflect::type_of(p))
+}
+";
+    let unit = unit_of(src);
+    let mut vm = Vm::new();
+    match vm.call(&unit, "main").expect("不该报错") {
+        v @ Value::Str(_) => assert_eq!(vm.display_value(&v), "Point"),
+        other => panic!("期望字符串，实际 {other:?}"),
+    }
+}
+

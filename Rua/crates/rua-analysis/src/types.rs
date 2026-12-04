@@ -162,7 +162,7 @@ impl Ty {
                 }
             }
             Ty::Type => "type".into(),
-            Ty::Named(n) => n.clone(),
+            Ty::Named(n) => last_seg(n).to_string(),
             Ty::Dynamic => "动态".into(),
         }
     }
@@ -409,6 +409,7 @@ impl TypeTable {
 /// `impls` 是**全程序**的 `(trait, 目标类型)` 表：`impl A for T` 写在别的模块里
 /// 也算数，只看本模块会假报（§3.6.1）。
 pub fn infer_module(
+    logical: &str,
     module: &Module,
     symbols: &Symbols,
     impls: &[(Option<String>, String)],
@@ -416,6 +417,8 @@ pub fn infer_module(
     known: &KnownTypes,
 ) -> (TypeTable, Vec<Diagnostic>) {
     let mut inf = Infer {
+        module: logical.to_string(),
+        current: String::new(),
         symbols,
         aliases: &symbols.aliases,
         known,
@@ -439,7 +442,83 @@ pub fn infer_module(
     (inf.table, inf.diags)
 }
 
+/// 把一个裸类型名解析成限定名（`mod a` 里的 `Point` → `a::Point`）。
+///
+/// 回退顺序：由内层到外层的 `mod` 前缀 → `use` 绑定 → 原名。空名字、内建
+/// 类型、已带 `::` 的名字都原样返回。抽成自由函数是给模块图用的：跨模块
+/// `impl` 去重没有 `Infer` 上下文，但规则必须和这里一模一样。
+pub fn qualify_name(
+    name: &str,
+    module: &str,
+    current: &str,
+    symbols: &Symbols,
+    known: &KnownTypes,
+) -> String {
+    // 空名字（`f: "..."`）、内建类型、已带路径的名字原样返回
+    if name.is_empty() || name.contains("::") || crate::is_builtin_type(name) || name == "any" {
+        return name.to_string();
+    }
+    // 作用域由外向内：模块顶层在前，`mod` 前缀在后（越后越内层）。
+    // 查找时反向遍历，所以 `mod a` 里写 `Point` 先试 `a::Point`，再试外层。
+    let mut scopes: Vec<String> = vec![module.to_string()];
+    if let Some((prefix, _)) = current.rsplit_once("::") {
+        let segs: Vec<&str> = prefix.split("::").collect();
+        for i in 1..=segs.len() {
+            scopes.push(segs[..i].join("::"));
+        }
+    }
+    // 由内向外试
+    for s in scopes.iter().rev() {
+        let cand = if s.is_empty() {
+            name.to_string()
+        } else {
+            format!("{s}::{name}")
+        };
+        if is_type_defined_in(&cand, module, symbols, known) {
+            return cand;
+        }
+    }
+    // `use` 绑定：`use geo::Vec2;` 之后写 `Vec2` 指 `geo::Vec2`
+    for imp in &symbols.imports {
+        for (local, orig) in &imp.names {
+            if local == name {
+                let m = imp.module.join("::");
+                return if m.is_empty() {
+                    orig.clone()
+                } else {
+                    format!("{m}::{orig}")
+                };
+            }
+        }
+    }
+    name.to_string()
+}
+
+/// 限定名是不是本模块（或已知外部）定义的类型。
+pub fn is_type_defined_in(
+    full: &str,
+    module: &str,
+    symbols: &Symbols,
+    known: &KnownTypes,
+) -> bool {
+    let local = match full.strip_prefix(&format!("{module}::")) {
+        Some(s) if !module.is_empty() => s,
+        _ => full,
+    };
+    symbols.structs.contains_key(local)
+        || symbols.enums.contains_key(local)
+        || symbols.traits.contains_key(local)
+        || symbols.aliases.contains_key(local)
+        || known.structs.contains(full)
+        || known.enums.contains(full)
+        || known.traits.contains(full)
+}
+
 struct Infer<'a> {
+    /// 本模块的逻辑名（`""` 表示单文件/脚本）。限定名 = `模块::名字`。
+    module: String,
+    /// 当前正在推导的函数，形如 `geo::a::mk` —— `mod` 内的名字要靠它找前缀作用域。
+    current: String,
     symbols: &'a Symbols,
     /// 类型别名表（ADR-014）。展开在每个使用点发生，不在收集期。
     aliases: &'a HashMap<String, TypeAliasInfo>,
@@ -464,9 +543,33 @@ impl<'a> Infer<'a> {
     /// 顺序有意义：**先查名字**，这样 `p: Piont` 报的是"未定义的类型 Piont"，
     /// 而不是被展开成一个空的 `Named("Piont")` 悄悄放行。
     fn resolve_ref(&mut self, r: &TypeRef) -> TyRef {
-        crate::check_type_ref(self.known, r, &mut self.diags);
+        let q = self.qualify_ref(r);
+        crate::check_type_ref(self.known, &q, &mut self.diags);
         let al = self.aliases;
-        TyRef::resolve(r, al)
+        TyRef::resolve(&q, al)
+    }
+
+    /// 把类型引用里的名字换成**限定名**（`geo::Vec2`、`a::Point`）。
+    ///
+    /// 逐级回退，像作用域查找：
+    /// `geo::a::mk` 里写 `Point` → 试 `geo::a::Point` → `geo::Point` → 放弃。
+    /// 单文件（模块名空）时最后一项就是裸名 `Point`，行为与以前一致。
+    fn qualify_ref(&self, r: &TypeRef) -> TypeRef {
+        let mut out = r.clone();
+        out.name = self.qualify(&r.name);
+        out.args = r.args.iter().map(|a| self.qualify_ref(a)).collect();
+        if let Some(sig) = &r.fn_sig {
+            out.fn_sig = Some(Box::new(rua_syntax::ast::FnTypeRef {
+                params: sig.params.iter().map(|p| self.qualify_ref(p)).collect(),
+                ret: sig.ret.as_ref().map(|t| self.qualify_ref(t)),
+            }));
+        }
+        out
+    }
+
+    /// 一个名字的限定形式。带 `::` 的按写出来的算（用户显式给了路径）。
+    fn qualify(&self, name: &str) -> String {
+        qualify_name(name, &self.module, &self.current, self.symbols, self.known)
     }
 
     fn resolve_opt(&mut self, r: &Option<TypeRef>) -> TyRef {
@@ -481,8 +584,19 @@ impl<'a> Infer<'a> {
     /// 只比末段：`game::Player` 与 `Player` 视为同一个（与全仓库既有的
     /// 末段比对约定一致）。跨模块同名不同 struct 会被误判相等 —— v1 接受，
     /// 真正可靠的比较要 `TypeId`，那是 emit 阶段的事。
+    /// 两个具名类型是不是同一个。
+    ///
+    /// 两边都带模块（`geo::Vec2`）时按全名比 —— 两个模块的同名 struct 不再
+    /// 被当成同一个（ADR-023）。任一方没有模块前缀（字段类型、外部未知类型）
+    /// 时退回末段比：那是"还没拿到限定名"的兜底，不是设计。
     fn same_named(&self, a: &str, b: &str) -> bool {
-        last_seg(a) == last_seg(b)
+        if a == b {
+            return true;
+        }
+        if !a.contains("::") || !b.contains("::") {
+            return last_seg(a) == last_seg(b);
+        }
+        false
     }
 
     fn struct_fields(&self, name: &str) -> Option<&Vec<crate::FieldInfo>> {
@@ -514,6 +628,8 @@ impl<'a> Infer<'a> {
 
     fn function(&mut self, f: &FnDecl, key: String) {
         let Some(body) = &f.body else { return };
+        // `key` 形如 `geo::a::mk`：`qualify` 靠它找 mod 前缀作用域
+        self.current = key.clone();
 
         let ret = self.resolve_opt(&f.ret);
         let mut params: Vec<LocalTy> = Vec::new();
@@ -1055,7 +1171,9 @@ impl FnScope<'_, '_> {
             }
 
             ExprKind::StructLit { path, fields } => {
-                let name = path.last().to_string();
+                // 限定名：`mod a` 里写 `Point` 要能落到 `a::Point`（ADR-023）
+                let name = self.owner.qualify(&path.segments.join("::"));
+                let shown = last_seg(&name).to_string();
                 if let Some(decl) = self.owner.struct_field_tys(&name) {
                     for f in fields {
                         let v = self.expr(&f.value);
@@ -1064,7 +1182,7 @@ impl FnScope<'_, '_> {
                                 self.check_value(&v, want, f.value.span, "字段");
                             }
                             None => self.owner.error(
-                                format!("struct `{name}` 没有字段 `{}`", f.name),
+                                format!("struct `{shown}` 没有字段 `{}`", f.name),
                                 f.span,
                             ),
                         }

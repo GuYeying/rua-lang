@@ -16,7 +16,10 @@ use rua_core::ModuleLoader;
 use rua_syntax::ast::{Item, Module};
 use rua_syntax::{Diagnostic, Span};
 
-use crate::{analyze_parts, ExternalSymbols, ModuleExports, Symbols, TypeTable};
+use crate::{
+    analyze_parts, types::qualify_name, ExternalSymbols, KnownTypes, ModuleExports, Symbols,
+    TypeTable,
+};
 
 /// 一个已加载并分析过的模块。
 pub struct LoadedModule {
@@ -323,7 +326,7 @@ impl Loader<'_> {
 
         let (module, bag) = rua_syntax::parse_source(&src.text);
         // 先只收集符号，语义检查等依赖到齐后统一做
-        let (symbols, types, _) = analyze_parts(&module, &ExternalSymbols::default());
+        let (symbols, types, _) = analyze_parts(&module, &ExternalSymbols::default(), "");
 
         let idx = self.modules.len();
         self.modules.push(LoadedModule {
@@ -401,9 +404,76 @@ impl Loader<'_> {
             ext.assume_complete = complete;
             ext.impls = program_impls.clone();
 
-            let (symbols, types, diags) = analyze_parts(&self.modules[idx].module, &ext);
+            let (symbols, types, diags) = analyze_parts(&self.modules[idx].module, &ext, &self.modules[idx].logical);
             self.modules[idx].symbols = symbols;
             self.modules[idx].types = types;
+            self.modules[idx].diagnostics.extend(diags);
+        }
+
+        self.check_cross_module_impls();
+    }
+
+    /// 同一个 `(trait, 类型)` 只能有一个 `impl`，写在哪个模块都一样。
+    ///
+    /// 单模块内的重复在 `collect_impl` 里就拦下了，这里只负责跨模块那一半：
+    /// 两侧的 target 都过 [`qualify_name`]（`use` 别名、`mod` 前缀一并解析），
+    /// 全名相同才算撞。判定放在图这一层是因为只有它同时看得见所有模块的
+    /// `use` 表 —— 单模块分析时 `Vec2` 到底指哪个 `Vec2` 还没有答案。
+    fn check_cross_module_impls(&mut self) {
+        // 跨模块 impl 的目标一定是 `use` 进来的名字，`known` 用不上
+        let known = KnownTypes::default();
+        let mut seen: HashMap<(Option<String>, String), String> = HashMap::new();
+        let mut out: Vec<(usize, Vec<Diagnostic>)> = Vec::new();
+
+        // 先登记"impl 就写在类型自己模块里"的那些：它们是正主，不管加载
+        // 顺序都该占位，不然报错会挂在定义方头上。
+        let mut entries: Vec<(usize, String, Option<String>, String, Span)> = Vec::new();
+        for idx in 0..self.modules.len() {
+            let logical = self.modules[idx].logical.clone();
+            for i in &self.modules[idx].symbols.impls {
+                let name = |n: &str| {
+                    qualify_name(n, &logical, "", &self.modules[idx].symbols, &known)
+                };
+                let target = name(&i.target);
+                let tr = i.trait_name.as_deref().map(name);
+                let owned = if logical.is_empty() {
+                    true
+                } else {
+                    target
+                        .strip_prefix(&logical)
+                        .is_some_and(|rest| rest.starts_with("::"))
+                };
+                entries.push((idx, logical.clone(), tr, target, i.span));
+                if owned {
+                    let e = entries.last().unwrap();
+                    seen.insert((e.2.clone(), e.3.clone()), logical.clone());
+                }
+            }
+        }
+
+        // 再走一遍：不是正主的、又撞上已登记的，就是跨模块重复
+        for (idx, logical, tr, target, span) in entries {
+            let key = (tr, target);
+            match seen.get(&key) {
+                Some(prev) if prev != &logical => {
+                    let what = match &key.0 {
+                        Some(t) => format!("impl {t} for {}", key.1),
+                        None => format!("impl {}", key.1),
+                    };
+                    let msg = format!("`{what}` 重复定义：`{prev}` 里已经实现过一次");
+                    match out.iter_mut().find(|(i, _)| *i == idx) {
+                        Some((_, list)) => list.push(Diagnostic::error(msg, span)),
+                        None => out.push((idx, vec![Diagnostic::error(msg, span)])),
+                    }
+                }
+                Some(_) => {}
+                None => {
+                    seen.insert(key, logical);
+                }
+            }
+        }
+
+        for (idx, diags) in out {
             self.modules[idx].diagnostics.extend(diags);
         }
     }

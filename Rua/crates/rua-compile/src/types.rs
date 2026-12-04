@@ -118,6 +118,31 @@ fn kind_of_ty(ty: &rua_analysis::Ty) -> Kind {
     }
 }
 
+/// `impl` 的 target 补上模块前缀，和 descriptor 的全名对齐。
+fn qualify_target(logical: &str, target: &str) -> String {
+    if logical.is_empty() {
+        target.to_string()
+    } else {
+        format!("{logical}::{target}")
+    }
+}
+
+/// 按全名查表；查不到时按末段回退，且只有末段唯一对应一个类型才认。
+fn lookup<'a, T>(
+    map: &'a HashMap<String, T>,
+    short_to_full: &HashMap<String, Vec<String>>,
+    full: &str,
+) -> Option<&'a T> {
+    if let Some(v) = map.get(full) {
+        return Some(v);
+    }
+    let short = full.rsplit("::").next().unwrap_or(full);
+    match short_to_full.get(short).map(|v| v.as_slice()) {
+        Some([one]) => map.get(one),
+        _ => None,
+    }
+}
+
 /// 建全程序类型表。
 ///
 /// 顺序很重要：`impl` 方法要先有全局函数下标，所以调用方必须先把函数表定下来。
@@ -133,21 +158,19 @@ pub fn build(
     // descriptor）。内建类型住在 `0x100` 段，见 `Ty::type_id()`。
     let mut next_type_id = 0u32;
 
-    // 全程序 impl 表：`目标末段 = 类型名` → [(方法名, 全局下标, 是否带 self)]
+    // 全程序 impl 表：类型全名 → [(方法名, 全局下标, 是否带 self)]
+    //
+    // 键用全名：跨模块同名类型（`geo1::Vec2` / `geo2::Vec2`）的方法各归各的。
+    // `impl` 写在别的模块、target 只写末段的情况，查表时按末段回退。
     let mut methods: HashMap<String, Vec<(String, usize, bool)>> = HashMap::new();
     for (logical, symbols) in modules {
         for imp in &symbols.impls {
-            let last = imp
-                .target
-                .rsplit("::")
-                .next()
-                .unwrap_or(&imp.target)
-                .to_string();
+            let full = qualify_target(logical, &imp.target);
             for md in &imp.methods {
                 let key = (logical.to_string(), format!("{}::{}", imp.target, md.name));
                 if let Some(&idx) = by_module.get(&key) {
                     methods
-                        .entry(last.clone())
+                        .entry(full.clone())
                         .or_default()
                         .push((md.name.clone(), idx, md.has_self));
                 }
@@ -155,21 +178,20 @@ pub fn build(
         }
     }
 
-    // 同一遍扫法，第二张表：`类型末段` → [trait 末段]。
+    // 同一遍扫法，第二张表：类型全名 → [trait 末段]。
     //
     // 这就是"全程序 impl 表"：`build` 拿到的 `modules` 已经是全图的，所以
-    // `impl Shape for Sq` 写在哪个模块都能归到 `Sq` 名下，和上面 `methods`
-    // 表用的是同一套末段归并规则（重名时后者叠加，与裸名解析一致）。
+    // `impl Shape for Sq` 写在哪个模块都能归到 `Sq` 名下。
     //
     // 必须在建 descriptor **之前**拿到 —— descriptor 是 `Box::leak` 的
     // `&'static`，编到一半再补就改不动了。
     let mut traits_of: HashMap<String, Vec<String>> = HashMap::new();
-    for (_, symbols) in modules {
+    for (logical, symbols) in modules {
         for imp in &symbols.impls {
             let Some(t) = &imp.trait_name else { continue };
-            let last = imp.target.rsplit("::").next().unwrap_or(&imp.target);
+            let full = qualify_target(logical, &imp.target);
             let tshort = t.rsplit("::").next().unwrap_or(t);
-            let list = traits_of.entry(last.to_string()).or_default();
+            let list = traits_of.entry(full).or_default();
             if !list.iter().any(|n| n == tshort) {
                 list.push(tshort.to_string());
             }
@@ -199,8 +221,18 @@ pub fn build(
         }
     }
 
+    // 末段 → 全名（可能多个）。`impl` 的 target 只写末段、类型却住在别的
+    // 模块时，靠这张表回退；末段不唯一就不猜。
+    let mut short_to_full: HashMap<String, Vec<String>> = HashMap::new();
+    for (_, _, short, full, _) in &pending {
+        short_to_full
+            .entry(short.clone())
+            .or_default()
+            .push(full.clone());
+    }
+
     // 第二遍：真正建 descriptor
-    for (mi, _logical, short, full, info) in pending {
+    for (mi, _logical, _short, full, info) in pending {
         let aliases = &modules[mi].1.aliases;
         let fields: Vec<FieldDesc> = info
             .fields
@@ -214,8 +246,7 @@ pub fn build(
             })
             .collect();
 
-        let ms: Vec<MethodDesc> = methods
-            .get(&short)
+        let ms: Vec<MethodDesc> = lookup(&methods, &short_to_full, &full)
             .map(|list| {
                 list.iter()
                     .map(|(n, idx, has_self)| MethodDesc {
@@ -235,8 +266,7 @@ pub fn build(
 
         // `has` / `reflect::implements` 查的就是这张表。空 `impl` 也要记 ——
         // 没有方法的 trait（标记 trait）一样是"实现了"。
-        let trs: Vec<rua_core::descriptor::TraitImpl> = traits_of
-            .get(&short)
+        let trs: Vec<rua_core::descriptor::TraitImpl> = lookup(&traits_of, &short_to_full, &full)
             .map(|list| {
                 list.iter()
                     .map(|t| rua_core::descriptor::TraitImpl {

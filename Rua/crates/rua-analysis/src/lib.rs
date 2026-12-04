@@ -408,7 +408,7 @@ pub fn analyze(module: Module) -> AnalyzedProgram {
 
 /// 带外部声明表分析。
 pub fn analyze_with(module: Module, external: &ExternalSymbols) -> AnalyzedProgram {
-    let (symbols, types, diagnostics) = analyze_parts(&module, external);
+    let (symbols, types, diagnostics) = analyze_parts(&module, external, "");
     AnalyzedProgram {
         module,
         symbols,
@@ -424,6 +424,7 @@ pub fn analyze_with(module: Module, external: &ExternalSymbols) -> AnalyzedProgr
 pub fn analyze_parts(
     module: &Module,
     external: &ExternalSymbols,
+    logical: &str,
 ) -> (Symbols, TypeTable, Vec<Diagnostic>) {
     let mut a = Analyzer {
         symbols: Symbols::default(),
@@ -446,7 +447,7 @@ pub fn analyze_parts(
     // 没有任何依赖模块时 impl 表天然完备（单文件）；有依赖且加载失败才不可信
     let complete = external.assume_complete || external.modules.is_empty();
     let known = known_types(&a.symbols, external);
-    let (types, tdiags) = types::infer_module(module, &a.symbols, &impls, complete, &known);
+    let (types, tdiags) = types::infer_module(logical, module, &a.symbols, &impls, complete, &known);
     a.diags.extend(tdiags);
     (a.symbols, types, a.diags)
 }
