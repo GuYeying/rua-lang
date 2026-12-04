@@ -26,27 +26,41 @@ fn area_of(x: any) -> int {
 
 `as` 要求"目标是一个类型"，trait 不是类型。这是硬约束。
 
-## 2. 决定：`has` 是断言，结果类型 `bool`
+## 2. 决定：`has` 和 `as` 同构，交出原值
 
 ```
 x has Shape
 ```
 
 - `Shape` 只出现在**被查的位置**，不进类型系统。
-- 结果是 `bool`，能参与 `if`、`&&`、赋值。
-- **不符就 `panic`** —— 和 `as` 一样是断言，不是查询。
+- **结果是被断言的那个值本身**，不是 `bool` —— 和 `x as T` 一样：断言通过，
+  值原样往下走，只是多了一句"我确认过了"。
+- **不符就 `panic`**。
+
+一开始把它做成了返回 `bool`，那是错的：`bool` 意味着"可能为假、我要判一下"，
+与断言的语义冲突（`if x has Shape { ... }` 里 `has` 一失败就炸，`if` 根本用不上）。
+`as` 的参照点就在旁边 —— 它交出的从来是值。
 
 三个写法分工：
 
 | 写法 | 问什么 | 结果 | 不符时 |
 | --- | --- | --- | --- |
-| `x as T` | 你是 `T` 吗（身份） | `T` | panic |
-| `x has Shape` | 你能当 `Shape` 用吗（能力） | `bool` | panic |
+| `x as T` | 你是 `T` 吗（身份） | 原值，静态类型收窄成 `T` | panic |
+| `x has Shape` | 你能当 `Shape` 用吗（能力） | 原值，静态类型**不变** | panic |
 | `reflect::implements(x, "Shape")` | 同上 | `bool` | `false` |
 
-多 trait 用 `&&`，不引入 `(A, B)` 括号形式：Python 的 `isinstance(x, (A, B))` 是 **OR**，
-括号形式在跨语言阅读时容易读反。`&&` 已经存在（emit 用 `JumpIfNot` 拼短路），
-`has` 的优先级放进比较运算符那一档，parser 零改动。
+`has` 收窄不了静态类型：`Shape` 没有字段布局，`Ty` 里也没有"实现了某 trait"这个变体
+（那等于泛型约束）。所以结果类型 = 被断言值的类型，通常是 `any`。
+
+多 trait 是**链式**，不是 `&&`：`has` 返回的是值，`&&` 不收值。链式天然成立：
+
+```rua
+let s = x has Shape;
+let d = s has Drop;
+```
+
+也不需要 `(A, B)` 括号形式 —— 那个语法的动机是"一次查多个 trait 返回 bool"，
+而这里每一步都带着值，链下去就是。
 
 ## 3. 实现：零新指令
 
@@ -59,7 +73,7 @@ JumpIf      base -> ok
 LoadConst   m, "`has` 断言失败：…"
 Panic       m
 ok:
-Move        dst, base
+Move        dst, v               ; 交出的还是原值
 ```
 
 `Op` 一个字节没加。理由还是 M3.6 那两条实证（`TryPropagate` 内联 35→46 ms、
@@ -123,9 +137,9 @@ x has a::Shape    // 放行，运行期按末段 "Shape" 查
 2. **跨模块重复 impl 不报错**。模块 A 和 B 各自 `impl Shape for Sq` 都能过（`check_one_impl`
    只查本模块），表里会合并成一条（建表时按末段去重）。
 3. **宿主 opaque 类型恒 `false`**。`.ruai` 声明的类型没有 descriptor，`has` 永远失败。
-4. **`has` 不改变静态类型**。`if x has Shape { ... }` 里面 `x` 还是 `any`，方法调用
-   仍走 `CallMethodDyn`。这是刻意的：改类型需要流敏感分析，而 `has` 的价值是
-   "失败点前移"，不是类型收窄。
+4. **`has` 不改变静态类型**。`let s = x has Shape` 之后 `s` 还是 `any`，方法调用
+   仍走 `CallMethodDyn`。这是刻意的：收窄需要"实现了某 trait"这种类型，而 Rua 不做
+   泛型约束；`has` 的价值是"失败点前移"，不是类型收窄。
 
 ## 8. 测试
 

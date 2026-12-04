@@ -1,11 +1,11 @@
 // `has`：这个值能当某个 trait 用吗（ADR-018）。
 //
-// 分工：
-//   `as T`                     问身份，结果类型是 T，不符 panic
-//   `x has Trait`              问能力，结果是 bool，不符 panic
-//   `reflect::implements(...)` 问能力，结果是 bool，不符返回 false
+// 和 `as` 是同一个动作，只是对象不同：
+//   `as T`                     断言类型身份，结果静态类型收窄成 T
+//   `x has Trait`              断言能力，结果**还是原值**，静态类型不变
+//   `reflect::implements(...)` 同一件事，但不 panic，返回 bool
 //
-// 要分叉就走第三行 —— `has` 是断言，不进 `if` 的判断位置。
+// 两者都 panic，所以要分叉就写第三行。
 
 trait Shape {
     fn area(self) -> int
@@ -36,8 +36,15 @@ fn describe(x: any) -> string {
 
 fn main() {
     let s: any = Sq { n: 3 };
-    print(s has Shape);
-    print(s has Shape && s has Named);
+
+    // 断言通过，值带出来 —— 后面调 area 就放心了
+    let a = s has Shape;
+    print(a.area());
+
+    // 多 trait 靠链式，不是 &&（has 返回的是值）
+    let named = a has Named;
+    print(named.label());
+
     print(describe(s));
 
     let p: any = Plain { v: 1 };

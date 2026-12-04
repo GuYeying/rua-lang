@@ -1201,6 +1201,12 @@ impl<'a> FnCompiler<'a> {
                 trait_name,
             } => {
                 let v = self.expr(value)?;
+                // 结果的静态类型 = 被断言值的静态类型（trait 不是类型，收窄不了）
+                let vt = self
+                    .expr_tys
+                    .get(&v)
+                    .cloned()
+                    .unwrap_or(rua_analysis::Ty::Dynamic);
                 // analysis 已经校验过这个名字存在，这里只取末段 —— 运行期
                 // `descriptor.traits` 存的就是末段。
                 let short = trait_name.rsplit("::").next().unwrap_or(trait_name);
@@ -1232,11 +1238,13 @@ impl<'a> FnCompiler<'a> {
                 self.emit(Instr::unary(Op::Panic, m, 0), e.span);
                 self.patch(to_ok);
 
-                if base != dst {
-                    self.emit(Instr::new(Op::Move, dst, base, 0, 0), e.span);
+                // 和 `as` 一致：断言通过，交出的是**原值**，不是 bool。
+                // `as` 靠 `Move` 把值搬到 `dst`，这里同理。
+                if v != dst {
+                    self.emit(Instr::new(Op::Move, dst, v, 0, 0), e.span);
                 }
 
-                self.expr_tys.insert(dst, rua_analysis::Ty::Bool);
+                self.expr_tys.insert(dst, vt);
             }
 
             // `e as T` —— 运行期类型断言（ADR-012）。

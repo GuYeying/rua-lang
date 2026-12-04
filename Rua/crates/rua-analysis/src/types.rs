@@ -716,7 +716,7 @@ impl FnScope<'_, '_> {
             // 它是断言，写错名字不该等到运行期才 panic —— `reflect.implements`
             // 收字符串可以拼错（查询），`has` 不行（ADR-018）。
             ExprKind::Has { expr, trait_name } => {
-                self.expr(expr);
+                let t = self.expr(expr);
                 // 按末段判 —— 和 `impl` / `as` 的短名规则一致：`a::Shape`
                 // 与 `Shape` 是同一份声明。
                 //
@@ -738,7 +738,9 @@ impl FnScope<'_, '_> {
                     self.owner
                         .error(format!("未定义的 trait `{trait_name}`"), e.span);
                 }
-                TyRef::new(Ty::Bool)
+                // 和 `as` 同构：断言通过后交出的**是原值**，静态类型不变。
+                // trait 不是类型，收窄不了，所以这里原样返回。
+                t
             }
 
             ExprKind::Unary { op, rhs } => {

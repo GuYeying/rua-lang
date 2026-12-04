@@ -1781,17 +1781,18 @@ struct Plain { v: int }
 ";
 
 #[test]
-fn has_trait_is_true_for_implementer() {
+fn has_trait_returns_the_value() {
+    // `has` 和 `as` 等价：断言通过后交出**原值**，不是 bool。
     let src = format!(
-        "{SHAPE_SRC}\nfn main() -> int {{\n    let s: any = Sq {{ n: 3 }};\n    let ok = s has Shape;\n    if ok {{ 1 }} else {{ 0 }}\n}}\n"
+        "{SHAPE_SRC}\nfn main() -> int {{\n    let s: any = Sq {{ n: 3 }};\n    let t = s has Shape;\n    t.area()\n}}\n"
     );
-    assert_eq!(run_int(&src), 1);
+    assert_eq!(run_int(&src), 9);
 }
 
 #[test]
 fn has_trait_rejects_other_type() {
     let src = format!(
-        "{SHAPE_SRC}\nfn main() -> int {{\n    let p: any = Plain {{ v: 1 }};\n    let ok = p has Shape;\n    if ok {{ 1 }} else {{ 0 }}\n}}\n"
+        "{SHAPE_SRC}\nfn main() -> int {{\n    let p: any = Plain {{ v: 1 }};\n    let t = p has Shape;\n    0\n}}\n"
     );
     let unit = unit_of(&src);
     let mut vm = Vm::new();
@@ -1833,7 +1834,7 @@ fn has_trait_works_across_modules() {
     let loader = MemoryLoader::new(vec![
         (
             "main".to_string(),
-            "use b;\n\nfn main() -> int {\n    let s: any = b::Sq { n: 5 };\n    let ok = s has b::Shape;\n    if ok { 5 } else { 0 }\n}\n".to_string(),
+            "use b;\n\nfn main() -> int {\n    let s: any = b::Sq { n: 5 };\n    let ok = s has b::Shape;\n    ok.area()\n}\n".to_string(),
         ),
         (
             "b".to_string(),
