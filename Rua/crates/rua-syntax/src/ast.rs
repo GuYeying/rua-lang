@@ -119,7 +119,22 @@ pub struct TypeRef {
     /// 还是普通数组，元素还是 16 字节的 `Value`。它的全部价值是让 `a[i]` 的
     /// 静态类型是 `int`，后续运算能走整数快路径。
     pub args: Vec<TypeRef>,
+    /// `function(int, string) -> int` 的形状（ADR-020）。
+    ///
+    /// `None` 表示只写了 `function`：编译器只知道"这是个函数值"，不看形状。
+    /// `Some` 表示形状也参与检查 —— 赋进来的函数必须参数个数、参数类型、
+    /// 返回类型都对得上。
+    pub fn_sig: Option<Box<FnTypeRef>>,
     pub span: Span,
+}
+
+/// 函数类型的形状：`(int, string) -> int`。
+#[derive(Debug, Clone, PartialEq)]
+pub struct FnTypeRef {
+    /// 每个参数的类型引用，按位置比对。
+    pub params: Vec<TypeRef>,
+    /// `-> T`。没写就是 `None`：返回类型不标注、不参与比对。
+    pub ret: Option<TypeRef>,
 }
 
 // ---------------------------------------------------------------- struct / enum

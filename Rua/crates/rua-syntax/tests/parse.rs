@@ -231,8 +231,8 @@ fn closures_and_ranges() {
 }
 
 #[test]
-fn function_type_signature_is_annotation_only() {
-    // `function(int) -> int` 是注解：语法上要认得，AST 里只留 `function`
+fn function_type_signature_is_kept() {
+    // ADR-020：形状保留在 AST 里，参与检查
     let src = "\
 fn apply(cb: function(int, int) -> int) -> int {
     cb(1, 2)
@@ -245,27 +245,28 @@ fn apply(cb: function(int, int) -> int) -> int {
         panic!("应当是一个函数");
     };
     let ty = f.params[0].ty.as_ref().expect("参数有类型");
-    assert_eq!(ty.name, "function", "签名必须被丢掉，只留类型名");
+    assert_eq!(ty.name, "function");
     assert!(!ty.nullable);
+    let sig = ty.fn_sig.as_ref().expect("形状必须保留");
+    assert_eq!(sig.params.len(), 2);
+    assert_eq!(sig.params[0].name, "int");
+    assert_eq!(sig.params[1].name, "int");
+    assert_eq!(sig.ret.as_ref().map(|r| r.name.as_str()), Some("int"));
     // 外层的返回类型不受影响：内层的 `-> int` 不能贪吃它
     assert_eq!(f.ret.as_ref().map(|r| r.name.as_str()), Some("int"));
 }
 
 #[test]
-fn function_signature_content_is_free_form() {
-    // 注解内容不解析：名字、顺序、数量、符号全自由
+fn function_signature_content_is_parsed() {
+    // 形状是契约，不是自由文本：`123`、裸 `->`、`::` 都不是类型引用，必须报。
+    // （`intt` / `名字` 会被当成未知类型名 `Named`，静态检查阶段才管。）
     let src = "\
 fn map(f: function(intt, 名字, 123, ->, ::) -> 也没有, xs: array) -> array {
     xs
 }
 ";
-    let (m, bag) = parse_source(src);
-    assert!(!bag.has_errors(), "{:?}", bag.items());
-    let Item::Fn(f) = &m.items[0] else {
-        panic!("应当是一个函数");
-    };
-    assert_eq!(f.params[0].ty.as_ref().unwrap().name, "function");
-    assert_eq!(f.params[1].ty.as_ref().unwrap().name, "array", "注解不能吃掉后面的参数");
+    let (_, bag) = parse_source(src);
+    assert!(bag.has_errors(), "形状里的非类型内容应当报错");
 }
 
 #[test]

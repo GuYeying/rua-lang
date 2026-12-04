@@ -53,11 +53,46 @@ pub enum Ty {
     /// `dict<K, V>`。**运行期就是 `dict`**，键类型仅为静态信息。
     DictOf(Box<Ty>, Box<Ty>),
     Object,
-    Func,
+    /// 函数值。`None` 只知道"这是个函数"（`f: function`）；`Some` 表示形状
+    /// 也参与检查（`f: function(int) -> int`，ADR-020）。
+    Func(Option<Box<FnTy>>),
     Type,
     /// 用户定义的 struct / enum / 外部类型名。
     Named(String),
     Dynamic,
+}
+
+/// 函数类型的形状，已经解析成静态类型。
+///
+/// 未标注的位置是 `Dynamic`（半强类型：标了才管），所以
+/// `function(int) -> int` 与 `function(int) -> any` 的比对只比参数。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FnTy {
+    pub params: Vec<Ty>,
+    pub ret: Box<Ty>,
+}
+
+impl FnTy {
+    /// `FnSig`（AST 侧的声明）→ 静态类型。未标注 = `Dynamic`。
+    pub fn from_sig(
+        sig: &crate::FnSig,
+        aliases: &HashMap<String, crate::TypeAliasInfo>,
+    ) -> FnTy {
+        FnTy {
+            params: sig
+                .params
+                .iter()
+                .map(|p| match &p.ty {
+                    Some(t) => TyRef::resolve(t, aliases).ty,
+                    None => Ty::Dynamic,
+                })
+                .collect(),
+            ret: Box::new(match &sig.ret {
+                Some(t) => TyRef::resolve(t, aliases).ty,
+                None => Ty::Dynamic,
+            }),
+        }
+    }
 }
 
 impl Ty {
@@ -83,7 +118,7 @@ impl Ty {
             "array" => Ty::Array,
             "dict" => Ty::Dict,
             "object" => Ty::Object,
-            "function" => Ty::Func,
+            "function" => Ty::Func(None),
             _ => Ty::Named(name.to_string()),
         }
     }
@@ -116,7 +151,16 @@ impl Ty {
             Ty::ArrayOf(t) => format!("array<{}>", t.display()),
             Ty::DictOf(k, v) => format!("dict<{}, {}>", k.display(), v.display()),
             Ty::Object => "object".into(),
-            Ty::Func => "function".into(),
+            Ty::Func(None) => "function".into(),
+            Ty::Func(Some(s)) => {
+                let ps: Vec<String> = s.params.iter().map(|t| t.display()).collect();
+                // 返回类型没标注就不写 `->`，免得诊断里出现 "-> 动态"
+                if *s.ret == Ty::Dynamic {
+                    format!("function({})", ps.join(", "))
+                } else {
+                    format!("function({}) -> {}", ps.join(", "), s.ret.display())
+                }
+            }
             Ty::Type => "type".into(),
             Ty::Named(n) => n.clone(),
             Ty::Dynamic => "动态".into(),
@@ -145,7 +189,7 @@ impl Ty {
             Ty::ArrayOf(_) => BUILTIN + 7,
             Ty::DictOf(_, _) => BUILTIN + 8,
             Ty::Object => BUILTIN + 9,
-            Ty::Func => BUILTIN + 10,
+            Ty::Func(_) => BUILTIN + 10,
             _ => 0,
         }
     }
@@ -176,6 +220,14 @@ impl Ty {
             (Ty::DictOf(k1, v1), Ty::DictOf(k2, v2)) => {
                 k1.compatible(k2) && v1.compatible(v2)
             }
+            // 函数：一边没写形状就放行（`f: function` 只要求"是函数"）。
+            // 两边都有形状就按位置比 —— 参数少一个、类型不对都算不兼容。
+            (Ty::Func(_), Ty::Func(None)) | (Ty::Func(None), Ty::Func(_)) => true,
+            (Ty::Func(Some(a)), Ty::Func(Some(b))) => {
+                a.params.len() == b.params.len()
+                    && a.params.iter().zip(&b.params).all(|(x, y)| x.compatible(y))
+                    && a.ret.compatible(&b.ret)
+            }
             _ => false,
         }
     }
@@ -204,7 +256,16 @@ impl TyRef {
     }
 
     pub fn from_ref(r: &TypeRef) -> Self {
-        let ty = if r.is_impl {
+        let ty = if let Some(sig) = &r.fn_sig {
+            // `function(int) -> int` 的形状是真契约（ADR-020）
+            Ty::Func(Some(Box::new(FnTy {
+                params: sig.params.iter().map(|p| TyRef::from_ref(p).ty).collect(),
+                ret: Box::new(match &sig.ret {
+                    Some(t) => TyRef::from_ref(t).ty,
+                    None => Ty::Dynamic,
+                }),
+            })))
+        } else if r.is_impl {
             // `impl Shape`：以前这里抹成 `Object`，把 trait 身份丢了。
             // 保留名字后，`array<impl Shape>` 才有意义，静态检查也能回答
             // "这个参数要一个实现了 Shape 的对象"。`Named` 本身放行，
@@ -255,7 +316,19 @@ impl TyRef {
                 return t;
             }
         }
-        let ty = if r.is_impl {
+        let ty = if let Some(sig) = &r.fn_sig {
+            Ty::Func(Some(Box::new(FnTy {
+                params: sig
+                    .params
+                    .iter()
+                    .map(|p| Self::resolve_depth(p, aliases, depth + 1).ty)
+                    .collect(),
+                ret: Box::new(match &sig.ret {
+                    Some(t) => Self::resolve_depth(t, aliases, depth + 1).ty,
+                    None => Ty::Dynamic,
+                }),
+            })))
+        } else if r.is_impl {
             Ty::Named(r.name.clone())
         } else if r.name == "array" && r.args.len() == 1 {
             Ty::ArrayOf(Box::new(
@@ -688,8 +761,11 @@ impl FnScope<'_, '_> {
                     if local.ty != Ty::Dynamic {
                         return local;
                     }
-                    if let Some(_sig) = self.owner.symbols.function(name) {
-                        return TyRef::new(Ty::Func);
+                    if let Some(sig) = self.owner.symbols.function(name) {
+                        // 函数值带上声明里的形状：`let f = add;` 之后
+                        // `f: function(int, int) -> int` 才比得动（ADR-020）
+                        let ft = FnTy::from_sig(sig, self.owner.aliases);
+                        return TyRef::new(Ty::Func(Some(Box::new(ft))));
                     }
                 }
                 TyRef::new(Ty::Dynamic)
@@ -1125,7 +1201,15 @@ impl FnScope<'_, '_> {
                 }
                 self.expr(body);
                 self.pop();
-                TyRef::new(Ty::Func)
+                // 形状能给出参数，返回类型没标就是动态（不参与比对）
+                let ft = FnTy {
+                    params: params
+                        .iter()
+                        .map(|p| self.resolve_opt(&p.ty).ty)
+                        .collect(),
+                    ret: Box::new(Ty::Dynamic),
+                };
+                TyRef::new(Ty::Func(Some(Box::new(ft))))
             }
         }
     }

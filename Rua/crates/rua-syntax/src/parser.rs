@@ -612,6 +612,7 @@ impl<'a> Parser<'a> {
                 nullable: false,
                 is_impl: true,
                 args: Vec::new(),
+                fn_sig: None,
                 span: start.to(ns),
             });
         }
@@ -628,6 +629,7 @@ impl<'a> Parser<'a> {
                 nullable,
                 is_impl: false,
                 args: Vec::new(),
+                fn_sig: None,
                 span: start.to(self.prev_span()),
             });
         }
@@ -653,22 +655,22 @@ impl<'a> Parser<'a> {
             }
         };
 
-        // `function(int) -> int` 是**注解**，不是类型（设计文档 §3.7.1）。
+        // `function(int) -> int`：形状**保留下来**，参与检查（ADR-020）。
         //
-        // 解析器认得它的形状，但不保留：AST 里只剩下 `function`。
-        // 故意不留签名 —— 留了就会有人拿它当契约，而它不参与任何检查；
-        // 半截的检查比没有检查更伤人。
+        // 旧设计（§3.7.1 第二档）是"形状只给人看"，理由是"半截的检查比没有
+        // 检查更伤人"。反过来同样成立：能标形状就该查 —— 标了不查等于骗人。
+        // 所以现在参数表按普通类型引用解析，写错就报。想彻底不查就写字符串：
+        // `f: "function(int) -> int"`（第三档）。
         if name == "function" && self.at_punct(P::LParen) {
-            if !self.skip_fn_signature() {
-                return None;
-            }
-            // 签名里的 `-> T?` 已经各自吃掉了自己的 `?`，这里的 `?` 才属于函数值本身
+            let sig = self.parse_fn_type_sig()?;
+            // 签名里各参数、返回类型各自吃掉了自己的 `?`，这里的 `?` 属于函数值本身
             let nullable = self.eat_punct(P::Question);
             return Some(TypeRef {
                 name,
                 nullable,
                 is_impl: false,
                 args: Vec::new(),
+                fn_sig: Some(Box::new(sig)),
                 span: start.to(self.prev_span()),
             });
         }
@@ -697,70 +699,45 @@ impl<'a> Parser<'a> {
             nullable,
             is_impl: false,
             args,
+            fn_sig: None,
             span: start.to(self.prev_span()),
         })
     }
 
-    /// 吃掉 `(随便什么) -> 随便什么`，**只数括号，内容一概不看**。
+    /// `(int, string) -> int`：函数类型的形状（ADR-020）。
     ///
-    /// 注解里的名字、顺序、符号全是自由的：`function(intt, 名字, 123)` 不报错。
-    /// 唯一的硬约束是括号配平——这不是合法性洁癖，而是解析器必须知道注解在
-    /// 哪结束；不然参数列表、返回类型、函数体全部会错位，错误会以更难懂的
-    /// 形式（"期望 item，实际是 `)`"）冒出来。
-    ///
-    /// 想彻底零约束就写注释：`// function(int) -> int`，parser 根本不看。
-    fn skip_fn_signature(&mut self) -> bool {
+    /// 参数表按普通类型引用解析，所以**乱写会报错** —— 形状是契约，不是注释。
+    /// 返回类型可以不写（`function(int)`），不写就不参与比对。
+    fn parse_fn_type_sig(&mut self) -> Option<FnTypeRef> {
         let open = self.span();
-        let mut depth = 0usize;
-        while !self.at_eof() {
-            match self.kind() {
-                TokenKind::Punct(P::LParen) => {
-                    depth += 1;
-                    self.bump();
+        self.bump(); // `(`，调用方已经确认在这里
+        let mut params = Vec::new();
+        if !self.at_punct(P::RParen) {
+            loop {
+                let Some(t) = self.parse_type() else {
+                    return None;
+                };
+                params.push(t);
+                if !self.eat_punct(P::Comma) {
+                    break;
                 }
-                TokenKind::Punct(P::RParen) => {
-                    depth = depth.saturating_sub(1);
-                    self.bump();
-                    if depth == 0 {
-                        break;
-                    }
-                }
-                // 注解里不该出现花括号；出现就是括号漏了，尽早停，别把函数体也吃了
-                TokenKind::Punct(P::LBrace) | TokenKind::Punct(P::RBrace) if depth > 0 => {
-                    self.err(
-                        "函数类型注解的括号没有闭合（内容可以随便写，但括号要配平）",
-                        open,
-                    );
-                    return false;
-                }
-                _ => {
-                    self.bump();
+                // 尾逗号：`function(int,)`
+                if self.at_punct(P::RParen) {
+                    break;
                 }
             }
         }
-        if depth != 0 {
-            self.err(
-                "函数类型注解的括号没有闭合（内容可以随便写，但括号要配平）",
-                open,
-            );
-            return false;
+        if !self.eat_punct(P::RParen) {
+            let sp = self.span();
+            self.err("函数类型的参数表没有闭合", open.to(sp));
+            return None;
         }
-
-        // 可选的 `-> 随便什么`：吃到明显属于外层的符号为止
-        if self.eat_punct(P::Arrow) {
-            while !self.at_eof()
-                && !self.at_punct(P::Comma)
-                && !self.at_punct(P::RParen)
-                && !self.at_punct(P::LBrace)
-                && !self.at_punct(P::RBrace)
-                && !self.at_punct(P::Question)
-                && !self.at_punct(P::Eq)
-                && !self.at_punct(P::Semi)
-            {
-                self.bump();
-            }
-        }
-        true
+        let ret = if self.eat_punct(P::Arrow) {
+            self.parse_type()
+        } else {
+            None
+        };
+        Some(FnTypeRef { params, ret })
     }
 
     /// `type A = B;` —— 编译期类型别名（ADR-014）。

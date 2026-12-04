@@ -137,9 +137,9 @@ fn dynamic_chain_is_not_guessed() {
 // ---------------------------------------------------------------- 函数类型注解
 
 #[test]
-fn function_signature_is_annotation_not_contract() {
-    // `function(int) -> int` 里的形状不参与检查：传一个 `(string) -> bool` 也不报。
-    // 它不是契约，是给人读的注解（设计文档 §3.7.1）。
+fn function_signature_is_contract() {
+    // ADR-020：`function(int) -> int` 的形状参与检查。
+    // 旧语义（§3.7.1 第二档"只给人看"）已经废弃 —— 能标就该查。
     let src = "\
 fn wrong_shape(s: string) -> bool {
     true
@@ -153,7 +153,11 @@ fn main() {
     print(apply(wrong_shape));
 }
 ";
-    assert!(errors(src).is_empty(), "{:?}", errors(src));
+    let e = errors(src);
+    assert!(
+        e.iter().any(|m| m.contains("function")),
+        "形状不兼容应当报：{e:?}"
+    );
 }
 
 #[test]
@@ -313,6 +317,54 @@ impl Factory for S {
     fn make(n: int) -> int {
         n
     }
+}
+";
+    assert!(errors(src).is_empty(), "{:?}", errors(src));
+}
+#[test]
+fn function_signature_accepts_matching_fn() {
+    let src = "\
+fn add(a: int, b: int) -> int {
+    a + b
+}
+
+fn main() {
+    let f: function(int, int) -> int = add;
+    print(f);
+}
+";
+    assert!(errors(src).is_empty(), "{:?}", errors(src));
+}
+
+#[test]
+fn function_signature_via_alias() {
+    // `type` 别名存在的意义之一就是把长形状收起来（ADR-020）
+    let src = "\
+type Adder = function(int, int) -> int;
+
+fn add(a: int, b: int) -> int {
+    a + b
+}
+
+fn main() {
+    let f: Adder = add;
+    print(f);
+}
+";
+    assert!(errors(src).is_empty(), "{:?}", errors(src));
+}
+
+#[test]
+fn bare_function_type_skips_shape() {
+    // `function` 不写形状 = 只要求"是函数"
+    let src = "\
+fn add(a: int, b: int) -> int {
+    a + b
+}
+
+fn main() {
+    let f: function = add;
+    print(f);
 }
 ";
     assert!(errors(src).is_empty(), "{:?}", errors(src));
