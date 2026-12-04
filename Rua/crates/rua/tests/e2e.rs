@@ -1409,3 +1409,111 @@ fn main() -> int { run(Nope { v: 1 }) }
     let e = analyze_errors(src);
     assert!(e.contains("没有实现 trait `Shape`"), "实际：{e}");
 }
+
+// ------------------------------------------------- ADR-015 数值转换与隐式提升
+
+fn run_float(src: &str) -> f64 {
+    let (_, v) = run_src(src);
+    match v {
+        Value::Float(f) => f,
+        other => panic!("期望 float，实际 {other:?}"),
+    }
+}
+
+#[test]
+fn to_int_truncates_toward_zero() {
+    let src = "\
+fn main() -> int {
+    to_int(1.9) * 100 + to_int(-1.9) * 10 + to_int(2.5)
+}
+";
+    // 1*100 + (-1)*10 + 2 = 92
+    assert_eq!(run_int(src), 92);
+}
+
+#[test]
+fn to_float_promotes_then_divides() {
+    let src = "fn main() -> float {\n    to_float(3) / 2\n}\n";
+    assert_eq!(run_float(src), 1.5);
+}
+
+#[test]
+fn let_float_from_int_is_really_float() {
+    // 不插 `ToFloat` 的话 `a / 2` 是整除，得到 0
+    let src = "\
+fn main() -> float {
+    let a: float = 1;
+    a / 2
+}
+";
+    assert_eq!(run_float(src), 0.5);
+}
+
+#[test]
+fn int_arg_promotes_to_float_param() {
+    let src = "\
+fn half(x: float) -> float {
+    x / 2
+}
+fn main() -> float {
+    half(3)
+}
+";
+    assert_eq!(run_float(src), 1.5);
+}
+
+#[test]
+fn int_return_promotes_in_float_fn() {
+    let src = "\
+fn one() -> float {
+    1
+}
+fn main() -> float {
+    one() / 2
+}
+";
+    assert_eq!(run_float(src), 0.5);
+}
+
+#[test]
+fn to_int_rejects_non_number() {
+    let src = "fn main() -> int {\n    to_int(\"x\")\n}\n";
+    let unit = unit_of(src);
+    let mut vm = Vm::new();
+    let e = vm.call(&unit, "main").expect_err("该报错");
+    assert!(e.message.contains("to_int"), "实际：{}", e.message);
+}
+
+#[test]
+fn number_annotation_accepts_int_and_float() {
+    let src = "\
+fn main() -> int {
+    let a: number = 1;
+    let b: number = 2.5;
+    to_int(a) * 10 + to_int(b)
+}
+";
+    // 10 + 2 = 12
+    assert_eq!(run_int(src), 12);
+}
+
+#[test]
+fn as_number_accepts_both_runtime_variants() {
+    let src = "\
+fn main() -> int {
+    let a = 1 as number;
+    let b = 2.5 as number;
+    to_int(a) + to_int(b)
+}
+";
+    assert_eq!(run_int(src), 3);
+}
+
+#[test]
+fn as_number_rejects_string() {
+    let src = "fn main() -> number {\n    \"x\" as number\n}\n";
+    let unit = unit_of(src);
+    let mut vm = Vm::new();
+    let e = vm.call(&unit, "main").expect_err("该报错");
+    assert!(e.message.contains("number"), "实际：{}", e.message);
+}

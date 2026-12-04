@@ -188,9 +188,8 @@ impl Vm {
                         }
                     }
                 }
-                // `Number` / `Future` 的 arena 还没实现（§9 的 `number` 兜底盒
-                // 与 async 都留给后面）。现在没有任何代码能造出这两个值，
-                // 真造出来了也只会漏标，不会误删。
+                // `Future` 的 arena 还没实现（async 留给后面）。现在没有任何
+                // 代码能造出这个值，真造出来了也只会漏标，不会误删。
                 _ => {}
             }
         }
@@ -464,6 +463,13 @@ impl Vm {
                     let rhs = self.stack[r!(c)].clone();
                     let v = self.compare(instr.op, &lhs, &rhs, &func, ip)?;
                     self.stack[r!(a)] = Value::Bool(v);
+                }
+
+                Op::ToInt => {
+                    self.stack[r!(a)] = self.to_int(r!(b), &func, ip)?;
+                }
+                Op::ToFloat => {
+                    self.stack[r!(a)] = self.to_float(r!(b), &func, ip)?;
                 }
 
                 Op::ToString => {
@@ -1072,11 +1078,16 @@ impl Vm {
     }
 
     #[inline(never)]
-    fn op_is_type(&mut self, a: usize, b: usize, type_id: u32) {        let ok = match self.stack[b] {
+    fn op_is_type(&mut self, a: usize, b: usize, type_id: u32) {
+        let ok = match self.stack[b] {
             Value::Object(g) => self
                 .objects
                 .get(g)
                 .is_some_and(|o| o.desc.type_id.0 == type_id),
+            // `0x105` 是 `number`（`Ty::type_id()` 的 `BUILTIN + 5`）。它现在是
+            // **纯静态标注**：没有任何值带 `Kind::Number`（ADR-015），运行期只
+            // 可能是 `Int` 或 `Float`，所以这里特判一次，下面那条公式不再适用。
+            _ if type_id == 0x105 => matches!(self.stack[b], Value::Int(_) | Value::Float(_)),
             // 内建类型的编号住在 `0x100` 段（`0x101 + Kind as u32`，与
             // `Ty::type_id()` 同一套），用户类型的编号是 `Unit.types` 的下标
             // （从 0 起）。两段不重叠，`x as int` 才不会把某个 struct 认成整数。
@@ -1224,6 +1235,43 @@ impl Vm {
     }
 
     // ------------------------------------------------------------ 语义辅助
+
+    /// `Op::ToInt`：数值转整数。`Float` 截断向零，`Int` 原样。
+    ///
+    /// `as i64` 在 Rust 里是 saturating：NaN → 0，超界钳到 i64 两端，不会 UB。
+    /// 这不是"精度问题"，是**定义**——超出 i64 的浮点本来就没有整数表示。
+    ///
+    /// **必须 `#[inline(never)]`**：主循环体积是性能项（M3.6 两次实证，
+    /// `TryPropagate` 内联 35→46 ms，`IsType` 内联 35→45 ms）。
+    #[inline(never)]
+    fn to_int(&self, src: usize, f: &Function, ip: usize) -> Result<Value, RuaError> {
+        match &self.stack[src] {
+            Value::Int(i) => Ok(Value::Int(*i)),
+            Value::Float(x) => Ok(Value::Int(*x as i64)),
+            other => Err(self.err(
+                f,
+                ip,
+                ErrorKind::TypeMismatch,
+                format!("`to_int` 需要数字，实际是 {:?}", other.kind()),
+            )),
+        }
+    }
+
+    /// `Op::ToFloat`：数值转浮点。`Int` 精确提升（i64 超出 f64 尾数时会丢低位，接受），
+    /// `Float` 原样。
+    #[inline(never)]
+    fn to_float(&self, src: usize, f: &Function, ip: usize) -> Result<Value, RuaError> {
+        match &self.stack[src] {
+            Value::Float(x) => Ok(Value::Float(*x)),
+            Value::Int(i) => Ok(Value::Float(*i as f64)),
+            other => Err(self.err(
+                f,
+                ip,
+                ErrorKind::TypeMismatch,
+                format!("`to_float` 需要数字，实际是 {:?}", other.kind()),
+            )),
+        }
+    }
 
     fn err(&self, f: &Function, ip: usize, kind: ErrorKind, msg: impl Into<String>) -> RuaError {
         let span = f
@@ -1528,6 +1576,9 @@ impl Vm {
 
             // `Some(v)`：透传。它只是让 `match Some(x)` 读起来和 `Ok(x)` 对称。
             Builtin::SomeVal => Ok(self.stack[base].clone()),
+            // 转换函数和指令走同一段逻辑：`to_int(1.9)` 与 `1.9` 上的 `ToInt` 等价
+            Builtin::ToIntVal => self.to_int(base, f, ip),
+            Builtin::ToFloatVal => self.to_float(base, f, ip),
         }
     }
 
@@ -1818,7 +1869,7 @@ impl Vm {
                 }
                 None => "<dict?>".into(),
             },
-            Value::Number(r) | Value::Future(r) => {
+            Value::Future(r) => {
                 format!("<{:?}#{}>", v.kind(), r.index())
             }
         }

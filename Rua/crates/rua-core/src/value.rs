@@ -65,12 +65,7 @@ impl Kind {
     pub const fn is_heap(self) -> bool {
         matches!(
             self,
-            Kind::Number
-                | Kind::Str
-                | Kind::Array
-                | Kind::Dict
-                | Kind::Object
-                | Kind::Future
+            Kind::Str | Kind::Array | Kind::Dict | Kind::Object | Kind::Future
         )
     }
 }
@@ -81,7 +76,6 @@ pub enum Value {
     Bool(bool),
     Int(i64),
     Float(f64),
-    Number(GcRef),
     Str(GcRef),
     Array(GcRef),
     Dict(GcRef),
@@ -101,7 +95,6 @@ impl Value {
             Value::Bool(_) => Kind::Bool,
             Value::Int(_) => Kind::Int,
             Value::Float(_) => Kind::Float,
-            Value::Number(_) => Kind::Number,
             Value::Str(_) => Kind::Str,
             Value::Array(_) => Kind::Array,
             Value::Dict(_) => Kind::Dict,
@@ -119,8 +112,7 @@ impl Value {
     /// 取出堆引用；非堆值返回 `None`。
     pub fn gc_ref(&self) -> Option<GcRef> {
         match self {
-            Value::Number(r)
-            | Value::Str(r)
+            Value::Str(r)
             | Value::Array(r)
             | Value::Dict(r)
             | Value::Object(r)

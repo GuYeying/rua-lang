@@ -148,6 +148,7 @@ pub fn compile_program(program: &AnalyzedProgram) -> Result<Unit, CompileError> 
             &program.types,
             &types,
             &names,
+            &program.symbols,
             &program.symbols.aliases,
         )?;
         let base = decls.len() + lambda_buffer.len();
@@ -291,6 +292,7 @@ pub fn compile_graph(graph: &ModuleGraph) -> Result<Unit, CompileError> {
             &job.module.types,
             &types,
             &names,
+            &job.module.symbols,
             &job.module.symbols.aliases,
         )?;
         // 回填匿名函数的真实下标：具名函数占 `0..jobs.len()`，其余按出现顺序排在后面
@@ -322,9 +324,10 @@ fn compile_fn<'a>(
     types_table: &'a TypeTable,
     types: &'a crate::types::Types,
     names: &'a crate::types::Names,
+    symbols: &'a rua_analysis::Symbols,
     aliases: &'a HashMap<String, rua_analysis::TypeAliasInfo>,
 ) -> Result<(Function, Vec<Function>, Vec<(u32, usize)>), CompileError> {
-    let mut c = FnCompiler::new(index, types, names, aliases);
+    let mut c = FnCompiler::new(index, types, names, symbols, aliases);
     c.fn_name = name.to_string();
     c.types_table = Some(types_table);
     // `?`（ADR-007 §5）：只有返回 `Result`、`Option`、或可空标注（`T?`）的函数才允许。
@@ -333,6 +336,8 @@ fn compile_fn<'a>(
         None => true,
         Some(t) => t.name == "Result" || t.name == "Option" || t.nullable,
     };
+    let rt = c.resolve_opt(&decl.ret);
+    c.ret_ty = rt;
     c.scope();
     // `self` 占槽 0：方法调用的接收者就是这个位置（与 `Call` 窗口 arg0 对齐）
     if has_self {
@@ -357,8 +362,11 @@ fn compile_fn<'a>(
     }
 
     let body = decl.body.as_ref().expect("调用方已过滤无体函数");
+    let tail = c.block_tail_ty(body);
     let ret = c.alloc()?;
     c.block_value(body, ret, true)?;
+    let want = c.ret_ty.clone();
+    c.coerce_numeric(ret, tail.as_ref(), &want, decl.span)?;
     c.emit(Instr::unary(Op::Return, ret, 0), decl.span);
 
     let mut type_meta = Vec::new();
@@ -412,6 +420,9 @@ struct FnCompiler<'a> {
     index: &'a FnIndex,
     types: &'a crate::types::Types,
     names: &'a crate::types::Names,
+    /// 本模块的符号表。只用于查**单段名**调用的参数类型 ——
+    /// 隐式 `int → float` 要知道形参是不是 `float`（ADR-015）。
+    symbols: &'a rua_analysis::Symbols,
     /// 类型别名表（ADR-014）。标注里的别名必须在这里展开，否则 `as Cells`
     /// 会拿到 0 号 type_id（别名不在 `Unit.types` 里）。
     aliases: &'a HashMap<String, rua_analysis::TypeAliasInfo>,
@@ -436,6 +447,8 @@ struct FnCompiler<'a> {
     discard: bool,
     /// 本函数是否允许 `?`（返回 `Result` / `Option` / 可空标注时才允许）。
     ret_try_ok: bool,
+    /// 本函数的返回类型（已展开别名）。`Return` 靠它做隐式 `int → float`。
+    ret_ty: TyRef,
     /// 本函数里出现的匿名函数编译结果（ADR-008）。由 `compile_fn` 收集，
     /// 统一 append 到函数表尾部。
     lambdas: Vec<Function>,
@@ -448,12 +461,14 @@ impl<'a> FnCompiler<'a> {
         index: &'a FnIndex,
         types: &'a crate::types::Types,
         names: &'a crate::types::Names,
+        symbols: &'a rua_analysis::Symbols,
         aliases: &'a HashMap<String, rua_analysis::TypeAliasInfo>,
     ) -> Self {
         Self {
             index,
             types,
             names,
+            symbols,
             aliases,
             fn_name: String::new(),
             types_table: None,
@@ -467,6 +482,7 @@ impl<'a> FnCompiler<'a> {
             slot_types: Vec::new(),
             expr_tys: HashMap::new(),
             discard: false,
+            ret_ty: TyRef::new(rua_analysis::Ty::Dynamic),
             ret_try_ok: false,
             lambdas: Vec::new(),
             lambda_fixups: Vec::new(),
@@ -478,6 +494,47 @@ impl<'a> FnCompiler<'a> {
         match r {
             Some(t) => TyRef::resolve(t, self.aliases),
             None => TyRef::new(rua_analysis::Ty::Dynamic),
+        }
+    }
+
+    /// 块尾表达式的静态类型（没有块尾值就是 `None`）。
+    ///
+    /// 隐式返回要用它做 `int → float` 提升：`fn f() -> float { 1 }` 末尾那个
+    /// `1` 走的是 `block_value`，不经过 `Stmt::Return`。
+    fn block_tail_ty(&self, b: &Block) -> Option<rua_analysis::Ty> {
+        match b.stmts.last()? {
+            Stmt::Value { expr, semi } if !*semi => self.static_ty_of(expr),
+            _ => None,
+        }
+    }
+
+    /// 隐式 `int → float` 的运行期落地（ADR-015）。
+    ///
+    /// 静态检查允许把 `int` 传给 `float`（算术提升的一部分），但 `Value` 的
+    /// tag 不会自己变 —— 不插这条 `ToFloat`，`let x: float = 1;` 打印出来是
+    /// `1` 而不是 `1.0`，按 float 走的后续代码也拿不到 float。
+    ///
+    /// 只在**求值前**能确定源类型时插（`static_ty_of` 的规则，见 ADR-009）。
+    /// 源类型未知就不插：半强类型的约定是"标了才管"，不能凭空多一条指令。
+    fn coerce_numeric(
+        &mut self,
+        slot: u8,
+        from: Option<&rua_analysis::Ty>,
+        want: &TyRef,
+        span: Span,
+    ) -> Result<u8, CompileError> {
+        if want.nullable || want.ty != rua_analysis::Ty::Float {
+            return Ok(slot);
+        }
+        match from {
+            Some(rua_analysis::Ty::Int) | Some(rua_analysis::Ty::Number) => {
+                // **原地**转换：`ToFloat s, s`。调用窗口要求实参落在
+                // `dst+1, dst+2, ...`，新分配一个槽会让 `debug_assert_eq!(v, next-1)` 失败。
+                self.emit(Instr::three(Op::ToFloat, slot, slot, 0), span);
+                self.expr_tys.insert(slot, rua_analysis::Ty::Float);
+                Ok(slot)
+            }
+            _ => Ok(slot),
         }
     }
 
@@ -502,6 +559,9 @@ impl<'a> FnCompiler<'a> {
     /// 求值后再看槽类型，拿到的是"方法返回值"的类型，会把字符串误当对象。
     fn static_ty_of(&self, e: &Expr) -> Option<rua_analysis::Ty> {
         match &e.kind {
+            // 字面量：求值前后类型不会变，可以安全地当静态类型用
+            ExprKind::Int(_) => Some(rua_analysis::Ty::Int),
+            ExprKind::Float(_) => Some(rua_analysis::Ty::Float),
             ExprKind::Path(p) if p.segments.len() == 1 => {
                 let slot = self.lookup(p.last())?;
                 self.slot_ty(slot)
@@ -672,11 +732,15 @@ impl<'a> FnCompiler<'a> {
                     // 变量槽先占住，再把值算进去 —— 顺序反了会把变量槽
                     // 当成临时值一起回收掉
                     let slot = self.alloc()?;
+                    let want = self.resolve_opt(&l.ty);
+                    // 静态类型必须在**求值前**看（ADR-009 的教训：求值后槽里
+                    // 已经是结果，原始字面量的类型就丢了）
+                    let from = self.static_ty_of(&l.value);
                     let v = self.expr(&l.value)?;
+                    let v = self.coerce_numeric(v, from.as_ref(), &want, l.value.span)?;
                     self.emit(Instr::three(Op::Move, slot, v, 0), l.span);
                     self.bind(l.name.clone(), slot);
-                    let st = self.resolve_opt(&l.ty);
-                    self.slot_types.push((slot, l.name.clone(), st));
+                    self.slot_types.push((slot, l.name.clone(), want));
                     self.free_to(slot + 1);
                 }
                 Stmt::Value { expr, semi } => {
@@ -1045,7 +1109,10 @@ impl<'a> FnCompiler<'a> {
             ExprKind::Return(v) => {
                 match v {
                     Some(v) => {
+                        let from = self.static_ty_of(v);
                         let s = self.expr(v)?;
+                        let want = self.ret_ty.clone();
+                        let s = self.coerce_numeric(s, from.as_ref(), &want, v.span)?;
                         self.emit(Instr::unary(Op::Return, s, 0), e.span);
                     }
                     None => self.emit(Instr::new(Op::ReturnNone, 0, 0, 0, 0), e.span),
@@ -1184,7 +1251,8 @@ impl<'a> FnCompiler<'a> {
                 // 无捕获版：函数体只能引用自己的参数与模块级名字，看不见外层局部变量。
                 let k = self.lambdas.len();
                 let lname = format!("{}::__lambda_{k}", self.fn_name);
-                let mut sub = FnCompiler::new(self.index, self.types, self.names, self.aliases);
+                let mut sub =
+                    FnCompiler::new(self.index, self.types, self.names, self.symbols, self.aliases);
                 sub.fn_name = lname.clone();
                 sub.scope();
                 for p in params {
@@ -1240,9 +1308,26 @@ impl<'a> FnCompiler<'a> {
     ) -> Result<(), CompileError> {
         if let ExprKind::Path(path) = &callee.kind {
             if let Some(idx) = self.index.resolve(path) {
+                // 形参类型：只有**单段名**能查到（跨模块调用的签名不在本模块表里）
+                let wants: Vec<Option<TyRef>> = if path.segments.len() == 1 {
+                    match self.symbols.function(path.last()) {
+                        Some(sig) => sig
+                            .params
+                            .iter()
+                            .map(|p| p.ty.as_ref().map(|t| TyRef::resolve(t, self.aliases)))
+                            .collect(),
+                        None => Vec::new(),
+                    }
+                } else {
+                    Vec::new()
+                };
                 // 实参按窗口连续摆放：dst+1, dst+2, ...
-                for a in args {
+                for (i, a) in args.iter().enumerate() {
+                    let from = self.static_ty_of(a);
                     let v = self.expr(a)?;
+                    if let Some(w) = wants.get(i).and_then(|w| w.as_ref()) {
+                        self.coerce_numeric(v, from.as_ref(), w, a.span)?;
+                    }
                     debug_assert_eq!(v, self.next - 1);
                 }
                 self.emit(

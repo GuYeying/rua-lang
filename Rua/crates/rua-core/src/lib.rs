@@ -9,7 +9,6 @@ pub mod dict;
 pub mod error;
 pub mod gc;
 pub mod loader;
-pub mod num;
 pub mod object;
 pub mod span;
 pub mod value;

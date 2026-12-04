@@ -109,7 +109,9 @@ fn kind_of_ty(ty: &rua_analysis::Ty) -> Kind {
         Ty::Bool => Kind::Bool,
         Ty::Int => Kind::Int,
         Ty::Float => Kind::Float,
-        Ty::Number => Kind::Number,
+        // `number` 现在只是静态标注，值只可能是 `Int` 或 `Float`（ADR-015）——
+        // 8 字节内联，不是引用，GC 不该扫。
+        Ty::Number => Kind::Int,
         Ty::Str => Kind::Str,
         Ty::Array | Ty::ArrayOf(_) => Kind::Array,
         Ty::Dict | Ty::DictOf(..) => Kind::Dict,

@@ -33,6 +33,13 @@ pub enum Builtin {
     ErrVal = 7,
     /// `Some(v)` —— 编译期折叠成 `v`，只为 `match` 读起来对称。
     SomeVal = 8,
+    /// `to_int(v)` —— 数值转整数：`Float` 截断向零，`Int` 原样（ADR-015）。
+    ///
+    /// 和 `as` 的分工：`as` 是**断言**（不改值，不符就 panic），
+    /// `to_int` 是**转换**（改值）。两个语义分开，读代码时不用回看静态类型。
+    ToIntVal = 9,
+    /// `to_float(v)` —— 数值转浮点：`Int` 精确提升，`Float` 原样。
+    ToFloatVal = 10,
 }
 
 impl Builtin {
@@ -47,6 +54,8 @@ impl Builtin {
             6 => Some(Self::OkVal),
             7 => Some(Self::ErrVal),
             8 => Some(Self::SomeVal),
+            9 => Some(Self::ToIntVal),
+            10 => Some(Self::ToFloatVal),
             _ => None,
         }
     }
@@ -62,6 +71,8 @@ impl Builtin {
             Self::OkVal => "Ok",
             Self::ErrVal => "Err",
             Self::SomeVal => "Some",
+            Self::ToIntVal => "to_int",
+            Self::ToFloatVal => "to_float",
         }
     }
 
@@ -73,6 +84,8 @@ impl Builtin {
             "Ok" => Some(Self::OkVal),
             "Err" => Some(Self::ErrVal),
             "Some" => Some(Self::SomeVal),
+            "to_int" => Some(Self::ToIntVal),
+            "to_float" => Some(Self::ToFloatVal),
             _ => None,
         }
     }
@@ -104,6 +117,7 @@ impl Builtin {
             Self::ReflectGet => 2,
             Self::ToStr => 1,
             Self::OkVal | Self::ErrVal | Self::SomeVal => 1,
+            Self::ToIntVal | Self::ToFloatVal => 1,
         }
     }
 }
