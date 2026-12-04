@@ -1512,8 +1512,11 @@ impl<'a> FnCompiler<'a> {
     /// 的全局下标 —— 这就是运算符重载在 emit 侧的判据。
     ///
     /// 只看左边：`impl Add for Vec2` 说明 `Vec2 + ?` 走 `add`，右边是什么类型
-    /// 交给 `add` 的形参（半强类型不在这里兜底）。跨模块的 impl 不在
-    /// `index.methods` 里，查不到就退回内建路径 —— 和拼错方法名同一类偏差。
+    /// 交给 `add` 的形参（半强类型不在这里兜底）。
+    ///
+    /// `impl` 写在哪个模块都算数：`index.methods` 只有本模块的，未命中再扫全图的
+    /// `by_module`（键就是模块内的 `Type::method`）。两个模块各有一个同名 `Type`
+    /// 时按模块名取最小 —— 和 ADR-018 一样只比末段名，撞名是已知偏差。
     fn op_impl_index(&self, ty: Option<&rua_analysis::Ty>, op: BinOp) -> Option<usize> {
         let method = match op {
             BinOp::Add => "add",
@@ -1527,7 +1530,20 @@ impl<'a> FnCompiler<'a> {
             return None;
         };
         let short = n.rsplit("::").next().unwrap_or(n.as_str());
-        self.index.methods.get(&format!("{short}::{method}")).copied()
+        let key = format!("{short}::{method}");
+        if let Some(&idx) = self.index.methods.get(&key) {
+            return Some(idx);
+        }
+        let mut best: Option<(&str, usize)> = None;
+        for ((from, local), &idx) in &self.index.by_module {
+            if *local != key {
+                continue;
+            }
+            if best.is_none_or(|(m, _)| from.as_str() < m) {
+                best = Some((from.as_str(), idx));
+            }
+        }
+        best.map(|(_, idx)| idx)
     }
 
     fn call(

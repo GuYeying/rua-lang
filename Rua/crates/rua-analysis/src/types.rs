@@ -771,20 +771,19 @@ impl FnScope<'_, '_> {
                     B::Add | B::Sub | B::Mul | B::Div | B::Rem => {
                         // 左操作数实现了对应的运算符 trait（`impl Add for Vec2`）
                         // 时，结果就是它自己 —— 这就是运算符重载的静态面。
-                        let (tr, md) = match op {
-                            B::Add => ("Add", "add"),
-                            B::Sub => ("Sub", "sub"),
-                            B::Mul => ("Mul", "mul"),
-                            B::Div => ("Div", "div"),
-                            _ => ("Rem", "rem"),
+                        let tr = match op {
+                            B::Add => "Add",
+                            B::Sub => "Sub",
+                            B::Mul => "Mul",
+                            B::Div => "Div",
+                            _ => "Rem",
                         };
                         if let Ty::Named(n) = &l.ty {
                             let short = n.rsplit("::").next().unwrap_or(n);
-                            let hit = self.owner.symbols.impls.iter().any(|i| {
-                                i.trait_name.as_deref().is_some_and(|t| {
-                                    t.rsplit("::").next() == Some(tr)
-                                }) && i.target.rsplit("::").next() == Some(short)
-                                    && i.methods.iter().any(|m| m.name == md)
+                            // 全图 impl 表：`impl` 写在别的模块也算数。签名早就由
+                            // `check_one_impl` 按 trait 契约比过了，这里只认名字对。
+                            let hit = self.owner.impls.iter().any(|(t, target)| {
+                                t.as_deref().map(last_seg) == Some(tr) && last_seg(target) == short
                             });
                             if hit {
                                 return TyRef::new(Ty::Named(n.clone()));

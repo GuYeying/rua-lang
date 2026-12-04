@@ -1931,3 +1931,32 @@ fn builtin_arithmetic_still_works() {
     // 没有 impl 的类型必须沿旧路径，不能被特化波及
     assert_eq!(run_int("fn main() -> int {\n    1 + 2 * 3\n}\n"), 7);
 }
+
+#[test]
+fn op_overload_across_modules() {
+    // impl 写在 geo，`+` 在 main —— 方法表按全图找，不是只认本模块
+    let main = "use geo;\n\nfn main() -> int {\n    let a = geo::Vec2 { x: 1, y: 2 };\n    let b = geo::Vec2 { x: 10, y: 20 };\n    let c = a + b;\n    let d = c + b + b;\n    d.x * 100 + d.y\n}\n";
+    let loader = MemoryLoader::new(vec![
+        ("main".to_string(), main.to_string()),
+        ("geo".to_string(), VEC2_SRC.to_string()),
+    ]);
+    let graph = rua::load_module_graph("main", &loader);
+    assert!(
+        !graph.has_errors(),
+        "{:?}",
+        graph
+            .modules
+            .iter()
+            .flat_map(|m| &m.diagnostics)
+            .map(|d| d.message.clone())
+            .collect::<Vec<_>>()
+    );
+    let unit = Compiler::new(Box::new(MemoryLoader::new(Vec::new())))
+        .compile_graph(&graph)
+        .unwrap_or_else(|e| panic!("编译失败：{}", e.message));
+    let mut vm = Vm::new();
+    match vm.call(&unit, "main::main").expect("跨模块运算符重载应当跑通") {
+        Value::Int(i) => assert_eq!(i, 3162),
+        other => panic!("期望 int，实际 {other:?}"),
+    }
+}

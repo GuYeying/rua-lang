@@ -78,9 +78,9 @@ dst+2   other
 
 ## 7. 已知偏差
 
-1. **跨模块 impl 不生效**。`FnIndex.methods` 只装本模块的 `类型::方法`。`impl` 写在
-   别的模块时查不到，退回 `Op::Add`，运行期报类型不匹配。和"拼错的方法名静默落成
-   `any`"是同一类偏差（ADR-016 §7.1）。
+1. **同名类型按末段比**。找方法用的键是模块内的 `Type::method`，两个模块各有一个
+   `Vec2` 时会命中模块名最小的那个 `add`。和 ADR-018 比 trait 名是同一个口径
+   （"trait 名、类型名都只认最后一段"）。
 2. **比较运算符没有重载**。`==` / `<` 走 `comparable` + `Op::Eq` / `Op::Lt`，
    `builtin_trait` 里也没有 `Eq` / `Ord`。要做需要先定"相等"对 struct 意味着什么。
 3. **不返回自身也能编过**。`fn add(self, other: Vec2) -> int` 是合法的 `impl`，
@@ -89,12 +89,25 @@ dst+2   other
 4. **一元 `-` 没有特化**。`Neg` 在 `builtin_trait` 里有，但 `Unary` 的 emit 还是
    硬编码 `Op::Neg`。
 
-## 8. 测试
+## 8. 跨模块
 
-`crates/rua/tests/e2e.rs`（+5，125 → 130）：
+`impl` 写在哪个模块都算数 —— 这一条是必须的，否则 trait 就只是同文件内的语法糖。
+
+两处查找因此都不能只看本模块：
+
+- **emit**：`index.methods` 只装本模块的 `Type::method`，未命中再扫全图的
+  `by_module`（键同样是 `Type::method`）。本模块优先，其余按模块名取最小。
+- **analysis**：`self.owner.symbols.impls` 只有本模块，改用 `self.owner.impls` ——
+  全图的 `(trait, target)` 对，`impl_bound` 用的就是它。签名早就由
+  `check_one_impl` 按 trait 契约比过了，这里只认名字对。
+
+## 9. 测试
+
+`crates/rua/tests/e2e.rs`（+6，125 → 131）：
 
 - `op_overload_add_uses_impl`
 - `op_overload_mul_with_scalar`
 - `op_overload_chains` —— `(a + b) + b`
 - `op_overload_add_assign` —— `a += b`
 - `builtin_arithmetic_still_works` —— `1 + 2 * 3` 不被波及
+- `op_overload_across_modules` —— `impl` 在 `geo`，`+` 在 `main`
