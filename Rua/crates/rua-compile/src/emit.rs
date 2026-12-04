@@ -602,9 +602,16 @@ impl<'a> FnCompiler<'a> {
     }
 
     fn var_ty(&self, var: &str) -> Option<rua_analysis::Ty> {
+        self.var_tyref(var).map(|r| r.ty)
+    }
+
+    /// 同 `var_ty`，但保留 `?` 后缀（`TyRef.nullable`）。
+    ///
+    /// `?` 能不能省掉就看这个标志，而 `Ty` 里没有它。
+    fn var_tyref(&self, var: &str) -> Option<rua_analysis::TyRef> {
         let (_, _, annotated) = self.slot_types.iter().find(|(_, n, _)| n == var)?;
         if !annotated.is_dynamic() {
-            return Some(annotated.ty.clone());
+            return Some(annotated.clone());
         }
         let t = self.types_table?;
         // 类型表里的键不带模块前缀（`main` / `Circle::area`），这里要对齐
@@ -618,7 +625,50 @@ impl<'a> FnCompiler<'a> {
             .iter()
             .chain(f.params.iter())
             .find(|l| &l.name == var)
-            .map(|l| l.ty.ty.clone())
+            .map(|l| l.ty.clone())
+    }
+
+    /// `?` 后面这个值静态上一定不是空吗？能证明就省掉 `TryPropagate`。
+    ///
+    /// 只认两种写法：单段变量、单段函数调用 —— 这两种能拿到**带 `?` 的**签名。
+    /// 字段、下标、跨模块调用查不到，一律保守保留检查。
+    /// `dict` 不省：它可能是 `Result`，`ok: false` 要上抛。
+    fn try_is_trivial(&self, inner: &Expr) -> bool {
+        let r = match &inner.kind {
+            ExprKind::Path(p) if p.segments.len() == 1 => self.var_tyref(p.last()),
+            ExprKind::Call { callee, .. } => match &callee.kind {
+                ExprKind::Path(p) if p.segments.len() == 1 => self
+                    .symbols
+                    .function(p.last())
+                    .and_then(|s| s.ret.as_ref())
+                    .map(|t| rua_analysis::TyRef::resolve(t, self.aliases)),
+                _ => None,
+            },
+            _ => None,
+        };
+        match r {
+            Some(r) => {
+                !r.nullable
+                    && match &r.ty {
+                        rua_analysis::Ty::Bool
+                        | rua_analysis::Ty::Int
+                        | rua_analysis::Ty::Float
+                        | rua_analysis::Ty::Number
+                        | rua_analysis::Ty::Str
+                        | rua_analysis::Ty::Array
+                        | rua_analysis::Ty::ArrayOf(_)
+                        | rua_analysis::Ty::Object
+                        | rua_analysis::Ty::Func(_)
+                        | rua_analysis::Ty::Type => true,
+                        // `Result` 也是具名类型，但它底层是 dict：`ok: false` 要上抛
+                        rua_analysis::Ty::Named(n) => {
+                            n.rsplit("::").next().unwrap_or(n) != "Result"
+                        }
+                        _ => false,
+                    }
+            }
+            None => false,
+        }
     }
 
     fn symbol(&self, name: &str) -> Result<rua_core::span::SymbolId, CompileError> {
@@ -1293,11 +1343,25 @@ impl<'a> FnCompiler<'a> {
             ExprKind::Try(inner) => {
                 if !self.ret_try_ok {
                     return Err(CompileError::new(
-                        "`?` 只能用在返回 `Result`、`Option` 或可空标注（`T?`）的函数里",
+                        "`?` 只能用在返回 `Result` 或可空标注（`T?` / `any?`）的函数里",
                     ));
                 }
+                // 静态已经证明非空（`int` / `str` / 具名……）：`?` 恒真，
+                // 只剩一次搬值，`TryPropagate` 直接省掉（ADR-025 §5）。
+                // 这条不改变语义 —— `as` 是断言，静态类型为 `int` 的槽里
+                // 不可能装着 `None`。
+                let trivial = self.try_is_trivial(inner);
                 let t = self.expr(inner)?;
-                self.emit(Instr::new(Op::TryPropagate, dst, t, 0, 0), e.span);
+                if trivial {
+                    if t != dst {
+                        self.emit(Instr::new(Op::Move, dst, t, 0, 0), e.span);
+                    }
+                    if let Some(ty) = self.expr_tys.get(&t).cloned() {
+                        self.expr_tys.insert(dst, ty);
+                    }
+                } else {
+                    self.emit(Instr::new(Op::TryPropagate, dst, t, 0, 0), e.span);
+                }
             }
             // `x has Shape`：调一次 `reflect.implements`，false 就 `Panic`。
             //
