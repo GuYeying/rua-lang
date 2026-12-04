@@ -316,3 +316,32 @@ fn stub_struct_counts_as_known_type() {
     let p = rua_analysis::analyze_source_with(src, &ext);
     assert!(p.is_clean(), "{:?}", p.diagnostics);
 }
+
+#[test]
+fn duplicate_struct_is_reported() {
+    let e = errors("struct S { a: int }\nstruct S { b: int }\n");
+    assert_eq!(e.len(), 1, "{e:?}");
+    assert!(e[0].contains("重复定义"), "{e:?}");
+}
+
+#[test]
+fn type_namespace_is_shared() {
+    // struct / enum / trait / type 四者互斥：跨类别撞名也要报
+    for src in [
+        "enum E { A }\nstruct E { x: int }\n",
+        "trait T { fn f() }\nenum T { A }\n",
+        "type A = int;\nstruct A { x: int }\n",
+        "struct S { x: int }\ntype S = int;\n",
+    ] {
+        let e = errors(src);
+        assert_eq!(e.len(), 1, "{src}\n{e:?}");
+        assert!(e[0].contains("重复定义"), "{src}\n{e:?}");
+    }
+}
+
+#[test]
+fn fn_and_type_names_spaces_are_separate() {
+    // `struct Foo` 与 `fn Foo` 共存不冲突：值空间和类型空间是分开的
+    let e = errors("struct Foo { x: int }\nfn Foo() -> int {\n    1\n}\n");
+    assert!(e.is_empty(), "{e:?}");
+}

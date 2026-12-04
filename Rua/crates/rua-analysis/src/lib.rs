@@ -566,8 +566,8 @@ impl Analyzer<'_> {
                 }
                 Item::Fn(f) => self.collect_fn(f),
                 Item::Struct(s) => {
-                    if self.symbols.structs.contains_key(&s.name) {
-                        self.error(format!("struct `{}` 重复定义", s.name), s.span);
+                    if !self.declare_type_name(&s.name, s.span) {
+                        continue;
                     }
                     let mut fields: Vec<FieldInfo> = Vec::new();
                     for f in &s.fields {
@@ -595,8 +595,8 @@ impl Analyzer<'_> {
                     }
                 }
                 Item::Enum(e) => {
-                    if self.symbols.enums.contains_key(&e.name) {
-                        self.error(format!("enum `{}` 重复定义", e.name), e.span);
+                    if !self.declare_type_name(&e.name, e.span) {
+                        continue;
                     }
                     let mut variants = Vec::new();
                     for v in &e.variants {
@@ -657,6 +657,37 @@ impl Analyzer<'_> {
             self.symbols.pub_names.insert(f.name.clone());
         }
         self.check_fn_body(f);
+    }
+
+    /// 类型名空间：`struct` / `enum` / `trait` / `type` 四者互斥。
+    ///
+    /// 只查、不登记 —— 具体的表由调用方插入。撞名时返回 `false`，调用方跳过
+    /// 插入：保留第一次定义，后面的引用退回"未知名不猜"，不再级联报错。
+    ///
+    /// 函数名不在这里：`fn` 和类型分属两个名字空间（`struct Foo` 与 `fn Foo`
+    /// 共存不冲突，语法位置本身就能区分）。
+    fn declare_type_name(&mut self, name: &str, span: Span) -> bool {
+        let prev = if self.symbols.structs.contains_key(name) {
+            Some("struct")
+        } else if self.symbols.enums.contains_key(name) {
+            Some("enum")
+        } else if self.symbols.traits.contains_key(name) {
+            Some("trait")
+        } else if self.symbols.aliases.contains_key(name) {
+            Some("类型别名")
+        } else {
+            None
+        };
+        match prev {
+            Some(kind) => {
+                self.error(
+                    format!("`{name}` 重复定义：前面已经有一个 {kind} 叫这个名字"),
+                    span,
+                );
+                false
+            }
+            None => true,
+        }
     }
 
     /// 函数体内的本地检查。
@@ -741,8 +772,7 @@ impl Analyzer<'_> {
     }
 
     fn collect_trait(&mut self, t: &TraitDecl) {
-        if self.symbols.traits.contains_key(&t.name) {
-            self.error(format!("trait `{}` 重复定义", t.name), t.span);
+        if !self.declare_type_name(&t.name, t.span) {
             return;
         }
         let mut methods: Vec<MethodSig> = Vec::new();
@@ -772,12 +802,7 @@ impl Analyzer<'_> {
     fn collect_type_alias(&mut self, t: &rua_syntax::ast::TypeAliasDecl) {
         // 类型名字空间是共享的：struct / enum / trait / 别名 四者互斥。
         // 同名会让 `from_name` 有歧义 —— 到底该展开成哪个，没有正确答案。
-        if self.symbols.structs.contains_key(&t.name)
-            || self.symbols.enums.contains_key(&t.name)
-            || self.symbols.traits.contains_key(&t.name)
-            || self.symbols.aliases.contains_key(&t.name)
-        {
-            self.error(format!("类型 `{}` 重复定义", t.name), t.span);
+        if !self.declare_type_name(&t.name, t.span) {
             return;
         }
         self.symbols.aliases.insert(
