@@ -16,7 +16,8 @@ fn spin(xs: array, n: int) -> int {
     let s = 0;
     while i < n {
         for x in xs {
-            s = s + x.get();
+            // `x` 是 any，方法在运行期按 descriptor 查表；断言一次把结果接回 int
+            s = s + (x.get() as int);
         }
         i = i + 1;
     }

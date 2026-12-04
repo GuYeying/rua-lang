@@ -2,7 +2,7 @@
 //
 // 这里会真实经历扩容（2/3 负载因子 → 翻倍），所以测的是"摊还后的插入成本"。
 fn main(n: int) -> int {
-    let d = #{};
+    let d: dict<int, int> = #{};
     let i = 0;
     while i < n {
         d[i] = i + 1;

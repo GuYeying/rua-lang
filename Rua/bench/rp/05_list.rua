@@ -1,5 +1,5 @@
 fn main(n: int) -> int {
-    let a = [];
+    let a: array<int> = [];
     let i = 0;
     while i < n {
         a.push(i);
