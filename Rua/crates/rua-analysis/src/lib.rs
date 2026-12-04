@@ -432,6 +432,7 @@ pub fn analyze_parts(
     };
     a.collect(module);
     a.check_alias_cycles();
+    a.check_import_conflicts();
     a.check_field_types(module);
     a.check_impls();
     // 类型推导必须等符号表齐了再跑：它要查 struct 字段与函数签名
@@ -548,6 +549,49 @@ impl Analyzer<'_> {
                     "检查名字拼写；模块里只有带 `pub` 的声明能跨模块使用",
                 );
             }
+        }
+    }
+
+    /// `use` 的绑定名要参与本模块的冲突检查。
+    ///
+    /// `use a::foo;` 是**把 `foo` 搬进本模块的命名空间**，所以它和本地 `fn foo`
+    /// 抢的是同一个位置。之前只查了"对方模块里有没有这个名字"，没查"我这边有没有
+    /// 被占" —— 后果是 analysis 按本地函数理解、emit 却让 imports 覆盖本地，
+    /// 编出来的代码和检查时的结论相反（实测 `use a::foo` + `fn foo` 输出 a 的）。
+    fn check_import_conflicts(&mut self) {
+        let mut seen: HashMap<String, Span> = HashMap::new();
+        let mut out: Vec<(String, Span, &'static str)> = Vec::new();
+        for imp in &self.symbols.imports {
+            for (local, _) in &imp.names {
+                if let Some(kind) = self.local_kind(local) {
+                    out.push((local.clone(), imp.span, kind));
+                } else if seen.insert(local.clone(), imp.span).is_some() {
+                    out.push((local.clone(), imp.span, "另一个 use"));
+                }
+            }
+        }
+        for (name, span, kind) in out {
+            self.error(
+                format!("`{name}` 已经被{kind}占用，`use` 不能再绑定同名（可以用 `as` 改名）"),
+                span,
+            );
+        }
+    }
+
+    /// 本模块里这个名字已经被什么占了（`use` 冲突检查用）。
+    fn local_kind(&self, name: &str) -> Option<&'static str> {
+        if self.symbols.structs.contains_key(name) {
+            Some(" struct ")
+        } else if self.symbols.enums.contains_key(name) {
+            Some(" enum ")
+        } else if self.symbols.traits.contains_key(name) {
+            Some(" trait ")
+        } else if self.symbols.aliases.contains_key(name) {
+            Some("类型别名 ")
+        } else if self.symbols.functions.contains_key(name) {
+            Some("函数 ")
+        } else {
+            None
         }
     }
 
@@ -875,6 +919,29 @@ impl Analyzer<'_> {
     }
 
     fn collect_impl(&mut self, i: &ImplDecl) {
+        // 同一模块里 `impl Trait for T` 只能写一次（固有方法 `impl T` 同理）。
+        // 块内的方法重名由 `check_duplicate_methods` 查，这里不重复报。
+        //
+        // 比较用末段名：`mod a { impl P {} }` 展平后 target 是 `a::P`，
+        // 与 `impl P` 指向同一个类型 —— 直接比完整字符串会漏。
+        let target = short_name(&i.target).to_string();
+        let tr = i.trait_name.as_deref().map(short_name);
+        let dup = self.symbols.impls.iter().any(|p| {
+            short_name(&p.target) == target.as_str()
+                && p.trait_name.as_deref().map(short_name) == tr
+        });
+        if dup {
+            let what = match tr {
+                Some(t) => format!("impl {t} for {target}"),
+                None => format!("impl {target}"),
+            };
+            self.error(
+                format!("`{what}` 重复定义：同一个模块里只能写一次"),
+                i.span,
+            );
+            return;
+        }
+
         let methods: Vec<MethodSig> = i.fns.iter().map(MethodSig::of).collect();
         self.symbols.impls.push(ImplInfo {
             trait_name: i.trait_name.clone(),
@@ -924,25 +991,8 @@ impl Analyzer<'_> {
             return;
         };
 
-        // 同一 trait 对同一类型只能有一个 impl；只在后出现的那个上报，避免重复
-        let dup = self
-            .symbols
-            .impls
-            .iter()
-            .enumerate()
-            .filter(|(j, other)| {
-                *j < idx
-                    && other.trait_name.as_deref() == Some(tname.as_str())
-                    && other.target == target
-            })
-            .count();
-        if dup > 0 {
-            self.error(
-                format!("`{tname} for {target}` 重复实现（一个类型只能实现一次）"),
-                span,
-            );
-        }
-
+        // 同一 trait 对同一类型的重复 impl 在 `collect_impl` 里就拦下了：
+        // 那里用末段名比较，mod 展平后的 `a::P` 与 `P` 也算同一个。
         self.check_duplicate_methods(&methods, &target, span);
 
         // 外部 trait 拿不到声明 → 按外部表的完备程度决定报 warning 还是 error

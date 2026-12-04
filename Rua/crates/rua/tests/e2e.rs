@@ -1960,3 +1960,22 @@ fn op_overload_across_modules() {
         other => panic!("期望 int，实际 {other:?}"),
     }
 }
+
+#[test]
+fn use_binding_conflicts_with_local_name() {
+    // `use a::foo;` 把 foo 搬进本模块，与本地 `fn foo` 抢同一个位置。
+    // 之前不报，而且 analysis 与 emit 结论相反（编出来调的是 a 的 foo）。
+    let main = "use a::foo;\n\nfn foo() -> int {\n    2\n}\n\nfn main() -> int {\n    foo()\n}\n";
+    let loader = MemoryLoader::new(vec![
+        ("main".to_string(), main.to_string()),
+        ("a".to_string(), "pub fn foo() -> int {\n    1\n}\n".to_string()),
+    ]);
+    let graph = rua::load_module_graph("main", &loader);
+    let msgs: Vec<String> = graph
+        .modules
+        .iter()
+        .flat_map(|m| &m.diagnostics)
+        .map(|d| d.message.clone())
+        .collect();
+    assert!(msgs.iter().any(|m| m.contains("已经被")), "{msgs:?}");
+}

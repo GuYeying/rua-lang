@@ -144,7 +144,7 @@ fn duplicate_impl_is_reported() {
          impl T for S { fn f() {} }\n",
     );
     assert_eq!(e.len(), 1, "{e:?}");
-    assert!(e[0].contains("重复实现"), "{e:?}");
+    assert!(e[0].contains("重复定义"), "{e:?}");
 }
 
 #[test]
@@ -344,4 +344,24 @@ fn fn_and_type_names_spaces_are_separate() {
     // `struct Foo` 与 `fn Foo` 共存不冲突：值空间和类型空间是分开的
     let e = errors("struct Foo { x: int }\nfn Foo() -> int {\n    1\n}\n");
     assert!(e.is_empty(), "{e:?}");
+}
+
+#[test]
+fn duplicate_method_in_one_impl_is_reported() {
+    let e = errors("struct V { x: int }\nimpl V {\n fn a(self) -> int { 1 }\n fn a(self) -> int { 2 }\n}\n");
+    assert_eq!(e.len(), 1, "{e:?}");
+    assert!(e[0].contains("重复实现"), "{e:?}");
+}
+
+#[test]
+fn duplicate_trait_impl_reports_once() {
+    // 现在在 `collect_impl` 里拦：用末段名比较，报"重复定义"，
+    // 第二个 impl 不进表，所以只剩一条。
+    let e = errors(
+        "trait T {\n fn f(self) -> int\n}\nstruct V { x: int }\n\
+         impl T for V {\n fn f(self) -> int { 1 }\n}\n\
+         impl T for V {\n fn f(self) -> int { 2 }\n}\n",
+    );
+    assert_eq!(e.len(), 1, "{e:?}");
+    assert!(e[0].contains("重复定义"), "{e:?}");
 }
