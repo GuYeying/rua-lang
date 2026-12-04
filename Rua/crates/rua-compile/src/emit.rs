@@ -880,21 +880,57 @@ impl<'a> FnCompiler<'a> {
                     self.patch(skip);
                 }
                 _ => {
-                    // 两侧都"纯"（不读堆、不写任何槽）时可以直接引用操作数槽。
-                    // 只要有一侧有副作用就必须都走 `expr`：`x + (x = 1)` 这种
-                    // 写法里，直接引用会让左边的 `x` 读到右边执行之后的新值。
+                    // 运算符重载：左操作数是具名 struct、且有对应的
+                    // `add`/`sub`/... 方法 → 直接发 `Call`，和 ADR-009 的
+                    // Display 特化同构，零新指令。
+                    //
+                    // 查不到就退回 `Op::Add`（既有行为：内建类型走这条路，
+                    // 没实现 trait 的对象在运行期报 `TypeMismatch`）。
+                    //
+                    // 先求左边：`(a + b) + b` 这种链式里，左边的类型不在
+                    // `static_ty_of` 的认知里，只能看已经落到槽上的标注。
                     let l = if pure_operand(lhs) {
                         self.operand(lhs)?
                     } else {
                         self.expr(lhs)?
                     };
-                    let r = if pure_operand(rhs) {
-                        self.operand(rhs)?
+                    let lt = self
+                        .expr_tys
+                        .get(&l)
+                        .cloned()
+                        .or_else(|| self.static_ty_of(lhs));
+                    if let Some(idx) = self.op_impl_index(lt.as_ref(), *op) {
+                        let want = lt.clone().expect("op_impl_index 只认具名类型");
+                        // 窗口：`dst` 返回，`dst+1` self，`dst+2` other
+                        if l != dst + 1 {
+                            self.emit(Instr::new(Op::Move, dst + 1, l, 0, 0), e.span);
+                        }
+                        // `dst+1` 已被 self 占住：先把水位压到 `dst+2`（丢掉左边
+                        // 求值时的临时槽），再保证不低于它 —— 右侧才会是 `dst+2`。
+                        self.free_to(dst + 2);
+                        if self.next < dst + 2 {
+                            self.next = dst + 2;
+                        }
+                        let a1 = self.alloc()?;
+                        debug_assert_eq!(a1, dst + 2);
+                        let rv = self.expr(rhs)?;
+                        if rv != a1 {
+                            self.emit(Instr::new(Op::Move, a1, rv, 0, 0), e.span);
+                        }
+                        self.emit(Instr::new(Op::Call, dst, 2, 0, idx as u32), e.span);
+                        self.expr_tys.insert(dst, want);
                     } else {
-                        self.expr(rhs)?
+                        // 两侧都"纯"（不读堆、不写任何槽）时可以直接引用操作数槽。
+                        // 只要有一侧有副作用就必须都走 `expr`：`x + (x = 1)` 这种
+                        // 写法里，直接引用会让左边的 `x` 读到右边执行之后的新值。
+                        let r = if pure_operand(rhs) {
+                            self.operand(rhs)?
+                        } else {
+                            self.expr(rhs)?
                     };
                     let o = bin_op(*op);
                     self.emit(Instr::three(o, dst, l, r), e.span);
+                    }
                 }
             },
 
@@ -954,20 +990,51 @@ impl<'a> FnCompiler<'a> {
                     return Ok(dst);
                 }
                 let slot = self.assign_target(target)?;
-                let v = if pure_operand(value) {
-                    self.operand(value)?
-                } else {
-                    self.expr(value)?
-                };
-                match op {
-                    rua_syntax::ast::AssignOp::Assign => {
-                        self.emit(Instr::three(Op::Move, slot, v, 0), e.span);
+                // 特化必须先放 self 再求 value：`v += w` 里 value 会从 `dst+1`
+                // 起分配，先放 self 再求值，两者才不会撞（否则 `v += w` 变成
+                // `v + v`）。
+                let ty = self
+                    .expr_tys
+                    .get(&slot)
+                    .cloned()
+                    .or_else(|| match &target.kind {
+                        ExprKind::Path(p) if p.segments.len() == 1 => self.var_ty(p.last()),
+                        _ => None,
+                    });
+                let idx = assign_binop(*op).and_then(|b| self.op_impl_index(ty.as_ref(), b));
+                if let Some(idx) = idx {
+                    // 窗口：`dst` 返回，`dst+1` self，`dst+2` other
+                    if slot != dst + 1 {
+                        self.emit(Instr::new(Op::Move, dst + 1, slot, 0, 0), e.span);
                     }
-                    other => {
-                        let o = assign_op(*other);
-                        // 读改写同一个槽：VM 的算术指令先读 `a`、再写 `dst`，
-                        // 所以 `dst == a` 安全，省掉一次临时槽 + `Move`。
-                        self.emit(Instr::three(o, slot, slot, v), e.span);
+                    self.free_to(dst + 2);
+                    if self.next < dst + 2 {
+                        self.next = dst + 2;
+                    }
+                    let a1 = self.alloc()?;
+                    debug_assert_eq!(a1, dst + 2);
+                    let v = self.expr(value)?;
+                    if v != a1 {
+                        self.emit(Instr::new(Op::Move, a1, v, 0, 0), e.span);
+                    }
+                    self.emit(Instr::new(Op::Call, dst, 2, 0, idx as u32), e.span);
+                    self.emit(Instr::three(Op::Move, slot, dst, 0), e.span);
+                } else {
+                    let v = if pure_operand(value) {
+                        self.operand(value)?
+                    } else {
+                        self.expr(value)?
+                    };
+                    match op {
+                        rua_syntax::ast::AssignOp::Assign => {
+                            self.emit(Instr::three(Op::Move, slot, v, 0), e.span);
+                        }
+                        other => {
+                            let o = assign_op(*other);
+                            // 读改写同一个槽：VM 的算术指令先读 `a`、再写 `dst`，
+                            // 所以 `dst == a` 安全，省掉一次临时槽 + `Move`。
+                            self.emit(Instr::three(o, slot, slot, v), e.span);
+                        }
                     }
                 }
                 if !self.discard {
@@ -1441,6 +1508,28 @@ impl<'a> FnCompiler<'a> {
     ///
     /// 第 3 种是"函数是一等公民"的代价，也是它的全部实现：`CallDyn` 多读一个槽，
     /// 其余与 `Call` 完全一样（同一个窗口、同一个压帧路径）。
+    /// `a + b` 的左操作数是具名 struct、且本模块有 `Type::add` 时，返回该函数
+    /// 的全局下标 —— 这就是运算符重载在 emit 侧的判据。
+    ///
+    /// 只看左边：`impl Add for Vec2` 说明 `Vec2 + ?` 走 `add`，右边是什么类型
+    /// 交给 `add` 的形参（半强类型不在这里兜底）。跨模块的 impl 不在
+    /// `index.methods` 里，查不到就退回内建路径 —— 和拼错方法名同一类偏差。
+    fn op_impl_index(&self, ty: Option<&rua_analysis::Ty>, op: BinOp) -> Option<usize> {
+        let method = match op {
+            BinOp::Add => "add",
+            BinOp::Sub => "sub",
+            BinOp::Mul => "mul",
+            BinOp::Div => "div",
+            BinOp::Rem => "rem",
+            _ => return None,
+        };
+        let Some(rua_analysis::Ty::Named(n)) = ty else {
+            return None;
+        };
+        let short = n.rsplit("::").next().unwrap_or(n.as_str());
+        self.index.methods.get(&format!("{short}::{method}")).copied()
+    }
+
     fn call(
         &mut self,
         dst: u8,
@@ -2092,6 +2181,19 @@ fn bin_op(op: BinOp) -> Op {    match op {
         // 短路运算单独降糖，不会走到这里
         BinOp::And | BinOp::Or => Op::Nop,
     }
+}
+
+/// 复合赋值的算子 → 对应的双目运算符。`=` 没有对应项。
+fn assign_binop(op: rua_syntax::ast::AssignOp) -> Option<BinOp> {
+    use rua_syntax::ast::AssignOp as A;
+    Some(match op {
+        A::AddAssign => BinOp::Add,
+        A::SubAssign => BinOp::Sub,
+        A::MulAssign => BinOp::Mul,
+        A::DivAssign => BinOp::Div,
+        A::RemAssign => BinOp::Rem,
+        A::Assign => return None,
+    })
 }
 
 fn assign_op(op: rua_syntax::ast::AssignOp) -> Op {

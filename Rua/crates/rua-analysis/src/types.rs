@@ -769,6 +769,27 @@ impl FnScope<'_, '_> {
                 let r = self.expr(rhs);
                 match op {
                     B::Add | B::Sub | B::Mul | B::Div | B::Rem => {
+                        // 左操作数实现了对应的运算符 trait（`impl Add for Vec2`）
+                        // 时，结果就是它自己 —— 这就是运算符重载的静态面。
+                        let (tr, md) = match op {
+                            B::Add => ("Add", "add"),
+                            B::Sub => ("Sub", "sub"),
+                            B::Mul => ("Mul", "mul"),
+                            B::Div => ("Div", "div"),
+                            _ => ("Rem", "rem"),
+                        };
+                        if let Ty::Named(n) = &l.ty {
+                            let short = n.rsplit("::").next().unwrap_or(n);
+                            let hit = self.owner.symbols.impls.iter().any(|i| {
+                                i.trait_name.as_deref().is_some_and(|t| {
+                                    t.rsplit("::").next() == Some(tr)
+                                }) && i.target.rsplit("::").next() == Some(short)
+                                    && i.methods.iter().any(|m| m.name == md)
+                            });
+                            if hit {
+                                return TyRef::new(Ty::Named(n.clone()));
+                            }
+                        }
                         self.arithmetic(*op, &l, &r, e.span);
                         if l.ty.is_dynamic() || r.ty.is_dynamic() {
                             return TyRef::new(Ty::Dynamic);

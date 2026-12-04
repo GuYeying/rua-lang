@@ -1864,3 +1864,70 @@ fn main() -> int {
 ";
     assert_eq!(run_int(src), 1);
 }
+
+// ------------------------------------------------- 运算符重载（ADR-019）
+
+const VEC2_SRC: &str = r#"
+trait Add {
+    fn add(self, other: Vec2) -> Vec2
+}
+trait Mul {
+    fn mul(self, k: int) -> Vec2
+}
+
+struct Vec2 { x: int, y: int }
+
+impl Add for Vec2 {
+    fn add(self, other: Vec2) -> Vec2 {
+        Vec2 { x: self.x + other.x, y: self.y + other.y }
+    }
+}
+
+impl Mul for Vec2 {
+    fn mul(self, k: int) -> Vec2 {
+        Vec2 { x: self.x * k, y: self.y * k }
+    }
+}
+"#;
+
+fn vec2_main(body: &str) -> String {
+    format!("{VEC2_SRC}\nfn main() -> int {{\n{body}\n}}\n")
+}
+
+#[test]
+fn op_overload_add_uses_impl() {
+    let src = vec2_main(
+        "    let a = Vec2 { x: 1, y: 2 };\n    let b = Vec2 { x: 10, y: 20 };\n    let c = a + b;\n    c.x * 100 + c.y",
+    );
+    assert_eq!(run_int(&src), 1122);
+}
+
+#[test]
+fn op_overload_mul_with_scalar() {
+    let src = vec2_main("    let c = Vec2 { x: 1, y: 2 } * 3;\n    c.x * 100 + c.y");
+    assert_eq!(run_int(&src), 306);
+}
+
+#[test]
+fn op_overload_chains() {
+    // `(a + b) + b`：左边是 `Binary`，类型只能来自已落槽的标注
+    let src = vec2_main(
+        "    let a = Vec2 { x: 1, y: 2 };\n    let b = Vec2 { x: 10, y: 20 };\n    let e = a + b + b;\n    e.x",
+    );
+    assert_eq!(run_int(&src), 21);
+}
+
+#[test]
+fn op_overload_add_assign() {
+    // `+=` 也走重载，而且 self 必须先就位再求右边
+    let src = vec2_main(
+        "    let a = Vec2 { x: 1, y: 2 };\n    a += Vec2 { x: 10, y: 20 };\n    a.x * 100 + a.y",
+    );
+    assert_eq!(run_int(&src), 1122);
+}
+
+#[test]
+fn builtin_arithmetic_still_works() {
+    // 没有 impl 的类型必须沿旧路径，不能被特化波及
+    assert_eq!(run_int("fn main() -> int {\n    1 + 2 * 3\n}\n"), 7);
+}

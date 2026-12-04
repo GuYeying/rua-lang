@@ -1,0 +1,48 @@
+// 运算符重载：实现了 `Add` / `Mul`，`+` 和 `*` 就调你的方法（ADR-019）。
+//
+// 判据是**左操作数的静态类型**：`Vec2 + ?` 看 `Vec2` 有没有 `add`。
+// 内建类型（int / string）不走这条路。
+
+trait Add {
+    fn add(self, other: Vec2) -> Vec2
+}
+
+trait Mul {
+    fn mul(self, k: int) -> Vec2
+}
+
+struct Vec2 { x: int, y: int }
+
+impl Add for Vec2 {
+    fn add(self, other: Vec2) -> Vec2 {
+        Vec2 { x: self.x + other.x, y: self.y + other.y }
+    }
+}
+
+impl Mul for Vec2 {
+    fn mul(self, k: int) -> Vec2 {
+        Vec2 { x: self.x * k, y: self.y * k }
+    }
+}
+
+fn main() {
+    let a = Vec2 { x: 1, y: 2 };
+    let b = Vec2 { x: 10, y: 20 };
+
+    let c = a + b;
+    print(c.x);              // 11
+    print(c.y);              // 22
+
+    let d = c * 3;
+    print(d.x);              // 33
+
+    // 链式：`(a + b)` 的类型来自已经落槽的标注
+    let e = a + b + b;
+    print(e.x);              // 21
+
+    // 复合赋值也走重载
+    let f = Vec2 { x: 1, y: 1 };
+    f += Vec2 { x: 2, y: 3 };
+    print(f.x);              // 3
+    print(f.y);              // 4
+}
