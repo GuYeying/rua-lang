@@ -28,7 +28,7 @@ fn divide(a: int, b: int) -> Result {
     return Ok(a / b);
 }
 
-// `?` 只能用在返回 Result / Option / 可空类型的函数里
+// `?` 只能用在返回 Result 或可空类型（`T?`）的函数里
 fn half(a: int) -> Result {
     let q = divide(a, 2)?;
     return Ok(q);

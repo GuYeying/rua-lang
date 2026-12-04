@@ -95,8 +95,9 @@ impl KnownTypes {
         let s = short_name(name);
         // 三个不成"类型"但必须随时能写的名字：
         // * `any` / 空串 —— 用户显式放弃标注（§3.7.1），从来不需要声明；
-        // * `Result` / `Option` —— ADR-007 的内建约定名，值就是普通 dict。
-        if s == "any" || s.is_empty() || s == "Result" || s == "Option" {
+        // * `Result` —— ADR-007 的内建约定名，值就是普通 dict。
+        // `Option` 已退役（ADR-025）：可能为空写 `T?`，它没有独立类型身份。
+        if s == "any" || s.is_empty() || s == "Result" {
             return true;
         }
         self.structs.contains(s)
@@ -1310,6 +1311,15 @@ pub(crate) fn check_type_ref(k: &KnownTypes, r: &TypeRef, out: &mut Vec<Diagnost
         for a in &r.args {
             check_type_ref(k, a, out);
         }
+        return;
+    }
+    // `Option` 已经退役（ADR-025）：`None` 本身就在类型系统里，可能为空写 `T?`。
+    // 留一条专属诊断，比"未定义的类型 Option"好读。
+    if short_name(&r.name) == "Option" && !k.is_struct(&r.name) {
+        out.push(
+            Diagnostic::error("没有 `Option` 类型".to_string(), r.span)
+                .with_note("可能为空就写 `T?`（`int?` / `any?`）；有错误要上抛就用 `Result`"),
+        );
         return;
     }
     if !k.has(&r.name) {

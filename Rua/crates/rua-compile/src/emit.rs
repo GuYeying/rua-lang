@@ -330,11 +330,12 @@ fn compile_fn<'a>(
     let mut c = FnCompiler::new(index, types, names, symbols, aliases);
     c.fn_name = name.to_string();
     c.types_table = Some(types_table);
-    // `?`（ADR-007 §5）：只有返回 `Result`、`Option`、或可空标注（`T?`）的函数才允许。
+    // `?`（ADR-007 §5）：只有返回 `Result` 或可空标注（`T?` / `any?`）的函数才允许。
     // 没写返回类型就不限制 —— 半强类型的约定是"标了才管"。
+    // `Option` 已退役（ADR-025），它现在就是 `any?`。
     c.ret_try_ok = match &decl.ret {
         None => true,
-        Some(t) => t.name == "Result" || t.name == "Option" || t.nullable,
+        Some(t) => t.name == "Result" || t.nullable,
     };
     let rt = c.resolve_opt(&decl.ret);
     c.ret_ty = rt;
@@ -1696,6 +1697,14 @@ impl<'a> FnCompiler<'a> {
             }
             if self.lookup(path.last()).is_some() {
                 return self.call_dyn(dst, callee, args, span);
+            }
+            // `Option` 退役后的常见残留（ADR-025）：`Some(x)` 就是 `x` 本身
+            if path.last() == "Some" {
+                return Err(CompileError::new(
+                    "没有 `Some`：它原来是恒等函数，`Some(x)` 直接写 `x`。\
+                     可能为空就把返回类型标成 `T?`"
+                        .to_string(),
+                ));
             }
             return Err(CompileError::new(format!(
                 "未知函数 `{}`（检查名字拼写、`use` 是否引入，以及 `pub`）",

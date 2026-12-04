@@ -17,7 +17,7 @@ Rua 的语法是"照 Rust 抄的"，所以**看着像、写起来经常不一样
 | `let s: &str = "a";` | `let s: string = "a";` | 只有一种字符串 |
 | `let v: Vec<i32> = vec![];` | `let v: array<int> = [];` | 没有 `Vec`，用 `[]`；`array<T>` 是**标注**不是泛型 |
 | `let m: HashMap<..> = HashMap::new();` | `let m: dict<string, int> = #{};` | 没有 `HashMap`，用 `#{}` |
-| `let x: Option<i32> = None;` | `let x: int? = None;` | `Option` 是 `T?` 后缀 |
+| `let x: Option<i32> = None;` | `let x: int? = None;` | **没有 `Option`**：`None` 本身是值，`?` 后缀就是全部 |
 | `x as i32` | `x as int` | **是断言，不是转换**：`1.9 as int` 直接 panic |
 | `x as f64` | `to_float(x)` | Rust 的 `as` 兼转换，Rua 拆成两个：`as` 断言、`to_*` 转换 |
 | `1.9 as i32`（截断） | `to_int(1.9)` | 得到 `1`。另外 `let a: float = 1;` 会自动提升成 `1.0` |
@@ -55,9 +55,9 @@ Rua 的语法是"照 Rust 抄的"，所以**看着像、写起来经常不一样
 | --- | --- |
 | `fn f() -> Result<i32, String>` | `fn f() -> Result` —— **`Result` 没有类型参数** |
 | `Ok(1)` / `Err(e)` | 一样，但它们是**函数**，产出 `#{ ok: bool, value: _ }` |
-| `?` | 一样，但只能用在返回 `Result`/`Option` 的函数里 |
-| `Some(x)` | `Some(x)`，但**直接返回 `x`**（不包装） |
-| `if let Some(v) = x` | ❌ 没有 `if let`，用 `match` |
+| `?` | 一样，但只能用在返回 `Result` 或可空（`T?`）的函数里 |
+| `Option<T>` / `Some(x)` | ❌ **没有**：可能为空写 `T?`，值直接返回，不包 `Some` |
+| `if let Some(v) = x` | ❌ 没有 `if let`，用 `match` + `_` |
 | `unwrap()` / `expect()` | ❌ 没有；`Result` 是字典，用 `r["ok"]` 判断 |
 
 ### 模块
@@ -231,7 +231,7 @@ print(f(1.9));       // 输出 1.9，不报错
 3. `i32/u32/usize/f64` → `int/float`。
 4. `&str`/`String` → `string`；`format!` → 字符串插值。
 5. `println!` → `print`。
-6. `Result<T, E>` → `Result`；`Option<T>` → `T?` 或 `Option`。
+6. `Result<T, E>` → `Result`；`Option<T>` → `T?`（没有 `Option` 这个类型）。
 7. `enum` 改成 `struct` + `trait`（或者直接用 `Result` 字典）。
 8. `#[derive(...)]` 全删；需要 `Debug` 就写 `fn fmt`。
 9. `mod xxx;` 全删；文件名就是模块名。

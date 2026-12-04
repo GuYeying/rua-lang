@@ -213,16 +213,18 @@ impl Ty {
         // 这里只管"两边都是具名就交给 `check_value` 用 `same_named` 判"；
         // 一边具名一边内建，没有兼容关系。
         if matches!(self, Ty::Named(_)) || matches!(other, Ty::Named(_)) {
-            // `Result` / `Option` 是 ADR-007 的内建约定名，底层就是 dict / None。
-            let result_like = |t: &Ty| {
-                matches!(t, Ty::Named(n) if matches!(short_name(n), "Result" | "Option"))
+            // `Result` 是 ADR-007 的内建约定名，底层就是 dict。
+            // `Option` 已退役（ADR-025），不再有特例。
+            let named_as = |t: &Ty, want: &str| match t {
+                Ty::Named(n) => short_name(n) == want,
+                _ => false,
             };
-            let payload = |t: &Ty| matches!(t, Ty::Dict | Ty::DictOf(..) | Ty::None);
-            if result_like(self) {
-                return payload(other) || matches!(other, Ty::Named(_));
+            let dict_like = |t: &Ty| matches!(t, Ty::Dict | Ty::DictOf(..) | Ty::None);
+            if named_as(self, "Result") {
+                return dict_like(other) || matches!(other, Ty::Named(_));
             }
-            if result_like(other) {
-                return payload(self) || matches!(self, Ty::Named(_));
+            if named_as(other, "Result") {
+                return dict_like(self) || matches!(self, Ty::Named(_));
             }
             return matches!((self, other), (Ty::Named(_), Ty::Named(_)));
         }
@@ -855,6 +857,25 @@ fn common_ty(acc: Option<Ty>, t: Ty) -> Option<Ty> {
     }
 }
 
+/// 这个模式是不是"什么都收"的兜底分支。
+///
+/// `_` 和 `v` 显然是。struct 解构里只要**没有写常量**、也不缺字段（`..` 或全列），
+/// 同样覆盖这个类型的全部值 —— `Point { .. }` 和 `Point { x, y }` 都是。
+fn is_catch_all(p: &rua_syntax::ast::Pattern) -> bool {
+    use rua_syntax::ast::PatternKind;
+    match &p.kind {
+        PatternKind::Wild | PatternKind::Binding(_) => true,
+        PatternKind::Or(items) => items.iter().any(is_catch_all),
+        // `P { .. }`、`P { x, y }` 都覆盖全部值：不写常量就等于不设限。
+        // 字段漏写由解构本身报错（`..` 之外必须列全），不归这里管。
+        PatternKind::Struct { fields, .. } => fields.iter().all(|f| match &f.pat {
+            None => true,
+            Some(p) => is_catch_all(p),
+        }),
+        _ => false,
+    }
+}
+
 /// 块尾的无分号值语句（它就是块的值）。
 fn last_value_expr(body: &Block) -> Option<&Expr> {
     match body.stmts.last() {
@@ -1466,6 +1487,19 @@ impl FnScope<'_, '_> {
 
             ExprKind::Match { scrutinee, arms } => {
                 let s = self.expr(scrutinee);
+                // 必须穷尽。漏一个分支是真正的 bug，静默退回 `None` 会把
+                // 报错点推到几行之外别处（那里只会说"拿到的不是 int"）。
+                // `Point { .. }` / `Point { x, y }` 这种不带常量的解构也算覆盖。
+                let covered = arms
+                    .iter()
+                    .any(|a| a.guard.is_none() && is_catch_all(&a.pattern));
+                if !covered {
+                    let at = arms.last().map(|a| a.span).unwrap_or(scrutinee.span);
+                    self.owner.error(
+                        "`match` 不穷尽：补一个 `_ => ...` 或 `v => ...` 兜住剩下的情况".to_string(),
+                        at,
+                    );
+                }
                 let mut out: Option<Ty> = None;
                 for arm in arms {
                     self.push();

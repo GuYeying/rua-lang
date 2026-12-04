@@ -1610,8 +1610,6 @@ impl Vm {
                 Ok(Value::Dict(r))
             }
 
-            // `Some(v)`：透传。它只是让 `match Some(x)` 读起来和 `Ok(x)` 对称。
-            Builtin::SomeVal => Ok(self.stack[base].clone()),
             // 转换函数和指令走同一段逻辑：`to_int(1.9)` 与 `1.9` 上的 `ToInt` 等价
             Builtin::ToIntVal => self.to_int(base, f, ip),
             Builtin::ToFloatVal => self.to_float(base, f, ip),

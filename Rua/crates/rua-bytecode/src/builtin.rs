@@ -31,20 +31,18 @@ pub enum Builtin {
     OkVal = 6,
     /// `Err(e)` —— 失败结果，`e` 是任意值（通常是字符串）。
     ErrVal = 7,
-    /// `Some(v)` —— 编译期折叠成 `v`，只为 `match` 读起来对称。
-    SomeVal = 8,
     /// `to_int(v)` —— 数值转整数：`Float` 截断向零，`Int` 原样（ADR-015）。
     ///
     /// 和 `as` 的分工：`as` 是**断言**（不改值，不符就 panic），
     /// `to_int` 是**转换**（改值）。两个语义分开，读代码时不用回看静态类型。
-    ToIntVal = 9,
+    ToIntVal = 8,
     /// `to_float(v)` —— 数值转浮点：`Int` 精确提升，`Float` 原样。
-    ToFloatVal = 10,
+    ToFloatVal = 9,
     /// `reflect.implements(v, "Trait") -> bool`。v 不是对象时返回 false。
     ///
     /// `x has Shape` 编译成它的调用 + 一句 `Panic` —— 断言和查询同一份实现，
     /// 不会出现"断言说实现了、查询说没有"。
-    Implements = 11,
+    Implements = 10,
 }
 
 impl Builtin {
@@ -58,10 +56,9 @@ impl Builtin {
             5 => Some(Self::ToStr),
             6 => Some(Self::OkVal),
             7 => Some(Self::ErrVal),
-            8 => Some(Self::SomeVal),
-            9 => Some(Self::ToIntVal),
-            10 => Some(Self::ToFloatVal),
-            11 => Some(Self::Implements),
+            8 => Some(Self::ToIntVal),
+            9 => Some(Self::ToFloatVal),
+            10 => Some(Self::Implements),
             _ => None,
         }
     }
@@ -76,7 +73,6 @@ impl Builtin {
             Self::ToStr => "to_string",
             Self::OkVal => "Ok",
             Self::ErrVal => "Err",
-            Self::SomeVal => "Some",
             Self::ToIntVal => "to_int",
             Self::ToFloatVal => "to_float",
             Self::Implements => "reflect.implements",
@@ -90,7 +86,6 @@ impl Builtin {
             "to_string" => Some(Self::ToStr),
             "Ok" => Some(Self::OkVal),
             "Err" => Some(Self::ErrVal),
-            "Some" => Some(Self::SomeVal),
             "to_int" => Some(Self::ToIntVal),
             "to_float" => Some(Self::ToFloatVal),
             _ => None,
@@ -124,7 +119,7 @@ impl Builtin {
             Self::ReflectTypeOf | Self::ReflectName | Self::ReflectFields => 1,
             Self::ReflectGet | Self::Implements => 2,
             Self::ToStr => 1,
-            Self::OkVal | Self::ErrVal | Self::SomeVal => 1,
+            Self::OkVal | Self::ErrVal => 1,
             Self::ToIntVal | Self::ToFloatVal => 1,
         }
     }

@@ -774,9 +774,10 @@ fn main() -> int {
 
 #[test]
 fn try_operator_propagates_none() {
+    // `Option` 已退役（ADR-025）：可能为空就写 `any?`
     let src = "\
-fn f() -> Option { return None; }
-fn g() -> Option { let v = f()?; return v; }
+fn f() -> any? { return None; }
+fn g() -> any? { let v = f()?; return v; }
 fn main() -> int {
     let r = g();
     if r == None { 1 } else { 0 }

@@ -513,3 +513,71 @@ fn draw(s: impl Shape) -> int {
 ";
     assert!(errors(src).is_empty(), "{:?}", errors(src));
 }
+
+#[test]
+fn match_must_be_exhaustive() {
+    // 漏一个分支是 bug，不能静默退回 None（否则报错点会飘到几行之外）
+    let src = "\
+fn sign(n: int) -> string {
+    match n {
+        1 => \"一\",
+        2 => \"二\",
+    }
+}
+";
+    let e = errors(src);
+    assert_eq!(e.len(), 1, "{e:?}");
+    assert!(e[0].contains("`match` 不穷尽"), "{e:?}");
+}
+
+#[test]
+fn struct_destructure_without_literals_counts_as_exhaustive() {
+    let src = "\
+struct P { x: int, y: int }
+
+fn main() -> int {
+    let p = P { x: 3, y: 4 };
+    match p {
+        P { x, y } => { x * 10 + y }
+    }
+}
+";
+    assert!(errors(src).is_empty(), "{:?}", errors(src));
+}
+
+#[test]
+fn guarded_branch_alone_is_not_exhaustive() {
+    let src = "\
+fn f(n: int) -> int {
+    match n {
+        v if v > 0 => 1,
+    }
+}
+";
+    let e = errors(src);
+    assert_eq!(e.len(), 1, "{e:?}");
+    assert!(e[0].contains("`match` 不穷尽"), "{e:?}");
+}
+
+#[test]
+fn option_type_is_gone() {
+    // `Option` 退役（ADR-025）：可能为空用 `T?`
+    let e = errors("fn f() -> Option { return None; }\n");
+    assert!(e.iter().any(|m| m.contains("没有 `Option` 类型")), "{e:?}");
+}
+
+#[test]
+fn nullable_any_is_the_option_replacement() {
+    let src = "\
+fn inner(n: int) -> any? {
+    if n < 0 { return None; }
+    return n;
+}
+
+fn outer(n: int) -> any? {
+    let v = inner(n)?;
+    return v + 1;
+}
+";
+    assert!(errors(src).is_empty(), "{:?}", errors(src));
+}
