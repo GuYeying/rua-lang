@@ -459,3 +459,57 @@ fn parse(n: int) -> Result {
 ";
     assert!(errors(src).is_empty(), "{:?}", errors(src));
 }
+
+#[test]
+fn as_to_impossible_builtin_is_reported() {
+    // 静态已知是 int，`as string` 恒假，不该留到运行期
+    let e = errors("fn main() {\n    let n = 3;\n    let s = n as string;\n    print(s);\n}\n");
+    assert_eq!(e.len(), 1, "{e:?}");
+    assert!(e[0].contains("`as` 一定失败"), "{e:?}");
+}
+
+#[test]
+fn as_between_two_structs_is_reported() {
+    let src = "\
+struct P { x: int }
+struct Q { y: int }
+
+fn main() {
+    let p = P { x: 1 };
+    let q = p as Q;
+    print(q);
+}
+";
+    let e = errors(src);
+    assert_eq!(e.len(), 1, "{e:?}");
+    assert!(e[0].contains("`as` 一定失败"), "{e:?}");
+}
+
+#[test]
+fn as_from_any_is_fine() {
+    let src = "\
+fn take(n: int) -> int { n }
+
+fn main() {
+    let v: any = 3;
+    take(v as int);
+}
+";
+    assert!(errors(src).is_empty(), "{:?}", errors(src));
+}
+
+#[test]
+fn as_trait_object_narrows_to_struct() {
+    // 静态说 `Shape`，值是 `Sq`：`as Sq` 运行期能成立
+    let src = "\
+trait Shape { fn area(self) -> int }
+struct Sq { n: int }
+impl Shape for Sq { fn area(self) -> int { self.n * self.n } }
+
+fn draw(s: impl Shape) -> int {
+    let t = s as Sq;
+    t.n
+}
+";
+    assert!(errors(src).is_empty(), "{:?}", errors(src));
+}

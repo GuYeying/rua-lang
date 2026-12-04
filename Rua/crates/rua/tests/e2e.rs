@@ -1512,11 +1512,10 @@ fn main() -> int {
 
 #[test]
 fn as_number_rejects_string() {
+    // 静态就能判死：`string` 不可能是 `number`，不必等到运行期
     let src = "fn main() -> number {\n    \"x\" as number\n}\n";
-    let unit = unit_of(src);
-    let mut vm = Vm::new();
-    let e = vm.call(&unit, "main").expect_err("该报错");
-    assert!(e.message.contains("number"), "实际：{}", e.message);
+    let e = analyze_errors(src);
+    assert!(e.contains("`as` 一定失败"), "实际：{e}");
 }
 
 // ------------------------------------------------- 复合赋值脱糖（字段 / 下标）

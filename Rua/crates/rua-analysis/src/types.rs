@@ -1073,7 +1073,14 @@ impl FnScope<'_, '_> {
             //
             // 内层不求值类型也不报错：`any` 本来就什么都能断言成什么，
             // 运行期才验。但目标类型的名字如果是拼错的，交给 emit 报。
-            ExprKind::Cast { ty, .. } => self.resolve_ref(ty),
+            // `x as T` 的结果静态类型就是 `T`。但"静态已能判死"的断言不该
+            // 留到运行期 —— 那是必然 panic，写的人多半是写错了目标类型。
+            ExprKind::Cast { expr, ty } => {
+                let want = self.resolve_ref(ty);
+                let got = self.expr(expr);
+                self.cast_check(&got, &want, e.span);
+                want
+            }
 
             // `x has Trait`：结果是 bool，trait 名编译期校验。
             //
@@ -1773,6 +1780,72 @@ impl FnScope<'_, '_> {
             }
             _ => TyRef::new(Ty::Dynamic),
         }
+    }
+
+    /// `x as T` 的静态面：只拦"必然失败"的那种。
+    ///
+    /// `as` 的主业是给 `any` 钉类型，那条路静态上一无所知，什么都不该拦。
+    /// 但静态类型已经确定时，`as` 只有两种结局：恒真（冗余）或恒假（必然 panic）。
+    /// 后者是目标写错了，丢到运行期等于把 bug 推迟到别处。
+    fn cast_check(&mut self, got: &TyRef, want: &TyRef, span: Span) {
+        // 不知道 —— 这正是 `as` 存在的理由
+        if got.ty == Ty::Dynamic || want.ty == Ty::Dynamic {
+            return;
+        }
+        // `None` 只进可空位
+        if got.ty == Ty::None {
+            if !want.nullable {
+                self.cast_fails(got, want, span);
+            }
+            return;
+        }
+        match (&got.ty, &want.ty) {
+            (Ty::Named(g), Ty::Named(w)) => {
+                // `as Trait` 另有专门诊断：trait 没有运行期身份
+                if self.owner.is_known_trait(w) || self.owner.same_named(g, w) {
+                    return;
+                }
+                // trait 对象往下收窄到具体类型：静态说 `Shape`，值是 `Sq`，合法
+                if self.owner.is_known_trait(g) {
+                    return;
+                }
+                // 两边都是认识的 struct，名字不同必错
+                if self.owner.known.is_struct(g) && self.owner.known.is_struct(w) {
+                    self.cast_fails(got, want, span);
+                }
+            }
+            (Ty::Named(_), _) | (_, Ty::Named(_)) => {
+                // trait 目标交给上面那条专门诊断
+                if let Ty::Named(w) = &want.ty
+                    && self.owner.is_known_trait(w)
+                {
+                    return;
+                }
+                self.cast_fails(got, want, span);
+            }
+            _ => {
+                // 内建类型之间不做数值提升：`3 as float` 在运行期必失败。
+                // 目标是 `number` 时除外 —— 它就是"int 或 float"的纯标注。
+                let numeric_mix = got.ty.is_numeric()
+                    && want.ty.is_numeric()
+                    && got.ty != want.ty
+                    && want.ty != Ty::Number;
+                if numeric_mix || !got.ty.compatible(&want.ty) {
+                    self.cast_fails(got, want, span);
+                }
+            }
+        }
+    }
+
+    fn cast_fails(&mut self, got: &TyRef, want: &TyRef, span: Span) {
+        self.owner.error(
+            format!(
+                "`as` 一定失败：这个值的静态类型是 {}，不是 {}",
+                got.ty.display(),
+                want.ty.display()
+            ),
+            span,
+        );
     }
 
     fn check_value(&mut self, got: &TyRef, want: &TyRef, span: Span, what: &str) {
