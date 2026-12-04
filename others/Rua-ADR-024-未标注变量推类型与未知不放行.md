@@ -61,6 +61,39 @@ let d = #{ "k": 1 };    // dict<string, int>
 `arithmetic` / `comparable` / `expect_bool` 仍对未知放行：它们是在算一个表达式，
 不是在往一个已声明的位置里塞值。
 
+### 2.2.1 `Named` 不等于"未知"
+
+收紧之后又暴露了一个更深的洞：`Ty::compatible` 第一句是
+`if self.is_dynamic() || other.is_dynamic() { return true; }`，
+而 `is_dynamic()` 把 `Ty::Named(_)` 也算成动态。于是**有名字的类型和内建类型之间
+完全不比**：
+
+```rua
+struct P { x: int }
+fn want(n: int) -> int { n }
+
+fn main() {
+    let p = P { x: 1 };
+    want(p);                          // 以前：静默通过，函数里拿到一个 P 当 int
+    let xs: array<int> = [p];         // 以前：静默通过
+}
+fn mk() -> int { P { x: 1 } }         // 以前：静默通过
+```
+
+改法：`compatible` 只对 `Ty::Dynamic` 放行；两边都是 `Named` 时交给上层用
+`same_named` 判身份；一边 `Named` 一边内建一律不等。
+
+两条保留的例外：
+
+- `Result` / `Option` 是 ADR-007 的内建约定名，底层就是 dict / None，
+  所以它们收 `dict` / `None` / 具名。
+- 内建值往 trait 里放仍然放行（内建类型的内建能力不在 impl 表里，
+  `impl_bound` 对非具名值本来就不下结论）。
+
+连带：`if c { p } else { None }` 原先靠 `Named` 的放行才没报，现在给
+`None` 单独一条 —— 一边是 `None`、一边是 `T`，结果合成为 `T?`。
+
+
 ### 2.3 把能推的推出来
 
 严格化只有在"大部分情况推得出来"时才成立，否则等于逼用户到处写 `as`。
@@ -124,11 +157,18 @@ pub fns: HashMap<String, FnSig>,               // 增加 `模块::函数` 键
 | `take(v)`（`v: any`） | 报"参数类型未知，要写 `as int`" |
 | `take(v as int)` | 通过 |
 | `(vg::mk(1) + vg::mk(2)).x` | 通过（跨模块返回值有类型了） |
+| `let p = P { x: 1 }; take(p)` | 报"参数类型不匹配：期望 int，实际 P"（**以前静默通过**） |
+| `let xs: array<int> = [P { x: 1 }]` | 报"期望 array<int>，实际 array<P>"（**以前静默通过**） |
+| `fn mk() -> int { P { x: 1 } }` | 报"返回值类型不匹配"（**以前静默通过**） |
 
 ## 5. 测试
 
 - `rua-analysis/tests/types.rs`：`unannotated_local_takes_initial_type`、
-  `unannotated_local_was_a_hole_before`（`as any` 打通）。
+  `unannotated_local_was_a_hole_before`（`as any` 打通）、
+  `named_type_does_not_slip_into_builtin`、
+  `named_type_does_not_slip_into_container_element`、
+  `named_type_does_not_slip_into_return`、`none_merges_into_nullable`、
+  `result_accepts_its_dict_payload`。
 - `rua/tests/e2e.rs`：140 条全过。测试里原先靠"未标注即动态"通过的写法改成了
   显式标注或 `as`（`for_over_array`、`gc_collects_cycles`、`lambda_is_callable`、
   `function_value_passes_through_params`、`dynamic_call_checks_arity`、

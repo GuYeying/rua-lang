@@ -382,3 +382,80 @@ fn main() {
 ";
     assert!(errors(src).is_empty(), "{:?}", errors(src));
 }
+
+#[test]
+fn named_type_does_not_slip_into_builtin() {
+    // `Named` 以前被 `is_dynamic` 算成"未知"，于是 struct 传给 int 一路静默通过。
+    let src = "\
+struct P { x: int }
+
+fn want(n: int) -> int { n }
+
+fn main() {
+    let p = P { x: 1 };
+    want(p);
+}
+";
+    let e = errors(src);
+    assert_eq!(e.len(), 1, "{e:?}");
+    assert!(e.contains(&"参数类型不匹配：期望 int，实际 P".to_string()), "{e:?}");
+}
+
+#[test]
+fn named_type_does_not_slip_into_container_element() {
+    let src = "\
+struct P { x: int }
+
+fn main() {
+    let xs: array<int> = [P { x: 1 }];
+    print(xs);
+}
+";
+    let e = errors(src);
+    assert_eq!(e.len(), 1, "{e:?}");
+    assert!(e[0].contains("期望 array<int>，实际 array<P>"), "{e:?}");
+}
+
+#[test]
+fn named_type_does_not_slip_into_return() {
+    let src = "\
+struct P { x: int }
+
+fn mk() -> int {
+    P { x: 1 }
+}
+";
+    let e = errors(src);
+    assert_eq!(e.len(), 1, "{e:?}");
+    assert!(e[0].contains("返回值类型不匹配：期望 int，实际 P"), "{e:?}");
+}
+
+#[test]
+fn none_merges_into_nullable() {
+    // `if c { p } else { None }` 合出来是 `Point?`，不是错误。
+    let src = "\
+struct Point { x: int }
+
+fn maybe(flag: bool) -> any {
+    if flag { Point { x: 1 } } else { None }
+}
+
+fn main() {
+    let a = maybe(false) as Point?;
+    print(a);
+}
+";
+    assert!(errors(src).is_empty(), "{:?}", errors(src));
+}
+
+#[test]
+fn result_accepts_its_dict_payload() {
+    // `Result` 是约定名，值就是 dict（ADR-007）。
+    let src = "\
+fn parse(n: int) -> Result {
+    if n <= 0 { return Err(\"bad\"); }
+    return Ok(n);
+}
+";
+    assert!(errors(src).is_empty(), "{:?}", errors(src));
+}

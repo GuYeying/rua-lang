@@ -26,7 +26,7 @@ use rua_syntax::ast::{
 };
 use rua_syntax::{Diagnostic, Span};
 
-use crate::{ExternalSymbols, FnSig, KnownTypes, MethodSig, Symbols, TypeAliasInfo};
+use crate::{ExternalSymbols, FnSig, KnownTypes, MethodSig, Symbols, TypeAliasInfo, short_name};
 
 // ---------------------------------------------------------------- 类型
 
@@ -201,11 +201,30 @@ impl Ty {
     /// 收紧成"两个 struct 名不同即不兼容"会误伤 trait 分派，
     /// 这类检查必须放在有 `Symbols` 的地方，见 ADR-012。
     fn compatible(&self, other: &Ty) -> bool {
-        if self.is_dynamic() || other.is_dynamic() {
+        // 只有 `any` 是真的"什么都不知道"。`Named` 以前也算在这里，导致
+        // `P` 和 `int` 被判成兼容 —— 具名类型与内建类型之间的检查全是空的。
+        if *self == Ty::Dynamic || *other == Ty::Dynamic {
             return true;
         }
         if self == other {
             return true;
+        }
+        // 具名类型的身份（`Vec2` 和 `geo::Vec2` 是不是一个）要模块上下文，
+        // 这里只管"两边都是具名就交给 `check_value` 用 `same_named` 判"；
+        // 一边具名一边内建，没有兼容关系。
+        if matches!(self, Ty::Named(_)) || matches!(other, Ty::Named(_)) {
+            // `Result` / `Option` 是 ADR-007 的内建约定名，底层就是 dict / None。
+            let result_like = |t: &Ty| {
+                matches!(t, Ty::Named(n) if matches!(short_name(n), "Result" | "Option"))
+            };
+            let payload = |t: &Ty| matches!(t, Ty::Dict | Ty::DictOf(..) | Ty::None);
+            if result_like(self) {
+                return payload(other) || matches!(other, Ty::Named(_));
+            }
+            if result_like(other) {
+                return payload(self) || matches!(self, Ty::Named(_));
+            }
+            return matches!((self, other), (Ty::Named(_), Ty::Named(_)));
         }
         // int / float 在算术与比较里互相提升，`number` 是兜底盒
         if self.is_numeric() && other.is_numeric() {
@@ -1410,6 +1429,17 @@ impl FnScope<'_, '_> {
                     Some(e) => self.expr(e),
                     None => TyRef::new(Ty::None),
                 };
+                // 一边是 `None`：合出来是另一边的可空形态 —— `if c { p } else { None }` 是 `Point?`。
+                // 两条都 `None` 就还是 `None`。
+                if t.ty == Ty::None || ety.ty == Ty::None {
+                    return if t.ty == Ty::None && ety.ty == Ty::None {
+                        TyRef::new(Ty::None)
+                    } else if t.ty == Ty::None {
+                        TyRef { ty: ety.ty, nullable: true }
+                    } else {
+                        TyRef { ty: t.ty, nullable: true }
+                    };
+                }
                 if !t.ty.compatible(&ety.ty) {
                     self.owner.error(
                         format!(
@@ -1784,6 +1814,14 @@ impl FnScope<'_, '_> {
             return;
         }
         if want.nullable || got.nullable {
+            return;
+        }
+        // 内建值往 trait 里放：内建类型的内建能力（`Display` 之类）不在 impl 表里，
+        // `impl_bound` 也对非具名值不作判断 —— 这里跟着放行，真错了是运行期分派失败。
+        if let Ty::Named(w) = &want.ty
+            && !matches!(got.ty, Ty::Named(_))
+            && self.owner.is_known_trait(w)
+        {
             return;
         }
         if !got.ty.compatible(&want.ty) {
