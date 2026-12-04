@@ -95,7 +95,33 @@ emit 的 `op_impl_index` 同理：`by_module` 的键是 `(模块, "目标::方�
 main.rua:4:1: error: `impl geo1::Vec2` 重复定义：`geo1` 里已经实现过一次
 ```
 
-## 7. 显示层收窄
+## 7. 右操作数与字段名
+
+类型身份只回答"这个名字指谁"，不回答"这个值是什么类型"。两个洞在同一件事上
+露出来：`p + q` 与 `p.a`。
+
+**右操作数**。`p + q` 里 `p` 是 `geo1::Vec2`、`q` 是 `geo2::Vec2`，左操作数
+决定了走 `geo1::Vec2::add`，但右操作数从来没被校验过 —— 调用是静态的
+（`Op::Call`），运行期不检查实参类型。两个类型恰好都有 `x` 时，`p + q` 静默
+算出 `p.x + q.x`：**值完全错，不报错**。字段名不撞时才在函数体里抛
+"`geo2::Vec2` 没有字段 `x`"，位置还落在 impl 内部而非调用处。
+
+修法：`types::build` 顺手记一张 `(类型全名, 方法名) → 首参类型全名` 表
+（`op_param`，descriptor 里没有参数类型，只能在这里留一份），emit 特化时比对：
+
+```
+main.rua:8:13: 编译失败：`add` 的第二个参数是 `geo1::Vec2`，这里是 `geo2::Vec2`
+```
+
+比对的是 `params[0]` 而不是"两边类型必须相同"，所以 `impl Add for A { fn add(self, o: B) }`
+这种**故意的跨类型重载**照样通过。任一侧类型未知（`any`、跨模块调用的返回值）
+时放行，交给运行期。
+
+**字段名**。`p.a`（`Point` 只有 `x`）以前报的是"名字 `a` 不在符号表里（编译器
+内部错误）"—— emit 用 `names.get(name)` 取字段名符号，取不到就漏成内部错误。
+现在报"`geo1::Vec2` 没有字段 `a`"，`=` / `+=` 的字段赋值同样处理。
+
+## 8. 显示层收窄
 
 类型身份是全名，但**给人看的地方打短名**：
 
@@ -105,7 +131,7 @@ main.rua:4:1: error: `impl geo1::Vec2` 重复定义：`geo1` 里已经实现过�
 理由是限定名是编译器内部的身份标识，出现在输出里只是噪音；两个同名类型
 打出来一样不影响正确性，要区分的场景本来就该看字段或行为。
 
-## 8. 偏差
+## 9. 偏差
 
 1. **`has` / `reflect::implements` 的 trait 仍按末段名**。`ClassDescriptor.traits`
    存的是 trait 的符号名（`names.intern(tshort)`），`a::Shape` 与 `b::Shape`
@@ -119,10 +145,14 @@ main.rua:4:1: error: `impl geo1::Vec2` 重复定义：`geo1` 里已经实现过�
 3. **限定名只在 analysis / emit 内部**。`Unit` 里的 descriptor 名、符号表仍
    是"模块::名字"的字符串拼接，没有引入独立的 `TypeId`。
 
-## 9. 测试
+## 10. 测试
 
-- `rua/tests/e2e.rs`：`mod2.rua`（外层与 `mod a` 各一个 `Point`，各取各的字段）、
-  跨模块同名 `Vec2` 的别名 `use geo1::Vec2 as V1`（7 / 9 / 1 / 10）、
-  跨模块同名类型的运算符重载（6 / 16）、跨模块重复 `impl` 报错。
-- `cargo test -q --workspace`：e2e 132、analyze 29、types 26、parse 37、
+- `rua/tests/e2e.rs`：`same_type_name_in_two_modules_stays_apart`（两个 `Vec2`
+  各走各的字段、方法、`impl Add`、`has`）、`mod_inner_type_shadows_outer`、
+  `duplicate_impl_in_another_module_is_reported`（且报在后写的一侧）、
+  `display_and_reflect_name_use_short_name`、`op_overload_checks_operand_type`、
+  `op_overload_allows_declared_cross_type_operand`、
+  `reading_missing_field_is_a_compile_error`。
+- `cargo test -q --workspace`：e2e 139、analyze 29、types 26、parse 37、
   graph 25、core 12、bytecode 4、compile 16，全绿。
+

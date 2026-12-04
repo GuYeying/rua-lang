@@ -2134,3 +2134,81 @@ fn main() -> string {
     }
 }
 
+#[test]
+fn op_overload_checks_operand_type() {
+    // 左操作数决定走哪个 `add`，右操作数必须和它的第二个形参对得上。
+    // 两个模块各有一个 `Vec2`、字段名还撞上（都叫 x）时，以前会静默算出
+    // `p.x + q.x` —— 值完全错，但不报错。
+    let main = "\
+use geo1::Vec2 as V1;
+use geo2::Vec2 as V2;
+
+fn main() -> int {
+    let p = V1 { x: 3 };
+    let q = V2 { a: 4 };
+    (p + q).x
+}
+";
+    let graph = graph_of(main, &[("geo1", GEO1_SRC), ("geo2", GEO2_SRC)]);
+    assert!(!graph.has_errors(), "{:?}", messages(&graph));
+    let e = Compiler::new(Box::new(MemoryLoader::new(Vec::new())))
+        .compile_graph(&graph)
+        .err()
+        .expect("右操作数类型不对应当在编译期报");
+    assert!(e.message.contains("第二个参数是"), "{}", e.message);
+}
+
+#[test]
+fn op_overload_allows_declared_cross_type_operand() {
+    // 形参真写成对方类型时，跨类型加法是合法的，不能被上面的检查误伤
+    let a = "\
+pub struct A { x: int }
+pub struct B { y: int }
+
+impl Add for A {
+    fn add(self, o: B) -> A { A { x: self.x + o.y } }
+}
+";
+    let main = "\
+use a::{A, B};
+
+fn main() -> int {
+    let s = A { x: 3 } + B { y: 4 };
+    s.x
+}
+";
+    let loader = MemoryLoader::new(vec![
+        ("main".to_string(), main.to_string()),
+        ("a".to_string(), a.to_string()),
+    ]);
+    let graph = rua::load_module_graph("main", &loader);
+    assert!(!graph.has_errors(), "{:?}", messages(&graph));
+    let unit = Compiler::new(Box::new(MemoryLoader::new(Vec::new())))
+        .compile_graph(&graph)
+        .unwrap_or_else(|e| panic!("编译失败：{}", e.message));
+    let mut vm = Vm::new();
+    match vm.call(&unit, "main::main").expect("跨类型重载应当跑通") {
+        Value::Int(i) => assert_eq!(i, 7),
+        other => panic!("期望 int，实际 {other:?}"),
+    }
+}
+
+#[test]
+fn reading_missing_field_is_a_compile_error() {
+    // 读一个不存在的字段（不是 struct 字面量缺字段）以前漏成
+    // "名字 `y` 不在符号表里（编译器内部错误）"
+    let src = "\
+struct Point { x: int }
+
+fn main() -> int {
+    let p = Point { x: 1 };
+    p.y
+}
+";
+    let program = rua::analyze_source(src);
+    match Compiler::new(Box::new(MemoryLoader::new(Vec::new()))).compile(&program) {
+        Err(e) => assert!(e.message.contains("没有字段"), "{}", e.message),
+        Ok(_) => panic!("`p.y` 应当编译失败"),
+    }
+}
+

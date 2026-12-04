@@ -16,6 +16,9 @@ use rua_core::descriptor::{
 use rua_core::span::{ModuleId, SymbolId};
 use rua_core::value::{FuncRef, Kind, TypeId};
 
+use rua_analysis::types::qualify_name;
+use rua_analysis::KnownTypes;
+
 const NO_REF_SLOTS: &[u32] = &[];
 const NO_FINALIZER: Option<FuncRef> = None;
 
@@ -61,6 +64,12 @@ pub struct Types {
     /// key 有两种：`"game::entity::Player"` 与 `"Player"`。
     /// 裸名在跨模块重名时以后到者覆盖 —— v1 允许（重名本来就该避免）。
     index: HashMap<String, usize>,
+    /// `(类型全名, 方法名)` → 首参类型全名（不含 `self`）。
+    ///
+    /// 只给运算符重载做静态检查：`p + q` 里 `q` 的类型要和 `add` 的
+    /// `params[0]` 对得上。对不上时还会走进函数体，靠字段名撞上就静默算出
+    /// 错的值 —— descriptor 里没有参数类型，只能在这里留一份。
+    op_param: HashMap<(String, String), String>,
 }
 
 impl Types {
@@ -82,6 +91,13 @@ impl Types {
 
     pub fn is_empty(&self) -> bool {
         self.descs.is_empty()
+    }
+
+    /// 运算符方法的第二个形参类型（不含 `self`）。没有标注时返回 `None`。
+    pub fn op_param_of(&self, ty: &str, method: &str) -> Option<&str> {
+        self.op_param
+            .get(&(ty.to_string(), method.to_string()))
+            .map(|s| s.as_str())
     }
 }
 
@@ -198,6 +214,24 @@ pub fn build(
         }
     }
 
+    // 运算符重载的首参类型：`impl Add for Vec2 { fn add(self, o: Vec2) }` 的
+    // 第二个形参。静态检查 `p + q` 时要知道 `q` 该是什么类型。
+    let known = KnownTypes::default();
+    let mut op_param: HashMap<(String, String), String> = HashMap::new();
+    for (logical, symbols) in modules {
+        for imp in &symbols.impls {
+            let target = qualify_target(logical, &imp.target);
+            for md in &imp.methods {
+                let Some(Some(first)) = md.params.first() else {
+                    continue;
+                };
+                // `o: Vec2` 里的 `Vec2` 是相对 `impl` 所在模块与 target 作用域的
+                let full = qualify_name(&first.name, logical, &imp.target, symbols, &known);
+                op_param.insert((target.clone(), md.name.clone()), full);
+            }
+        }
+    }
+
     // 第一遍：只登记名字与下标，好让字段类型能引用到别的类型。
     //
     // 下标必须是"这个类型最终会在 descs 里的位置"，也就是 == pending 的当前长度；
@@ -296,5 +330,12 @@ pub fn build(
         descs.push(Box::leak(Box::new(desc)));
     }
 
-    Ok((Types { descs, index }, names))
+    Ok((
+        Types {
+            descs,
+            index,
+            op_param,
+        },
+        names,
+    ))
 }

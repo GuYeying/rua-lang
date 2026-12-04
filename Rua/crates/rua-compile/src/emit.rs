@@ -626,6 +626,28 @@ impl<'a> FnCompiler<'a> {
         })
     }
 
+    /// 字段名符号。
+    ///
+    /// 名字不在表里只有一种正常原因：这个类型没有这个字段（`p.a`，而 `Point`
+    /// 只有 `x`）。报诊断而不是漏成内部错误 —— 静态类型未知时（`any`）也一样，
+    /// 运行期 `GetFieldDyn` 会再兜一次。
+    fn field_sym(
+        &self,
+        name: &str,
+        ty: Option<&rua_analysis::Ty>,
+    ) -> Result<rua_core::span::SymbolId, CompileError> {
+        match self.names.get(name) {
+            Some(s) => Ok(s),
+            None => {
+                let on = match ty {
+                    Some(rua_analysis::Ty::Named(n)) => n.as_str(),
+                    _ => "该类型",
+                };
+                Err(CompileError::new(format!("`{on}` 没有字段 `{name}`")))
+            }
+        }
+    }
+
     // ------------------------------------------------------------ 槽与作用域
 
     fn alloc(&mut self) -> Result<u8, CompileError> {
@@ -901,6 +923,22 @@ impl<'a> FnCompiler<'a> {
                         .or_else(|| self.static_ty_of(lhs));
                     if let Some(idx) = self.op_impl_index(lt.as_ref(), *op) {
                         let want = lt.clone().expect("op_impl_index 只认具名类型");
+                        // 右操作数要和 `add` 的第二个形参对得上。对不上还硬调
+                        // 进去，只会在函数体里靠字段名撞运气 —— 两个类型恰好都有
+                        // `x` 时静默算出错的值（`p + q` 得到 `p.x + q.x`）。
+                        if let (Some(method), rua_analysis::Ty::Named(lname)) =
+                            (op_method(*op), &want)
+                        {
+                            if let Some(rua_analysis::Ty::Named(rname)) = self.static_ty_of(rhs) {
+                                if let Some(p) = self.types.op_param_of(lname, method) {
+                                    if rname != p {
+                                        return Err(CompileError::new(format!(
+                                            "`{method}` 的第二个参数是 `{p}`，这里是 `{rname}`"
+                                        )));
+                                    }
+                                }
+                            }
+                        }
                         // 窗口：`dst` 返回，`dst+1` self，`dst+2` other
                         if l != dst + 1 {
                             self.emit(Instr::new(Op::Move, dst + 1, l, 0, 0), e.span);
@@ -937,12 +975,14 @@ impl<'a> FnCompiler<'a> {
             ExprKind::Assign { op, target, value } => {
                 // 字段赋值走 `SetFieldDyn`：不经过"槽"，直接写对象里那一格
                 if let ExprKind::Field { obj, name, .. } = &target.kind {
-                    let sid = self.symbol(name)?;
+                    // 左值先求值：`+=` 也要复用它，顺手拿到静态类型给字段名兜底
+                    let o = self.expr(obj)?;
+                    let ty = self.expr_tys.get(&o).cloned();
+                    let sid = self.field_sym(name, ty.as_ref())?;
                     if *op != rua_syntax::ast::AssignOp::Assign {
                         // 脱糖成 读 → 算 → 写，`obj` 只求值一次：
                         // `a.b.c += 1` 里 `a.b` 求两次既多一次字段读，也会让
                         // 带副作用的表达式（`f().n += 1`）跑两遍。
-                        let o = self.expr(obj)?;
                         let cur = self.alloc()?;
                         self.emit(Instr::new(Op::GetFieldDyn, cur, o, 0, sid.0), e.span);
                         let v = self.expr(value)?;
@@ -955,7 +995,6 @@ impl<'a> FnCompiler<'a> {
                         self.free_to(mark);
                         return Ok(dst);
                     }
-                    let o = self.expr(obj)?;
                     let v = self.expr(value)?;
                     self.emit(Instr::new(Op::SetFieldDyn, o, v, 0, sid.0), e.span);
                     self.emit(Instr::unary(Op::LoadNone, dst, 0), e.span);
@@ -1237,7 +1276,8 @@ impl<'a> FnCompiler<'a> {
             }
             ExprKind::Field { obj, name, .. } => {
                 let o = self.expr(obj)?;
-                let sid = self.symbol(name)?;
+                let ty = self.expr_tys.get(&o).cloned();
+                let sid = self.field_sym(name, ty.as_ref())?;
                 self.emit(
                     Instr::new(Op::GetFieldDyn, dst, o, 0, sid.0),
                     e.span,
@@ -1511,21 +1551,12 @@ impl<'a> FnCompiler<'a> {
     /// `a + b` 的左操作数是具名 struct、且本模块有 `Type::add` 时，返回该函数
     /// 的全局下标 —— 这就是运算符重载在 emit 侧的判据。
     ///
-    /// 只看左边：`impl Add for Vec2` 说明 `Vec2 + ?` 走 `add`，右边是什么类型
-    /// 交给 `add` 的形参（半强类型不在这里兜底）。
-    ///
-    /// `impl` 写在哪个模块都算数：`index.methods` 只有本模块的，未命中再扫全图的
+    /// 两边都看：左边定"走不走重载"，右边定"形参对不对"（`op_param_of`）。
+    /// 右边类型未知（`any`、跨模块调用的返回值）时放行，交给运行期。
     /// `by_module`（键就是模块内的 `Type::method`）。两个模块各有一个同名 `Type`
     /// 时按模块名取最小 —— 和 ADR-018 一样只比末段名，撞名是已知偏差。
     fn op_impl_index(&self, ty: Option<&rua_analysis::Ty>, op: BinOp) -> Option<usize> {
-        let method = match op {
-            BinOp::Add => "add",
-            BinOp::Sub => "sub",
-            BinOp::Mul => "mul",
-            BinOp::Div => "div",
-            BinOp::Rem => "rem",
-            _ => return None,
-        };
+        let method = op_method(op)?;
         let Some(rua_analysis::Ty::Named(n)) = ty else {
             return None;
         };
@@ -2243,6 +2274,18 @@ fn single_text(s: &rua_syntax::lexer::StrLit) -> Option<String> {
         }
     }
     Some(out)
+}
+
+/// 二元运算符对应的重载方法名。`Eq`/`Lt` 没有内建 trait，返回 `None`。
+fn op_method(op: BinOp) -> Option<&'static str> {
+    Some(match op {
+        BinOp::Add => "add",
+        BinOp::Sub => "sub",
+        BinOp::Mul => "mul",
+        BinOp::Div => "div",
+        BinOp::Rem => "rem",
+        _ => return None,
+    })
 }
 
 fn bin_op(op: BinOp) -> Op {    match op {
