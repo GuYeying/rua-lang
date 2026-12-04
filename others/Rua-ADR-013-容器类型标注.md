@@ -119,6 +119,28 @@ a.push("x");        // 就报错了 —— 但用户什么都没标注
 - 下标推导：`ArrayOf(t)` → `t`，`DictOf(_, v)` → `v`；无实参仍是 `Dynamic`。
 - 键类型参与下标检查：`dict<string, int>` 收 `1` 报错。
 
+## 内建方法的静态面
+
+容器标注的第二层收益：标了 `array<int>` 之后，内建方法也能查。此前这些方法
+一律返回 `Dynamic`，于是 `a.push("x")` 一声不响、`a.pop()` 推不出类型。
+
+契约的源头在 VM（`array_method` / `dict_method` 按方法名内联实现），没有
+descriptor 可查，所以编译器这边复述一份：
+
+| 写法 | 静态 |
+| --- | --- |
+| `push(v)` / `insert(i, v)` / `contains(v)` | 参数按元素类型查；`None` / `None` / `bool` |
+| `pop()` / `remove(i)` | `T?` / `T` |
+| `len()` | `int` |
+| `has(k)`（dict） | 参数按 `K` 查，`bool` |
+| `keys()` / `values()`（dict） | `array<K>` / `array<V>` |
+| `for v in a` | `v` 是 `T` |
+
+方法名、参数个数也一并查：`a.foo()` 报"array 没有方法 `foo`（有：…）"。
+
+裸 `array` / `dict`（没标注）没有元素类型，只查方法名与参数个数 —— 与
+ADR-013 的"只约束标注过的地方"一致，不会因为一个没写的契约报错。
+
 ## 测试
 
 `crates/rua/tests/e2e.rs`：

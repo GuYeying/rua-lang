@@ -1136,6 +1136,14 @@ impl FnScope<'_, '_> {
             ExprKind::MethodCall { recv, name, args, .. } => {
                 let r = self.expr(recv);
                 let arg_tys: Vec<TyRef> = args.iter().map(|a| self.expr(a)).collect();
+                // 内建容器没有 descriptor，方法契约写在 VM 里，这边按元素/键值
+                // 类型复述一份 —— `a.push("x")` 到 `array<int>` 要当场报。
+                if matches!(
+                    r.ty,
+                    Ty::Array | Ty::ArrayOf(_) | Ty::Dict | Ty::DictOf(_, _)
+                ) {
+                    return self.container_method(name, &arg_tys, args, recv, &r.ty);
+                }
                 // 接收者类型已知就查方法签名：返回类型与**实参**都能查。
                 //
                 // 实参这一半是补上的：以前只取返回类型，`a.add("x")`（`add` 要 `int`）
@@ -1275,9 +1283,16 @@ impl FnScope<'_, '_> {
             }
 
             ExprKind::For { bind, iter, body } => {
-                self.expr(iter);
+                let it = self.expr(iter);
+                // 循环变量按容器的元素类型走：`for v in array<int>` 的 `v` 是
+                // `int`。裸 `array` 仍是 Dynamic。dict 遍历 v1 不支持（运行期
+                // 报"`len` 需要 array"），这里不给类型，免得静态显得比实际更强。
+                let bind_ty = match &it.ty {
+                    Ty::ArrayOf(e) => TyRef::new(e.as_ref().clone()),
+                    _ => TyRef::new(Ty::Dynamic),
+                };
                 self.push();
-                self.define(bind.clone(), TyRef::new(Ty::Dynamic), false, e.span);
+                self.define(bind.clone(), bind_ty, false, e.span);
                 self.block(body);
                 self.pop();
                 TyRef::new(Ty::None)
@@ -1400,6 +1415,127 @@ impl FnScope<'_, '_> {
                     format!("`impl {tr} for {tg}` 写在任一模块里都算数；也可以换成更宽的形参类型"),
                 ),
             );
+        }
+    }
+
+    /// 内建容器方法的静态面。
+    ///
+    /// `array` / `dict` 没有 descriptor，VM 里按方法名内联实现
+    /// （`array_method` / `dict_method`），所以契约只能在编译器这边复述一份。
+    /// 元素/键值类型未知（裸 `array` / `dict`）时只查方法名与参数个数。
+    fn container_method(
+        &mut self,
+        name: &str,
+        got: &[TyRef],
+        args: &[Expr],
+        recv: &Expr,
+        ty: &Ty,
+    ) -> TyRef {
+        let at = |i: usize| args.get(i).map(|a| a.span).unwrap_or(recv.span);
+        match ty {
+            Ty::Array | Ty::ArrayOf(_) => {
+                let elem = match ty {
+                    Ty::ArrayOf(e) => Some(e.as_ref().clone()),
+                    _ => None,
+                };
+                let arity = match name {
+                    "len" | "pop" => 0,
+                    "push" | "contains" | "remove" => 1,
+                    "insert" => 2,
+                    _ => {
+                        self.owner.error(
+                            format!(
+                                "array 没有方法 `{name}`（有：len / push / pop / contains / insert / remove）"
+                            ),
+                            recv.span,
+                        );
+                        return TyRef::new(Ty::Dynamic);
+                    }
+                };
+                if got.len() != arity {
+                    self.owner.error(
+                        format!(
+                            "`array.{name}` 需要 {arity} 个参数，实际传了 {} 个",
+                            got.len()
+                        ),
+                        recv.span,
+                    );
+                    return TyRef::new(Ty::Dynamic);
+                }
+                // 元素类型：`push` / `contains` 是第 0 个参数，`insert` 是第 1 个
+                if let Some(e) = &elem {
+                    let want = TyRef::new(e.clone());
+                    match name {
+                        "push" | "contains" => self.check_value(&got[0], &want, at(0), "参数"),
+                        "insert" => self.check_value(&got[1], &want, at(1), "参数"),
+                        _ => {}
+                    }
+                }
+                let elem_ref = |e: &Option<Ty>| match e {
+                    Some(e) => TyRef {
+                        ty: e.clone(),
+                        nullable: true,
+                    },
+                    None => TyRef::new(Ty::Dynamic),
+                };
+                match name {
+                    "len" => TyRef::new(Ty::Int),
+                    "push" | "insert" => TyRef::new(Ty::None),
+                    "contains" => TyRef::new(Ty::Bool),
+                    // `pop` 空数组给 `None`，`remove` 越界是运行期错误
+                    "pop" => elem_ref(&elem),
+                    "remove" => match &elem {
+                        Some(e) => TyRef::new(e.clone()),
+                        None => TyRef::new(Ty::Dynamic),
+                    },
+                    _ => TyRef::new(Ty::Dynamic),
+                }
+            }
+            Ty::Dict | Ty::DictOf(_, _) => {
+                let (k, v) = match ty {
+                    Ty::DictOf(k, v) => (Some(k.as_ref().clone()), Some(v.as_ref().clone())),
+                    _ => (None, None),
+                };
+                let arity = match name {
+                    "len" | "keys" | "values" => 0,
+                    "has" => 1,
+                    _ => {
+                        self.owner.error(
+                            format!("dict 没有方法 `{name}`（有：len / has / keys / values）"),
+                            recv.span,
+                        );
+                        return TyRef::new(Ty::Dynamic);
+                    }
+                };
+                if got.len() != arity {
+                    self.owner.error(
+                        format!(
+                            "`dict.{name}` 需要 {arity} 个参数，实际传了 {} 个",
+                            got.len()
+                        ),
+                        recv.span,
+                    );
+                    return TyRef::new(Ty::Dynamic);
+                }
+                if name == "has" {
+                    if let Some(k) = &k {
+                        self.check_value(&got[0], &TyRef::new(k.clone()), at(0), "参数");
+                    }
+                }
+                let arr_of = |t: &Option<Ty>| match t {
+                    Some(t) => Ty::ArrayOf(Box::new(t.clone())),
+                    None => Ty::Array,
+                };
+                match name {
+                    "len" => TyRef::new(Ty::Int),
+                    "has" => TyRef::new(Ty::Bool),
+                    // `keys` / `values` 返回按插入顺序的数组
+                    "keys" => TyRef::new(arr_of(&k)),
+                    "values" => TyRef::new(arr_of(&v)),
+                    _ => TyRef::new(Ty::Dynamic),
+                }
+            }
+            _ => TyRef::new(Ty::Dynamic),
         }
     }
 

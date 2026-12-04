@@ -365,3 +365,45 @@ fn duplicate_trait_impl_reports_once() {
     assert_eq!(e.len(), 1, "{e:?}");
     assert!(e[0].contains("重复定义"), "{e:?}");
 }
+
+// ------------------------------------------------- 容器的内建方法
+
+#[test]
+fn push_checks_element_type() {
+    // `array<int>` 里塞 string：以前一声不响，现在按元素类型查
+    let e = errors("fn main() {\n    let a: array<int> = [1];\n    a.push(\"x\");\n}\n");
+    assert_eq!(e.len(), 1, "{e:?}");
+    assert!(e[0].contains("参数类型不匹配"), "{e:?}");
+}
+
+#[test]
+fn container_method_name_is_checked() {
+    let e = errors("fn main() {\n    let a: array<int> = [1];\n    a.foo();\n}\n");
+    assert_eq!(e.len(), 1, "{e:?}");
+    assert!(e[0].contains("没有方法"), "{e:?}");
+}
+
+#[test]
+fn container_method_arity_is_checked() {
+    let e = errors("fn main() {\n    let a: array<int> = [1];\n    a.push();\n}\n");
+    assert_eq!(e.len(), 1, "{e:?}");
+    assert!(e[0].contains("需要 1 个参数"), "{e:?}");
+}
+
+#[test]
+fn dict_has_checks_key_type() {
+    let e = errors("fn main() {\n    let d: dict<string, int> = #{ \"k\": 1 };\n    d.has(1);\n}\n");
+    assert_eq!(e.len(), 1, "{e:?}");
+    assert!(e[0].contains("期望 string"), "{e:?}");
+}
+
+#[test]
+fn for_bind_takes_element_type() {
+    // `for v in array<int>` 的 `v` 是 int，赋给 string 变量要报
+    let e = errors(
+        "fn main() {\n    let a: array<int> = [1];\n    for v in a {\n        let s: string = v;\n    }\n}\n",
+    );
+    assert_eq!(e.len(), 1, "{e:?}");
+    assert!(e[0].contains("期望 string"), "{e:?}");
+}
+

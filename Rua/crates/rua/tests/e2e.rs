@@ -2194,6 +2194,23 @@ fn main() -> int {
 }
 
 #[test]
+fn container_methods_have_static_return_types() {
+    // `pop` 是元素类型、`keys` 是 `array<K>`：静态能给准，下游才推得动
+    let src = "\
+fn main() -> int {
+    let a: array<int> = [1, 2];
+    a.push(3);
+    let v = a.pop();
+    let d: dict<string, int> = #{ \"k\": 7 };
+    let ks: array<string> = d.keys();
+    print(ks[0]);
+    v + d.len()
+}
+";
+    assert_eq!(run_int(src), 4);
+}
+
+#[test]
 fn reading_missing_field_is_a_compile_error() {
     // 读一个不存在的字段（不是 struct 字面量缺字段）以前漏成
     // "名字 `y` 不在符号表里（编译器内部错误）"
