@@ -15,10 +15,10 @@ Rua 的语法是"照 Rust 抄的"，所以**看着像、写起来经常不一样
 | `let mut x = 1;` | `let x = 1;` | **没有 `mut`**，`let` 默认可变 |
 | `let x: i32 = 1;` | `let x: int = 1;` | 只有 `int`(=i64) / `float`(=f64) |
 | `let s: &str = "a";` | `let s: string = "a";` | 只有一种字符串 |
-| `let v: Vec<i32> = vec![];` | `let v = [];` | 没有 `Vec`，用 `[]` |
-| `let m: HashMap<..> = HashMap::new();` | `let m = #{};` | 没有 `HashMap`，用 `#{}` |
+| `let v: Vec<i32> = vec![];` | `let v: array<int> = [];` | 没有 `Vec`，用 `[]`；`array<T>` 是**标注**不是泛型 |
+| `let m: HashMap<..> = HashMap::new();` | `let m: dict<string, int> = #{};` | 没有 `HashMap`，用 `#{}` |
 | `let x: Option<i32> = None;` | `let x: int? = None;` | `Option` 是 `T?` 后缀 |
-| `x as i32` | ❌ | **没有 `as`**，也没有 `int()` / `float()` |
+| `x as i32` | `x as int` | **是断言，不是转换**：`1.9 as int` 直接 panic |
 | `0..10` | ❌ | 没有区间表达式 |
 
 ### 函数与调用
