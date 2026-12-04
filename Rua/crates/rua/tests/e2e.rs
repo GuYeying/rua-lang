@@ -108,7 +108,7 @@ fn main() -> int {
 #[test]
 fn for_over_array() {
     let src = "\
-fn sum(xs: array) -> int {
+fn sum(xs: array<int>) -> int {
     let t = 0;
     for x in xs {
         t += x;
@@ -170,8 +170,8 @@ fn divide_by_zero_is_a_runtime_error() {
 
 #[test]
 fn dynamic_mismatch_is_a_runtime_error() {
-    // `x` 未标注 → 动态，静态不报；运行期才炸
-    let unit = unit_of("fn main() {\n    let x = \"s\";\n    print(x + 1);\n}\n");
+    // 显式 `any` 才走到运行期；不写注解的话，`let x = "s"` 现在就是 string
+    let unit = unit_of("fn main() {\n    let x: any = \"s\";\n    print(x + 1);\n}\n");
     let mut vm = Vm::new();
     let e = vm.call(&unit, "main").expect_err("应该报错");
     assert_eq!(e.kind, rua::ErrorKind::TypeMismatch);
@@ -212,7 +212,7 @@ fn function_value_passes_through_params() {
     let src = "\
 fn add(a: int, b: int) -> int { a + b }
 
-fn apply(f: function, x: int) -> int { f(x, x) }
+fn apply(f: function(int, int) -> int, x: int) -> int { f(x, x) }
 
 fn main() -> int {
     apply(add, 21)
@@ -231,7 +231,9 @@ fn calling_a_non_function_is_a_runtime_error() {
 
 #[test]
 fn dynamic_call_checks_arity() {
-    let unit = unit_of("fn add(a: int, b: int) -> int { a + b }\n\nfn main() {\n    let g = add;\n    g(1);\n}\n");
+    // 函数值的形状是 `function(int,int)->int`，静态会报；要走运行期这条，
+    // 必须显式把它当成 `any`（这是唯一一条绕过静态检查的路）
+    let unit = unit_of("fn add(a: int, b: int) -> int { a + b }\n\nfn main() {\n    let g: any = add;\n    g(1);\n}\n");
     let mut vm = Vm::new();
     let e = vm.call(&unit, "main").expect_err("应该报错");
     assert_eq!(e.kind, rua::ErrorKind::Arity);
@@ -341,7 +343,7 @@ impl A {
 fn total(xs: array) -> int {
     let s = 0;
     for x in xs {
-        s = s + x.twice();
+        s = s + (x.twice() as int);
     }
     s
 }
@@ -388,7 +390,7 @@ fn main() -> string {
     let t = reflect::type_of(p);
     let names = \"\";
     for f in reflect::fields(t) {
-        names = names + f + \",\";
+        names = names + (f as string) + \",\";
     }
     names + to_string(reflect::get(p, \"hp\")) + \"/\" + reflect::name(t)
 }
@@ -541,10 +543,9 @@ fn main() -> bool {
 
 #[test]
 fn array_method_arity_is_checked() {
-    let unit = unit_of("fn main() {\n    let xs = [];\n    xs.push(1, 2);\n}\n");
-    let mut vm = Vm::new();
-    let e = vm.call(&unit, "main").expect_err("应该报错");
-    assert_eq!(e.kind, rua::ErrorKind::Arity);
+    // 契约写在编译器里，静态就拦（以前要跑起来才报 Arity）
+    let e = analyze_errors("fn main() {\n    let xs = [];\n    xs.push(1, 2);\n}\n");
+    assert!(e.contains("需要 1 个参数"), "实际：{e}");
 }
 
 #[test]
@@ -669,7 +670,7 @@ fn gc_collects_cycles() {
 fn main() -> int {
     let i = 0;
     while i < 20000 {
-        let a = [1];
+        let a: array = [1];
         a.push(a);
         i = i + 1;
     }
@@ -732,7 +733,7 @@ fn g(x: int) -> Result {
 }
 fn main() -> int {
     let r = g(3);
-    r[\"value\"]
+    r[\"value\"] as int
 }
 ";
     assert_eq!(run_int(src), 7);
@@ -792,7 +793,7 @@ fn main() -> int {
     let b = Err(\"boom\");
     if a[\"ok\"] == false { return 0; }
     if b[\"ok\"] == true { return 0; }
-    a[\"value\"] + 1
+    a[\"value\"] as int + 1
 }
 ";
     assert_eq!(run_int(src), 42);
@@ -804,7 +805,7 @@ fn main() -> int {
 fn lambda_is_callable() {
     let src = "\
 fn main() -> int {
-    let double = |x| x * 2;
+    let double = |x: int| x * 2;
     double(21)
 }
 ";
@@ -1659,7 +1660,7 @@ struct Sq { s: int }
 impl Shape for Sq { fn area(self) -> any { 7 } }
 fn main() -> int {
     let q = Sq { s: 0 };
-    q.area()
+    q.area() as int
 }
 ";
     assert_eq!(run_int(src), 7);

@@ -26,7 +26,7 @@ use rua_syntax::ast::{
 };
 use rua_syntax::{Diagnostic, Span};
 
-use crate::{KnownTypes, MethodSig, Symbols, TypeAliasInfo};
+use crate::{ExternalSymbols, FnSig, KnownTypes, MethodSig, Symbols, TypeAliasInfo};
 
 // ---------------------------------------------------------------- 类型
 
@@ -415,6 +415,7 @@ pub fn infer_module(
     impls: &[(Option<String>, String)],
     impls_complete: bool,
     known: &KnownTypes,
+    external: &ExternalSymbols,
 ) -> (TypeTable, Vec<Diagnostic>) {
     let mut inf = Infer {
         module: logical.to_string(),
@@ -424,16 +425,18 @@ pub fn infer_module(
         known,
         impls,
         impls_complete,
+        external,
         table: TypeTable::default(),
         diags: Vec::new(),
     };
     for item in &module.items {
         match item {
-            Item::Fn(f) => inf.function(f, f.name.clone()),
+            Item::Fn(f) => inf.function(f, f.name.clone(), None),
             Item::Impl(i) => {
+                let target = i.target.clone();
                 for f in &i.fns {
-                    let name = format!("{}::{}", i.target, f.name);
-                    inf.function(f, name);
+                    let name = format!("{}::{}", target, f.name);
+                    inf.function(f, name, Some(&target));
                 }
             }
             _ => {}
@@ -525,6 +528,9 @@ struct Infer<'a> {
     /// "这个名字是不是一个真类型"的答案表。没有它，拼错的名字只能落到
     /// `Named` 然后被当成动态放行 —— 那正是 `Piont` 一直没被拦下的原因。
     known: &'a KnownTypes,
+    /// 外部声明表：跨模块函数签名、struct 字段、方法签名都在这里。
+    /// `p.x` / `p.tag()` / `geo::mk(1)` 的类型全靠它。
+    external: &'a ExternalSymbols,
     /// 全程序 impl 表，用来回答"这个具名类型实现了 trait 吗"
     impls: &'a [(Option<String>, String)],
     /// impl 表是否可信：有依赖没加载成功时为 `false`，此时不做 trait 断言
@@ -607,6 +613,13 @@ impl<'a> Infer<'a> {
         if let Some(s) = self.symbols.structs.get(short) {
             return Some(&s.fields);
         }
+        // 跨模块：`geo1::Vec2` 的字段在外部表里（全名优先，裸名兜底）
+        if let Some(f) = self.external.fields.get(name) {
+            return Some(f);
+        }
+        if let Some(f) = self.external.fields.get(short) {
+            return Some(f);
+        }
         // 末段唯一匹配：`mod geo { struct Point }` 注册的 key 是 `geo::Point`，
         // 而源码里写的是 `Point`。多个模块同名时返回 None —— 不猜。
         let mut hit: Option<&Vec<crate::FieldInfo>> = None;
@@ -626,19 +639,26 @@ impl<'a> Infer<'a> {
         self.known.is_trait(name)
     }
 
-    fn function(&mut self, f: &FnDecl, key: String) {
+    fn function(&mut self, f: &FnDecl, key: String, self_ty: Option<&str>) {
         let Some(body) = &f.body else { return };
         // `key` 形如 `geo::a::mk`：`qualify` 靠它找 mod 前缀作用域
         self.current = key.clone();
 
         let ret = self.resolve_opt(&f.ret);
+        // `impl X { fn m(self) }` 里 `self` 无标注，但类型是确定的：就是 `X`。
+        // 不绑它，方法体里 `self.field` 一路推成 `any`，整条链的检查全泄掉。
+        let self_full =
+            self_ty.map(|t| qualify_name(t, &self.module, &self.current, self.symbols, self.known));
         let mut params: Vec<LocalTy> = Vec::new();
         for p in &f.params {
-            let ty = self.resolve_opt(&p.ty);
+            let ty = match (&self_full, p.ty.is_some(), p.name.as_str()) {
+                (Some(full), false, "self") => TyRef::new(Ty::Named(full.clone())),
+                _ => self.resolve_opt(&p.ty),
+            };
             params.push(LocalTy {
                 name: p.name.clone(),
                 ty,
-                annotated: p.ty.is_some(),
+                annotated: p.ty.is_some() || p.name == "self",
                 span: p.span,
             });
         }
@@ -744,12 +764,75 @@ impl<'a> Infer<'a> {
         {
             return Some(m.clone());
         }
+        // 跨模块：`geo2::Vec2` 的 `tag` 在外部表里（全名优先，裸名兜底）
+        if let Some(m) = self.external.methods.get(&format!("{target}::{method}")) {
+            return Some(m.clone());
+        }
+        if let Some(m) = self.external.methods.get(&format!("{want}::{method}")) {
+            return Some(m.clone());
+        }
+        // trait 声明：本模块先查，再查外部表（`use b::Shape;` 的情况）
+        let want_short = Some(want);
         self.symbols
             .traits
             .iter()
-            .find(|(n, _)| n.as_str() == target || n.rsplit("::").next() == Some(want))
-            .and_then(|(_, t)| t.methods.iter().find(|m| m.name == method))
+            .find(|(n, _)| n.as_str() == target || n.rsplit("::").next() == want_short)
+            .map(|(_, t)| t)
+            .or_else(|| {
+                self.external
+                    .traits
+                    .iter()
+                    .find(|(n, _)| n.as_str() == target || n.rsplit("::").next() == want_short)
+                    .map(|(_, t)| t)
+            })
+            .and_then(|t| t.methods.iter().find(|m| m.name == method))
             .cloned()
+    }
+}
+
+/// 内建函数的返回类型（参数一律 `any`，只标返回）。
+fn builtin_call_ret(name: &str) -> Option<Ty> {
+    Some(match name {
+        "to_int" => Ty::Int,
+        "to_float" => Ty::Float,
+        "to_string" => Ty::Str,
+        // `Result` 就是 `#{ ok, value }`：给 `dict`，不再一路 `any`
+        "Ok" | "Err" => Ty::Dict,
+        _ => return None,
+    })
+}
+
+/// 带路径的内建（`reflect::name(x)`）：名字是 `a::b` 形状，但它是内建不是方法。
+fn builtin_path_ret(full: &str) -> Option<Ty> {
+    Some(match full {
+        "reflect::type_of" => Ty::Type,
+        "reflect::name" => Ty::Str,
+        "reflect::fields" => Ty::ArrayOf(Box::new(Ty::Str)),
+        "reflect::implements" => Ty::Bool,
+        "reflect::get" => Ty::Dynamic,
+        _ => return None,
+    })
+}
+
+/// 字面量里多个元素的公共类型：全相同（或互相兼容）取它，否则 `Dynamic`。
+///
+/// 用来给 `[...]` 和 `#{...}` 定元素类型 —— 定了它，下标取值、下标的赋值、
+/// `push` 的实参就都有静态类型可查，不再一路 `any` 漏到底。
+fn common_ty(acc: Option<Ty>, t: Ty) -> Option<Ty> {
+    match acc {
+        None => Some(t),
+        Some(prev) => {
+            if prev == t {
+                Some(prev)
+            } else if prev.compatible(&t)
+                && !matches!(prev, Ty::Dynamic)
+                && !matches!(t, Ty::Dynamic)
+            {
+                Some(prev)
+            } else {
+                Some(Ty::Dynamic)
+            }
+        }
     }
 }
 
@@ -770,6 +853,81 @@ struct FnScope<'a, 'b> {
 }
 
 impl FnScope<'_, '_> {
+    /// 单段函数名按当前作用域解析：`mod math { fn quad() { double() } }`
+    /// 里 `double` 是 `math::double`（`mod` 内联后函数名带前缀）。
+    fn resolve_fn(&self, name: &str) -> Option<FnSig> {
+        if let Some(s) = self.owner.symbols.function(name) {
+            return Some(s.clone());
+        }
+        if let Some(s) = self.owner.external.fns.get(name) {
+            return Some(s.clone());
+        }
+        let mut cur = self.owner.current.clone();
+        while let Some(pos) = cur.rfind("::") {
+            cur.truncate(pos);
+            let full = format!("{cur}::{name}");
+            if let Some(s) = self.owner.symbols.function(&full) {
+                return Some(s.clone());
+            }
+            if let Some(s) = self.owner.external.fns.get(&full) {
+                return Some(s.clone());
+            }
+        }
+        self.owner
+            .symbols
+            .function(&format!("{}::{}", self.owner.module, name))
+            .cloned()
+    }
+
+    /// 按声明查一次静态调用：实参个数、逐位类型、返回类型。
+    fn call_sig(
+        &mut self,
+        sig: &FnSig,
+        name: &str,
+        args: &[Expr],
+        arg_tys: &[TyRef],
+        span: Span,
+    ) -> TyRef {
+        if sig.params.len() != args.len() {
+            self.owner.error(
+                format!(
+                    "函数 `{name}` 需要 {} 个参数，实际传了 {} 个",
+                    sig.params.len(),
+                    args.len()
+                ),
+                span,
+            );
+            return TyRef::new(Ty::Dynamic);
+        }
+        // 类型名按**声明处**的作用域解析：`mod a { fn mk() -> Point }` 里的
+        // `Point` 是 `a::Point`。拿调用点的 `current` 解析会把外层同名类型抢过来。
+        let saved = std::mem::replace(&mut self.owner.current, name.to_string());
+        for (i, a) in args.iter().enumerate() {
+            let Some(pt) = &sig.params[i].ty else { continue };
+            if pt.is_impl {
+                // `impl Shape` 是约束：具名类型才查，其余放行
+                self.impl_bound(&pt.name, &arg_tys[i], a.span);
+            } else {
+                // 只展开、不复查名字：声明处已经报过"未定义类型"，
+                // 每个调用点再报一次只是噪音
+                let q = self.owner.qualify_ref(pt);
+                let al = self.owner.aliases;
+                let want = TyRef::resolve(&q, al);
+                self.check_value(&arg_tys[i], &want, a.span, "参数");
+            }
+        }
+        let ret = match &sig.ret {
+            Some(r) => {
+                let q = self.owner.qualify_ref(r);
+                let al = self.owner.aliases;
+                TyRef::resolve(&q, al)
+            }
+            None => TyRef::new(Ty::Dynamic),
+        };
+        self.owner.current = saved;
+        ret
+    }
+
     fn define(&mut self, name: String, ty: TyRef, annotated: bool, span: Span) {
         let _ = (annotated, span);
         if let Some(top) = self.scopes.last_mut() {
@@ -827,18 +985,11 @@ impl FnScope<'_, '_> {
                         self.check_value(&value, &declared, l.value.span, "局部变量");
                         self.define(l.name.clone(), declared, true, l.span);
                     } else {
-                        // 未标注 = 动态（§3.1 第 3 条）：推导结果只给 JIT 记着，
-                        // 不参与强检查。
-                        //
-                        // 唯一的例外是**具名类型**（对象）：它不参与任何强检查
-                        // （算术、条件、赋值对 `Named` 一律放行），但保留它才能回答
-                        // "这个值实现了 trait 吗"（§3.6.1），也才能给 JIT 更准的标注。
+                        // 未标注：按初值推类型。推得出来就是真类型
+                        // （`let c = "s"; take(c)` 必须能报），推不出来才是 `any`。
+                        // 推出来的类型仍记进 JIT 标注，两边省一次推断。
                         self.record_local(l.name.clone(), value.clone(), l.span);
-                        let kept = match value.ty {
-                            Ty::Named(_) => value,
-                            _ => TyRef::new(Ty::Dynamic),
-                        };
-                        self.define(l.name.clone(), kept, false, l.span);
+                        self.define(l.name.clone(), value, false, l.span);
                     }
                     last = TyRef::new(Ty::None);
                 }
@@ -886,7 +1037,9 @@ impl FnScope<'_, '_> {
                 }
                 TyRef::new(Ty::Dynamic)
             }
-            ExprKind::SelfValue => TyRef::new(Ty::Dynamic),
+            // `self` 在 AST 里是独立节点，不走 `Path`：从作用域取，
+            // `impl X { fn m(self) }` 里它的类型就是 `X`（见 `Infer::function`）
+            ExprKind::SelfValue => self.lookup("self"),
 
             // `e?`：内层是 Result（无静态类型）就退化成 Dynamic，否则保持内层的类型
             // —— `Option<T>?` 之后是 `T`，但 Rua 的 `T?` 只写在标注里，表达式上没有
@@ -908,7 +1061,7 @@ impl FnScope<'_, '_> {
             // 它是断言，写错名字不该等到运行期才 panic —— `reflect.implements`
             // 收字符串可以拼错（查询），`has` 不行（ADR-018）。
             ExprKind::Has { expr, trait_name } => {
-                let t = self.expr(expr);
+                let _ = self.expr(expr);
                 // 按末段判 —— 和 `impl` / `as` 的短名规则一致：`a::Shape`
                 // 与 `Shape` 是同一份声明。
                 //
@@ -930,9 +1083,11 @@ impl FnScope<'_, '_> {
                     self.owner
                         .error(format!("未定义的 trait `{trait_name}`"), e.span);
                 }
-                // 和 `as` 同构：断言通过后交出的**是原值**，静态类型不变。
-                // trait 不是类型，收窄不了，所以这里原样返回。
-                t
+                // 和 `as` 同构：断言通过后交出的**是原值**（运行期不变）。
+                // 静态上收窄成 trait：`p has Shape` 之后能直接调 `p.area()`，
+                // 返回类型按 trait 声明取 —— 否则整条链又是 `any`，
+                // 而且"断言通过了却什么都不能调"没有意义。
+                TyRef::new(Ty::Named(short.to_string()))
             }
 
             ExprKind::Unary { op, rhs } => {
@@ -1075,12 +1230,18 @@ impl FnScope<'_, '_> {
 
             ExprKind::Call { callee, args } => {
                 let arg_tys: Vec<TyRef> = args.iter().map(|a| self.expr(a)).collect();
-                // 静态调用：单段查顶层函数，多段 `类型::方法` 查 impl 表
+                // 静态调用：多段是 `mod::f` 或 `类型::方法`，单段是函数/函数值/可调用对象
                 let ExprKind::Path(p) = &callee.kind else {
                     self.expr(callee);
                     return TyRef::new(Ty::Dynamic);
                 };
                 if p.segments.len() >= 2 {
+                    // `mod` 内联后函数名就是 `math::double`，先按全名查函数表 ——
+                    // 以前一律当方法查 impl 表，`mod` 里的函数全落成动态。
+                    let full = p.segments.join("::");
+                    if let Some(sig) = self.resolve_fn(&full) {
+                        return self.call_sig(&sig, &full, args, &arg_tys, e.span);
+                    }
                     let method = p.last().to_string();
                     let target = p.segments[p.segments.len() - 2].clone();
                     if let Some(sig) = self.owner.method_sig(&target, &method) {
@@ -1099,38 +1260,61 @@ impl FnScope<'_, '_> {
                         }
                         return TyRef::from_opt(&sig.ret);
                     }
+                    // 内建：`reflect::name(x)` 是路径名，但返回类型固定
+                    if let Some(t) = builtin_path_ret(&full) {
+                        return TyRef::new(t);
+                    }
                     return TyRef::new(Ty::Dynamic);
                 }
-                let Some(sig) = self.owner.symbols.function(p.last()).cloned() else {
-                    // 内建 / 导入函数：不猜
-                    return TyRef::new(Ty::Dynamic);
-                };
-                if sig.params.len() != args.len() {
-                    self.owner.error(
-                        format!(
-                            "函数 `{}` 需要 {} 个参数，实际传了 {} 个",
-                            p.last(),
-                            sig.params.len(),
-                            args.len()
-                        ),
-                        e.span,
-                    );
-                    return TyRef::new(Ty::Dynamic);
-                }
-                for (i, a) in args.iter().enumerate() {
-                    let Some(pt) = &sig.params[i].ty else { continue };
-                    if pt.is_impl {
-                        // `impl Shape` 是约束：具名类型才查，其余放行
-                        self.impl_bound(&pt.name, &arg_tys[i], a.span);
-                    } else {
-                        // 只展开、不复查名字：声明处已经报过"未定义类型"，
-                        // 每个调用点再报一次只是噪音
-                        let al = self.owner.aliases;
-                        let want = TyRef::resolve(pt, al);
+                let name = p.last();
+                // 局部变量里的函数值：`let f = |x| x + 1; f(1)` —— 形状是有的，
+                // 就按形状查实参、取返回，别再当动态。
+                if let Ty::Func(Some(ft)) = &self.lookup(name).ty {
+                    if ft.params.len() != args.len() {
+                        self.owner.error(
+                            format!(
+                                "`{name}` 需要 {} 个参数，实际传了 {} 个",
+                                ft.params.len(),
+                                args.len()
+                            ),
+                            e.span,
+                        );
+                        return TyRef::new(Ty::Dynamic);
+                    }
+                    for (i, a) in args.iter().enumerate() {
+                        let want = TyRef::new(ft.params[i].clone());
                         self.check_value(&arg_tys[i], &want, a.span, "参数");
                     }
+                    return TyRef::new((*ft.ret).clone());
                 }
-                self.resolve_opt(&sig.ret)
+                // 内建函数的返回类型是固定的（`to_int` 永远给 int）。
+                // 少了这张表，`to_string(x)` 一路 `any`，外面每层检查都赔进去。
+                if let Some(t) = builtin_call_ret(name) {
+                    return TyRef::new(t);
+                }
+                if let Some(sig) = self.resolve_fn(name) {
+                    return self.call_sig(&sig, name, args, &arg_tys, e.span);
+                }
+                // 可调用对象：`obj(...)` 编译成 `call` 方法调用，按它取返回类型
+                if let Ty::Named(t) = self.lookup(name).ty.clone() {
+                    if let Some(sig) = self.owner.method_sig(&t, "call") {
+                        // 接收者是 `name` 自己，不占实参
+                        if sig.arity != args.len() {
+                            self.owner.error(
+                                format!(
+                                    "`{name}()` 需要 {} 个参数，实际传了 {} 个",
+                                    sig.arity,
+                                    args.len()
+                                ),
+                                e.span,
+                            );
+                            return TyRef::new(Ty::Dynamic);
+                        }
+                        return TyRef::from_opt(&sig.ret);
+                    }
+                }
+                // 内建 / 导入函数：不猜
+                TyRef::new(Ty::Dynamic)
             }
 
             ExprKind::MethodCall { recv, name, args, .. } => {
@@ -1204,10 +1388,16 @@ impl FnScope<'_, '_> {
             }
 
             ExprKind::Array(items) => {
+                // 字面量按元素推类型：`[3, 1]` 就是 `array<int>`，下标出来是 int。
+                // 元素类型不一致就退回裸 `array`（混合数组合法，不报错）。
+                let mut elem: Option<Ty> = None;
                 for i in items {
-                    self.expr(i);
+                    elem = common_ty(elem, self.expr(i).ty);
                 }
-                TyRef::new(Ty::Array)
+                match elem {
+                    None | Some(Ty::Dynamic) => TyRef::new(Ty::Array),
+                    Some(t) => TyRef::new(Ty::ArrayOf(Box::new(t))),
+                }
             }
 
             ExprKind::Block(b) => self.block(b),
@@ -1315,32 +1505,39 @@ impl FnScope<'_, '_> {
             }
             ExprKind::Continue => TyRef::new(Ty::None),
 
-            // 字典：键与值都是动态的，v1 不做"键必须是可哈希类型"的静态检查
-            // （运行期 `Dict` 会拒 float / object 键，报的是清晰错误）。
+            // 字典：键与值同样按字面量推类型（`#{ "a": 1 }` → `dict<string, int>`）。
+            // "键必须是可哈希类型"仍不做静态检查，交给运行期报清晰错误。
             ExprKind::Dict(pairs) => {
+                let mut key: Option<Ty> = None;
+                let mut val: Option<Ty> = None;
                 for (k, v) in pairs {
-                    self.expr(k);
-                    self.expr(v);
+                    key = common_ty(key, self.expr(k).ty);
+                    val = common_ty(val, self.expr(v).ty);
                 }
-                TyRef::new(Ty::Dict)
+                match (key, val) {
+                    (Some(k), Some(v)) if k != Ty::Dynamic && v != Ty::Dynamic => {
+                        TyRef::new(Ty::DictOf(Box::new(k), Box::new(v)))
+                    }
+                    _ => TyRef::new(Ty::Dict),
+                }
             }
 
             ExprKind::Closure { params, body } => {
-                // 匿名函数自成作用域；返回类型未标注 → 动态
+                // 匿名函数自成作用域，返回类型按函数体推（推不出才是动态）
                 self.push();
                 for p in params {
                     let ty = self.resolve_opt(&p.ty);
                     self.define(p.name.clone(), ty, p.ty.is_some(), p.span);
                 }
-                self.expr(body);
+                let ret = self.expr(body);
                 self.pop();
-                // 形状能给出参数，返回类型没标就是动态（不参与比对）
+                // 形状能给出参数，返回类型取函数体的推导结果
                 let ft = FnTy {
                     params: params
                         .iter()
                         .map(|p| self.resolve_opt(&p.ty).ty)
                         .collect(),
-                    ret: Box::new(Ty::Dynamic),
+                    ret: Box::new(ret.ty),
                 };
                 TyRef::new(Ty::Func(Some(Box::new(ft))))
             }
@@ -1357,13 +1554,22 @@ impl FnScope<'_, '_> {
             PatternKind::Str(_) => {}
             PatternKind::Lit(_) => {}
             PatternKind::Wild | PatternKind::Path(_) => {}
-            // 解构出来的字段类型不追（descriptor 有布局，但分析层不建类型表），一律 Dynamic
+            // 解构出来的字段按 struct 声明取类型：`match p { P { x, y } => x * 10 + y }`
+            // 里 `x` / `y` 就是字段类型。取不到（trait 对象 / 未知类型）才 Dynamic。
             PatternKind::Struct { fields, .. } => {
-                let unk = TyRef::new(Ty::Dynamic);
+                let decl = match &scrutinee.ty {
+                    Ty::Named(n) => self.owner.struct_field_tys(n),
+                    _ => None,
+                };
                 for f in fields {
+                    let ty = decl
+                        .as_ref()
+                        .and_then(|d| d.iter().find(|(n, _)| n == &f.name))
+                        .map(|(_, t)| t.clone())
+                        .unwrap_or_else(|| TyRef::new(Ty::Dynamic));
                     match &f.pat {
-                        None => self.define(f.name.clone(), unk.clone(), false, f.span),
-                        Some(sub) => self.pattern(sub, &unk),
+                        None => self.define(f.name.clone(), ty, false, f.span),
+                        Some(sub) => self.pattern(sub, &ty),
                     }
                 }
             }
@@ -1560,7 +1766,21 @@ impl FnScope<'_, '_> {
                 return;
             }
         }
-        if got.is_dynamic() || want.is_dynamic() {
+        // 期望 `any`：收一切（这是唯一一个"什么都不查"的方向）。
+        if want.ty == Ty::Dynamic {
+            return;
+        }
+        // 实际推不出类型：不再静默放行。界限在于"未知要走到确定接口，
+        // 必须由 `as` 断言把类型写出来"，否则就是静态检查被绕过。
+        if got.ty == Ty::Dynamic {
+            self.owner.error(
+                format!(
+                    "{what}类型未知：这里推不出类型，要传进 `{}` 得写 `as {}` 断言",
+                    want.ty.display(),
+                    want.ty.display()
+                ),
+                span,
+            );
             return;
         }
         if want.nullable || got.nullable {

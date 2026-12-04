@@ -29,7 +29,8 @@ struct Plain { v: int }
 
 fn describe(x: any) -> string {
     if reflect::implements(x, "Named") {
-        return x.label();
+        // `implements` 只回答 bool，不改静态类型；要调 `label` 得再断言一次
+        return (x has Named).label();
     }
     "unknown"
 }

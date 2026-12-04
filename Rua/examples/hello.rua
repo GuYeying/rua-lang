@@ -14,7 +14,7 @@ fn classify(n: int) -> string {
     }
 }
 
-fn sum(values: array) -> int {
+fn sum(values: array<int>) -> int {
     let total = 0;
     for v in values {
         total += v;

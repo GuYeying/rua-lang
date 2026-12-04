@@ -3,7 +3,7 @@
 //! 两条主线：**该报的报**、**不该报的不报**。后者同样重要 ——
 //! 假错误会训练用户忽略诊断。
 
-use rua_analysis::{analyze_source, Ty};
+use rua_analysis::{Ty, analyze_source};
 
 fn errors(src: &str) -> Vec<String> {
     analyze_source(src)
@@ -52,16 +52,23 @@ fn annotated_local_mismatch_is_reported() {
 }
 
 #[test]
-fn unannotated_local_is_dynamic() {
-    // 未标注变量不参与强检查：这里 `x` 是动态的，`x + 1` 不报错
-    assert!(errors("fn f() {\n    let x = \"s\";\n    let y = x + 1;\n}\n").is_empty());
+fn unannotated_local_takes_initial_type() {
+    // 未标注 `let` 按初值定类型：`x` 就是 `string`，`x + 1` 要报。
+    // 要传进确定接口而不写注解，唯一出口是 `as`。
+    let e = errors("fn f() {\n    let x = \"s\";\n    let y = x + 1;\n}\n");
+    assert_eq!(e.len(), 1, "{e:?}");
+    assert!(e[0].contains("不能用于"), "{e:?}");
+}
+
+#[test]
+fn unannotated_local_was_a_hole_before() {
+    // 反例的对照：同样两行，把 `as` 写出来就合法。
+    assert!(errors("fn f() {\n    let x = \"s\" as any;\n    let y = x + 1;\n}\n").is_empty());
 }
 
 #[test]
 fn call_argument_mismatch_is_reported() {
-    let e = errors(
-        "fn take(a: int) {}\nfn main() {\n    take(\"s\");\n}\n",
-    );
+    let e = errors("fn take(a: int) {}\nfn main() {\n    take(\"s\");\n}\n");
     assert_eq!(e.len(), 1, "{e:?}");
     assert!(e[0].contains("参数类型不匹配"), "{e:?}");
 }
@@ -101,7 +108,10 @@ fn match_arms_must_agree() {
     let e = errors(
         "fn f(n: int) -> int {\n    match n {\n        0 => 1,\n        _ => \"s\",\n    }\n}\n",
     );
-    assert!(e.iter().any(|m| m.contains("`match` 分支类型不一致")), "{e:?}");
+    assert!(
+        e.iter().any(|m| m.contains("`match` 分支类型不一致")),
+        "{e:?}"
+    );
 }
 
 #[test]
@@ -131,7 +141,10 @@ fn non_bool_not_operand_is_reported() {
 #[test]
 fn dynamic_chain_is_not_guessed() {
     // 导入 / 未知函数 → Dynamic，一律放行（§3.1 第 4 条）
-    assert!(errors("fn f() {\n    let v = something_unknown();\n    if v { print(v); }\n}\n").is_empty());
+    assert!(
+        errors("fn f() {\n    let v = something_unknown();\n    if v { print(v); }\n}\n")
+            .is_empty()
+    );
 }
 
 // ---------------------------------------------------------------- 函数类型注解
@@ -252,7 +265,11 @@ fn main() {
 }
 ";
     let e = errors(src);
-    assert!(e.iter().any(|m| m.contains("`Square` 没有实现 trait `Shape`")), "{e:?}");
+    assert!(
+        e.iter()
+            .any(|m| m.contains("`Square` 没有实现 trait `Shape`")),
+        "{e:?}"
+    );
 }
 
 #[test]
@@ -294,11 +311,7 @@ impl Shape for Circle {
 }
 ";
     let e = errors(src);
-    assert!(
-        e.iter().any(|m| m.contains("接收者不一致")),
-        "{:?}",
-        e
-    );
+    assert!(e.iter().any(|m| m.contains("接收者不一致")), "{:?}", e);
 }
 
 #[test]

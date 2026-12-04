@@ -48,7 +48,7 @@ impl Damageable for Player {
     }
 }
 
-fn total_area(shapes: array) -> float {
+fn total_area(shapes: array<Shape>) -> float {
     let sum = 0.0;
     for s in shapes {
         sum = sum + s.area();
@@ -79,7 +79,10 @@ fn symbols_are_collected() {
     assert!(p.symbols.traits.contains_key("Shape"));
     assert_eq!(p.symbols.impls.len(), 3);
     assert_eq!(p.symbols.function("main").map(|f| f.params.len()), Some(0));
-    assert_eq!(p.symbols.function("total_area").map(|f| f.params.len()), Some(1));
+    assert_eq!(
+        p.symbols.function("total_area").map(|f| f.params.len()),
+        Some(1)
+    );
     // struct 字段顺序必须稳定（JIT 按槽号读写）
     let names: Vec<_> = p.symbols.structs["Player"]
         .fields
@@ -157,7 +160,10 @@ fn unknown_trait_is_reported() {
 #[test]
 fn unknown_target_type_is_reported() {
     let e = errors("trait T { fn f() }\nimpl T for Missing { fn f() {} }\n");
-    assert!(e.iter().any(|m| m.contains("目标类型 `Missing` 未定义")), "{e:?}");
+    assert!(
+        e.iter().any(|m| m.contains("目标类型 `Missing` 未定义")),
+        "{e:?}"
+    );
 }
 
 /// 关键的正例：导入的外部 trait 拿不到声明时必须放行，而不是报错。
@@ -286,7 +292,11 @@ fn stub_declares_trait_so_methods_get_checked() {
                impl Damageable for P { fn take(self) { } }\n";
     let p = rua_analysis::analyze_source_with(bad, &ext);
     assert!(p.has_errors(), "有 stub 时就必须查：{:?}", p.diagnostics);
-    assert!(p.diagnostics.iter().any(|d| d.message.contains("参数个数不符")));
+    assert!(
+        p.diagnostics
+            .iter()
+            .any(|d| d.message.contains("参数个数不符"))
+    );
 
     // 实现对了 → 干净
     let good = "use game::entity::{ Damageable };\n\
@@ -348,7 +358,9 @@ fn fn_and_type_names_spaces_are_separate() {
 
 #[test]
 fn duplicate_method_in_one_impl_is_reported() {
-    let e = errors("struct V { x: int }\nimpl V {\n fn a(self) -> int { 1 }\n fn a(self) -> int { 2 }\n}\n");
+    let e = errors(
+        "struct V { x: int }\nimpl V {\n fn a(self) -> int { 1 }\n fn a(self) -> int { 2 }\n}\n",
+    );
     assert_eq!(e.len(), 1, "{e:?}");
     assert!(e[0].contains("重复实现"), "{e:?}");
 }
@@ -392,7 +404,8 @@ fn container_method_arity_is_checked() {
 
 #[test]
 fn dict_has_checks_key_type() {
-    let e = errors("fn main() {\n    let d: dict<string, int> = #{ \"k\": 1 };\n    d.has(1);\n}\n");
+    let e =
+        errors("fn main() {\n    let d: dict<string, int> = #{ \"k\": 1 };\n    d.has(1);\n}\n");
     assert_eq!(e.len(), 1, "{e:?}");
     assert!(e[0].contains("期望 string"), "{e:?}");
 }
@@ -406,4 +419,3 @@ fn for_bind_takes_element_type() {
     assert_eq!(e.len(), 1, "{e:?}");
     assert!(e[0].contains("期望 string"), "{e:?}");
 }
-

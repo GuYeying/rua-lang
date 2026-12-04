@@ -17,8 +17,8 @@ use rua_syntax::ast::{Item, Module};
 use rua_syntax::{Diagnostic, Span};
 
 use crate::{
-    analyze_parts, types::qualify_name, ExternalSymbols, KnownTypes, ModuleExports, Symbols,
-    TypeTable,
+    ExternalSymbols, KnownTypes, ModuleExports, Symbols, TypeTable, analyze_parts,
+    types::qualify_name,
 };
 
 /// 一个已加载并分析过的模块。
@@ -119,11 +119,7 @@ pub fn load(entry: &str, loader: &dyn ModuleLoader) -> ModuleGraph {
 }
 
 /// 同上，额外带一份全局外部声明（`.ruai` / 宿主注册），对所有模块可见。
-pub fn load_with(
-    entry: &str,
-    loader: &dyn ModuleLoader,
-    globals: &ExternalSymbols,
-) -> ModuleGraph {
+pub fn load_with(entry: &str, loader: &dyn ModuleLoader, globals: &ExternalSymbols) -> ModuleGraph {
     let mut l = Loader {
         loader,
         state: HashMap::new(),
@@ -404,7 +400,8 @@ impl Loader<'_> {
             ext.assume_complete = complete;
             ext.impls = program_impls.clone();
 
-            let (symbols, types, diags) = analyze_parts(&self.modules[idx].module, &ext, &self.modules[idx].logical);
+            let (symbols, types, diags) =
+                analyze_parts(&self.modules[idx].module, &ext, &self.modules[idx].logical);
             self.modules[idx].symbols = symbols;
             self.modules[idx].types = types;
             self.modules[idx].diagnostics.extend(diags);
@@ -431,9 +428,8 @@ impl Loader<'_> {
         for idx in 0..self.modules.len() {
             let logical = self.modules[idx].logical.clone();
             for i in &self.modules[idx].symbols.impls {
-                let name = |n: &str| {
-                    qualify_name(n, &logical, "", &self.modules[idx].symbols, &known)
-                };
+                let name =
+                    |n: &str| qualify_name(n, &logical, "", &self.modules[idx].symbols, &known);
                 let target = name(&i.target);
                 let tr = i.trait_name.as_deref().map(name);
                 let owned = if logical.is_empty() {
@@ -486,8 +482,13 @@ impl Loader<'_> {
 /// 只在环出现时才现形，极难查。
 fn has_init_code(module: &Module) -> Option<Span> {
     module.items.iter().find_map(|item| match item {
-        Item::Use(_) | Item::Fn(_) | Item::Struct(_) | Item::Enum(_) | Item::Trait(_)
-        | Item::Impl(_) | Item::TypeAlias(_) => None,
+        Item::Use(_)
+        | Item::Fn(_)
+        | Item::Struct(_)
+        | Item::Enum(_)
+        | Item::Trait(_)
+        | Item::Impl(_)
+        | Item::TypeAlias(_) => None,
     })
 }
 
@@ -547,6 +548,16 @@ fn merge(from: &ExternalSymbols, into: &mut ExternalSymbols) {
     for (name, span) in &from.structs {
         into.structs.entry(name.clone()).or_insert(*span);
     }
+    for (name, fields) in &from.fields {
+        into.fields
+            .entry(name.clone())
+            .or_insert_with(|| fields.clone());
+    }
+    for (name, sig) in &from.methods {
+        into.methods
+            .entry(name.clone())
+            .or_insert_with(|| sig.clone());
+    }
     for (name, sig) in &from.fns {
         into.fns.entry(name.clone()).or_insert_with(|| sig.clone());
     }
@@ -583,8 +594,20 @@ fn export_into(logical: &str, sym: &Symbols, into: &mut ExternalSymbols) {
     into.exports.insert(logical.to_string(), face);
 
     for (name, info) in &sym.structs {
+        // 字段表不做 `pub` 过滤：跨模块 `geo::Vec2 { .. }` 已经在用，
+        // 字段类型得跟着走，否则 `p.x` 在别的模块里推不出类型。
+        into.fields.insert(name.clone(), info.fields.clone());
+        into.fields
+            .insert(format!("{logical}::{name}"), info.fields.clone());
         if is_pub(name) {
             into.structs.insert(name.clone(), info.span);
+        }
+    }
+    for i in &sym.impls {
+        for m in &i.methods {
+            let key = format!("{}::{}", i.target, m.name);
+            into.methods.insert(key.clone(), m.clone());
+            into.methods.insert(format!("{logical}::{key}"), m.clone());
         }
     }
     for (name, info) in &sym.enums {
@@ -600,6 +623,8 @@ fn export_into(logical: &str, sym: &Symbols, into: &mut ExternalSymbols) {
     for (name, sig) in &sym.functions {
         if is_pub(name) {
             into.fns.insert(name.clone(), sig.clone());
+            // 全名键：`geo::mk(1)` 的返回类型靠它
+            into.fns.insert(format!("{logical}::{name}"), sig.clone());
         }
     }
 }

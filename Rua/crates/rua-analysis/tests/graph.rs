@@ -1,6 +1,6 @@
 //! 模块图验收测试：多文件加载、拓扑序、循环检测、跨模块 trait 解析。
 
-use rua_analysis::{load_module_graph, ExternalSymbols};
+use rua_analysis::{ExternalSymbols, load_module_graph};
 use rua_core::MemoryLoader;
 
 fn loader(files: &[(&str, &str)]) -> MemoryLoader {
@@ -51,7 +51,11 @@ fn two_modules_load_in_topological_order() {
     assert_eq!(g.modules.len(), 2);
     assert!(!g.has_errors(), "{:?}", g.modules[0].diagnostics);
     // 被依赖的 entity 必须排在 shapes 前面
-    let names: Vec<&str> = g.order.iter().map(|&i| g.modules[i].logical.as_str()).collect();
+    let names: Vec<&str> = g
+        .order
+        .iter()
+        .map(|&i| g.modules[i].logical.as_str())
+        .collect();
     assert_eq!(names, vec!["game.entity", "shapes"]);
 }
 
@@ -73,7 +77,10 @@ impl Damageable for Player {
     fn take() { }
 }
 "#;
-    let g = load_module_graph("shapes", &loader(&[("shapes", bad), ("game.entity", ENTITY)]));
+    let g = load_module_graph(
+        "shapes",
+        &loader(&[("shapes", bad), ("game.entity", ENTITY)]),
+    );
     assert!(g.has_errors(), "参数个数不符跨模块也要报");
     let msgs: Vec<&str> = g
         .modules
@@ -81,10 +88,7 @@ impl Damageable for Player {
         .flat_map(|m| m.diagnostics.iter())
         .map(|d| d.message.as_str())
         .collect();
-    assert!(
-        msgs.iter().any(|m| m.contains("参数个数不符")),
-        "{msgs:?}"
-    );
+    assert!(msgs.iter().any(|m| m.contains("参数个数不符")), "{msgs:?}");
 }
 
 #[test]
@@ -199,10 +203,7 @@ fn std_namespace_is_not_loaded_from_disk() {
 fn names_from_unused_modules_are_not_visible() {
     // entity 没有 use 进来 → Entity 应当是未定义的名字
     let src = "struct S { e: Entity }\nimpl Damageable for S { fn take(dmg: int) { } }\n";
-    let g = load_module_graph(
-        "main",
-        &loader(&[("main", src), ("game.entity", ENTITY)]),
-    );
+    let g = load_module_graph("main", &loader(&[("main", src), ("game.entity", ENTITY)]));
     let msgs: Vec<&str> = g
         .modules
         .iter()
@@ -253,12 +254,11 @@ impl Shape for S {
     fn area() -> float { 1.0 }
 }
 ";
-    let g = load_module_graph(
-        "main",
-        &loader(&[("main", main), ("a", TRAIT_MODULE)]),
-    );
+    let g = load_module_graph("main", &loader(&[("main", main), ("a", TRAIT_MODULE)]));
     assert!(
-        diag_text(&g).iter().any(|m| m.contains("trait `Shape` 未定义")),
+        diag_text(&g)
+            .iter()
+            .any(|m| m.contains("trait `Shape` 未定义")),
         "{:?}",
         diag_text(&g)
     );
@@ -275,10 +275,7 @@ impl Shape for S {
     fn area() -> float { 1.0 }
 }
 ";
-    let g = load_module_graph(
-        "main",
-        &loader(&[("main", main), ("a", TRAIT_MODULE)]),
-    );
+    let g = load_module_graph("main", &loader(&[("main", main), ("a", TRAIT_MODULE)]));
     assert!(!g.has_errors(), "{:?}", diag_text(&g));
 }
 
@@ -294,10 +291,7 @@ impl a::Shape for S {
     fn area() -> float { 1.0 }
 }
 ";
-    let g = load_module_graph(
-        "main",
-        &loader(&[("main", main), ("a", TRAIT_MODULE)]),
-    );
+    let g = load_module_graph("main", &loader(&[("main", main), ("a", TRAIT_MODULE)]));
     assert!(!g.has_errors(), "{:?}", diag_text(&g));
 }
 
@@ -314,12 +308,11 @@ impl a::Shape for S {
     fn nope() { }
 }
 ";
-    let g = load_module_graph(
-        "main",
-        &loader(&[("main", main), ("a", TRAIT_MODULE)]),
-    );
+    let g = load_module_graph("main", &loader(&[("main", main), ("a", TRAIT_MODULE)]));
     assert!(
-        diag_text(&g).iter().any(|m| m.contains("没有声明方法 `nope`")),
+        diag_text(&g)
+            .iter()
+            .any(|m| m.contains("没有声明方法 `nope`")),
         "{:?}",
         diag_text(&g)
     );
@@ -336,10 +329,7 @@ impl Form for S {
     fn area() -> float { 1.0 }
 }
 ";
-    let g = load_module_graph(
-        "main",
-        &loader(&[("main", main), ("a", TRAIT_MODULE)]),
-    );
+    let g = load_module_graph("main", &loader(&[("main", main), ("a", TRAIT_MODULE)]));
     assert!(!g.has_errors(), "{:?}", diag_text(&g));
 }
 
@@ -361,7 +351,8 @@ fn private_item_cannot_be_imported() {
 fn impl_written_in_third_module_still_counts() {
     // impl 表是全程序的：impl 写在 impls 模块里，main 只看得到 lib 也得算数
     let lib = "pub trait Shape { fn area() -> float }\npub struct Circle { r: float }\n";
-    let impls = "use lib::{Shape, Circle};\n\nimpl Shape for Circle {\n    fn area() -> float { 1.0 }\n}\n";
+    let impls =
+        "use lib::{Shape, Circle};\n\nimpl Shape for Circle {\n    fn area() -> float { 1.0 }\n}\n";
     let main = "\
 use lib::{Shape, Circle};
 use impls;
@@ -389,7 +380,11 @@ fn typo_says_module_has_no_such_name() {
     let main = "use lib::Sharedd;\n\nfn main() { }\n";
     let g = load_module_graph("main", &loader(&[("main", main), ("lib", lib)]));
     let msgs = diag_text(&g);
-    assert!(msgs.iter().any(|m| m.contains("模块 `lib` 里没有 `Sharedd`")), "{msgs:?}");
+    assert!(
+        msgs.iter()
+            .any(|m| m.contains("模块 `lib` 里没有 `Sharedd`")),
+        "{msgs:?}"
+    );
     assert!(!msgs.iter().any(|m| m.contains("是私有的")), "{msgs:?}");
 }
 
@@ -448,10 +443,7 @@ fn submodule_does_not_require_parent_file() {
     // 没有 game.rua，只有 game/entity.rua 也能用：模块按路径寻址，不靠父模块挂载
     let entity = "pub struct Entity { id: int }\n";
     let main = "use game::entity::Entity;\n\nfn main() { }\n";
-    let g = load_module_graph(
-        "main",
-        &loader(&[("main", main), ("game.entity", entity)]),
-    );
+    let g = load_module_graph("main", &loader(&[("main", main), ("game.entity", entity)]));
     assert!(!g.has_errors(), "{:?}", diag_text(&g));
 }
 

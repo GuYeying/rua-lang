@@ -1,12 +1,12 @@
 // 函数是一等公民：`let g = add` 得到值，`g(1, 2)` 走 `CallDyn`。
-// 注意 `apply(f: function, x: int)` —— `function` 只说"它是函数值"，
-// 签名形状是给人看的注解（§3.7.1），参数对不对运行期才知道。
+// `apply(f: function(int, int) -> int, ...)` —— 形状是契约（ADR-020）：
+// 实参和返回都按它检查，`f(x, x)` 的返回才不是 `any`。
 
 fn add(a: int, b: int) -> int {
     a + b
 }
 
-fn apply(f: function, x: int) -> int {
+fn apply(f: function(int, int) -> int, x: int) -> int {
     f(x, x)
 }
 

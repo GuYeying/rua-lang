@@ -24,7 +24,7 @@ pub mod graph;
 pub mod types;
 
 pub use graph::{
-    load as load_module_graph, load_with as load_module_graph_with, LoadedModule, ModuleGraph,
+    LoadedModule, ModuleGraph, load as load_module_graph, load_with as load_module_graph_with,
 };
 pub use types::{FnTypes, LocalTy, Ty, TyRef, TypeTable};
 
@@ -198,7 +198,7 @@ pub struct StructInfo {
     pub span: Span,
 }
 
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct FieldInfo {
     pub name: String,
     pub ty: TypeRef,
@@ -245,11 +245,7 @@ impl MethodSig {
         Self::from_parts(&m.name, &m.params, m.ret.as_ref())
     }
 
-    fn from_parts(
-        name: &str,
-        params: &[rua_syntax::ast::Param],
-        ret: Option<&TypeRef>,
-    ) -> Self {
+    fn from_parts(name: &str, params: &[rua_syntax::ast::Param], ret: Option<&TypeRef>) -> Self {
         let has_self = params.first().is_some_and(|p| p.name == "self");
         let skip = has_self as usize;
         Self {
@@ -302,6 +298,16 @@ pub struct ExternalSymbols {
     pub traits: HashMap<String, TraitInfo>,
     pub structs: HashMap<String, Span>,
     pub fns: HashMap<String, FnSig>,
+    /// 跨模块 struct 字段表（限定名与裸名各一份键）。
+    ///
+    /// `structs` 只存名字和位置；少了字段类型，`p.x` 在别的模块里推不出类型，
+    /// 严格检查下就成了"类型未知"。
+    pub fields: HashMap<String, Vec<FieldInfo>>,
+    /// 跨模块方法签名，键是 `类型::方法`（限定名与裸名各一份）。
+    ///
+    /// `p.tag()` 里 `p` 来自别的模块时，`symbols.impls` 是本模块的，查不到，
+    /// 返回类型就成了"未知"。
+    pub methods: HashMap<String, MethodSig>,
     /// 外部表是否"完备"。
     ///
     /// - `false`（默认）：导入但查不到声明的 trait 只报 **warning** 并跳过方法检查
@@ -361,11 +367,7 @@ impl ExternalSymbols {
                     out.traits.insert(
                         t.name.clone(),
                         TraitInfo {
-                            methods: t
-                                .methods
-                                .iter()
-                                .map(MethodSig::of_trait_method)
-                                .collect(),
+                            methods: t.methods.iter().map(MethodSig::of_trait_method).collect(),
                             builtin: false,
                             span: t.span,
                         },
@@ -373,6 +375,17 @@ impl ExternalSymbols {
                 }
                 Item::Struct(s) => {
                     out.structs.insert(s.name.clone(), s.span);
+                    out.fields.insert(
+                        s.name.clone(),
+                        s.fields
+                            .iter()
+                            .map(|f| FieldInfo {
+                                name: f.name.clone(),
+                                ty: f.ty.clone(),
+                                span: f.span,
+                            })
+                            .collect(),
+                    );
                 }
                 Item::Fn(f) => {
                     out.fns.insert(
@@ -447,7 +460,9 @@ pub fn analyze_parts(
     // 没有任何依赖模块时 impl 表天然完备（单文件）；有依赖且加载失败才不可信
     let complete = external.assume_complete || external.modules.is_empty();
     let known = known_types(&a.symbols, external);
-    let (types, tdiags) = types::infer_module(logical, module, &a.symbols, &impls, complete, &known);
+    let (types, tdiags) = types::infer_module(
+        logical, module, &a.symbols, &impls, complete, &known, external,
+    );
     a.diags.extend(tdiags);
     (a.symbols, types, a.diags)
 }
@@ -464,7 +479,8 @@ pub fn analyze_source_with(src: &str, external: &ExternalSymbols) -> AnalyzedPro
     AnalyzedProgram {
         diagnostics: bag.into_items(),
         ..out
-    }}
+    }
+}
 
 struct Analyzer<'a> {
     symbols: Symbols,
@@ -492,7 +508,10 @@ impl Analyzer<'_> {
     ///
     /// 后两种必须靠模块表区分，语法层做不到 —— 这也正是"同名模块 / 同名项"的歧义来源，
     /// 规定"模块优先"，写项的时候自然是多数情况。
-    fn resolve_use(&self, u: &rua_syntax::ast::UseDecl) -> (Vec<String>, Vec<(String, String)>, bool) {
+    fn resolve_use(
+        &self,
+        u: &rua_syntax::ast::UseDecl,
+    ) -> (Vec<String>, Vec<(String, String)>, bool) {
         if let Some(items) = &u.items {
             let names = items
                 .iter()
@@ -794,9 +813,7 @@ impl Analyzer<'_> {
                         format!("函数 `{}` 缺少返回值（末尾是 `let` 语句）", f.name),
                         span,
                     )
-                    .with_note(
-                        "把最后一个表达式的值作为返回值（去掉末尾的 `;`），或显式 `return`",
-                    ),
+                    .with_note("把最后一个表达式的值作为返回值（去掉末尾的 `;`），或显式 `return`"),
                 );
             }
             // 末尾是值语句：有分号 → 值被丢弃 → 缺返回；无分号 → 是块的值，放行
@@ -875,7 +892,9 @@ impl Analyzer<'_> {
                 // 先取快照再判断：`self.error` 要 `&mut self`，
                 // 不能一边持有别名表的 `&` 引用一边报错
                 let (next, span) = {
-                    let Some(info) = self.symbols.aliases.get(&cur) else { break };
+                    let Some(info) = self.symbols.aliases.get(&cur) else {
+                        break;
+                    };
                     (info.ty.name.clone(), info.span)
                 };
                 // 走一圈回到起点 → 这个环归**环上字典序最小**的那个名字所有，
@@ -936,10 +955,7 @@ impl Analyzer<'_> {
                 Some(t) => format!("impl {t} for {target}"),
                 None => format!("impl {target}"),
             };
-            self.error(
-                format!("`{what}` 重复定义：同一个模块里只能写一次"),
-                i.span,
-            );
+            self.error(format!("`{what}` 重复定义：同一个模块里只能写一次"), i.span);
             return;
         }
 
@@ -1105,10 +1121,7 @@ impl Analyzer<'_> {
         // 实现里多出来的方法：不在 trait 声明中
         for actual in &methods {
             if !tinfo.methods.iter().any(|m| m.name == actual.name) {
-                self.error(
-                    format!("`{tname}` 没有声明方法 `{}`", actual.name),
-                    span,
-                );
+                self.error(format!("`{tname}` 没有声明方法 `{}`", actual.name), span);
             }
         }
     }
@@ -1117,10 +1130,7 @@ impl Analyzer<'_> {
         let mut seen: Vec<&str> = Vec::new();
         for m in methods {
             if seen.contains(&m.name.as_str()) {
-                self.error(
-                    format!("`{target}` 的方法 `{}` 重复实现", m.name),
-                    span,
-                );
+                self.error(format!("`{target}` 的方法 `{}` 重复实现", m.name), span);
             }
             seen.push(&m.name);
         }
@@ -1182,7 +1192,9 @@ impl Analyzer<'_> {
     /// 3. `use a;` 之后写 `a::Shape`：限定名自带出处，等价于已引入
     fn external_visible(&self, name: &str) -> bool {
         let short = short_name(name);
-        self.is_imported(short) || self.external.prelude.contains(short) || self.qualifier_bound(name)
+        self.is_imported(short)
+            || self.external.prelude.contains(short)
+            || self.qualifier_bound(name)
     }
 
     /// `a::Shape` 里的 `a` 是否被 `use a;` 绑定过。
@@ -1260,9 +1272,7 @@ fn expr_has_return(e: &Expr) -> bool {
         }
         ExprKind::Binary { lhs, rhs, .. } => expr_has_return(lhs) || expr_has_return(rhs),
         ExprKind::Unary { rhs, .. } => expr_has_return(rhs),
-        ExprKind::Assign { target, value, .. } => {
-            expr_has_return(target) || expr_has_return(value)
-        }
+        ExprKind::Assign { target, value, .. } => expr_has_return(target) || expr_has_return(value),
         ExprKind::Call { callee, args } => {
             expr_has_return(callee) || args.iter().any(expr_has_return)
         }
