@@ -1517,3 +1517,72 @@ fn as_number_rejects_string() {
     let e = vm.call(&unit, "main").expect_err("该报错");
     assert!(e.message.contains("number"), "实际：{}", e.message);
 }
+
+// ------------------------------------------------- 复合赋值脱糖（字段 / 下标）
+
+#[test]
+fn field_compound_assign_works() {
+    let src = "\
+struct C { n: int }
+fn main() -> int {
+    let c = C { n: 1 };
+    c.n += 10;
+    c.n *= 2;
+    c.n
+}
+";
+    assert_eq!(run_int(src), 22);
+}
+
+#[test]
+fn nested_field_compound_assign_works() {
+    let src = "\
+struct In { n: int }
+struct Out { inner: In }
+fn main() -> int {
+    let o = Out { inner: In { n: 3 } };
+    o.inner.n -= 1;
+    o.inner.n
+}
+";
+    assert_eq!(run_int(src), 2);
+}
+
+#[test]
+fn index_compound_assign_works() {
+    let src = "\
+fn main() -> int {
+    let a = [1, 2, 3];
+    a[0] += 5;
+    a[1] *= 3;
+    a[0] * 100 + a[1]
+}
+";
+    // a[0] = 1+5 = 6, a[1] = 2*3 = 6 → 606
+    assert_eq!(run_int(src), 606);
+}
+
+#[test]
+fn dict_compound_assign_works() {
+    let src = "\
+fn main() -> int {
+    let m = #{ \"k\": 1 };
+    m[\"k\"] += 41;
+    m[\"k\"]
+}
+";
+    assert_eq!(run_int(src), 42);
+}
+
+#[test]
+fn string_field_compound_assign_works() {
+    let src = "\
+struct S { name: string }
+fn main() -> int {
+    let s = S { name: \"ab\" };
+    s.name += \"c\";
+    if s.name == \"abc\" { 1 } else { 0 }
+}
+";
+    assert_eq!(run_int(src), 1);
+}

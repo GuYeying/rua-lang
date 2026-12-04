@@ -901,12 +901,26 @@ impl<'a> FnCompiler<'a> {
             ExprKind::Assign { op, target, value } => {
                 // 字段赋值走 `SetFieldDyn`：不经过"槽"，直接写对象里那一格
                 if let ExprKind::Field { obj, name, .. } = &target.kind {
+                    let sid = self.symbol(name)?;
                     if *op != rua_syntax::ast::AssignOp::Assign {
-                        return Err(CompileError::new("字段的复合赋值（`x.f += 1`）暂未支持"));
+                        // 脱糖成 读 → 算 → 写，`obj` 只求值一次：
+                        // `a.b.c += 1` 里 `a.b` 求两次既多一次字段读，也会让
+                        // 带副作用的表达式（`f().n += 1`）跑两遍。
+                        let o = self.expr(obj)?;
+                        let cur = self.alloc()?;
+                        self.emit(Instr::new(Op::GetFieldDyn, cur, o, 0, sid.0), e.span);
+                        let v = self.expr(value)?;
+                        let r = self.alloc()?;
+                        self.emit(Instr::three(assign_op(*op), r, cur, v), e.span);
+                        self.emit(Instr::new(Op::SetFieldDyn, o, r, 0, sid.0), e.span);
+                        if !self.discard {
+                            self.emit(Instr::unary(Op::LoadNone, dst, 0), e.span);
+                        }
+                        self.free_to(mark);
+                        return Ok(dst);
                     }
                     let o = self.expr(obj)?;
                     let v = self.expr(value)?;
-                    let sid = self.symbol(name)?;
                     self.emit(Instr::new(Op::SetFieldDyn, o, v, 0, sid.0), e.span);
                     self.emit(Instr::unary(Op::LoadNone, dst, 0), e.span);
                     self.free_to(mark);
@@ -916,7 +930,20 @@ impl<'a> FnCompiler<'a> {
                 // `ArraySet a=容器, b=下标, c=值`
                 if let ExprKind::Index { obj, index } = &target.kind {
                     if *op != rua_syntax::ast::AssignOp::Assign {
-                        return Err(CompileError::new("下标的复合赋值（`x[i] += 1`）暂未支持"));
+                        // 同上：容器和下标各求值一次，`a[i] += 1` 只算一遍 `i`
+                        let o = self.expr(obj)?;
+                        let i = self.expr(index)?;
+                        let cur = self.alloc()?;
+                        self.emit(Instr::three(Op::ArrayGet, cur, o, i), e.span);
+                        let v = self.expr(value)?;
+                        let r = self.alloc()?;
+                        self.emit(Instr::three(assign_op(*op), r, cur, v), e.span);
+                        self.emit(Instr::three(Op::ArraySet, o, i, r), e.span);
+                        if !self.discard {
+                            self.emit(Instr::unary(Op::LoadNone, dst, 0), e.span);
+                        }
+                        self.free_to(mark);
+                        return Ok(dst);
                     }
                     let o = self.expr(obj)?;
                     let i = self.expr(index)?;
