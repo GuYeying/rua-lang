@@ -1704,3 +1704,63 @@ fn main() -> int {
     let e = analyze_errors(src);
     assert!(e.contains("参数类型不匹配"), "实际：{e}");
 }
+
+// ------------------------------------------------- as 容器元素断言
+
+#[test]
+fn as_array_checks_every_element() {
+    let src = "\
+fn main() -> int {
+    let x: any = [1, 2, 3];
+    let a = x as array<int>;
+    a.len()
+}
+";
+    assert_eq!(run_int(src), 3);
+}
+
+#[test]
+fn as_array_rejects_heterogeneous_content() {
+    // 回归：`as array<int>` 以前只发一条 `IsType 0x107`，和 `array<string>`
+    // 编出完全一样的字节码，元素类型被静默丢掉。
+    let src = "\
+fn main() -> int {
+    let x: any = [1, \"s\", 3];
+    let a = x as array<int>;
+    a.len()
+}
+";
+    let unit = unit_of(src);
+    let mut vm = Vm::new();
+    let e = vm.call(&unit, "main").unwrap_err();
+    assert!(e.message.contains("不是 array<int>"), "实际：{}", e.message);
+}
+
+#[test]
+fn as_array_of_empty_passes() {
+    let src = "\
+fn main() -> int {
+    let x: any = [];
+    let a = x as array<int>;
+    a.len()
+}
+";
+    assert_eq!(run_int(src), 0);
+}
+
+#[test]
+fn as_dict_with_type_args_is_rejected() {
+    let src = "\
+fn main() -> int {
+    let x: any = #{ \"k\": 1 };
+    let d = x as dict<string, int>;
+    d.len()
+}
+";
+    let program = rua::analyze_source(src);
+    let err = match Compiler::new(Box::new(MemoryLoader::new(Vec::new()))).compile(&program) {
+        Ok(_) => panic!("`as dict<K, V>` 应该编译失败"),
+        Err(e) => e,
+    };
+    assert!(err.message.contains("还没实现"), "实际：{}", err.message);
+}

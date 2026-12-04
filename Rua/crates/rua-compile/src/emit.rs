@@ -1245,6 +1245,15 @@ impl<'a> FnCompiler<'a> {
                         t => t.type_id(),
                     };
 
+                    // `as dict<K, V>`：运行期能查的只有外层，元素类型没地方放。
+                    // 与其静默丢掉（那正是 `array<int>` 之前的问题），不如直接说不支持。
+                    if matches!(target.ty, rua_analysis::Ty::DictOf(..)) {
+                        return Err(CompileError::new(
+                            "`as dict<K, V>` 还没实现：运行期只能验外层容器，键值类型会被丢掉。\
+                             写 `as dict` 只断言是字典；要验键值，自己遍历（`keys()` + `as`）",
+                        ));
+                    }
+
                     let ok = self.alloc()?;
                     let mut end_jumps: Vec<usize> = Vec::new();
 
@@ -1263,7 +1272,38 @@ impl<'a> FnCompiler<'a> {
                     }
 
                     self.emit(Instr::new(Op::IsType, ok, s, 0, tid), e.span);
-                    let to_panic = self.jump(Op::JumpIfNot, ok, e.span);
+                    let mut fails: Vec<usize> = vec![self.jump(Op::JumpIfNot, ok, e.span)];
+
+                    // `as array<T>`：外层过了还要逐个验元素，否则 `array<int>` 和
+                    // `array<string>` 编出来一模一样（元素类型被静默丢掉）。
+                    //
+                    // 用**现有指令**拼一个内联循环，不加新操作码 —— 主循环体积是
+                    // 性能项（M3.6 两次实证），为一条冷路径加分支不值。
+                    // 代价是 O(n)：`as array` 是 O(1)，`as array<int>` 是整段扫描，
+                    // 和 `.iter().all()` 一个量级。写哪个由调用方选。
+                    if let rua_analysis::Ty::ArrayOf(elem) = &target.ty {
+                        let etid = elem.type_id();
+                        let i = self.alloc()?;
+                        self.load_const(i, Const::Int(0), e.span);
+                        let one = self.alloc()?;
+                        self.load_const(one, Const::Int(1), e.span);
+                        let len = self.alloc()?;
+                        self.emit(Instr::three(Op::ArrayLen, len, s, 0), e.span);
+                        let top = self.here();
+                        let cond = self.alloc()?;
+                        self.emit(Instr::three(Op::Lt, cond, i, len), e.span);
+                        let done = self.jump(Op::JumpIfNot, cond, e.span);
+                        let item = self.alloc()?;
+                        self.emit(Instr::three(Op::ArrayGet, item, s, i), e.span);
+                        let ok_item = self.alloc()?;
+                        self.emit(Instr::new(Op::IsType, ok_item, item, 0, etid), e.span);
+                        fails.push(self.jump(Op::JumpIfNot, ok_item, e.span));
+                        self.emit(Instr::three(Op::Add, i, i, one), e.span);
+                        let back = self.jump(Op::Jump, 0, e.span);
+                        // 循环回边是向后跳，`patch` 只会补"跳到当前位置"
+                        self.code[back].aux = (top as i32 - (back as i32 + 1)) as u32;
+                        self.patch(done);
+                    }
 
                     if s != dst {
                         self.emit(Instr::new(Op::Move, dst, s, 0, 0), e.span);
@@ -1271,7 +1311,9 @@ impl<'a> FnCompiler<'a> {
                     end_jumps.push(self.jump(Op::Jump, 0, e.span));
 
                     // 失败分支：消息在编译期拼好，运行期只负责抛
-                    self.patch(to_panic);
+                    for f in fails {
+                        self.patch(f);
+                    }
                     let m = self.alloc()?;
                     let msg = format!(
                         "`as` 断言失败：这个值不是 {}",
