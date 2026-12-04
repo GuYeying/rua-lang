@@ -126,6 +126,8 @@ pub fn build(
     let mut names = Names::default();
     let mut descs: Vec<&'static ClassDescriptor> = Vec::new();
     let mut index: HashMap<String, usize> = HashMap::new();
+    // 用户类型的 type_id = 在 `descs` 里的下标（反射靠这个下标直接取
+    // descriptor）。内建类型住在 `0x100` 段，见 `Ty::type_id()`。
     let mut next_type_id = 0u32;
 
     // 全程序 impl 表：`目标末段 = 类型名` → [(方法名, 全局下标, 是否带 self)]
@@ -165,7 +167,11 @@ pub fn build(
             let at = pending.len();
             index.insert(full.clone(), at);
             index.insert(name.clone(), at);
-            pending.push((mi, logical.to_string(), name.clone(), full, info));
+            // 末段名也登记：`mod geo { struct Point }` 的 name 是 `geo::Point`，
+            // 而源码里写的是 `Point`。重名时后到覆盖（与既有裸名规则一致）。
+            let short = name.rsplit("::").next().unwrap_or(name).to_string();
+            index.insert(short.clone(), at);
+            pending.push((mi, logical.to_string(), short, full, info));
         }
     }
 

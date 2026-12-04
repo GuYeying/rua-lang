@@ -405,6 +405,19 @@ impl Vm {
             match instr.op {
                 Op::Nop | Op::GcCheck => {}
 
+                // 主动中止：把 `stack[a]` 里的字符串当错误消息抛出去。
+                //
+                // 目前唯一的产生者是 `as`（ADR-012）—— 类型断言失败。
+                // 它不走 `Result`，因为"这个值不是这个类型"是**程序写错了**，
+                // 不是可恢复的运行时状况，和除零同类。
+                //
+                // 取消息这一步抽成 `#[inline(never)]`：主循环的代码体积是性能项，
+                // 而这条指令在正常路径上一次都不执行。
+                Op::Panic => {
+                    let msg = self.panic_message(r!(a));
+                    return Err(self.err(&func, ip, ErrorKind::UserError, msg));
+                }
+
                 Op::LoadConst => {
                     let v = self.const_value(&func, aux)?;
                     self.stack[r!(a)] = v;
@@ -1048,14 +1061,26 @@ impl Vm {
     /// `IsType a, b, type_id`：`stack[b]` 是不是那个类型。**只回答是/不是，不抛错** ——
     /// `match` 的 struct 解构靠它判断"不命中"，而 `CheckType` 是会抛错的。
     /// 槽号传进来时已经是绝对的（主循环已加过 `frame_base`）。
+    /// `Panic` 的消息：`stack[slot]` 是字符串就用它，否则给个兜底文案。
+    /// 抽出来是为了不让这段（含一次 arena 查找）长在主循环里。
     #[inline(never)]
-    fn op_is_type(&mut self, a: usize, b: usize, type_id: u32) {
-        let ok = match self.stack[b] {
+    fn panic_message(&self, slot: usize) -> String {
+        match self.stack[slot] {
+            Value::Str(s) => self.strings.get(s).cloned().unwrap_or_default(),
+            _ => "断言失败".to_string(),
+        }
+    }
+
+    #[inline(never)]
+    fn op_is_type(&mut self, a: usize, b: usize, type_id: u32) {        let ok = match self.stack[b] {
             Value::Object(g) => self
                 .objects
                 .get(g)
                 .is_some_and(|o| o.desc.type_id.0 == type_id),
-            _ => false,
+            // 内建类型的编号住在 `0x100` 段（`0x101 + Kind as u32`，与
+            // `Ty::type_id()` 同一套），用户类型的编号是 `Unit.types` 的下标
+            // （从 0 起）。两段不重叠，`x as int` 才不会把某个 struct 认成整数。
+            ref v => 0x101 + v.kind() as u32 == type_id,
         };
         self.stack[a] = Value::Bool(ok);
     }

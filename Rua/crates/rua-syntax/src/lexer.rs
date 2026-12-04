@@ -42,6 +42,11 @@ pub enum Keyword {
     Macro,
     /// `pub`：跨模块可见性。默认私有（见设计文档 §6.6）。
     Pub,
+    /// `mod`：内联命名空间。**只支持 `mod a { ... }`**，不支持 `mod a;` ——
+    /// Rua 的模块是"文件存在即是模块"，不需要声明，见 ADR-011。
+    Mod,
+    /// `as`：运行期类型断言（`x as Point`），不是转换。
+    As,
 }
 
 impl Keyword {
@@ -72,6 +77,8 @@ impl Keyword {
             "await" => Self::Await,
             "macro" => Self::Macro,
             "pub" => Self::Pub,
+            "mod" => Self::Mod,
+            "as" => Self::As,
             _ => return None,
         })
     }
@@ -103,6 +110,8 @@ impl Keyword {
             Self::Await => "await",
             Self::Macro => "macro",
             Self::Pub => "pub",
+            Self::Mod => "mod",
+            Self::As => "as",
         }
     }
 

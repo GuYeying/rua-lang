@@ -93,6 +93,12 @@ pub struct TypeRef {
     pub nullable: bool,
     /// `impl Shape`：trait 约束的参数
     pub is_impl: bool,
+    /// 容器类型实参：`array<int>` 是 `[int]`，`dict<string, int>` 是 `[string, int]`。
+    ///
+    /// **只用于静态检查，不改变运行期表示**（ADR-013）：`array<int>` 在 VM 里
+    /// 还是普通数组，元素还是 16 字节的 `Value`。它的全部价值是让 `a[i]` 的
+    /// 静态类型是 `int`，后续运算能走整数快路径。
+    pub args: Vec<TypeRef>,
     pub span: Span,
 }
 
@@ -308,6 +314,15 @@ pub enum ExprKind {
     },
     /// `e?` —— 失败（`Err`）或为空（`None`）时提前返回，否则取出里面的值（ADR-007）。
     Try(Box<Expr>),
+    /// `e as T` —— **运行期类型断言**，不是转换（ADR-012）。
+    ///
+    /// 值必须本来就是 `T`，否则 `Panic`。`1.9 as int` 直接报错，不截断。
+    /// 唯一用途是把一个 `any` 重新钉成具体类型，让后续代码（含 AOT）能继续
+    /// 按静态类型走。
+    Cast {
+        expr: Box<Expr>,
+        ty: TypeRef,
+    },
 }
 
 #[derive(Debug)]

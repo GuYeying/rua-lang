@@ -64,7 +64,24 @@ impl FnIndex {
     fn resolve(&self, path: &Path) -> Option<usize> {
         let n = path.segments.len();
         if n == 1 {
-            return self.visible.get(path.last()).copied();
+            let name = path.last();
+            if let Some(&i) = self.visible.get(name) {
+                return Some(i);
+            }
+            // `mod a { fn f() {} }` 展平后注册成 `a::f`，mod 内裸调 `f()` 走这条：
+            // 按末段唯一匹配。两个候选 = 歧义，返回 None 让调用方报错（该写全限定）。
+            let mut hit: Option<usize> = None;
+            for (k, &v) in &self.visible {
+                if k.rsplit("::").next() != Some(name) {
+                    continue;
+                }
+                match hit {
+                    None => hit = Some(v),
+                    Some(h) if h == v => {}
+                    Some(_) => return None,
+                }
+            }
+            return hit;
         }
         for k in (1..n).rev() {
             let module = path.segments[..k].join("::");
@@ -1059,6 +1076,88 @@ impl<'a> FnCompiler<'a> {
                 }
                 let t = self.expr(inner)?;
                 self.emit(Instr::new(Op::TryPropagate, dst, t, 0, 0), e.span);
+            }
+            // `e as T` —— 运行期类型断言（ADR-012）。
+            //
+            // 生成三条：`IsType` 判身份 → 不匹配就 `Panic` → 匹配直接搬值。
+            // `any`（= `Dynamic`）是唯一不需要检查的目标：什么值都是 any，
+            // `x as any` 只是给编译器一个"到此为止"的标记。
+            //
+            // 为什么值能直接 `Move`：Rua 的 `any` 就是 `Value` 本身，
+            // 没有额外装箱层，断言不改变表示，只改变**编译器看到的类型**。
+            ExprKind::Cast { expr, ty } => {
+                let s = self.expr(expr)?;
+                let target = TyRef::from_ref(ty);
+
+                if target.ty.is_dynamic() {
+                    // `as any`：无条件通过
+                    if s != dst {
+                        self.emit(Instr::new(Op::Move, dst, s, 0, 0), e.span);
+                    }
+                } else {
+                    let tid: u32 = match &target.ty {
+                        rua_analysis::Ty::Named(n) => {
+                            let short = n.rsplit("::").next().unwrap_or(n);
+                            match self
+                                .types
+                                .by_name(n)
+                                .or_else(|| self.types.by_name(short))
+                            {
+                                Some(i) => self.types.descs[i].type_id.0,
+                                None => {
+                                    return Err(CompileError::new(format!(
+                                        "`as` 的目标类型 `{n}` 未定义（是 struct 吗？拼写对吗？）"
+                                    )));
+                                }
+                            }
+                        }
+                        t => t.type_id(),
+                    };
+
+                    let ok = self.alloc()?;
+                    let mut end_jumps: Vec<usize> = Vec::new();
+
+                    // `as T?`：`None` 是合法值，原样通过；非 None 才验类型。
+                    // 没有 `IsNone` 指令，用 `IsType ... 0x101`（`None` 的编号）代替。
+                    if target.nullable {
+                        let isn = self.alloc()?;
+                        self.emit(Instr::new(Op::IsType, isn, s, 0, 0x101), e.span);
+                        // 不是 None → 落到下面的类型检查
+                        let skip_none = self.jump(Op::JumpIfNot, isn, e.span);
+                        if s != dst {
+                            self.emit(Instr::new(Op::Move, dst, s, 0, 0), e.span);
+                        }
+                        end_jumps.push(self.jump(Op::Jump, 0, e.span));
+                        self.patch(skip_none);
+                    }
+
+                    self.emit(Instr::new(Op::IsType, ok, s, 0, tid), e.span);
+                    let to_panic = self.jump(Op::JumpIfNot, ok, e.span);
+
+                    if s != dst {
+                        self.emit(Instr::new(Op::Move, dst, s, 0, 0), e.span);
+                    }
+                    end_jumps.push(self.jump(Op::Jump, 0, e.span));
+
+                    // 失败分支：消息在编译期拼好，运行期只负责抛
+                    self.patch(to_panic);
+                    let m = self.alloc()?;
+                    let msg = format!(
+                        "`as` 断言失败：这个值不是 {}",
+                        target.ty.display()
+                    );
+                    let sid = self.consts.intern_str(&msg);
+                    self.load_const(m, Const::Str(sid), e.span);
+                    self.emit(Instr::unary(Op::Panic, m, 0), e.span);
+
+                    for j in end_jumps {
+                        self.patch(j);
+                    }
+                }
+
+                // 静态类型从这里**重启**：`x as int` 之后就是 `int`，
+                // 后续运算能走整数快路径（AOT/JIT 的入口）。
+                self.expr_tys.insert(dst, target.ty);
             }
             ExprKind::Closure { params, body } => {
                 // 匿名函数 = 一个隐藏的具名函数 + 一个 `Func` 常量（ADR-008）。

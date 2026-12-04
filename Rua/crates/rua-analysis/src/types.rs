@@ -48,6 +48,10 @@ pub enum Ty {
     Str,
     Array,
     Dict,
+    /// `array<T>`（ADR-013）。**运行期就是 `array`**，这里只记录元素类型。
+    ArrayOf(Box<Ty>),
+    /// `dict<K, V>`。**运行期就是 `dict`**，键类型仅为静态信息。
+    DictOf(Box<Ty>, Box<Ty>),
     Object,
     Func,
     Type,
@@ -62,6 +66,14 @@ impl Ty {
             // 空名字 = `f: "任意文字"` 这种纯注解（§3.7.1）：
             // 编译器不知道它是什么，所有检查一律放行
             "" => Ty::Dynamic,
+            // `any` 是**源码里显式写的放弃**。它和"编译器推不出来"(`Dynamic`)
+            // 在类型检查上完全等价 —— 都是"不知道"，都放行。
+            //
+            // 不另立 `Ty::Any` 变体：源码是否标注过 `any`，`LocalTy.annotated`
+            // 已经记着（`fn f(x: any)` 是 annotated=true，`fn f(x)` 是 false），
+            // 再开一个变体只是把同一件事说两遍。AOT 纯度报告要分"用户放弃"和
+            // "编译器没推出来"，拿 `annotated` + 源码名判定即可。
+            "any" => Ty::Dynamic,
             "None" => Ty::None,
             "bool" => Ty::Bool,
             "int" => Ty::Int,
@@ -76,6 +88,11 @@ impl Ty {
         }
     }
 
+    /// 是否"不确定"。`Dynamic` 是推导不出来；`Named` 是用户类型名 ——
+    /// 两者都不做赋值一致性检查（§3.1 第 3、4 条）。
+    ///
+    /// 容器类型本身**不算**动态：`array<int>` 是一个确定的类型，
+    /// 元素类型单独由 `compatible` 比较。
     pub fn is_dynamic(&self) -> bool {
         matches!(self, Ty::Dynamic | Ty::Named(_))
     }
@@ -96,6 +113,8 @@ impl Ty {
             Ty::Str => "string".into(),
             Ty::Array => "array".into(),
             Ty::Dict => "dict".into(),
+            Ty::ArrayOf(t) => format!("array<{}>", t.display()),
+            Ty::DictOf(k, v) => format!("dict<{}, {}>", k.display(), v.display()),
             Ty::Object => "object".into(),
             Ty::Func => "function".into(),
             Ty::Type => "type".into(),
@@ -104,24 +123,39 @@ impl Ty {
         }
     }
 
-    /// 值的 `type_id`（JIT 标注用）。用户类型先给 0，等描述符表落地再补。
+    /// 值的 `type_id`（JIT 标注与 `as` 断言用）。
+    ///
+    /// 内建类型住在 `0x100` 段，用户类型住在 `0..` 段（它们的 id 就是
+    /// `Unit.types` 的下标，反射靠这个下标直接取 descriptor）。
+    /// 两段必须分开：否则 `x as int`（id=0x102）会把 id 恰好是 0x102 的
+    /// struct 认成整数。
     pub fn type_id(&self) -> u32 {
+        const BUILTIN: u32 = 0x100;
         match self {
-            Ty::None => 1,
-            Ty::Bool => 2,
-            Ty::Int => 3,
-            Ty::Float => 4,
-            Ty::Number => 5,
-            Ty::Str => 6,
-            Ty::Array => 7,
-            Ty::Dict => 8,
-            Ty::Object => 9,
-            Ty::Func => 10,
+            Ty::None => BUILTIN + 1,
+            Ty::Bool => BUILTIN + 2,
+            Ty::Int => BUILTIN + 3,
+            Ty::Float => BUILTIN + 4,
+            Ty::Number => BUILTIN + 5,
+            Ty::Str => BUILTIN + 6,
+            Ty::Array => BUILTIN + 7,
+            Ty::Dict => BUILTIN + 8,
+            // `array<int>` 在运行期就是数组：断言只看"是不是数组"，元素类型
+            // 编译期已经查过。`as` 到容器类型因此等价于 `as array`。
+            Ty::ArrayOf(_) => BUILTIN + 7,
+            Ty::DictOf(_, _) => BUILTIN + 8,
+            Ty::Object => BUILTIN + 9,
+            Ty::Func => BUILTIN + 10,
             _ => 0,
         }
     }
 
     /// 两个类型是否可能相容。`Dynamic` 与 `Named` 一律视为相容（放行）。
+    ///
+    /// 为什么 `Named` 也放行：trait 对象标注（`f: Fn1`）要能收任何实现了
+    /// `Fn1` 的类型，而"谁实现了谁"要查符号表，`Ty` 这一层没有上下文。
+    /// 收紧成"两个 struct 名不同即不兼容"会误伤 trait 分派，
+    /// 这类检查必须放在有 `Symbols` 的地方，见 ADR-012。
     fn compatible(&self, other: &Ty) -> bool {
         if self.is_dynamic() || other.is_dynamic() {
             return true;
@@ -130,7 +164,20 @@ impl Ty {
             return true;
         }
         // int / float 在算术与比较里互相提升，`number` 是兜底盒
-        self.is_numeric() && other.is_numeric()
+        if self.is_numeric() && other.is_numeric() {
+            return true;
+        }
+        // 容器：`array<int>` 是 `array` 的子类型；两个带实参的按元素协变比较。
+        // `array<int>` 传 `array<float>` 不兼容 —— 这正是加注解想要的检查。
+        match (self, other) {
+            (Ty::Array, Ty::ArrayOf(_)) | (Ty::ArrayOf(_), Ty::Array) => true,
+            (Ty::Dict, Ty::DictOf(..)) | (Ty::DictOf(..), Ty::Dict) => true,
+            (Ty::ArrayOf(a), Ty::ArrayOf(b)) => a.compatible(b),
+            (Ty::DictOf(k1, v1), Ty::DictOf(k2, v2)) => {
+                k1.compatible(k2) && v1.compatible(v2)
+            }
+            _ => false,
+        }
     }
 }
 
@@ -157,9 +204,19 @@ impl TyRef {
     }
 
     pub fn from_ref(r: &TypeRef) -> Self {
-        // `impl Shape` 是 trait 约束，静态上只知道"某个对象"
         let ty = if r.is_impl {
-            Ty::Object
+            // `impl Shape`：以前这里抹成 `Object`，把 trait 身份丢了。
+            // 保留名字后，`array<impl Shape>` 才有意义，静态检查也能回答
+            // "这个参数要一个实现了 Shape 的对象"。`Named` 本身放行，
+            // 所以不会因为"看起来像 struct 名"就误报。
+            Ty::Named(r.name.clone())
+        } else if r.name == "array" && r.args.len() == 1 {
+            Ty::ArrayOf(Box::new(TyRef::from_ref(&r.args[0]).ty))
+        } else if r.name == "dict" && r.args.len() == 2 {
+            Ty::DictOf(
+                Box::new(TyRef::from_ref(&r.args[0]).ty),
+                Box::new(TyRef::from_ref(&r.args[1]).ty),
+            )
         } else {
             Ty::from_name(&r.name)
         };
@@ -494,6 +551,16 @@ impl FnScope<'_, '_> {
             // 静态区分，所以保守返回内层类型（ADR-007 §5）。
             ExprKind::Try(inner) => self.expr(inner),
 
+            // `e as T`：这是**类型断言的出口**，静态类型直接就是 `T`。
+            //
+            // 关键点：它把 `Dynamic` 一脚踢开。`let x: any = ...; x as int` 之后
+            // `x as int` 的类型是 `int`，后续运算能用整数快路径 —— 这就是
+            // "纯度在边界检查一次、后面继续快"的实现位置（ADR-012）。
+            //
+            // 内层不求值类型也不报错：`any` 本来就什么都能断言成什么，
+            // 运行期才验。但目标类型的名字如果是拼错的，交给 emit 报。
+            ExprKind::Cast { ty, .. } => TyRef::from_ref(ty),
+
             ExprKind::Unary { op, rhs } => {
                 let t = self.expr(rhs);
                 match op {
@@ -573,32 +640,41 @@ impl FnScope<'_, '_> {
                 // `None | bool | int | string`（§5.4）。容器类型未知时，
                 // int 和 string 都合法（可能是个 array，也可能是个 dict），
                 // 只拦明确不可能的 —— 半强类型：类型链一断就不拦。
-                let bad_index = match o.ty {
+                let bad_index = match &o.ty {
                     Ty::Dict => {
                         !matches!(i.ty, Ty::None | Ty::Bool | Ty::Int | Ty::Str)
                             && !i.ty.is_dynamic()
                     }
-                    Ty::Array | Ty::Str => !matches!(i.ty, Ty::Int) && !i.ty.is_dynamic(),
+                    Ty::DictOf(k, _) => {
+                        // 有键类型就按它查：`dict<string, int>` 收 `1` 是错
+                        !k.compatible(&i.ty) && !i.ty.is_dynamic()
+                    }
+                    Ty::Array | Ty::Str | Ty::ArrayOf(_) => {
+                        !matches!(i.ty, Ty::Int) && !i.ty.is_dynamic()
+                    }
                     _ => {
                         !matches!(i.ty, Ty::Int | Ty::Str | Ty::None | Ty::Bool)
                             && !i.ty.is_dynamic()
                     }
                 };
                 if bad_index {
-                    let want = if o.ty == Ty::Dict {
-                        "None / bool / int / string"
-                    } else {
-                        "int"
+                    let want = match &o.ty {
+                        Ty::Dict => "None / bool / int / string".to_string(),
+                        Ty::DictOf(k, _) => k.display(),
+                        _ => "int".to_string(),
                     };
                     self.owner.error(
                         format!("下标必须是 {want}，实际是 {}", i.ty.display()),
                         index.span,
                     );
                 }
+                // 容器有实参就把元素类型带出来 —— 这是 ADR-013 的全部收益：
+                // `a[i]` 静态是 `int`，后面的 `s += a[i]` 能用整数路径。
                 match o.ty {
-                    Ty::Array => TyRef::new(Ty::Dynamic),
-                    Ty::Dict => TyRef::new(Ty::Dynamic),
+                    Ty::ArrayOf(t) => TyRef::new(*t),
+                    Ty::DictOf(_, v) => TyRef::new(*v),
                     Ty::Str => TyRef::new(Ty::Str),
+                    // 没实参的 `array` / `dict`：元素类型依然未知
                     _ => TyRef::new(Ty::Dynamic),
                 }
             }

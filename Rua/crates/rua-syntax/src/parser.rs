@@ -37,6 +37,60 @@ pub fn parse_expr_source(src: &str) -> (Option<Expr>, DiagnosticBag) {
     (e, bag)
 }
 
+/// 把一层 `mod a { ... }` 的项改名前缀成 `a::xxx`，返回可平铺的顶层项。
+///
+/// 为什么展平而不是新增 `Item::Mod`：Rua 的模块本来就是"名字前缀"模型
+/// （`Function.name = "模块::函数"`），展平后 analysis / emit / VM 全都不用改。
+/// 代价是 `mod` 内没有独立的 `use` 作用域 —— 这一点在 parser 里直接报错拦住。
+fn prefix_items(items: Vec<Item>, prefix: &str, mod_pub: bool) -> Vec<Item> {
+    // 本层定义的类型名：`impl` 的 target 命中它们时要一起加前缀
+    // （`mod a { struct P {} impl P {} }` → target 变 `a::P`）
+    let mut local: Vec<String> = Vec::new();
+    for it in &items {
+        match it {
+            Item::Struct(s) => local.push(s.name.clone()),
+            Item::Enum(e) => local.push(e.name.clone()),
+            Item::Trait(t) => local.push(t.name.clone()),
+            _ => {}
+        }
+    }
+    let is_local = |n: &str| local.iter().any(|x| x == n);
+
+    items
+        .into_iter()
+        .map(|it| match it {
+            Item::Fn(mut f) => {
+                f.name = format!("{prefix}::{}", f.name);
+                // 父级私有 → 子级 `pub` 也出不去（与 Rust 一致）
+                f.is_pub = f.is_pub && mod_pub;
+                Item::Fn(f)
+            }
+            Item::Struct(mut s) => {
+                s.name = format!("{prefix}::{}", s.name);
+                s.is_pub = s.is_pub && mod_pub;
+                Item::Struct(s)
+            }
+            Item::Enum(mut e) => {
+                e.name = format!("{prefix}::{}", e.name);
+                e.is_pub = e.is_pub && mod_pub;
+                Item::Enum(e)
+            }
+            Item::Trait(mut t) => {
+                t.name = format!("{prefix}::{}", t.name);
+                t.is_pub = t.is_pub && mod_pub;
+                Item::Trait(t)
+            }
+            Item::Impl(mut i) => {
+                if is_local(&i.target) {
+                    i.target = format!("{prefix}::{}", i.target);
+                }
+                Item::Impl(i)
+            }
+            Item::Use(u) => Item::Use(u),
+        })
+        .collect()
+}
+
 pub struct Parser<'a> {
     tokens: &'a [Token],
     pub pos: usize,
@@ -175,34 +229,8 @@ impl<'a> Parser<'a> {
                 }
                 is_pub = true;
             }
-            let item = match self.kind() {
-                TokenKind::Keyword(Kw::Use) => self.parse_use().map(Item::Use),
-                TokenKind::Keyword(Kw::Fn) => self.parse_fn_item(is_pub).map(Item::Fn),
-                TokenKind::Keyword(Kw::Struct) => self.parse_struct(is_pub).map(Item::Struct),
-                TokenKind::Keyword(Kw::Enum) => self.parse_enum(is_pub).map(Item::Enum),
-                TokenKind::Keyword(Kw::Trait) => self.parse_trait(is_pub).map(Item::Trait),
-                TokenKind::Keyword(Kw::Impl) => {
-                    if is_pub {
-                        let sp = self.span();
-                        self.err(
-                            "`impl` 不需要 `pub`：可见性由 trait 与目标类型本身决定",
-                            sp,
-                        );
-                    }
-                    self.parse_impl().map(Item::Impl)
-                }
-                other => {
-                    let sp = self.span();
-                    let d = other.describe();
-                    self.err(
-                        format!("期望 item（use / fn / struct / enum / trait / impl），实际是 {d}"),
-                        sp,
-                    );
-                    None
-                }
-            };
-            if let Some(i) = item {
-                items.push(i);
+            if let Some(mut v) = self.parse_one_item(is_pub) {
+                items.append(&mut v);
             }
             if self.pos == before {
                 self.bump();
@@ -219,6 +247,111 @@ impl<'a> Parser<'a> {
         )
     }
 
+    /// 解析一个 item，返回 0..n 个顶层项 —— 多个是因为 `mod` 会展开成前缀名。
+    fn parse_one_item(&mut self, is_pub: bool) -> Option<Vec<Item>> {
+        match self.kind() {
+            TokenKind::Keyword(Kw::Use) => self.parse_use().map(|u| vec![Item::Use(u)]),
+            TokenKind::Keyword(Kw::Fn) => self.parse_fn_item(is_pub).map(|f| vec![Item::Fn(f)]),
+            TokenKind::Keyword(Kw::Struct) => self.parse_struct(is_pub).map(|s| vec![Item::Struct(s)]),
+            TokenKind::Keyword(Kw::Enum) => self.parse_enum(is_pub).map(|e| vec![Item::Enum(e)]),
+            TokenKind::Keyword(Kw::Trait) => self.parse_trait(is_pub).map(|t| vec![Item::Trait(t)]),
+            TokenKind::Keyword(Kw::Impl) => {
+                if is_pub {
+                    let sp = self.span();
+                    self.err(
+                        "`impl` 不需要 `pub`：可见性由 trait 与目标类型本身决定",
+                        sp,
+                    );
+                }
+                self.parse_impl().map(|i| vec![Item::Impl(i)])
+            }
+            TokenKind::Keyword(Kw::Mod) => self.parse_mod(is_pub),
+            other => {
+                let sp = self.span();
+                let d = other.describe();
+                self.err(
+                    format!("期望 item（use / fn / struct / enum / trait / impl / mod），实际是 {d}"),
+                    sp,
+                );
+                None
+            }
+        }
+    }
+
+    /// `mod a { ... }` —— **内联命名空间**，编译期展平成名字前缀 `a::`。
+    ///
+    /// 只有这一种形态。`mod a;` 明确不支持：Rua 的模块由文件决定（同名文件或同名目录），
+    /// 再加声明会出现"文件在、没声明"这种第二种失效方式，见 ADR-011。
+    ///
+    /// 展开规则：
+    /// * `fn` / `struct` / `enum` / `trait` 的**名字**加 `a::` 前缀；
+    /// * `impl` 的 target 若指向本层定义的类型，同样加前缀；
+    /// * 可见性折合：`mod_pub && item_pub` —— 私有 mod 里的 `pub fn` 出不去，
+    ///   这与 Rust 一致（父级不可见，子级 pub 也白搭）。
+    /// * `use` 在 mod 内暂不支持：展平后它没有独立作用域，放进去只会污染外层。
+    fn parse_mod(&mut self, mod_pub: bool) -> Option<Vec<Item>> {
+        self.bump(); // mod
+        let (name, _) = self.expect_ident("模块名")?;
+
+        if !self.at_punct(P::LBrace) {
+            let sp = self.span();
+            self.err(
+                "只支持内联模块 `mod a { ... }`。Rua 的模块由文件决定，\
+                 不需要 `mod a;` 声明 —— 见 ADR-011",
+                sp,
+            );
+            // 吃掉 `;`，否则外层会再报一次"期望 item"，一句话错两遍
+            if self.at_punct(P::Semi) {
+                self.bump();
+            }
+            return None;
+        }
+        self.bump(); // {
+
+        let mut items = Vec::new();
+        while !self.at_eof() && !self.at_punct(P::RBrace) {
+            let before = self.pos;
+            let mut is_pub = false;
+            while self.at_kw(Kw::Pub) {
+                let sp = self.bump().span;
+                if is_pub {
+                    self.err("重复的 `pub`", sp);
+                }
+                is_pub = true;
+            }
+            if self.at_punct(P::RBrace) {
+                break;
+            }
+            if self.at_kw(Kw::Use) {
+                let sp = self.span();
+                self.err(
+                    "`mod` 内暂不支持 `use`：展平后它没有独立作用域。\
+                     写在文件顶层，或直接用全限定名 `a::f()` 调用",
+                    sp,
+                );
+                self.parse_use();
+                if self.pos == before {
+                    self.bump();
+                }
+                continue;
+            }
+            if let Some(mut v) = self.parse_one_item(is_pub) {
+                items.append(&mut v);
+            }
+            if self.pos == before {
+                self.bump();
+                self.recover_item();
+            }
+        }
+
+        if !self.eat_punct(P::RBrace) {
+            let sp = self.span();
+            self.err("`mod` 缺少 `}`", sp);
+        }
+
+        Some(prefix_items(items, &name, mod_pub))
+    }
+
     /// 跳到下一个 item 的起点。只用于顶层，函数体内部有各自的恢复点。
     fn recover_item(&mut self) {
         while !self.at_eof() {
@@ -230,6 +363,7 @@ impl<'a> Parser<'a> {
                     | TokenKind::Keyword(Kw::Enum)
                     | TokenKind::Keyword(Kw::Trait)
                     | TokenKind::Keyword(Kw::Impl)
+                    | TokenKind::Keyword(Kw::Mod)
             ) {
                 return;
             }
@@ -275,7 +409,7 @@ impl<'a> Parser<'a> {
         }
 
         let mut alias = None;
-        if matches!(self.kind(), TokenKind::Ident(s) if s == "as") {
+        if self.at_kw(Kw::As) {
             self.bump();
             if let Some((a, _)) = self.expect_ident("别名") {
                 alias = Some(a);
@@ -465,6 +599,7 @@ impl<'a> Parser<'a> {
                 name: segs.join("::"),
                 nullable: false,
                 is_impl: true,
+                args: Vec::new(),
                 span: start.to(ns),
             });
         }
@@ -480,6 +615,7 @@ impl<'a> Parser<'a> {
                 name: String::new(),
                 nullable,
                 is_impl: false,
+                args: Vec::new(),
                 span: start.to(self.prev_span()),
             });
         }
@@ -520,8 +656,27 @@ impl<'a> Parser<'a> {
                 name,
                 nullable,
                 is_impl: false,
+                args: Vec::new(),
                 span: start.to(self.prev_span()),
             });
+        }
+
+        // 容器实参：`array<int>` / `dict<string, Point>`（ADR-013）。
+        // **只做静态检查，运行期无表示变化** —— 见 `TypeRef::args` 的注释。
+        let mut args = Vec::new();
+        if self.at_punct(P::Lt) {
+            self.bump();
+            loop {
+                let Some(t) = self.parse_type() else { break };
+                args.push(t);
+                if !self.eat_punct(P::Comma) {
+                    break;
+                }
+            }
+            if !self.eat_punct(P::Gt) {
+                let sp = self.span();
+                self.err("类型参数缺少 `>`", sp);
+            }
         }
 
         let nullable = self.eat_punct(P::Question);
@@ -529,6 +684,7 @@ impl<'a> Parser<'a> {
             name,
             nullable,
             is_impl: false,
+            args,
             span: start.to(self.prev_span()),
         })
     }
@@ -1055,8 +1211,27 @@ impl<'a> Parser<'a> {
         self.pos > 0 && self.span().line > self.tokens[self.pos - 1].span.line
     }
 
+    /// `expr as T`（ADR-012）。优先级高于 `*` `/`，低于一元负号 ——
+    /// 所以 `-1 as int` 读成 `(-1) as int`，符合直觉。
+    fn parse_cast(&mut self) -> Option<Expr> {
+        let mut e = self.parse_unary()?;
+        while self.at_kw(Kw::As) {
+            self.bump();
+            let ty = self.parse_type()?;
+            let span = e.span.to(ty.span);
+            e = Expr::new(
+                ExprKind::Cast {
+                    expr: Box::new(e),
+                    ty,
+                },
+                span,
+            );
+        }
+        Some(e)
+    }
+
     fn parse_mul(&mut self) -> Option<Expr> {
-        let mut lhs = self.parse_unary()?;
+        let mut lhs = self.parse_cast()?;
         loop {
             let op = match self.kind() {
                 TokenKind::Punct(P::Star) => BinOp::Mul,
@@ -1065,7 +1240,7 @@ impl<'a> Parser<'a> {
                 _ => return Some(lhs),
             };
             self.bump();
-            let rhs = self.parse_unary()?;
+            let rhs = self.parse_cast()?;
             let span = lhs.span.to(rhs.span);
             lhs = Expr::new(
                 ExprKind::Binary {
@@ -1427,7 +1602,9 @@ impl<'a> Parser<'a> {
         ))
     }
 
-    /// `Name { field: expr, .. }` 的前瞻判定：`ident (. ident)* {`
+    /// `Name { field: expr, .. }` 的前瞻判定：`ident (. ident | :: ident)* {`
+    ///
+    /// `::` 是模块路径（`geo::Point { .. }`），`.` 是历史写法，两者都认。
     fn looks_like_struct_lit(&self) -> bool {
         if self.no_struct {
             return false;
@@ -1438,10 +1615,12 @@ impl<'a> Parser<'a> {
         let mut i = 1;
         loop {
             match self.nth_kind(i) {
-                TokenKind::Punct(P::Dot) => match self.nth_kind(i + 1) {
-                    TokenKind::Ident(_) => i += 2,
-                    _ => return false,
-                },
+                TokenKind::Punct(P::Dot) | TokenKind::Punct(P::PathSep) => {
+                    match self.nth_kind(i + 1) {
+                        TokenKind::Ident(_) => i += 2,
+                        _ => return false,
+                    }
+                }
                 TokenKind::Punct(P::LBrace) => return true,
                 _ => return false,
             }
@@ -1453,7 +1632,9 @@ impl<'a> Parser<'a> {
         let mut segments = Vec::new();
         let (first, _) = self.expect_ident("类型名")?;
         segments.push(first);
-        while self.at_punct(P::Dot) && matches!(self.nth_kind(1), TokenKind::Ident(_)) {
+        while matches!(self.kind(), TokenKind::Punct(P::Dot) | TokenKind::Punct(P::PathSep))
+            && matches!(self.nth_kind(1), TokenKind::Ident(_))
+        {
             self.bump();
             let (seg, _) = self.expect_ident("类型名")?;
             segments.push(seg);

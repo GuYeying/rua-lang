@@ -812,9 +812,13 @@ impl Analyzer<'_> {
 
     fn is_known_type(&self, name: &str) -> bool {
         let short = short_name(name);
+        // 完整名与末段名都认：`mod geo { struct Point }` 展平后结构体注册成
+        // `geo::Point`，而 `impl Point` 里写的是末段。两者都要能查到。
         if is_builtin_type(short)
             || self.symbols.structs.contains_key(short)
+            || self.symbols.structs.contains_key(name)
             || self.symbols.enums.contains_key(short)
+            || self.symbols.enums.contains_key(name)
         {
             return true;
         }

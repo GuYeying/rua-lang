@@ -1031,6 +1031,18 @@ fn compile_message(src: &str) -> String {
     }
 }
 
+/// 只收**分析阶段**的错误（parser + 语义）。语法错误到不了 `Compiler::compile`。
+fn analyze_errors(src: &str) -> String {
+    let program = rua::analyze_source(src);
+    program
+        .diagnostics
+        .iter()
+        .filter(|d| d.severity == rua::Severity::Error)
+        .map(|d| d.message.clone())
+        .collect::<Vec<_>>()
+        .join(" | ")
+}
+
 #[test]
 fn or_pattern_rejects_binding() {
     let src = "\
@@ -1067,3 +1079,188 @@ fn main() -> int {
 }
 
 
+
+#[test]
+fn mod_groups_functions_and_allows_inner_calls() {
+    let src = "\
+mod math {
+    fn double(x: int) -> int { x * 2 }
+    pub fn quad(x: int) -> int { double(double(x)) }
+}
+
+fn main() -> int {
+    math::quad(3)
+}
+";
+    assert_eq!(run_int(src), 12);
+}
+
+#[test]
+fn mod_holds_struct_and_impl() {
+    let src = "\
+mod geo {
+    pub struct Point { x: int, y: int }
+    impl Point {
+        fn sum(self) -> int { self.x + self.y }
+    }
+}
+
+fn main() -> int {
+    let p = geo::Point { x: 3, y: 4 };
+    p.sum()
+}
+";
+    assert_eq!(run_int(src), 7);
+}
+
+#[test]
+fn mod_nests() {
+    let src = "\
+mod a {
+    pub mod b {
+        pub fn deep() -> int { 42 }
+    }
+}
+
+fn main() -> int {
+    a::b::deep()
+}
+";
+    assert_eq!(run_int(src), 42);
+}
+
+#[test]
+fn mod_decl_without_body_is_rejected() {
+    let msg = analyze_errors("mod a;\nfn main() -> int { 1 }\n");
+    assert!(msg.contains("只支持内联模块"), "实际：{msg}");
+}
+
+#[test]
+fn use_inside_mod_is_rejected() {
+    let src = "\
+mod a {
+    use b::c;
+    fn f() -> int { 1 }
+}
+fn main() -> int { 1 }
+";
+    let msg = analyze_errors(src);
+    assert!(msg.contains("不支持 `use`"), "实际：{msg}");
+}
+
+#[test]
+fn as_narrows_any_to_int() {
+    let src = "\
+fn main() -> int {
+    let a: any = 41;
+    let n = a as int;
+    n + 1
+}
+";
+    assert_eq!(run_int(src), 42);
+}
+
+#[test]
+fn as_accepts_matching_struct() {
+    let src = "\
+struct Point { x: int, y: int }
+impl Point { fn sum(self) -> int { self.x + self.y } }
+fn wrap(v: any) -> any { v }
+fn main() -> int {
+    let p = wrap(Point { x: 3, y: 4 }) as Point;
+    p.sum()
+}
+";
+    assert_eq!(run_int(src), 7);
+}
+
+#[test]
+fn as_rejects_wrong_scalar_and_panics() {
+    let src = "\
+fn main() -> int {
+    let a: any = 1.9;
+    let n = a as int;
+    n
+}
+";
+    let unit = unit_of(src);
+    let mut vm = Vm::new();
+    let e = vm.call(&unit, "main").unwrap_err();
+    assert!(e.message.contains("断言失败"), "实际：{}", e.message);
+    assert!(e.message.contains("int"), "消息里该有目标类型：{}", e.message);
+}
+
+#[test]
+fn as_any_is_a_noop() {
+    let src = "\
+fn main() -> int {
+    let a: any = 7;
+    let b = a as any;
+    b as int
+}
+";
+    assert_eq!(run_int(src), 7);
+}
+
+#[test]
+fn array_element_type_feeds_checks() {
+    let src = "\
+fn f(a: array<int>) -> int {
+    a[0] + \"x\"
+}
+fn main() -> int { 0 }
+";
+    let msg = analyze_errors(src);
+    assert!(msg.contains("int"), "元素类型该被推出来：{msg}");
+}
+
+#[test]
+fn dict_key_type_is_checked() {
+    let src = "\
+fn f(m: dict<string, int>) -> int {
+    m[1]
+}
+fn main() -> int { 0 }
+";
+    let msg = analyze_errors(src);
+    assert!(msg.contains("string"), "键类型该是 string：{msg}");
+}
+
+#[test]
+fn nested_container_runs() {
+    let src = "\
+fn main() -> int {
+    let grid: array<array<int>> = [[1, 2], [3]];
+    grid[0][1]
+}
+";
+    assert_eq!(run_int(src), 2);
+}
+
+#[test]
+fn array_of_int_is_assignable_to_array() {
+    let src = "\
+fn take(a: array) -> int { a.len() }
+fn main() -> int {
+    let xs: array<int> = [1, 2];
+    take(xs)
+}
+";
+    assert_eq!(run_int(src), 2);
+}
+
+#[test]
+fn as_nullable_passes_none() {
+    let src = "\
+struct Point { x: int, y: int }
+fn maybe(flag: bool) -> any {
+    if flag { Point { x: 1, y: 2 } } else { None }
+}
+fn main() -> int {
+    let a = maybe(false) as Point?;
+    let b = maybe(true) as Point?;
+    if a == None { 40 } else { 0 } + 2
+}
+";
+    assert_eq!(run_int(src), 42);
+}
