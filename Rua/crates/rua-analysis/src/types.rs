@@ -1203,7 +1203,7 @@ impl FnScope<'_, '_> {
                         TyRef::new(Ty::Bool)
                     }
                     _ => {
-                        self.comparable(&l, &r, lhs.span);
+                        self.comparable(&l, &r, *op, lhs.span);
                         TyRef::new(Ty::Bool)
                     }
                 }
@@ -1962,9 +1962,24 @@ impl FnScope<'_, '_> {
         );
     }
 
-    fn comparable(&mut self, l: &TyRef, r: &TyRef, span: Span) {
+    fn comparable(
+        &mut self,
+        l: &TyRef,
+        r: &TyRef,
+        op: rua_syntax::ast::BinOp,
+        span: Span,
+    ) {
         if l.is_dynamic() || r.is_dynamic() || l.ty.compatible(&r.ty) {
             return;
+        }
+        // `None` 和可空类型只有相等/不等有意义：`p == None` 就是判空，
+        // 这是 `T?` 唯一的用法（没有 `Option` 之后更是如此）。
+        if matches!(op, rua_syntax::ast::BinOp::Eq | rua_syntax::ast::BinOp::Ne) {
+            let none_vs_nullable =
+                (l.ty == Ty::None && r.nullable) || (r.ty == Ty::None && l.nullable);
+            if none_vs_nullable {
+                return;
+            }
         }
         self.owner.error(
             format!("无法比较 {} 和 {}", l.ty.display(), r.ty.display()),
