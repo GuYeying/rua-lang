@@ -1499,6 +1499,40 @@ impl Vm {
                 Ok(Value::Type(obj.desc.type_id))
             }
 
+            // `reflect.implements(v, "Trait")`：查 descriptor 的 traits 表。
+            //
+            // 非对象一律 false —— 这是**查询**，不是断言。断言由 `x has Shape`
+            // 在 emit 层补一句 `Panic`，两者共用这一份判断，不会各说各话。
+            Builtin::Implements => {
+                let Value::Str(sr) = self.stack[base + 1].clone() else {
+                    return Err(self.err(
+                        f,
+                        ip,
+                        ErrorKind::TypeMismatch,
+                        format!(
+                            "`reflect.implements` 的第二个参数要是 trait 名，实际是 {:?}",
+                            self.stack[base + 1].kind()
+                        ),
+                    ));
+                };
+                let Some(name) = self.strings.get(sr) else {
+                    return Err(self.err(f, ip, ErrorKind::HostError, "字符串引用已失效"));
+                };
+                let want: &str = name.as_str();
+                let hit = match self.stack[base].clone() {
+                    Value::Object(r) => match self.objects.get(r) {
+                        Some(obj) => obj
+                            .desc
+                            .traits
+                            .iter()
+                            .any(|t| unit.symbol(t.trait_sym) == want),
+                        None => false,
+                    },
+                    _ => false,
+                };
+                Ok(Value::Bool(hit))
+            }
+
             // `reflect.name(t)`：type → 类型名。
             Builtin::ReflectName => {
                 let desc = self.type_arg(unit, base, f, ip, "reflect.name")?;

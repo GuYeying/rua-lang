@@ -711,6 +711,36 @@ impl FnScope<'_, '_> {
             // 运行期才验。但目标类型的名字如果是拼错的，交给 emit 报。
             ExprKind::Cast { ty, .. } => self.resolve_ref(ty),
 
+            // `x has Trait`：结果是 bool，trait 名编译期校验。
+            //
+            // 它是断言，写错名字不该等到运行期才 panic —— `reflect.implements`
+            // 收字符串可以拼错（查询），`has` 不行（ADR-018）。
+            ExprKind::Has { expr, trait_name } => {
+                self.expr(expr);
+                // 按末段判 —— 和 `impl` / `as` 的短名规则一致：`a::Shape`
+                // 与 `Shape` 是同一份声明。
+                //
+                // 除了"声明可见"，本模块里**写过 `impl`** 也算已知：`use a;`
+                // 只绑定模块名，`a` 的 trait 不会进 `known`，但 `impl a::Shape
+                // for a::Sq` 明明就在这个文件里，拿它当未定义是假报。
+                let short = trait_name.rsplit("::").next().unwrap_or(trait_name);
+                let implemented = self.owner.impls.iter().any(|(t, _)| {
+                    t.as_deref()
+                        .is_some_and(|t| t.rsplit("::").next() == Some(short))
+                });
+                // 写了全路径（`a::Shape`）就不在本模块判存在性 —— `use a;`
+                // 只绑模块名，`a` 的 trait 不进 `known`，在这里判会全是假报。
+                // 单段名必须查得到，那才是"拼错"最可能的样子。
+                if !trait_name.contains("::")
+                    && !self.owner.is_known_trait(short)
+                    && !implemented
+                {
+                    self.owner
+                        .error(format!("未定义的 trait `{trait_name}`"), e.span);
+                }
+                TyRef::new(Ty::Bool)
+            }
+
             ExprKind::Unary { op, rhs } => {
                 let t = self.expr(rhs);
                 match op {

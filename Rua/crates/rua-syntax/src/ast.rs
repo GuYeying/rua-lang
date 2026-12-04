@@ -343,6 +343,16 @@ pub enum ExprKind {
         expr: Box<Expr>,
         ty: TypeRef,
     },
+    /// `x has Trait`：这个值能当 `Trait` 用吗？不是就 `Panic`（ADR-018）。
+    ///
+    /// 和 `as` 的分工：`as T` 问**身份**，结果静态类型是 `T`；`has T` 问
+    /// **能力**，结果静态类型是 `bool` —— trait 不是类型，不进类型系统，
+    /// 所以没有 `as Trait` 那种"结果类型无处安放"的歧义。
+    Has {
+        expr: Box<Expr>,
+        /// trait 名，可能带模块前缀（`geo::Shape`）。运行期按末段比。
+        trait_name: String,
+    },
 }
 
 #[derive(Debug)]

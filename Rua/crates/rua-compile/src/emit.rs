@@ -1191,6 +1191,54 @@ impl<'a> FnCompiler<'a> {
                 let t = self.expr(inner)?;
                 self.emit(Instr::new(Op::TryPropagate, dst, t, 0, 0), e.span);
             }
+            // `x has Shape`：调一次 `reflect.implements`，false 就 `Panic`。
+            //
+            // 零新指令 —— 断言和查询共用同一份实现，主循环一行不增（M3.6：
+            // 主循环体积是性能项，为冷路径加分支已被两次实测否决）。
+            // 代价是走一趟 `call_builtin`，比专用指令贵；`as`/`has` 都是冷路径。
+            ExprKind::Has {
+                expr: value,
+                trait_name,
+            } => {
+                let v = self.expr(value)?;
+                // analysis 已经校验过这个名字存在，这里只取末段 —— 运行期
+                // `descriptor.traits` 存的就是末段。
+                let short = trait_name.rsplit("::").next().unwrap_or(trait_name);
+                let sid = self.consts.intern_str(short);
+
+                // 窗口是 `base`（返回值）/ `base+1`（值）/ `base+2`（trait 名）。
+                // 不假设 `expr(value)` 的返回槽紧邻 `dst` —— 结构体字面量会多占
+                // 临时槽，所以另开三个连续槽，结果再搬回 `dst`。
+                let base = self.alloc()?;
+                let a0 = self.alloc()?;
+                let a1 = self.alloc()?;
+                debug_assert_eq!(a0, base + 1, "`has` 的实参必须紧接返回值");
+                debug_assert_eq!(a1, base + 2, "`has` 的两个实参必须连续");
+                if v != a0 {
+                    self.emit(Instr::new(Op::Move, a0, v, 0, 0), e.span);
+                }
+                self.load_const(a1, Const::Str(sid), e.span);
+                self.emit(
+                    call_builtin(base, 2, rua_bytecode::Builtin::Implements),
+                    e.span,
+                );
+
+                // 成功直接跳到收尾（`Move dst, base`），失败落到 `Panic`。
+                let to_ok = self.jump(Op::JumpIf, base, e.span);
+                let m = self.alloc()?;
+                let msg = format!("`has` 断言失败：这个值没有实现 {}", trait_name);
+                let msid = self.consts.intern_str(&msg);
+                self.load_const(m, Const::Str(msid), e.span);
+                self.emit(Instr::unary(Op::Panic, m, 0), e.span);
+                self.patch(to_ok);
+
+                if base != dst {
+                    self.emit(Instr::new(Op::Move, dst, base, 0, 0), e.span);
+                }
+
+                self.expr_tys.insert(dst, rua_analysis::Ty::Bool);
+            }
+
             // `e as T` —— 运行期类型断言（ADR-012）。
             //
             // 生成三条：`IsType` 判身份 → 不匹配就 `Panic` → 匹配直接搬值。

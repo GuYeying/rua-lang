@@ -40,6 +40,11 @@ pub enum Builtin {
     ToIntVal = 9,
     /// `to_float(v)` —— 数值转浮点：`Int` 精确提升，`Float` 原样。
     ToFloatVal = 10,
+    /// `reflect.implements(v, "Trait") -> bool`。v 不是对象时返回 false。
+    ///
+    /// `x has Shape` 编译成它的调用 + 一句 `Panic` —— 断言和查询同一份实现，
+    /// 不会出现"断言说实现了、查询说没有"。
+    Implements = 11,
 }
 
 impl Builtin {
@@ -56,6 +61,7 @@ impl Builtin {
             8 => Some(Self::SomeVal),
             9 => Some(Self::ToIntVal),
             10 => Some(Self::ToFloatVal),
+            11 => Some(Self::Implements),
             _ => None,
         }
     }
@@ -73,6 +79,7 @@ impl Builtin {
             Self::SomeVal => "Some",
             Self::ToIntVal => "to_int",
             Self::ToFloatVal => "to_float",
+            Self::Implements => "reflect.implements",
         }
     }
 
@@ -105,6 +112,7 @@ impl Builtin {
             "name" => Some(Self::ReflectName),
             "fields" => Some(Self::ReflectFields),
             "get" => Some(Self::ReflectGet),
+            "implements" => Some(Self::Implements),
             _ => None,
         }
     }
@@ -114,7 +122,7 @@ impl Builtin {
         match self {
             Self::Print => 1,
             Self::ReflectTypeOf | Self::ReflectName | Self::ReflectFields => 1,
-            Self::ReflectGet => 2,
+            Self::ReflectGet | Self::Implements => 2,
             Self::ToStr => 1,
             Self::OkVal | Self::ErrVal | Self::SomeVal => 1,
             Self::ToIntVal | Self::ToFloatVal => 1,

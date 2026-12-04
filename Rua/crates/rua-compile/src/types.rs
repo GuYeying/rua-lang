@@ -17,7 +17,6 @@ use rua_core::span::{ModuleId, SymbolId};
 use rua_core::value::{FuncRef, Kind, TypeId};
 
 const NO_REF_SLOTS: &[u32] = &[];
-const NO_TRAITS: &[rua_core::descriptor::TraitImpl] = &[];
 const NO_FINALIZER: Option<FuncRef> = None;
 
 /// 名字表：字符串 → `SymbolId`。
@@ -156,6 +155,27 @@ pub fn build(
         }
     }
 
+    // 同一遍扫法，第二张表：`类型末段` → [trait 末段]。
+    //
+    // 这就是"全程序 impl 表"：`build` 拿到的 `modules` 已经是全图的，所以
+    // `impl Shape for Sq` 写在哪个模块都能归到 `Sq` 名下，和上面 `methods`
+    // 表用的是同一套末段归并规则（重名时后者叠加，与裸名解析一致）。
+    //
+    // 必须在建 descriptor **之前**拿到 —— descriptor 是 `Box::leak` 的
+    // `&'static`，编到一半再补就改不动了。
+    let mut traits_of: HashMap<String, Vec<String>> = HashMap::new();
+    for (_, symbols) in modules {
+        for imp in &symbols.impls {
+            let Some(t) = &imp.trait_name else { continue };
+            let last = imp.target.rsplit("::").next().unwrap_or(&imp.target);
+            let tshort = t.rsplit("::").next().unwrap_or(t);
+            let list = traits_of.entry(last.to_string()).or_default();
+            if !list.iter().any(|n| n == tshort) {
+                list.push(tshort.to_string());
+            }
+        }
+    }
+
     // 第一遍：只登记名字与下标，好让字段类型能引用到别的类型。
     //
     // 下标必须是"这个类型最终会在 descs 里的位置"，也就是 == pending 的当前长度；
@@ -213,6 +233,19 @@ pub fn build(
             .map(|f| (f.name.clone(), f.ty.name.clone()))
             .collect();
 
+        // `has` / `reflect::implements` 查的就是这张表。空 `impl` 也要记 ——
+        // 没有方法的 trait（标记 trait）一样是"实现了"。
+        let trs: Vec<rua_core::descriptor::TraitImpl> = traits_of
+            .get(&short)
+            .map(|list| {
+                list.iter()
+                    .map(|t| rua_core::descriptor::TraitImpl {
+                        trait_sym: names.intern(t),
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+
         let desc = ClassDescriptor {
             type_id: TypeId(next_type_id),
             kind: TypeKind::Struct,
@@ -222,7 +255,7 @@ pub fn build(
             module: ModuleId(mi as u32),
             fields: Box::leak(fields.into_boxed_slice()),
             methods: Box::leak(ms.into_boxed_slice()),
-            traits: NO_TRAITS,
+            traits: Box::leak(trs.into_boxed_slice()),
             gc_layout: GcLayout {
                 may_cycle: true,
                 ref_slots: NO_REF_SLOTS,

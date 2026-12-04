@@ -1,0 +1,46 @@
+// `has`：这个值能当某个 trait 用吗（ADR-018）。
+//
+// 分工：
+//   `as T`                     问身份，结果类型是 T，不符 panic
+//   `x has Trait`              问能力，结果是 bool，不符 panic
+//   `reflect::implements(...)` 问能力，结果是 bool，不符返回 false
+//
+// 要分叉就走第三行 —— `has` 是断言，不进 `if` 的判断位置。
+
+trait Shape {
+    fn area(self) -> int
+}
+
+trait Named {
+    fn label(self) -> string
+}
+
+struct Sq { n: int }
+
+impl Shape for Sq {
+    fn area(self) -> int { self.n * self.n }
+}
+
+impl Named for Sq {
+    fn label(self) -> string { "square" }
+}
+
+struct Plain { v: int }
+
+fn describe(x: any) -> string {
+    if reflect::implements(x, "Named") {
+        return x.label();
+    }
+    "unknown"
+}
+
+fn main() {
+    let s: any = Sq { n: 3 };
+    print(s has Shape);
+    print(s has Shape && s has Named);
+    print(describe(s));
+
+    let p: any = Plain { v: 1 };
+    print(describe(p));
+    print(reflect::implements(p, "Named"));
+}

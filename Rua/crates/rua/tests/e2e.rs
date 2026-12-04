@@ -1764,3 +1764,102 @@ fn main() -> int {
     };
     assert!(err.message.contains("还没实现"), "实际：{}", err.message);
 }
+
+// ------------------------------------------------- has 断言（ADR-018）
+
+const SHAPE_SRC: &str = "\
+trait Shape {
+    fn area(self) -> int
+}
+
+struct Sq { n: int }
+impl Shape for Sq {
+    fn area(self) -> int { self.n * self.n }
+}
+
+struct Plain { v: int }
+";
+
+#[test]
+fn has_trait_is_true_for_implementer() {
+    let src = format!(
+        "{SHAPE_SRC}\nfn main() -> int {{\n    let s: any = Sq {{ n: 3 }};\n    let ok = s has Shape;\n    if ok {{ 1 }} else {{ 0 }}\n}}\n"
+    );
+    assert_eq!(run_int(&src), 1);
+}
+
+#[test]
+fn has_trait_rejects_other_type() {
+    let src = format!(
+        "{SHAPE_SRC}\nfn main() -> int {{\n    let p: any = Plain {{ v: 1 }};\n    let ok = p has Shape;\n    if ok {{ 1 }} else {{ 0 }}\n}}\n"
+    );
+    let unit = unit_of(&src);
+    let mut vm = Vm::new();
+    let e = vm.call(&unit, "main").unwrap_err();
+    assert!(e.message.contains("没有实现 Shape"), "实际：{}", e.message);
+}
+
+#[test]
+fn has_trait_unknown_name_is_compile_error() {
+    let src = "fn main() -> int {\n    let x: any = 1;\n    let ok = x has Nope;\n    if ok { 1 } else { 0 }\n}\n";
+    let program = rua::analyze_source(src);
+    assert!(!program.is_clean(), "拼错的 trait 名应当报诊断");
+    assert!(
+        program
+            .diagnostics
+            .iter()
+            .any(|d| d.message.contains("未定义的 trait `Nope`")),
+        "实际：{:?}",
+        program.diagnostics.iter().map(|d| &d.message).collect::<Vec<_>>()
+    );
+}
+
+#[test]
+fn reflect_implements_is_false_for_non_object() {
+    let src = "\
+fn main() -> int {
+    let a = reflect::implements(42, \"Shape\");
+    let b = reflect::implements([1, 2], \"Shape\");
+    if a || b { 1 } else { 0 }
+}
+";
+    assert_eq!(run_int(src), 0);
+}
+
+#[test]
+fn has_trait_works_across_modules() {
+    // impl 写在 `b`，消费在 `main` —— descriptor 是 `Box::leak` 的 `&'static`，
+    // 必须在建它之前就看到全图的 `impl`，这是"全程序 impl 表"的意义。
+    let loader = MemoryLoader::new(vec![
+        (
+            "main".to_string(),
+            "use b;\n\nfn main() -> int {\n    let s: any = b::Sq { n: 5 };\n    let ok = s has b::Shape;\n    if ok { 5 } else { 0 }\n}\n".to_string(),
+        ),
+        (
+            "b".to_string(),
+            "pub trait Shape {\n    fn area(self) -> int\n}\n\npub struct Sq { n: int }\n\nimpl Shape for Sq {\n    fn area(self) -> int { self.n }\n}\n".to_string(),
+        ),
+    ]);
+    let graph = rua::load_module_graph("main", &loader);
+    assert!(!graph.has_errors());
+    let unit = Compiler::new(Box::new(MemoryLoader::new(Vec::new())))
+        .compile_graph(&graph)
+        .unwrap_or_else(|e| panic!("编译失败：{}", e.message));
+    let mut vm = Vm::new();
+    match vm.call(&unit, "main::main").expect("main 应当跑通") {
+        Value::Int(v) => assert_eq!(v, 5),
+        other => panic!("意外的返回值 {:?}", other),
+    }
+}
+
+#[test]
+fn dict_has_method_is_not_has_syntax() {
+    // `has` 是上下文关键字：`.` 后面是方法名，不能被断言语法抢走。
+    let src = "\
+fn main() -> int {
+    let m = #{ \"k\": 1 };
+    if m.has(\"k\") { 1 } else { 0 }
+}
+";
+    assert_eq!(run_int(src), 1);
+}

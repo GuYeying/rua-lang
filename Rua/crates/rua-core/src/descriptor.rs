@@ -37,10 +37,13 @@ pub struct MethodDesc {
 }
 
 /// `impl Trait for Type` 的一条记录。
+///
+/// 只记 trait 名，不记方法表 —— 动态分派走 `CallMethodDyn` 的按名线性找
+/// （ADR-005），vtbl 从来不需要。早先预留的 `vtbl` 字段是空承诺，已删。
 #[derive(Debug)]
 pub struct TraitImpl {
-    pub trait_id: TypeId,
-    pub vtbl: &'static [FuncRef],
+    /// trait 名在 `Unit.symbols` 里的下标。trait 不是类型，没有 `TypeId`。
+    pub trait_sym: SymbolId,
 }
 
 /// GC 扫描信息。`ref_slots` 是引用类型字段的相对偏移表。
@@ -74,11 +77,11 @@ impl ClassDescriptor {
         self.fields.iter().find(|f| f.name == name)
     }
 
-    pub fn trait_impl(&self, trait_id: TypeId) -> Option<&TraitImpl> {
-        self.traits.iter().find(|t| t.trait_id == trait_id)
+    pub fn trait_impl(&self, trait_sym: SymbolId) -> Option<&TraitImpl> {
+        self.traits.iter().find(|t| t.trait_sym == trait_sym)
     }
 
-    pub fn implements(&self, trait_id: TypeId) -> bool {
-        self.trait_impl(trait_id).is_some()
+    pub fn implements(&self, trait_sym: SymbolId) -> bool {
+        self.trait_impl(trait_sym).is_some()
     }
 }

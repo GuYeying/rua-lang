@@ -1192,7 +1192,27 @@ impl<'a> Parser<'a> {
 
     /// 比较不可链式（`a < b < c` 报错），与 Rust 一致。
     fn parse_cmp(&mut self) -> Option<Expr> {
-        let lhs = self.parse_add()?;
+        let mut lhs = self.parse_add()?;
+
+        // `x has Trait`（ADR-018）。`has` 是**上下文关键字**：只在"表达式后面
+        // 紧跟"这个位置生效，变量名照样能叫 `has`，`d.has("k")` 照旧 ——
+        // `.` 后面走方法名，不会进这个分支。
+        //
+        // 行首的 `has` 不接续（和 `-` 同一规则）：它更可能是个新语句的开头，
+        // 宁可报错也不要把两行悄悄并成一句断言。
+        if !self.at_new_line() && matches!(self.kind(), TokenKind::Ident(n) if n == "has") {
+            self.bump();
+            let (segs, tspan) = self.parse_path_segs("`has` 的 trait 名")?;
+            let span = lhs.span.to(tspan);
+            lhs = Expr::new(
+                ExprKind::Has {
+                    expr: Box::new(lhs),
+                    trait_name: segs.join("::"),
+                },
+                span,
+            );
+        }
+
         let op = match self.kind() {
             TokenKind::Punct(P::EqEq) => BinOp::Eq,
             TokenKind::Punct(P::Ne) => BinOp::Ne,
