@@ -19,6 +19,7 @@ Rua 的语法是"照 Rust 抄的"，所以**看着像、写起来经常不一样
 | `let m: HashMap<..> = HashMap::new();` | `let m: dict<string, int> = #{};` | 没有 `HashMap`，用 `#{}` |
 | `let x: Option<i32> = None;` | `let x: int? = None;` | `Option` 是 `T?` 后缀 |
 | `x as i32` | `x as int` | **是断言，不是转换**：`1.9 as int` 直接 panic |
+| `type Cells = Vec<Vec<i32>>;` | `type Cells = array<array<int>>;` | 同样只给类型起名字，编译期展开，运行期零痕迹 |
 | `0..10` | ❌ | 没有区间表达式 |
 
 ### 函数与调用
