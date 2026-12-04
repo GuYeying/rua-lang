@@ -1203,7 +1203,11 @@ impl<'a> FnCompiler<'a> {
                 let s = self.expr(expr)?;
                 let target = TyRef::resolve(ty, self.aliases);
 
-                if target.ty.is_dynamic() {
+                // 只放行 `any`（以及 `f: "任意文字"` 的空名）。**不能**用
+                // `is_dynamic()`：它把 `Ty::Named(_)` 也算"不确定"，于是
+                // `x as Point` 会退化成 `Move`，`as` 对用户类型完全失效
+                // —— 静默不比、永不 panic，比直接报错更难查。
+                if matches!(target.ty, rua_analysis::Ty::Dynamic) {
                     // `as any`：无条件通过
                     if s != dst {
                         self.emit(Instr::new(Op::Move, dst, s, 0, 0), e.span);
@@ -1219,9 +1223,22 @@ impl<'a> FnCompiler<'a> {
                             {
                                 Some(i) => self.types.descs[i].type_id.0,
                                 None => {
-                                    return Err(CompileError::new(format!(
-                                        "`as` 的目标类型 `{n}` 未定义（是 struct 吗？拼写对吗？）"
-                                    )));
+                                    // 名字是 trait 时单独说：`Shape` 不是"拼错了"，
+                                    // 而是它根本不能当 `as` 的目标 —— 运行期没有
+                                    // trait 身份，`IsType` 永远为假。
+                                    let is_trait = self.symbols.traits.keys().any(|k| {
+                                        k == n || k.rsplit("::").next() == Some(short)
+                                    });
+                                    return Err(CompileError::new(if is_trait {
+                                        format!(
+                                            "`as` 不能用于 trait `{n}`：trait 在运行期没有身份。\
+                                             要收 trait 对象用形参标注 `impl {short}`"
+                                        )
+                                    } else {
+                                        format!(
+                                            "`as` 的目标类型 `{n}` 未定义（是 struct 吗？拼写对吗？）"
+                                        )
+                                    }));
                                 }
                             }
                         }

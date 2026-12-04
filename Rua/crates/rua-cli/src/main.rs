@@ -186,7 +186,11 @@ fn merge_stub(into: &mut ExternalSymbols, from: ExternalSymbols, from_path: &str
 
 // ---------------------------------------------------------------- check
 
-/// 语法 + 语义检查（含模块图）。
+/// 语法 + 语义检查（含模块图）**加**一次代码生成。
+///
+/// 为什么要多跑一遍编译：`as` 的目标未定义、嵌套匿名函数这类错误只在 emit
+/// 阶段才看得见。只做语义检查会让它们拖到 `run` 才暴露，用户以为 `check` 通过
+/// 就没问题了。
 fn check(args: &[String]) -> ExitCode {
     let Some(inv) = parse_args("check", args) else {
         return ExitCode::from(2);
@@ -201,11 +205,26 @@ fn check(args: &[String]) -> ExitCode {
 
     let loader = rua::core::FsLoader::new(root);
     let graph = rua::load_module_graph_with(&entry, &loader, &external);
-    report(&graph, &entry, &inv.path)
+    let Some((warnings, modules, cycles)) = report(&graph, &entry, &inv.path) else {
+        return ExitCode::FAILURE;
+    };
+
+    if build(&inv).is_none() {
+        return ExitCode::FAILURE;
+    }
+
+    if cycles > 0 {
+        println!("检查通过：{modules} 个模块，{warnings} warning(s)，{cycles} 个声明环（已按 SCC 检查）");
+    } else {
+        println!("检查通过：{modules} 个模块，{warnings} warning(s)");
+    }
+    ExitCode::SUCCESS
 }
 
-/// 把模块图的诊断打出来并汇总。
-fn report(graph: &rua::ModuleGraph, entry: &str, path: &str) -> ExitCode {
+/// 把模块图的诊断打出来。有 error 时打印汇总并返回 `None`；
+/// 通过则返回 `(warnings, modules, cycles)`，由调用方决定什么时候说"通过"
+/// —— 因为 `check` 还要再跑一次编译，那时候才敢说。
+fn report(graph: &rua::ModuleGraph, entry: &str, path: &str) -> Option<(usize, usize, usize)> {
     let mut errors = 0usize;
     let mut warnings = 0usize;
 
@@ -230,14 +249,9 @@ fn report(graph: &rua::ModuleGraph, entry: &str, path: &str) -> ExitCode {
     let cycles = graph.cycles.len();
     if errors > 0 {
         eprintln!("\n检查失败：{errors} error(s), {warnings} warning(s)，{modules} 个模块");
-        ExitCode::FAILURE
+        None
     } else {
-        if cycles > 0 {
-            println!("检查通过：{modules} 个模块，{warnings} warning(s)，{cycles} 个声明环（已按 SCC 检查）");
-        } else {
-            println!("检查通过：{modules} 个模块，{warnings} warning(s)");
-        }
-        ExitCode::SUCCESS
+        Some((warnings, modules, cycles))
     }
 }
 

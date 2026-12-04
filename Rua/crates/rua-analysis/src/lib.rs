@@ -228,6 +228,9 @@ pub struct MethodSig {
     pub arity: usize,
     /// 第一个参数是不是 `self`。方法的接收者槽位就是 `r0`。
     pub has_self: bool,
+    /// 显式参数的类型标注，**不含 `self`**，与 `arity` 对齐。
+    /// `None` 表示这个位置没写标注 —— 半强类型里等于 `any`。
+    pub params: Vec<Option<TypeRef>>,
     pub ret: Option<TypeRef>,
 }
 
@@ -248,10 +251,12 @@ impl MethodSig {
         ret: Option<&TypeRef>,
     ) -> Self {
         let has_self = params.first().is_some_and(|p| p.name == "self");
+        let skip = has_self as usize;
         Self {
             name: name.to_string(),
-            arity: params.len() - has_self as usize,
+            arity: params.len() - skip,
             has_self,
+            params: params.iter().skip(skip).map(|p| p.ty.clone()).collect(),
             ret: ret.cloned(),
         }
     }
@@ -972,6 +977,50 @@ impl Analyzer<'_> {
                             ),
                             span,
                         );
+                    } else {
+                        // 参数与返回类型：trait 声明是契约，实现必须对得上。
+                        // `any` / 未标注一律放行 —— 半强类型的约定是"标了才管"，
+                        // 实现比声明写得更宽是允许的，写得更窄不行（会在运行期炸）。
+                        let mut bad: Vec<String> = Vec::new();
+                        {
+                            let al = &self.symbols.aliases;
+                            for (i, (w, g)) in
+                                decl.params.iter().zip(actual.params.iter()).enumerate()
+                            {
+                                let (Some(w), Some(g)) = (w, g) else { continue };
+                                let w = TyRef::resolve(w, al);
+                                let g = TyRef::resolve(g, al);
+                                if w.is_dynamic() || g.is_dynamic() || w.ty == g.ty {
+                                    continue;
+                                }
+                                bad.push(format!(
+                                    "`{}` 的第 {} 个参数类型不符：trait 声明 `{}`，实现 `{}`",
+                                    decl.name,
+                                    i + 1,
+                                    w.ty.display(),
+                                    g.ty.display()
+                                ));
+                            }
+                            if let (Some(w), Some(g)) = (decl.ret.as_ref(), actual.ret.as_ref()) {
+                                let w = TyRef::resolve(w, al);
+                                let g = TyRef::resolve(g, al);
+                                if !(w.is_dynamic() || g.is_dynamic() || w.ty == g.ty) {
+                                    bad.push(format!(
+                                        "`{}` 的返回类型不符：trait 声明 `{}`，实现 `{}`",
+                                        decl.name,
+                                        w.ty.display(),
+                                        g.ty.display()
+                                    ));
+                                }
+                            }
+                        }
+                        for m in bad {
+                            self.error_note(
+                                m,
+                                span,
+                                "trait 声明是契约：实现里的类型要么一致，要么用 `any` 放宽",
+                            );
+                        }
                     }
                 }
             }
@@ -1211,6 +1260,8 @@ pub fn builtin_trait(name: &str) -> Option<TraitInfo> {
         name: name.into(),
         arity,
         has_self: true,
+        // 内建 trait 的签名只有形状，没有具体类型 —— 实现方自己定
+        params: vec![None; arity],
         ret: None,
     };
     let methods: Vec<MethodSig> = match name {

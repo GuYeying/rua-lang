@@ -1586,3 +1586,121 @@ fn main() -> int {
 ";
     assert_eq!(run_int(src), 1);
 }
+
+// ------------------------------------------------- trait 契约与 as 修正
+
+#[test]
+fn as_rejects_wrong_struct_and_panics() {
+    // 回归：`is_dynamic()` 曾把 `Named` 当"不确定"，`as Point` 退化成
+    // 一条 `Move` —— 不比对、不 panic，ADR-012 的断言对用户类型形同虚设。
+    let src = "\
+struct Point { x: int }
+struct Plane { z: int }
+fn wrap(v: any) -> any { v }
+fn main() -> int {
+    let p = wrap(Plane { z: 1 }) as Point;
+    p.x
+}
+";
+    let unit = unit_of(src);
+    let mut vm = Vm::new();
+    let e = vm.call(&unit, "main").unwrap_err();
+    assert!(e.message.contains("不是 Point"), "实际：{}", e.message);
+}
+
+#[test]
+fn as_trait_is_rejected_at_compile_time() {
+    let src = "\
+trait Shape { fn area(self) -> int }
+struct Sq { s: int }
+impl Shape for Sq { fn area(self) -> int { self.s } }
+fn main() {
+    let s = Sq { s: 1 };
+    let t = s as Shape;
+}
+";
+    let program = rua::analyze_source(src);
+    let err = match Compiler::new(Box::new(MemoryLoader::new(Vec::new()))).compile(&program) {
+        Ok(_) => panic!("trait 不能当 as 的目标，应该编译失败"),
+        Err(e) => e,
+    };
+    assert!(err.message.contains("不能用于 trait"), "实际：{}", err.message);
+}
+
+#[test]
+fn impl_return_type_mismatch_is_rejected() {
+    let src = "\
+trait Shape { fn area(self) -> int }
+struct Sq { s: int }
+impl Shape for Sq { fn area(self) -> string { \"x\" } }
+fn main() {}
+";
+    let e = analyze_errors(src);
+    assert!(e.contains("返回类型不符"), "实际：{e}");
+}
+
+#[test]
+fn impl_param_type_mismatch_is_rejected() {
+    let src = "\
+trait Scale { fn mul(self, k: float) -> int }
+struct Sq { s: int }
+impl Scale for Sq { fn mul(self, k: string) -> int { 0 } }
+fn main() {}
+";
+    let e = analyze_errors(src);
+    assert!(e.contains("第 1 个参数类型不符"), "实际：{e}");
+}
+
+#[test]
+fn impl_can_widen_its_signature_to_any() {
+    let src = "\
+trait Shape { fn area(self) -> int }
+struct Sq { s: int }
+impl Shape for Sq { fn area(self) -> any { 7 } }
+fn main() -> int {
+    let q = Sq { s: 0 };
+    q.area()
+}
+";
+    assert_eq!(run_int(src), 7);
+}
+
+#[test]
+fn trait_object_method_returns_declared_type() {
+    let src = "\
+trait Shape { fn area(self) -> string }
+struct Sq { s: int }
+impl Shape for Sq { fn area(self) -> string { \"x\" } }
+fn want_int(s: impl Shape) -> int { s.area() }
+fn main() {}
+";
+    let e = analyze_errors(src);
+    assert!(e.contains("返回值类型不匹配"), "实际：{e}");
+}
+
+#[test]
+fn trait_method_arg_type_is_checked() {
+    let src = "\
+trait Adder { fn add(self, o: int) -> int }
+struct Sq { s: int }
+impl Adder for Sq { fn add(self, o: int) -> int { o } }
+fn run(a: impl Adder) -> int { a.add(\"x\") }
+fn main() {}
+";
+    let e = analyze_errors(src);
+    assert!(e.contains("参数类型不匹配"), "实际：{e}");
+}
+
+#[test]
+fn inherent_method_arg_type_is_checked() {
+    let src = "\
+struct P { x: int }
+impl P { fn plus(self, n: int) -> int { self.x + n } }
+fn main() -> int {
+    let p = P { x: 1 };
+    p.plus(\"x\")
+}
+";
+    let e = analyze_errors(src);
+    assert!(e.contains("参数类型不匹配"), "实际：{e}");
+}

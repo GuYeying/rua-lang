@@ -532,18 +532,34 @@ impl<'a> Infer<'a> {
         )
     }
 
-    /// 找 `impl 目标 { fn 方法 }` 的签名。
+    /// 找方法的签名。两级查找：
+    ///
+    /// 1. `impl 目标 { fn 方法 }`（固有方法、以及 trait 实现里那份）
+    /// 2. 落空且目标是 trait 名时，用 **trait 声明**里的签名
+    ///
+    /// 第 2 级是为了 `impl Shape` 形参和 trait 对象：`s.area()` 的接收者静态类型
+    /// 是 `Named("Shape")`，`symbols.impls` 里没有 target 为 `Shape` 的项，
+    /// 以前只能落到 `Dynamic`。trait 声明里明明写了 `-> int`，没理由不用。
     ///
     /// `target` 用末段比对（`game::entity::Player` 与 `Player` 是一回事），
     /// 与 §3.6.1 的 trait 检查同一套约定。
     fn method_sig(&self, target: &str, method: &str) -> Option<MethodSig> {
         let want = target.rsplit("::").next().unwrap_or(target);
-        self.symbols
+        if let Some(m) = self
+            .symbols
             .impls
             .iter()
             .filter(|i| i.target.rsplit("::").next().unwrap_or(&i.target) == want)
             .flat_map(|i| i.methods.iter())
             .find(|m| m.name == method)
+        {
+            return Some(m.clone());
+        }
+        self.symbols
+            .traits
+            .iter()
+            .find(|(n, _)| n.as_str() == target || n.rsplit("::").next() == Some(want))
+            .and_then(|(_, t)| t.methods.iter().find(|m| m.name == method))
             .cloned()
     }
 }
@@ -875,13 +891,36 @@ impl FnScope<'_, '_> {
 
             ExprKind::MethodCall { recv, name, args, .. } => {
                 let r = self.expr(recv);
-                for a in args {
-                    self.expr(a);
-                }
-                // 接收者类型已知就查方法的返回类型；trait 方法全虚，不猜（§3.5）
+                let arg_tys: Vec<TyRef> = args.iter().map(|a| self.expr(a)).collect();
+                // 接收者类型已知就查方法签名：返回类型与**实参**都能查。
+                //
+                // 实参这一半是补上的：以前只取返回类型，`a.add("x")`（`add` 要 `int`）
+                // 一声不响地过。trait 声明里明明写了参数类型，就是契约。
                 if let Ty::Named(target) = &r.ty {
                     if let Some(sig) = self.owner.method_sig(target, name) {
-                        return self.resolve_opt(&sig.ret);
+                        if arg_tys.len() != sig.arity {
+                            let span = args.last().map(|a| a.span).unwrap_or(recv.span);
+                            self.owner.error(
+                                format!(
+                                    "`{name}` 需要 {} 个参数，实际传了 {} 个",
+                                    sig.arity,
+                                    arg_tys.len()
+                                ),
+                                span,
+                            );
+                        } else {
+                            for (i, got) in arg_tys.iter().enumerate() {
+                                let Some(pt) = &sig.params[i] else { continue };
+                                if pt.is_impl {
+                                    self.impl_bound(&pt.name, got, args[i].span);
+                                } else {
+                                    let al = self.owner.aliases;
+                                    let want = TyRef::resolve(pt, al);
+                                    self.check_value(got, &want, args[i].span, "参数");
+                                }
+                            }
+                        }
+                        return self.owner.resolve_opt(&sig.ret);
                     }
                 }
                 TyRef::new(Ty::Dynamic)
