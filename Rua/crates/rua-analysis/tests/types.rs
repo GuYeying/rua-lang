@@ -581,3 +581,33 @@ fn outer(n: int) -> any? {
 ";
     assert!(errors(src).is_empty(), "{:?}", errors(src));
 }
+
+#[test]
+fn result_takes_no_type_args() {
+    // Rua 没有泛型：`Result<int, string>` 以前被静默接受，两个参数一个都没验
+    let e = errors("fn f() -> Result<int, string> { return Ok(1); }\n");
+    assert!(e.iter().any(|m| m.contains("`Result` 不接受类型参数")), "{e:?}");
+}
+
+#[test]
+fn named_type_takes_no_type_args() {
+    let e = errors("struct P { x: int }\nfn f(p: P<int>) -> int { return p.x; }\n");
+    assert!(e.iter().any(|m| m.contains("不接受类型参数")), "{e:?}");
+}
+
+#[test]
+fn nullable_may_be_compared_with_none() {
+    let src = "\
+fn maybe(n: int) -> int? {
+    if n < 0 { return None; }
+    return n;
+}
+
+fn main() -> int {
+    let v = maybe(1);
+    if v == None { return 1; }
+    return 0;
+}
+";
+    assert!(errors(src).is_empty(), "{:?}", errors(src));
+}

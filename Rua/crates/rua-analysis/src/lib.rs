@@ -1322,6 +1322,23 @@ pub(crate) fn check_type_ref(k: &KnownTypes, r: &TypeRef, out: &mut Vec<Diagnost
         );
         return;
     }
+    // Rua 没有泛型（ADR-001）：只有 `array` / `dict` 能带实参，其余名字带了
+    // 就是写错了。以前这里静默忽略 —— `Result<int, string>` 能过检查，
+    // 两个参数一个都没验，`p: P<int>` 也一样。
+    if !r.args.is_empty() {
+        if short_name(&r.name) == "Result" {
+            out.push(
+                Diagnostic::error("`Result` 不接受类型参数".to_string(), r.span)
+                    .with_note("它就是普通字典（`#{ \"ok\": true, \"value\": ... }`）；取值要 `as`"),
+            );
+        } else {
+            out.push(
+                Diagnostic::error(format!("`{}` 不接受类型参数", r.name), r.span)
+                    .with_note("Rua 没有泛型；容器只有 `array<T>` 和 `dict<K, V>`"),
+            );
+        }
+        return;
+    }
     if !k.has(&r.name) {
         out.push(
             Diagnostic::error(format!("未定义的类型 `{}`", r.name), r.span)
