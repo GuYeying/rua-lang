@@ -60,7 +60,7 @@ Suit::Spades  →  Object { desc: Suit, "$tag": 1 }
 | 步 | 内容 | 状态 |
 | --- | --- | --- |
 | 1 | 单元变体：构造 + 存储 + `type_of` + `as` | ✅ 完成 |
-| 2 | 载荷变体：Tuple / Struct 的构造与字段布局 | 未开始 |
+| 2 | 载荷变体：Tuple / Struct 的构造与字段布局 | ✅ 完成 |
 | 3 | 变体模式：`match s { Suit::Hearts => }` | 未开始 |
 | 4 | 穷尽检查：变体集合封闭，不需要 `_` | 未开始 |
 | 5 | `Result` 迁移：`Ok` / `Err` 从 `Builtin` 降成标准库 enum | 未开始 |
@@ -69,14 +69,29 @@ Suit::Spades  →  Object { desc: Suit, "$tag": 1 }
 
 ## 3. 第 1 步的实现要点
 
-- `EnumInfo.variants: Vec<VariantInfo>`，`VariantInfo { name, tag, shape, span }`，`VariantShape` 分 `Unit` / `Tuple(Vec<String>)` / `Struct(Vec<(String, String)>)`。载荷只留类型**名字**，`?` / `dyn` 修饰等第 2 步再细化。
+- `EnumInfo.variants: Vec<VariantInfo>`，`VariantInfo { name, tag, shape, span }`，`VariantShape` 分 `Unit` / `Tuple(Vec<TypeRef>)` / `Struct(Vec<(String, TypeRef)>)` —— 载荷保留完整 `TypeRef`（容器实参、`?`、`dyn` 都在里面），构造点才能做真正的类型检查。
 - 分析层：`Suit::Hearts` 的静态类型推导为 `Ty::Named(<enum 全名>)`。
 - 建表：enum 与 struct 共用同一个 `pending` 队列；descriptor 的字段区只有 `$tag`（`Kind::Int`，offset 0）。
 - emit：`NewObject` + `InitField($tag)`，零新操作码。构造用的临时槽在返回前 `free_to(mark)` 还掉 —— 调用窗口依赖 `next == dst + 1`，多占一个槽会让后续实参错位（踩过一次，`reflect::get(Suit::Hearts, "$tag")` 直接触发断言）。
 - 三条诊断：变体名写错（列出全部变体）、载荷变体（明确"还没实现"，不能静默拼出只有 `$tag` 的对象）、单元变体后加括号（"不是函数"）。
 
+## 3b. 第 2 步的实现要点
+
+**字段布局**：`$tag` + 所有变体载荷的并集，**按字段名去重**。`Move(int, int)` 的载荷叫 `$0` / `$1`，`Point { x, y }` 的叫 `x` / `y`。同名共享槽（同一时刻只有一个变体活跃），不做按"最大变体"裁剪的真 union —— descriptor 描述的是整个类型，字段名必须能被 `GetFieldDyn` 找到，而同一 offset 属于哪个变体在 descriptor 里表达不了。代价是空间等于各变体载荷之和，换的是零歧义。
+
+**载荷字段的 `Kind` 一律 `Object`**：同名不同型（`A { x: int }` / `B { x: string }`）只能退成 Object；GC 按 `ref_slots` 扫，不看这个字段，宽松一点不会漏扫。
+
+**`layout_hash`** 现在算：`$tag` + 每个变体的 `($名字, #载荷个数)` + 每个载荷字段的 `(字段名, 类型名)`。增删变体、重排、改载荷个数或类型都等于改 ABI。
+
+**字段读取的静态类型**：`p.x` 一律 `Ty::Dynamic`。因为 `p` 可能是别的变体，那个槽还是空的；若静态给 `int`，`p.x * 10` 会在 `p` 是 `Quit` 时按整数快路径崩，把"用户忘了判 tag"藏进运行期。这是半强类型"标了才管"的直接推论，也是 ADR-024 的延伸。
+
+**构造的两条入口**：元组变体走 `Call`（`Msg::Move(1, 2)`，AST 上是"调用"），结构变体走 `StructLit`（`Msg::Point { x: 7 }`）。两条都要在"当成未知函数 / 未知类型"之前拦 —— 否则用户写对了名字却收到「未知函数 `Msg::Move`」。
+
+**四条新诊断**：载荷个数不符、载荷类型不符、结构变体缺字段 / 多字段、括号用错（元组用 `{}` 或结构用 `()`）。
+
 ## 4. 验证
 
-- `cargo test -q --workspace`：**341** 全过（原 334 + 7 个新 enum 测试）。
-- `examples/*.rua` 12 个全过（新增 `enum.rua`）；`doc/examples/all.rua` 末行 `6`。
-- 手工：tag `0/1/2` 正确；`reflect::name(type_of(...))` 返回 `Suit`；`as Suit` 恒真；字段区只有 `$tag`。
+- `cargo test -q --workspace`：**345** 全过（第 1 步后 341，第 2 步净增 4）。
+- `examples/*.rua` 12 个全过；`doc/examples/all.rua` 末行 `6`。
+- 手工：`Msg` 四个变体的 tag 是 `0/1/2/3`；`Move(3, 4)` 的 `$0=3`、`$1=4`；`Point { x: 7, y: 8 }` 的 `p.x=7`、`p.y=8`；字段区 `["$tag", "$0", "$1", "x", "y"]`。
+- 诊断逐条验过：个数、类型、缺字段、多字段、括号用错、单元变体加括号、变体名拼错。

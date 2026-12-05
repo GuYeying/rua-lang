@@ -1,36 +1,47 @@
-// enum：单元变体（构造 + 存储）
+// enum：单元变体 + 载荷变体
 //
 // 现在支持到这一层：
-//   * `Suit::Hearts` 拼出 `Object { desc: Suit, $tag: 0 }`
-//   * 静态类型就是 `Suit`：能标注（`let h: Suit = ...`）、能 `as Suit`、
-//     `reflect::type_of` 拿到的是 `Suit` 而不是 `any`
-//   * `$tag` 按声明顺序从 0 编，和 Rust 一致
+//   * `Suit::Hearts` → `Object { desc: Suit, $tag: 0 }`
+//   * `Msg::Move(3, 4)` → 载荷按位置写进 `$0` / `$1`
+//   * `Msg::Point { x: 7, y: 8 }` → 载荷用字段名
+//   * 静态类型就是那个 enum：能标注、能 `as`、`type_of` 拿得到
+//   * `$tag` 按声明顺序从 0 编
 //
-// 还没接：带载荷的变体（`Move(int, int)`）、`match` 上的变体模式、
-// 穷尽检查。所以下面判断变体只能读 `$tag` —— 等变体模式接上，
-// `label` 就能直接写成 `match s { Suit::Hearts => "hearts", ... }`。
+// 还没接：`match` 上的变体模式、穷尽检查。所以判断变体只能读 `$tag`，
+// 等变体模式接上，`label` 就能直接写成 `match m { Msg::Quit => ..., ... }`。
+//
+// 注意：`m.x` 的静态类型是 `any` —— 别的变体没有 `x`，可能读到空槽。
+// 要进确定类型的运算，得 `as int` 断言（半强类型：标了才管）。
 
-enum Suit { Hearts, Spades, Clubs }
-enum Direction { North, East, South, West }
+enum Msg {
+    Quit,
+    Move(int, int),
+    Say(string),
+    Point { x: int, y: int },
+}
 
-fn label(s: Suit) -> string {
-    match reflect::get(s, "$tag") as int {
-        0 => "hearts",
-        1 => "spades",
-        _ => "clubs",
-    }
+fn tag_of(m: Msg) -> int {
+    reflect::get(m, "$tag") as int
 }
 
 fn main() {
-    let h: Suit = Suit::Hearts;
-    print(label(h));
-    print(label(Suit::Spades));
-    print(label(Suit::Clubs));
+    let m = Msg::Move(3, 4);
+    let p = Msg::Point { x: 7, y: 8 };
 
-    // tag 就是 `$tag` 字段
-    print(reflect::get(Suit::Clubs, "$tag"));
+    print(tag_of(Msg::Quit));
+    print(tag_of(m));
+    print(tag_of(Msg::Say("hi")));
+    print(tag_of(p));
 
-    // 每个 enum 是独立的类型身份
-    print(reflect::name(reflect::type_of(Direction::West)));
-    print(h as Suit);
+    // 元组载荷按位置
+    print(reflect::get(m, "$0"));
+    print(reflect::get(m, "$1"));
+
+    // 结构变体的字段名直接用
+    print(p.x);
+    print(p.y);
+
+    // descriptor 的字段区是所有变体载荷的并集（同名字段共享）
+    print(reflect::fields(reflect::type_of(m)));
+    print(reflect::name(reflect::type_of(p)));
 }

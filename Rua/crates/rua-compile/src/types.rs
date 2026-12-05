@@ -327,31 +327,49 @@ pub fn build(
                 (fields, raw, TypeKind::Struct)
             }
             Pending::Enum(info) => {
-                // 这一层只接单元变体：字段区就是 `$tag` 一个 int。
-                // 载荷（Tuple / Struct 变体）还没接 —— 接的时候字段区扩成
-                // `$tag` + 最长变体的 `$0..$n`，`kind` 会随载荷类型变化，
-                // `ref_slots` 也要从 `NO_REF_SLOTS` 换成真实清单。
+                // 字段区 = `$tag` + 所有变体的载荷字段。载荷字段**按名字去重**：
+                // `A { x }` 与 `B { x }` 共享一个 offset，`Msg::Move(1, 2)` 的
+                // `$0` 和 `Msg::Resize(3, 4)` 的 `$0` 也是同一个。
+                //
+                // 不做真正的 union（不按"最大变体"裁剪）是刻意的：descriptor
+                // 描述的是整个类型，字段名必须能被 `GetFieldDyn` 找到，而
+                // 同一个 offset 属于哪个变体在 descriptor 里表达不了。代价是
+                // 空间等于各变体载荷之和，换的是零歧义。
                 let mut fields = vec![FieldDesc {
                     name: names.intern("$tag"),
                     offset: 0,
                     kind: Kind::Int,
                 }];
-                for (i, v) in info.variants.iter().enumerate() {
-                    if v.shape != rua_analysis::VariantShape::Unit {
-                        // 载荷还没接：在 descriptor 里留个占位字段，免得
-                        // `Suit::Drink(5)` 这种写法撞上"没有字段"的怪错。
+                let mut used: Vec<String> = vec!["$tag".to_string()];
+                // 变体名与 arity 先入 hash：增删、重排、改载荷个数都等于改 ABI
+                let mut raw: Vec<(String, String)> = vec![("$tag".to_string(), "int".to_string())];
+                for v in &info.variants {
+                    raw.push((format!("${}", v.name), format!("#{}", v.shape.arity())));
+                }
+                for v in &info.variants {
+                    for i in 0..v.shape.arity() {
+                        let Some(fname) = v.shape.field_name(i) else {
+                            continue;
+                        };
+                        if used.contains(&fname) {
+                            continue;
+                        }
+                        used.push(fname.clone());
+                        // 同名不同型（`A { x: int }` / `B { x: string }`）只能退成
+                        // Object；干脆一律 Object —— GC 按 `ref_slots` 扫，
+                        // 不看这个字段，宽松一点不会漏扫。
                         fields.push(FieldDesc {
-                            name: names.intern(&format!("${i}")),
+                            name: names.intern(&fname),
                             offset: (fields.len() as u32) * 16,
                             kind: Kind::Object,
                         });
+                        let ty = v
+                            .shape
+                            .field_ty(i)
+                            .map(|t| t.name.clone())
+                            .unwrap_or_default();
+                        raw.push((fname, ty));
                     }
-                }
-                // 变体集合与顺序都进 hash：增删变体、重排变体都等于改 ABI，
-                // 旧缓存必须整体失效，否则旧值会按新 tag 被解读成另一个变体。
-                let mut raw: Vec<(String, String)> = vec![("$tag".to_string(), "int".to_string())];
-                for v in &info.variants {
-                    raw.push((format!("${}", v.name), "unit".to_string()));
                 }
                 (fields, raw, TypeKind::Enum)
             }

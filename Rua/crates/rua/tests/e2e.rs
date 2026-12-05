@@ -2429,13 +2429,70 @@ fn enum_unknown_variant_is_reported() {
     assert!(msg.contains("没有变体 `C`") && msg.contains("A, B"), "{msg}");
 }
 
-/// 载荷变体：构造还没接，必须明确说，不能静默拼出一个只有 `$tag` 的对象。
+/// 元组载荷按位置写进 `$0` / `$1`，`$tag` 同时写。
 #[test]
-fn enum_payload_variant_is_explicitly_unsupported() {
-    let msg = compile_err(
-        "enum M { Quit, Move(int, int) }\nfn main() {\n    let m = M::Move(1, 2);\n}\n",
+fn enum_tuple_payload_is_stored() {
+    let src = r#"
+enum Msg { Quit, Move(int, int) }
+fn main() -> int {
+    let m = Msg::Move(3, 4);
+    (reflect::get(m, "$0") as int) * 10 + (reflect::get(m, "$1") as int)
+}
+"#;
+    assert_eq!(run_int(src), 34);
+}
+
+/// 结构变体的字段名直接可用，和 struct 共用同一个字段区。
+///
+/// `p.x` 静态是 `any`（其它变体没有 `x`，可能读到空槽），所以进 `int`
+/// 运算前要 `as int` —— 这正是半强类型该有的样子。
+#[test]
+fn enum_struct_payload_uses_field_names() {
+    let src = r#"
+enum Msg { Quit, Point { x: int, y: int } }
+fn main() -> int {
+    let p = Msg::Point { x: 7, y: 8 };
+    (p.x as int) * 10 + (p.y as int)
+}
+"#;
+    assert_eq!(run_int(src), 78);
+}
+
+/// 载荷的个数与类型都要对得上。
+#[test]
+fn enum_payload_arity_and_type_are_checked() {
+    let arity =
+        compile_err("enum M { Move(int, int) }\nfn main() {\n    let m = M::Move(1);\n}\n");
+    assert!(
+        arity.contains("2 个载荷") && arity.contains("1 个"),
+        "{arity}"
     );
-    assert!(msg.contains("带载荷"), "{msg}");
+
+    let ty =
+        compile_err("enum M { Move(int, int) }\nfn main() {\n    let m = M::Move(\"a\", 1);\n}\n");
+    assert!(ty.contains("载荷类型不匹配"), "{ty}");
+}
+
+/// 结构变体的字段多了或少了，都要点名是哪个变体。
+#[test]
+fn enum_struct_payload_fields_are_checked() {
+    let miss =
+        compile_err("enum M { P { x: int, y: int } }\nfn main() {\n    let p = M::P { x: 1 };\n}\n");
+    assert!(miss.contains("缺少字段 y") && miss.contains("M::P"), "{miss}");
+
+    let extra =
+        compile_err("enum M { P { x: int } }\nfn main() {\n    let p = M::P { x: 1, z: 2 };\n}\n");
+    assert!(extra.contains("没有字段 `z`"), "{extra}");
+}
+
+/// 括号写错：元组变体用了 `{}`、结构变体用了 `()`，都要指出该用哪种。
+#[test]
+fn enum_variant_brackets_are_checked() {
+    let a = compile_err("enum M { Move(int) }\nfn main() {\n    let m = M::Move { a: 1 };\n}\n");
+    assert!(a.contains("不是结构变体"), "{a}");
+
+    let b = compile_err("enum M { P { x: int } }\nfn main() {\n    let p = M::P(1);\n}\n");
+    assert!(b.contains("结构变体"), "{b}");
 }
 
 /// 单元变体后面多写括号：它不是一个函数。

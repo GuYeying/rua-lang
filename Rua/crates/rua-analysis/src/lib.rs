@@ -239,17 +239,46 @@ pub struct VariantInfo {
 
 /// 变体的载荷形状。
 ///
-/// 载荷类型现在只留名字（`TypeRef` 的 `name`），没带 `?` / `dyn` 这些修饰：
-/// 单元变体已经足够跑通构造与存储；载荷的静态检查等这一层稳了再接，
-/// 那时候再换成带修饰的表示，改这一处就够。
+/// 载荷留着完整的 `TypeRef`（而不是只留名字）：容器实参（`array<int>`）、
+/// 可空（`int?`）、`dyn` 都在里面，构造点的类型检查才能和 struct 字面量
+/// 一样严。`TypeRef` 是语法层的节点，别名字面量在检查时再展开。
 #[derive(Debug, Clone, PartialEq)]
 pub enum VariantShape {
     /// `A`：没有载荷，拼起来只有一个对象头 + `$tag`。
     Unit,
-    /// `B(int, string)`：`$0` / `$1` 按位置。
-    Tuple(Vec<String>),
+    /// `B(int, string)`：字段名是 `$0` / `$1`，按位置。
+    Tuple(Vec<TypeRef>),
     /// `C { x: int }`：字段名就是源码里的名字。
-    Struct(Vec<(String, String)>),
+    Struct(Vec<(String, TypeRef)>),
+}
+
+impl VariantShape {
+    /// 载荷字段的个数（命名字段与位置字段都算）。
+    pub fn arity(&self) -> usize {
+        match self {
+            VariantShape::Unit => 0,
+            VariantShape::Tuple(tys) => tys.len(),
+            VariantShape::Struct(fs) => fs.len(),
+        }
+    }
+
+    /// 第 `i` 个载荷字段的**字段名**：位置字段是 `$0`，命名字段是源码名。
+    pub fn field_name(&self, i: usize) -> Option<String> {
+        match self {
+            VariantShape::Unit => None,
+            VariantShape::Tuple(_) => Some(format!("${i}")),
+            VariantShape::Struct(fs) => fs.get(i).map(|(n, _)| n.clone()),
+        }
+    }
+
+    /// 第 `i` 个载荷字段的类型引用。
+    pub fn field_ty(&self, i: usize) -> Option<&TypeRef> {
+        match self {
+            VariantShape::Unit => None,
+            VariantShape::Tuple(tys) => tys.get(i),
+            VariantShape::Struct(fs) => fs.get(i).map(|(_, t)| t),
+        }
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -713,9 +742,7 @@ impl Analyzer<'_> {
                         }
                         let shape = match &v.kind {
                             VariantKind::Unit => VariantShape::Unit,
-                            VariantKind::Tuple(tys) => {
-                                VariantShape::Tuple(tys.iter().map(|t| t.name.clone()).collect())
-                            }
+                            VariantKind::Tuple(tys) => VariantShape::Tuple(tys.clone()),
                             VariantKind::Struct(fields) => {
                                 let mut seen: Vec<&str> = Vec::new();
                                 for f in fields {
@@ -733,7 +760,7 @@ impl Analyzer<'_> {
                                 VariantShape::Struct(
                                     fields
                                         .iter()
-                                        .map(|f| (f.name.clone(), f.ty.name.clone()))
+                                        .map(|f| (f.name.clone(), f.ty.clone()))
                                         .collect(),
                                 )
                             }

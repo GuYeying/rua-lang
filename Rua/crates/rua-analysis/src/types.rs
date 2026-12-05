@@ -26,7 +26,9 @@ use rua_syntax::ast::{
 };
 use rua_syntax::{Diagnostic, Span};
 
-use crate::{ExternalSymbols, FnSig, KnownTypes, MethodSig, Symbols, TypeAliasInfo, short_name};
+use crate::{
+    ExternalSymbols, FnSig, KnownTypes, MethodSig, Symbols, TypeAliasInfo, VariantShape, short_name,
+};
 
 // ---------------------------------------------------------------- 类型
 
@@ -759,8 +761,32 @@ impl<'a> Infer<'a> {
                 );
                 Ty::Dynamic
             }
-            // 不是本模块已知 struct（trait 对象 / 外部类型）：不猜
-            None => Ty::Dynamic,
+            // 不是本模块已知 struct（trait 对象 / 外部类型）：不猜。
+            // enum 是唯一的例外：它的载荷字段能读，但静态一律 Dynamic。
+            //
+            // 同一时刻只有一个变体活跃：`Quit` 的 `x` 槽是 None。若静态给出
+            // `int`，`p.x * 10` 会在 `p` 是 Quit 时按整数快路径崩，等于把
+            // "用户忘了判 tag"藏进运行期。半强类型的规矩是"标了才管"，
+            // 这里推不出来就不标。
+            None => {
+                let in_enum = self.symbols.enum_info(name).map(|info| {
+                    info.variants.iter().any(|v| {
+                        (0..v.shape.arity())
+                            .any(|i| v.shape.field_name(i).as_deref() == Some(field))
+                    })
+                });
+                match in_enum {
+                    Some(true) => Ty::Dynamic,
+                    Some(false) => {
+                        self.error(
+                            format!("enum `{}` 没有字段 `{}`", last_seg(name), field),
+                            span,
+                        );
+                        Ty::Dynamic
+                    }
+                    None => Ty::Dynamic,
+                }
+            }
         }
     }
 
@@ -1321,6 +1347,51 @@ impl FnScope<'_, '_> {
                     if let Some(sig) = self.resolve_fn(&full) {
                         return self.call_sig(&sig, &full, args, &arg_tys, e.span);
                     }
+                    // `Msg::Move(1, 2)`：enum 的载荷变体构造。
+                    //
+                    // 放在函数之后：用户真写了个 `mod Msg { fn Move }` 时，
+                    // 函数优先（和 `reflect::name` 的优先级规则一致）。
+                    if p.segments.len() == 2 {
+                        let hit = self
+                            .owner
+                            .symbols
+                            .enum_variant(&p.segments[0], &p.segments[1])
+                            .map(|(f, v)| (f.to_string(), v.name.clone(), v.shape.clone()));
+                        if let Some((en_full, vname, shape)) = hit {
+                            let q = format!("{}::{vname}", p.segments[0]);
+                            match &shape {
+                                VariantShape::Unit => self.owner.error(
+                                    format!("`{q}` 是 enum 变体，不是函数：去掉括号直接写 `{q}`"),
+                                    e.span,
+                                ),
+                                VariantShape::Struct(_) => self.owner.error(
+                                    format!("`{q}` 是结构变体，要用 `{q} {{ ... }}` 构造"),
+                                    e.span,
+                                ),
+                                VariantShape::Tuple(_) => {
+                                    if shape.arity() != args.len() {
+                                        self.owner.error(
+                                            format!(
+                                                "`{q}` 需要 {} 个载荷，实际传了 {} 个",
+                                                shape.arity(),
+                                                args.len()
+                                            ),
+                                            e.span,
+                                        );
+                                    } else {
+                                        for i in 0..shape.arity() {
+                                            let Some(t) = shape.field_ty(i) else { continue };
+                                            let want = TyRef::resolve(t, self.owner.aliases);
+                                            self.check_value(
+                                                &arg_tys[i], &want, args[i].span, "载荷",
+                                            );
+                                        }
+                                    }
+                                }
+                            }
+                            return TyRef::new(Ty::Named(en_full));
+                        }
+                    }
                     let method = p.last().to_string();
                     let target = p.segments[p.segments.len() - 2].clone();
                     if let Some(sig) = self.owner.method_sig(&target, &method) {
@@ -1442,6 +1513,62 @@ impl FnScope<'_, '_> {
             }
 
             ExprKind::StructLit { path, fields } => {
+                // `Msg::Move { x: 1 }`：enum 的结构变体。
+                //
+                // 必须先于"把路径当类型名"那一步：`qualify("Msg::Move")` 会
+                // 得到一个不存在的类型名，`struct_field_tys` 查不到，于是静默
+                // 放行成 `Ty::Named("Msg::Move")` —— 那个类型的值永远造不出来。
+                if path.segments.len() == 2 {
+                    let hit = self
+                        .owner
+                        .symbols
+                        .enum_variant(&path.segments[0], &path.segments[1])
+                        .map(|(f, v)| (f.to_string(), v.name.clone(), v.shape.clone()));
+                    if let Some((en_full, vname, shape)) = hit {
+                        if let VariantShape::Struct(fs) = &shape {
+                            for f in fields {
+                                let v = self.expr(&f.value);
+                                match fs.iter().find(|(n, _)| n == &f.name) {
+                                    Some((_, want)) => {
+                                        let want = TyRef::resolve(want, self.owner.aliases);
+                                        self.check_value(&v, &want, f.value.span, "字段");
+                                    }
+                                    None => self.owner.error(
+                                        format!(
+                                            "enum 变体 `{}::{vname}` 没有字段 `{}`",
+                                            path.segments[0], f.name
+                                        ),
+                                        f.span,
+                                    ),
+                                }
+                            }
+                            let missing: Vec<String> = fs
+                                .iter()
+                                .map(|(n, _)| n.clone())
+                                .filter(|n| !fields.iter().any(|f| &f.name == n))
+                                .collect();
+                            if !missing.is_empty() {
+                                self.owner.error(
+                                    format!(
+                                        "enum 变体 `{}::{vname}` 缺少字段 {}",
+                                        path.segments[0],
+                                        missing.join(", ")
+                                    ),
+                                    e.span,
+                                );
+                            }
+                        } else {
+                            self.owner.error(
+                                format!(
+                                    "enum 变体 `{}::{vname}` 不是结构变体，要用 `(...)` 构造",
+                                    path.segments[0]
+                                ),
+                                e.span,
+                            );
+                        }
+                        return TyRef::new(Ty::Named(en_full));
+                    }
+                }
                 // 限定名：`mod a` 里写 `Point` 要能落到 `a::Point`（ADR-023）
                 let name = self.owner.qualify(&path.segments.join("::"));
                 let shown = last_seg(&name).to_string();

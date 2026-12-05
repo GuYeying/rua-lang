@@ -1811,22 +1811,43 @@ impl<'a> FnCompiler<'a> {
         span: Span,
     ) -> Result<(), CompileError> {
         if let ExprKind::Path(path) = &callee.kind {
-            // `Msg::Move(1, 2)` / `Suit::Hearts()`：enum 变体被当函数调。
+            // `Msg::Move(1, 2)`：enum 元组变体的构造；`Suit::Hearts()`：多写了括号。
             //
             // 必须在 `resolve` 之前拦 —— 走到 `resolve` 只会得到"未知函数"，
-            // 而写对变体名的人最不需要这句话。两种情形分开报：
-            // 带载荷的（构造没实现）、不带载荷的（多写了括号）。
+            // 而写对变体名的人最不需要这句话。
             if path.segments.len() == 2 {
-                if let Some((_, v)) =
-                    self.symbols
-                        .enum_variant(&path.segments[0], &path.segments[1])
-                {
-                    let q = format!("{}::{}", path.segments[0], path.segments[1]);
-                    return Err(CompileError::new(if v.shape == rua_analysis::VariantShape::Unit {
-                        format!("`{q}` 是 enum 变体，不是函数：去掉括号直接写 `{q}`")
-                    } else {
-                        format!("变体 `{q}` 带载荷，构造还没实现（现在只支持单元变体）")
-                    }));
+                let hit = self
+                    .symbols
+                    .enum_variant(&path.segments[0], &path.segments[1])
+                    .map(|(f, v)| (f.to_string(), v.name.clone(), v.tag, v.shape.clone()));
+                if let Some((full, vname, tag, shape)) = hit {
+                    let q = format!("{}::{vname}", path.segments[0]);
+                    match &shape {
+                        rua_analysis::VariantShape::Unit => {
+                            return Err(CompileError::new(format!(
+                                "`{q}` 是 enum 变体，不是函数：去掉括号直接写 `{q}`"
+                            )));
+                        }
+                        rua_analysis::VariantShape::Struct(_) => {
+                            return Err(CompileError::new(format!(
+                                "变体 `{q}` 是结构变体，要用 `{q} {{ ... }}` 构造"
+                            )));
+                        }
+                        rua_analysis::VariantShape::Tuple(tys) => {
+                            if tys.len() != args.len() {
+                                return Err(CompileError::new(format!(
+                                    "变体 `{q}` 需要 {} 个载荷，实际传了 {} 个",
+                                    tys.len(),
+                                    args.len()
+                                )));
+                            }
+                            let ti = self.types.by_name(&full).ok_or_else(|| {
+                                CompileError::new(format!("enum `{full}` 没有 descriptor"))
+                            })?;
+                            self.variant_tuple(dst, ti, tag, args, span)?;
+                            return Ok(());
+                        }
+                    }
                 }
             }
             if let Some(idx) = self.index.resolve(path) {
@@ -2043,6 +2064,28 @@ impl<'a> FnCompiler<'a> {
         fields: &[rua_syntax::ast::FieldInit],
         span: Span,
     ) -> Result<(), CompileError> {
+        // `Msg::Move { x: 1 }`：enum 的结构变体。
+        //
+        // 放在"把路径当类型名"之前：`qualify_type_name("Msg::Move")` 只会得到
+        // 一个不存在的类型，报「未知类型 `Msg::Move`」—— 但用户写的是对的。
+        if path.segments.len() == 2 {
+            let hit = self
+                .symbols
+                .enum_variant(&path.segments[0], &path.segments[1])
+                .map(|(f, v)| (f.to_string(), v.name.clone(), v.tag, v.shape.clone()));
+            if let Some((en_full, vname, tag, shape)) = hit {
+                let q = format!("{}::{vname}", path.segments[0]);
+                if !matches!(shape, rua_analysis::VariantShape::Struct(_)) {
+                    return Err(CompileError::new(format!(
+                        "变体 `{q}` 不是结构变体，要用 `({q} 的位置载荷)` 构造"
+                    )));
+                }
+                let ti = self.types.by_name(&en_full).ok_or_else(|| {
+                    CompileError::new(format!("enum `{en_full}` 没有 descriptor"))
+                })?;
+                return self.variant_struct(dst, ti, tag, &vname, fields, span);
+            }
+        }
         // 限定名：`mod a` 里写 `Point` 要落到 `a::Point`，不能靠末段名撞
         let full = self.qualify_type_name(&path.segments.join("::"));
         let ti = self.types.by_name(&full).ok_or_else(|| {
@@ -2104,11 +2147,34 @@ impl<'a> FnCompiler<'a> {
         self.types.enum_variant_of(&p.segments[0], &p.segments[1])
     }
 
+    /// enum 值构造的第一半：建对象。
+    ///
+    /// `$tag` 留到最后写 —— 中途 GC 扫到一个还没有 tag 的对象不构成问题，
+    /// 对象在这段时间里没有逃逸（槽只被本函数写，`expr` 期间不会触发安全点）。
+    fn enum_new(&mut self, dst: u8, ti: usize, span: Span) -> Result<(), CompileError> {
+        self.emit(Instr::unary(Op::NewObject, dst, ti as u32), span);
+        Ok(())
+    }
+
+    /// enum 值构造的最后一半：写 `$tag`，把静态类型登记到 `dst`。
+    fn enum_tag(&mut self, dst: u8, ti: usize, tag: u32, span: Span) -> Result<(), CompileError> {
+        let k = self.alloc()?;
+        self.load_const(k, Const::Int(tag as i64), span);
+        let sid = self.symbol("$tag")?;
+        self.emit(Instr::new(Op::InitField, dst, k, 0, sid.0), span);
+        let full = self
+            .names
+            .name_of(self.types.descs[ti].name)
+            .unwrap_or("<enum>")
+            .to_string();
+        self.expr_tys.insert(dst, rua_analysis::Ty::Named(full));
+        Ok(())
+    }
+
     /// 单元变体的构造：`Object { desc: T, $tag: k }`。
     ///
     /// 零新操作码 —— `NewObject` + `InitField` 都是既有指令，`struct` 字面量
-    /// 走的就是这条。载荷变体（`Ok(int)` / `C { x }`）在这一层还不支持，
-    /// 分析层已经把载荷记下来，等构造这一层稳了再接。
+    /// 走的就是这条。
     fn variant_unit(
         &mut self,
         dst: u8,
@@ -2116,34 +2182,76 @@ impl<'a> FnCompiler<'a> {
         tag: u32,
         span: Span,
     ) -> Result<(), CompileError> {
-        let ty_name = self.types.descs[ti].name;
-        let full = self
-            .names
-            .name_of(ty_name)
-            .unwrap_or("<enum>")
-            .to_string();
-        // 载荷变体得先挡住。`Suit::Drink(5)` 在 AST 里是"调用 `Suit::Drink`"，
-        // 走到这里时 tag 已经命中，若不拦，拼出来的对象只有 `$tag` 没有载荷 ——
-        // 那是静默错值，比报错难查得多。
-        if let Some(info) = self.symbols.enum_info(&full) {
-            if let Some(v) = info.variants.iter().find(|v| v.tag == tag) {
-                if v.shape != rua_analysis::VariantShape::Unit {
-                    let short = full.rsplit("::").next().unwrap_or(&full);
-                    return Err(CompileError::new(format!(
-                        "变体 `{short}::{}` 带载荷，构造还没实现（现在只支持单元变体）",
-                        v.name
-                    )));
-                }
-            }
-        }
+        self.enum_new(dst, ti, span)?;
+        self.enum_tag(dst, ti, tag, span)
+    }
 
-        self.emit(Instr::unary(Op::NewObject, dst, ti as u32), span);
-        let k = self.alloc()?;
-        self.load_const(k, Const::Int(tag as i64), span);
-        let sid = self.symbol("$tag")?;
-        self.emit(Instr::new(Op::InitField, dst, k, 0, sid.0), span);
-        self.expr_tys.insert(dst, rua_analysis::Ty::Named(full));
-        Ok(())
+    /// 元组变体的构造：`Msg::Move(1, 2)` → `$0 = 1, $1 = 2, $tag = k`。
+    ///
+    /// 与 `struct_lit` 一样逐个求值、逐个 `InitField`，不预分配载荷槽：
+    /// `InitField` 的 `b` 只要求"装值的槽"，不要求紧邻对象。
+    fn variant_tuple(
+        &mut self,
+        dst: u8,
+        ti: usize,
+        tag: u32,
+        args: &[Expr],
+        span: Span,
+    ) -> Result<(), CompileError> {
+        self.enum_new(dst, ti, span)?;
+        for (i, a) in args.iter().enumerate() {
+            let v = self.expr(a)?;
+            let sid = self.symbol(&format!("${i}"))?;
+            self.emit(Instr::new(Op::InitField, dst, v, 0, sid.0), a.span);
+        }
+        self.enum_tag(dst, ti, tag, span)
+    }
+
+    /// 结构变体的构造：`Msg::Move { x: 1 }` → `x = 1, $tag = k`。
+    ///
+    /// 字段校验与分析层重复了一遍。这不是冗余洁癖：`emit` 拿不到分析阶段的
+    /// 诊断，一个不在 descriptor 里的字段名会让 `symbol()` 报"编译器内部错误"，
+    /// 而这其实是用户写错了名字。
+    fn variant_struct(
+        &mut self,
+        dst: u8,
+        ti: usize,
+        tag: u32,
+        vname: &str,
+        fields: &[rua_syntax::ast::FieldInit],
+        span: Span,
+    ) -> Result<(), CompileError> {
+        let desc = self.types.descs[ti];
+        self.enum_new(dst, ti, span)?;
+        for f in fields {
+            let known = desc
+                .fields
+                .iter()
+                .any(|d| self.names.name_of(d.name) == Some(f.name.as_str()));
+            if !known {
+                let have: Vec<&str> = desc
+                    .fields
+                    .iter()
+                    .filter_map(|d| self.names.name_of(d.name))
+                    .filter(|n| *n != "$tag")
+                    .collect();
+                let short = desc.name;
+                let ename = self
+                    .names
+                    .name_of(short)
+                    .map(|n| n.rsplit("::").next().unwrap_or(n))
+                    .unwrap_or("<enum>");
+                return Err(CompileError::new(format!(
+                    "变体 `{ename}::{vname}` 没有字段 `{}`（它有：{}）",
+                    f.name,
+                    have.join(", ")
+                )));
+            }
+            let v = self.expr(&f.value)?;
+            let sid = self.symbol(&f.name)?;
+            self.emit(Instr::new(Op::InitField, dst, v, 0, sid.0), f.span);
+        }
+        self.enum_tag(dst, ti, tag, span)
     }
 
     /// `c.area()` → 两条路：
