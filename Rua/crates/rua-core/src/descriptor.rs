@@ -92,3 +92,51 @@ impl ClassDescriptor {
         self.trait_impl(trait_sym).is_some()
     }
 }
+
+/// 一条内建 trait 的契约：名字、约定方法名、形状。
+///
+/// **为什么放在 `rua-core`**：这张表有两个消费者，而它们不能互相依赖 ——
+/// `rua-analysis` 用它做 `impl` 的完整性检查，`rua-vm` 用它让 `has` 认得
+/// 结构化实现。放在 core 里，两边读同一份，不会各说各话。
+///
+/// `syntactic` 标记"语法结构会不会自己去调这个方法"：`+` 按名字找 `add`、
+/// `for` 按名字找 `next`、`print` 按名字找 `fmt`。这些结构**不看 trait 声明**，
+/// 所以 `has Add` 也必须认方法表，否则同一个类型在 `+` 上能算、在 `has Add`
+/// 上是假 —— 同一件事两个答案（ADR-034）。
+///
+/// `Drop` / `Debug` 不在 `syntactic` 里：没有语法结构会隐式调它们，`has Drop`
+/// 若也因为"恰好有个叫 drop 的方法"而为真，那就是在说假话。
+#[derive(Clone, Copy, Debug)]
+pub struct BuiltinTrait {
+    pub name: &'static str,
+    pub method: &'static str,
+    /// 方法除 `self` 之外的参数个数。
+    pub arity: usize,
+    /// 返回类型名；`None` 表示不检查（`Iterator::next` 的 `T?` 表达不了）。
+    pub ret: Option<&'static str>,
+    pub syntactic: bool,
+}
+
+pub const BUILTIN_TRAITS: &[BuiltinTrait] = &[
+    BuiltinTrait { name: "Display", method: "fmt", arity: 0, ret: Some("string"), syntactic: true },
+    BuiltinTrait { name: "Debug", method: "debug", arity: 0, ret: Some("string"), syntactic: false },
+    BuiltinTrait { name: "Drop", method: "drop", arity: 0, ret: None, syntactic: false },
+    BuiltinTrait { name: "Add", method: "add", arity: 1, ret: None, syntactic: true },
+    BuiltinTrait { name: "Sub", method: "sub", arity: 1, ret: None, syntactic: true },
+    BuiltinTrait { name: "Mul", method: "mul", arity: 1, ret: None, syntactic: true },
+    BuiltinTrait { name: "Div", method: "div", arity: 1, ret: None, syntactic: true },
+    BuiltinTrait { name: "Rem", method: "rem", arity: 1, ret: None, syntactic: true },
+    BuiltinTrait { name: "Neg", method: "neg", arity: 0, ret: None, syntactic: false },
+    // `==` / `!=` 走 `eq`，`<` `<=` `>` `>=` 走 `cmp`（-1/0/1）
+    BuiltinTrait { name: "Eq", method: "eq", arity: 1, ret: Some("bool"), syntactic: true },
+    BuiltinTrait { name: "Ord", method: "cmp", arity: 1, ret: Some("int"), syntactic: true },
+    // `for` 认 `next`（ADR-027）。`T?` 的形状由 `for` 自己检查，这张表只管"有没有"。
+    BuiltinTrait { name: "Iterator", method: "next", arity: 0, ret: None, syntactic: true },
+];
+
+/// 按名字（全名或末段）查内建 trait。
+pub fn builtin_trait(name: &str) -> Option<&'static BuiltinTrait> {
+    let short = name.rsplit("::").next().unwrap_or(name);
+    BUILTIN_TRAITS.iter().find(|t| t.name == short)
+}
+

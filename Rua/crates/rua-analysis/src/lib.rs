@@ -484,6 +484,7 @@ impl ExternalSymbols {
     /// 写清楚才不用每处都补 `as` —— 这不是放松检查，是把契约从调用点挪到声明点。
     ///
     /// 参数类型仍是"未标注"：C 侧怎么校验是嵌入方的事，语言侧不替它编。
+    /// 要标注请用 [`Self::declare_host_fn_full`]。
     pub fn declare_host_fn_typed(&mut self, name: &str, arity: usize, ret: Option<&str>) {
         self.fns.insert(
             name.to_string(),
@@ -494,14 +495,39 @@ impl ExternalSymbols {
                         ty: None,
                     })
                     .collect(),
-                ret: ret.map(|name| rua_syntax::ast::TypeRef {
-                    name: name.into(),
-                    nullable: false,
-                    is_dyn: false,
-                    args: Vec::new(),
-                    fn_sig: None,
-                    span: Span::empty(),
-                }),
+                ret: ret.and_then(type_ref_from_str),
+                has_body: false,
+                span: Span::empty(),
+            },
+        );
+    }
+
+    /// 完整的宿主函数声明：名字 + 每个参数的类型 + 返回类型（ADR-034）。
+    ///
+    /// 类型写成源码里的样子：`"int"`、`"string?"`、`"array<int>"`、
+    /// `"dict<string, int>"`。返回类型的 `None` = `any`（要断言才能当具体类型用）。
+    ///
+    /// **为什么参数也要标注**：不标注时 `时钟("不是数字")` 编译期一句话不说，
+    /// 到宿主里才靠 `vm.host_text(&args[0])` 发现 —— 错误位置从"你写错的那一行"
+    /// 挪到了"宿主函数内部"。语言侧能查就查，这正是静态检查存在的理由。
+    ///
+    /// 标注写 `"any"` 表示"什么都能进"，和完全不标注等价；写具体类型才会检查。
+    ///
+    /// 解析不出结构（尖括号不配对）的参数按"未标注"处理：那是嵌入方写错了类型串，
+    /// 报错的位置也不在脚本里，静默退化成不检查比让程序起不来更合适。
+    pub fn declare_host_fn_full(&mut self, name: &str, params: &[&str], ret: Option<&str>) {
+        self.fns.insert(
+            name.to_string(),
+            FnSig {
+                params: params
+                    .iter()
+                    .enumerate()
+                    .map(|(i, p)| ParamSig {
+                        name: format!("a{i}"),
+                        ty: type_ref_from_str(p),
+                    })
+                    .collect(),
+                ret: ret.and_then(type_ref_from_str),
                 has_body: false,
                 span: Span::empty(),
             },
@@ -1627,50 +1653,89 @@ pub fn is_builtin_type(name: &str) -> bool {
 ///
 /// 全部方法都带 `self` —— 内建 trait 描述的是"这个类型自己能做什么"，
 /// 没有关联函数形态。
+/// 把 `"array<int>"` 这类类型串解析成 `TypeRef`（ADR-034）。
+///
+/// 只认值类型该有的形状：名字 + 可选 `?` + 可选 `<...>`。函数类型
+/// （`fn(int) -> int`）不解析 —— 宿主函数的参数里出现函数值也调不动。
+///
+/// 解析不出来返回 `None`，调用方按"未标注"处理：那是嵌入方写错了类型串，
+/// 报错位置不在脚本里，静默退化比让程序起不来更合适。
+fn type_ref_from_str(s: &str) -> Option<rua_syntax::ast::TypeRef> {
+    let s = s.trim();
+    let (body, nullable) = match s.strip_suffix('?') {
+        Some(t) => (t.trim_end(), true),
+        None => (s, false),
+    };
+    let (name, args) = match body.find('<') {
+        Some(open) => {
+            let inner = body[open + 1..].strip_suffix('>')?;
+            let mut out = Vec::new();
+            for p in split_top_level(inner)? {
+                out.push(type_ref_from_str(p)?);
+            }
+            (body[..open].trim_end(), out)
+        }
+        None => (body, Vec::new()),
+    };
+    if name.is_empty() {
+        return None;
+    }
+    Some(rua_syntax::ast::TypeRef {
+        name: name.into(),
+        nullable,
+        is_dyn: false,
+        args,
+        fn_sig: None,
+        span: Span::empty(),
+    })
+}
+
+/// 按顶层逗号切 `"string, array<int>"`，`<>` 里的逗号不算分隔。
+fn split_top_level(s: &str) -> Option<Vec<&str>> {
+    let mut out = Vec::new();
+    let mut depth = 0usize;
+    let mut start = 0usize;
+    for (i, c) in s.char_indices() {
+        match c {
+            '<' => depth += 1,
+            '>' => depth = depth.checked_sub(1)?,
+            ',' if depth == 0 => {
+                out.push(s[start..i].trim());
+                start = i + 1;
+            }
+            _ => {}
+        }
+    }
+    if depth != 0 {
+        return None;
+    }
+    out.push(s[start..].trim());
+    Some(out)
+}
+
 pub fn builtin_trait(name: &str) -> Option<TraitInfo> {
-    let sig = |name: &str, arity: usize| MethodSig {
+    // 表在 `rua-core`：`rua-vm` 的 `has` 也读它，两个 crate 不能互相依赖，
+    // 所以只能有个共同的下游（ADR-034）。
+    let t = rua_core::descriptor::builtin_trait(name)?;
+    let ty = |name: &str| rua_syntax::ast::TypeRef {
         name: name.into(),
-        arity,
-        has_self: true,
-        // 内建 trait 的签名只有形状，没有具体类型 —— 实现方自己定
-        params: vec![None; arity],
-        ret: None,
-    };
-    // 比较类 trait 的语义是钉死的（`eq` 归 bool、`cmp` 归 int），返回类型
-    // 写进契约：实现写错类型编译期就报，而不是等到 `match` 分支里拿它当 bool 用。
-    let typed = |name: &str, arity: usize, ret: &str| MethodSig {
-        name: name.into(),
-        arity,
-        has_self: true,
-        params: vec![None; arity],
-        ret: Some(rua_syntax::ast::TypeRef {
-            name: ret.into(),
-            nullable: false,
-            is_dyn: false,
-            args: Vec::new(),
-            fn_sig: None,
-            span: Span::empty(),
-        }),
-    };
-    let methods: Vec<MethodSig> = match name {
-        "Display" => vec![typed("fmt", 0, "string")],
-        // `Debug` 是"给开发者看的表示"：`print` / `to_string` / 插值都走
-        // `Display`，这个只在显式调用时用，将来 derive 会展开它。
-        "Debug" => vec![typed("debug", 0, "string")],
-        "Drop" => vec![sig("drop", 0)],
-        "Add" => vec![sig("add", 1)],
-        "Sub" => vec![sig("sub", 1)],
-        "Mul" => vec![sig("mul", 1)],
-        "Div" => vec![sig("div", 1)],
-        "Rem" => vec![sig("rem", 1)],
-        "Neg" => vec![sig("neg", 0)],
-        // `==` / `!=` 走 `eq`，`<` `<=` `>` `>=` 走 `cmp`（-1/0/1）
-        "Eq" => vec![typed("eq", 1, "bool")],
-        "Ord" => vec![typed("cmp", 1, "int")],
-        _ => return None,
+        nullable: false,
+        is_dyn: false,
+        args: Vec::new(),
+        fn_sig: None,
+        span: Span::empty(),
     };
     Some(TraitInfo {
-        methods,
+        methods: vec![MethodSig {
+            name: t.method.into(),
+            arity: t.arity,
+            has_self: true,
+            // 内建 trait 的签名只有形状，没有具体类型 —— 实现方自己定
+            params: vec![None; t.arity],
+            // 比较类的返回类型是钉死的（`eq` 归 bool、`cmp` 归 int），写进契约
+            // 才能在编译期报错，而不是等 `match` 里拿它当 bool 用。
+            ret: t.ret.map(ty),
+        }],
         builtin: true,
         span: Span::empty(),
     })

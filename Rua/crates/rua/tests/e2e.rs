@@ -3256,7 +3256,94 @@ fn host_function_arity_is_checked_at_compile_time() {
     assert!(!program.is_clean(), "三个实参不该通过");
 }
 
-// ------------------------------------------------ 本轮四类收紧（ADR-032）的回归
+#[test]
+fn host_function_param_types_are_checked() {
+    // 不标注参数类型时 `clock("x")` 编译期一句话不说，要到宿主里才由
+    // `vm.host_text(&args[0])` 发现 —— 错误位置从"你写错的那一行"挪到了
+    // "宿主函数内部"。语言侧能查就查（ADR-034）。
+    let mut ext = rua::ExternalSymbols::default();
+    ext.declare_host_fn_full("clock", &["int"], Some("int"));
+
+    let bad = rua::analyze_source_with("fn main() -> int { clock(\"x\") }", &ext);
+    let msg: Vec<_> = bad.diagnostics.iter().map(|d| d.message.clone()).collect();
+    assert!(!bad.is_clean(), "传 string 不该通过");
+    assert!(msg.iter().any(|m| m.contains("参数类型不匹配")), "实际：{msg:?}");
+
+    let good = rua::analyze_source_with("fn main() -> int { clock(1) }", &ext);
+    let msg: Vec<_> = good.diagnostics.iter().map(|d| d.message.clone()).collect();
+    assert!(good.is_clean(), "传 int 应当通过：{msg:?}");
+}
+
+#[test]
+fn host_function_param_types_support_containers() {
+    // 类型串按源码的样子写：嵌套容器的元素类型也要生效
+    let mut ext = rua::ExternalSymbols::default();
+    ext.declare_host_fn_full("sum_all", &["array<int>"], Some("int"));
+
+    let bad = rua::analyze_source_with("fn main() -> int { sum_all([\"s\"]) }", &ext);
+    let msg: Vec<_> = bad.diagnostics.iter().map(|d| d.message.clone()).collect();
+    assert!(!bad.is_clean(), "array<string> 不该进 array<int>：{msg:?}");
+
+    let good = rua::analyze_source_with("fn main() -> int { sum_all([1, 2]) }", &ext);
+    let msg: Vec<_> = good.diagnostics.iter().map(|d| d.message.clone()).collect();
+    assert!(good.is_clean(), "array<int> 应当通过：{msg:?}");
+}
+
+#[test]
+fn host_function_param_any_accepts_everything() {
+    // `any` 与"不标注"等价：宿主想自己判断的时候用它
+    let mut ext = rua::ExternalSymbols::default();
+    ext.declare_host_fn_full("log", &["any"], None);
+    let p = rua::analyze_source_with(
+        "fn main() { log(1); log(\"s\"); log(#{ \"a\": 1 }); log([1]); }",
+        &ext,
+    );
+    let msg: Vec<_> = p.diagnostics.iter().map(|d| d.message.clone()).collect();
+    assert!(p.is_clean(), "{msg:?}");
+}
+
+// ------------------------------------------------ has 与结构化能力同一个判据（ADR-034）
+
+#[test]
+fn has_accepts_a_method_only_implementation() {
+    // `+` 只按方法名找 `add`（ADR-027 的"按名字"），`has Add` 若只认声明，
+    // 同一个类型就会在 `+` 上能算、在 `has Add` 上是假 —— 同一件事两个答案。
+    let src = "\
+struct V { x: int }
+impl V { fn add(self, o: V) -> V { V { x: self.x + o.x } } }
+fn main() -> int {
+    let v = V { x: 1 };
+    let w = V { x: 2 };
+    // 运算符重载的静态结果类型是动态的（ADR-027 遗留），所以这里靠 `as int`
+    // 断言取值——同时也顺带证明 `s` 真的是那个 struct，字段读得出来。
+    let s = v + w;
+    let same: V = v has Add;
+    print(same.x);
+    s.x as int
+}
+";
+    assert_eq!(run_int(src), 3);
+}
+
+#[test]
+fn has_rejects_traits_no_syntax_would_call() {
+    // `Drop` 没有语法结构隐式调用它，凭一个同名方法就说"实现了"是在说假话
+    let src = "\
+struct V { x: int }
+impl V { fn add(self, o: V) -> V { V { x: self.x + o.x } } }
+fn main() -> int {
+    let v = V { x: 1 };
+    let d: V = v has Drop;
+    d.x
+}
+";
+    let unit = unit_of(src);
+    let mut vm = Vm::new();
+    let e = vm.call(&unit, "main").expect_err("应当断言失败");
+    assert!(e.message.contains("Drop"), "实际：{}", e.message);
+}
+
+
 
 /// `array` → `array<T>` 隐式传参要报错：`array` 的元素类型未知，放进去等于
 /// 让 `take` 里的每个 `xs[i] + 1` 都可能撞运行期类型错。

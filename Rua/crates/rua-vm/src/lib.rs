@@ -1876,11 +1876,31 @@ impl Vm {
                 let want: &str = name.as_str();
                 let hit = match self.stack[base].clone() {
                     Value::Object(r) => match self.objects.get(r) {
-                        Some(obj) => obj
-                            .desc
-                            .traits
-                            .iter()
-                            .any(|t| unit.symbol(t.trait_sym) == want),
+                        Some(obj) => {
+                            // 声明过的 trait 优先（`impl Add for X`）。
+                            let declared = obj
+                                .desc
+                                .traits
+                                .iter()
+                                .any(|t| unit.symbol(t.trait_sym) == want);
+                            if declared {
+                                true
+                            } else {
+                                // 没声明也算：运算符 / `for` / `print` 这些**语法结构**
+                                // 本来就只按方法名找（ADR-027、ADR-032），`has` 若只认
+                                // 声明，同一个类型就会在 `+` 上能算、在 `has Add` 上是假
+                                // —— 同一件事两个答案（ADR-034）。
+                                //
+                                // 只对 `syntactic` 那几条生效：`Drop` / `Debug` 没有语法
+                                // 结构隐式调它们，凭一个同名方法就说"实现了"是在说假话。
+                                match rua_core::descriptor::builtin_trait(want) {
+                                    Some(t) if t.syntactic => obj.desc.methods.iter().any(|md| {
+                                        md.has_self && unit.symbol(md.name) == t.method
+                                    }),
+                                    _ => false,
+                                }
+                            }
+                        }
                         None => false,
                     },
                     _ => false,

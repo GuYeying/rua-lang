@@ -389,6 +389,13 @@ impl Shape for Circle {
 | `Eq` / `Ord` | — | `==` / `<` | 不做，struct 默认逐字段比 |
 | `Hash` | — | 作 Dict 键 | 不做，键限原子类型 |
 
+**实现现状**（ADR-027 / ADR-032 / ADR-034；与上表的差异以此为准）：
+
+- 运算符与 `print` / `for` **按方法名**派发（`add` `fmt` `next`），不先查 trait 声明。`Eq` / `Ord` 已接入（`eq` 归 `bool`、`cmp` 归 `int`）；struct 不写 `impl` 时 `==` 默认逐字段比。
+- `Drop` / `drop` **未实现**：没有回收时机，也没有语法入口（ADR-027 明确拒绝）。
+- `Neg` 只对 `int` / `float` 生效，`-x` 不查方法表，所以它留在"只能靠声明"那一轨。
+- 能力的定义只有一份，在 `rua-core::descriptor::BUILTIN_TRAITS`（12 条）；编译期认哪些 trait 名、运行期 `has` 判"有没有"都读它。`has` 对"有语法入口"的 9 条 trait 认方法表（ADR-034）。
+
 两条硬规则：
 
 * **运算符分派顺序**：先看两侧 kind 是否 `int`/`float`/`number`（快路径，永不查表）；否则查**左侧**对象 descriptor 有无 `Add`，有则走 vtable，没有抛 `TypeMismatch`。**不做** Python 的 `__radd__` 反射回退。
