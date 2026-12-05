@@ -219,11 +219,124 @@ fn divide_by_zero_is_a_runtime_error() {
 
 #[test]
 fn dynamic_mismatch_is_a_runtime_error() {
-    // 显式 `any` 才走到运行期；不写注解的话，`let x = "s"` 现在就是 string
+    // 显式 `any` 才走到运行期；`let x = "s"` 推导成 string 只在初值处有效，
+    // 重赋值会放宽（ADR-030）。
     let unit = unit_of("fn main() {\n    let x: any = \"s\";\n    print(x + 1);\n}\n");
     let mut vm = Vm::new();
     let e = vm.call(&unit, "main").expect_err("应该报错");
     assert_eq!(e.kind, rua::ErrorKind::TypeMismatch);
+}
+
+// ----------------------------------- 推导是暂定类型，标注才是契约（ADR-030）
+
+#[test]
+fn unannotated_var_accepts_a_different_type() {
+    // 脚本式重赋值：推导出 string，赋 int 不断（放宽成 any?）
+    let src = "\
+fn main() -> int {
+    let x = \"s\";
+    x = 41;
+    x as int
+}
+";
+    assert_eq!(run_int(src), 41);
+}
+
+#[test]
+fn unannotated_var_accepts_none() {
+    let src = "\
+fn main() {
+    let x = \"s\";
+    x = None;
+    print(x);
+}
+";
+    let (vm, v) = run_src(src);
+    assert_eq!(vm.display_value(&v), "None");
+}
+
+#[test]
+fn widening_to_nullable_keeps_try_usable() {
+    // `string` + `None` → `string?`（不是 `any`），所以 `?` 还能用
+    let src = "\
+fn main() -> string? {
+    let x = \"s\";
+    x = None;
+    let y = x?;
+    return \"ok\";
+}
+";
+    let (vm, v) = run_src(src);
+    assert_eq!(vm.display_value(&v), "ok");
+}
+
+#[test]
+fn widening_drops_further_static_checks() {
+    // 放宽成 any? 之后 `x.len()` 不再静态报错，错留到运行期
+    let unit = unit_of("fn main() {\n    let x = \"s\";\n    x = 1;\n    print(x.len());\n}\n");
+    let mut vm = Vm::new();
+    vm.call(&unit, "main").expect_err("运行期应该报错");
+}
+
+#[test]
+fn annotated_var_still_rejects_other_types() {
+    let e = compile_err("fn main() {\n    let x: string = \"s\";\n    x = 1;\n}\n");
+    assert!(e.contains("赋值类型不匹配"), "{e}");
+}
+
+#[test]
+fn inference_still_reports_at_first_use() {
+    // 放宽只发生在"赋值"这一处；初值推出来的类型照样能查
+    let e = compile_err("fn take(n: int) { }\n\nfn main() {\n    let c = \"s\";\n    take(c);\n}\n");
+    assert!(e.contains("类型不匹配"), "{e}");
+}
+
+// --------------------------------- `any` 是非空任意值（ADR-030 第二步）
+
+#[test]
+fn any_rejects_none_return() {
+    let e = compile_err("fn f() -> any {\n    return None;\n}\n\nfn main() { }\n");
+    assert!(e.contains("实际可能为 None"), "{e}");
+}
+
+#[test]
+fn any_nullable_accepts_none_return() {
+    let (vm, v) = run_src("fn f() -> any? {\n    return None;\n}\n\nfn main() {\n    print(f());\n}\n");
+    assert_eq!(vm.display_value(&v), "None");
+}
+
+#[test]
+fn none_into_non_nullable_param_is_rejected() {
+    let e = compile_err("fn take(n: int) { }\n\nfn main() {\n    take(None);\n}\n");
+    assert!(e.contains("类型不匹配"), "{e}");
+}
+
+#[test]
+fn annotated_any_cannot_take_none() {
+    // 写 `any` 就是承诺"不会是 None"；要装 None 得写 `any?`
+    let e = compile_err("fn main() {\n    let x: any = 1;\n    x = None;\n}\n");
+    assert!(e.contains("实际可能为 None"), "{e}");
+}
+
+#[test]
+fn unannotated_function_may_use_try() {
+    // 未标注 = 最松（Dynamic + nullable），所以 `?` 不该被拦
+    let src = "\
+fn n() -> int? {
+    return None;
+}
+
+fn f() {
+    let v = n()?;
+    print(v);
+}
+
+fn main() {
+    f();
+}
+";
+    let (vm, v) = run_src(src);
+    assert_eq!(vm.display_value(&v), "None");
 }
 
 #[test]
@@ -1507,7 +1620,7 @@ fn main() -> int {
 fn as_nullable_passes_none() {
     let src = "\
 struct Point { x: int, y: int }
-fn maybe(flag: bool) -> any {
+fn maybe(flag: bool) -> any? {
     if flag { Point { x: 1, y: 2 } } else { None }
 }
 fn main() -> int {

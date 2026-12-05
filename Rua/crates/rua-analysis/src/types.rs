@@ -284,6 +284,22 @@ impl TyRef {
         }
     }
 
+    /// "未标注"的类型：`any` 但可空（ADR-030）。
+    ///
+    /// 它和显式 `any` 的区别只有空性 —— 未标注的意思是"我什么都没说"，
+    /// 所以不该因为传了 `None` 就报错；写了 `any` 才是"任意非空值"的承诺。
+    pub const fn unannotated() -> Self {
+        Self {
+            ty: Ty::Dynamic,
+            nullable: true,
+        }
+    }
+
+    /// 这个类型是否可能是 `None`（`None` 本身，或标了可空）。
+    pub fn may_be_none(&self) -> bool {
+        self.ty == Ty::None || self.nullable
+    }
+
     pub fn from_opt(r: &Option<TypeRef>) -> Self {
         match r {
             Some(t) => Self::from_ref(t),
@@ -617,7 +633,8 @@ impl<'a> Infer<'a> {
     fn resolve_opt(&mut self, r: &Option<TypeRef>) -> TyRef {
         match r {
             Some(t) => self.resolve_ref(t),
-            None => TyRef::new(Ty::Dynamic),
+            // 未标注 = "我什么都没说"（ADR-030）：类型任意，空性也任意。
+            None => TyRef::unannotated(),
         }
     }
 
@@ -1073,9 +1090,41 @@ fn last_value_expr(body: &Block) -> Option<&Expr> {
 /// 单函数推导上下文。
 struct FnScope<'a, 'b> {
     owner: &'b mut Infer<'a>,
-    scopes: Vec<HashMap<String, TyRef>>,
+    /// 变量名 → (类型, 是否标注过)。
+    ///
+    /// `annotated` 是赋值的分水岭（ADR-030）：标注过的变量是**契约**，赋错类型
+    /// 报错；未标注的只是**暂定类型**，赋值时按 `join_ty` 放宽，永不报错。
+    scopes: Vec<HashMap<String, (TyRef, bool)>>,
     locals: Vec<LocalTy>,
     ret: TyRef,
+}
+
+/// 两个类型合并成一个更宽的类型（ADR-030 的"赋值即变宽"）。
+///
+/// - 同类型：不变，只在任一方可空时沾上可空；
+/// - 一方是 `None`：另一边加 `?`（`string` + `None` → `string?`）；
+/// - 跨类型：退成 `any?`（`string` + `int` → `any?`）。
+///
+/// 为什么不是 `any`：`any` 是"非空任意值"（ADR-030 第二步），给人 `any` 会让
+/// 之后写 `x?` 变成编译错误 —— 明明是脚本里最松的变量，反而更受限。
+fn join_ty(a: &TyRef, b: &TyRef) -> TyRef {
+    let nullable = a.nullable || b.nullable;
+    if a.ty == b.ty {
+        return TyRef {
+            ty: a.ty.clone(),
+            nullable,
+        };
+    }
+    match (&a.ty, &b.ty) {
+        (Ty::None, t) | (t, Ty::None) => TyRef {
+            ty: t.clone(),
+            nullable: true,
+        },
+        _ => TyRef {
+            ty: Ty::Dynamic,
+            nullable,
+        },
+    }
 }
 
 impl FnScope<'_, '_> {
@@ -1155,29 +1204,54 @@ impl FnScope<'_, '_> {
     }
 
     fn define(&mut self, name: String, ty: TyRef, annotated: bool, span: Span) {
-        let _ = (annotated, span);
+        let _ = span;
         if let Some(top) = self.scopes.last_mut() {
-            top.insert(name, ty);
+            top.insert(name, (ty, annotated));
         }
     }
 
     /// 记一条 JIT 标注（未标注变量也记，值来自推导）。
-    fn record_local(&mut self, name: String, ty: TyRef, span: Span) {
+    fn record_local(&mut self, name: String, ty: TyRef, annotated: bool, span: Span) {
         self.locals.push(LocalTy {
             name,
             ty,
-            annotated: false,
+            annotated,
             span,
         });
     }
 
     fn lookup(&self, name: &str) -> TyRef {
         for scope in self.scopes.iter().rev() {
-            if let Some(t) = scope.get(name) {
+            if let Some((t, _)) = scope.get(name) {
                 return t.clone();
             }
         }
         TyRef::new(Ty::Dynamic)
+    }
+
+    /// 这个名字是不是"标注过的变量"。找不到就当没标注（导入项 / 全局）。
+    fn is_annotated(&self, name: &str) -> bool {
+        for scope in self.scopes.iter().rev() {
+            if let Some((_, a)) = scope.get(name) {
+                return *a;
+            }
+        }
+        false
+    }
+
+    /// 未标注变量的赋值：把变量类型放宽，不报错。
+    ///
+    /// 标注过的变量直接返回 —— 那条路交给 `check_value` 报错。
+    fn widen_local(&mut self, name: &str, got: &TyRef) {
+        for scope in self.scopes.iter_mut().rev() {
+            if let Some((t, annotated)) = scope.get_mut(name) {
+                if *annotated {
+                    return;
+                }
+                *t = join_ty(t, got);
+                return;
+            }
+        }
     }
 
     fn push(&mut self) {
@@ -1209,12 +1283,14 @@ impl FnScope<'_, '_> {
                     let value = self.expr(&l.value);
                     if l.ty.is_some() {
                         self.check_value(&value, &declared, l.value.span, "局部变量");
+                        self.record_local(l.name.clone(), declared.clone(), true, l.span);
                         self.define(l.name.clone(), declared, true, l.span);
                     } else {
-                        // 未标注：按初值推类型。推得出来就是真类型
-                        // （`let c = "s"; take(c)` 必须能报），推不出来才是 `any`。
+                        // 未标注：按初值推类型，但只当**暂定类型**（ADR-030）。
+                        // 推得出来就有静态反馈（`let c = "s"; take(c)` 能报），
+                        // 赋值时再按 `join_ty` 放宽 —— 推导不构成契约。
                         // 推出来的类型仍记进 JIT 标注，两边省一次推断。
-                        self.record_local(l.name.clone(), value.clone(), l.span);
+                        self.record_local(l.name.clone(), value.clone(), false, l.span);
                         self.define(l.name.clone(), value, false, l.span);
                     }
                     last = TyRef::new(Ty::None);
@@ -1411,11 +1487,16 @@ impl FnScope<'_, '_> {
 
             ExprKind::Assign { target, value, .. } => {
                 let v = self.expr(value);
-                // 只有"标注过的"变量才验赋值（§3.1 第 3 条：未标注不参与强检查）
+                // 赋值是"契约 vs 暂定"的分水岭（ADR-030）：
+                // 标注过的变量按标注验（`let x: string` 收到 `int` 就报）；
+                // 未标注的只把类型放宽 —— 脚本里 `let x = "s"; x = 1` 不该断。
                 if let ExprKind::Path(p) = &target.kind {
-                    let declared = self.lookup(p.last());
-                    if !declared.is_dynamic() {
+                    let name = p.last();
+                    if self.is_annotated(name) {
+                        let declared = self.lookup(name);
                         self.check_value(&v, &declared, value.span, "赋值");
+                    } else {
+                        self.widen_local(name, &v);
                     }
                 }
                 TyRef::new(Ty::None)
@@ -2520,6 +2601,24 @@ impl FnScope<'_, '_> {
             }
             _ => {}
         }
+        // 空性（ADR-030）：`None` / 可能为 `None` 的值只能进可空位置。
+        //
+        // 这一条对 `any` 同样成立 —— `any` 是"任意**非空**值"，写它就是承诺
+        // 不会给 `None`；未标注的类型是 `Dynamic + nullable`，所以不在这儿报。
+        if !want.nullable && got.may_be_none() {
+            self.owner.error(
+                format!(
+                    "{what}类型不匹配：期望 {}（非空），实际可能为 None",
+                    want.ty.display()
+                ),
+                span,
+            );
+            return;
+        }
+        // 走到这里 `None` 本身只剩下"往可空位置放"这一种合法去处。
+        if got.ty == Ty::None {
+            return;
+        }
         // 具名类型先单独走：`Named` 在 `is_dynamic` 里算"动态"，会在这里被提前
         // 放行 —— 但它其实**有名字可比**。拼错的名字和传错的 struct 就在这一步拦下。
         if let (Ty::Named(g), Ty::Named(w)) = (&got.ty, &want.ty) {
@@ -2557,9 +2656,8 @@ impl FnScope<'_, '_> {
             );
             return;
         }
-        if want.nullable || got.nullable {
-            return;
-        }
+        // 空性已经在上面的守卫里处理过了，这里只比类型 ——
+        // 可空位置不收"类型不对的可空值"（`int?` 依然不收 `string`）。
         // 内建值往 trait 里放：内建类型的内建能力（`Display` 之类）不在 impl 表里，
         // `impl_bound` 也对非具名值不作判断 —— 这里跟着放行，真错了是运行期分派失败。
         if let Ty::Named(w) = &want.ty

@@ -434,10 +434,11 @@ fn mk() -> int {
 #[test]
 fn none_merges_into_nullable() {
     // `if c { p } else { None }` 合出来是 `Point?`，不是错误。
+    // 返回标 `any?`：`any` 是"非空任意值"，装 `None` 会被 ADR-030 拦下。
     let src = "\
 struct Point { x: int }
 
-fn maybe(flag: bool) -> any {
+fn maybe(flag: bool) -> any? {
     if flag { Point { x: 1 } } else { None }
 }
 
