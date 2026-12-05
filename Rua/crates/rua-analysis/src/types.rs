@@ -1278,22 +1278,11 @@ impl FnScope<'_, '_> {
             // `impl X { fn m(self) }` 里它的类型就是 `X`（见 `Infer::function`）
             ExprKind::SelfValue => self.lookup("self"),
 
-            // `e?`：静态类型是**载荷**（`Result` 的 `Ok` 里装的），不是 `Result`
-            // 本身 —— 否则 `let v = f()?; v + 1` 会把 `v` 当成 enum 去查运算符。
-            //
-            // `T?` 的可空值（`any?` / `Player?`）不走这条：它们不是 enum，
-            // 保持内层类型（ADR-007 §5）。
+            // `e?`：**`?` 只管"没有值"**，`Result` 是普通类型，不参与（ADR-029）。
+            // 静态类型就是内层去掉可空 —— `Player?` 之后是 `Player`。
             ExprKind::Try(inner) => {
-                let t = self.expr(inner);
-                let is_result = matches!(&t.ty, Ty::Named(n)
-                    if n.rsplit("::").next() == Some("Result"));
-                if is_result
-                    && let Some(info) = self.owner.enum_info("Result")
-                    && let Some(ok) = info.variant("Ok")
-                    && let Some(p) = ok.shape.field_ty(0)
-                {
-                    return TyRef::resolve(p, self.owner.aliases);
-                }
+                let mut t = self.expr(inner);
+                t.nullable = false;
                 t
             }
 

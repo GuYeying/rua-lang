@@ -330,13 +330,9 @@ fn compile_fn<'a>(
     let mut c = FnCompiler::new(index, types, names, symbols, aliases);
     c.fn_name = name.to_string();
     c.types_table = Some(types_table);
-    // `?`（ADR-007 §5）：只有返回 `Result` 或可空标注（`T?` / `any?`）的函数才允许。
-    // 没写返回类型就不限制 —— 半强类型的约定是"标了才管"。
-    // `Option` 已退役（ADR-025），它现在就是 `any?`。
-    c.ret_try_ok = match &decl.ret {
-        None => true,
-        Some(t) => t.name == "Result" || t.nullable,
-    };
+    // `?` 只管可空（`T?` / `any?`）：它是"没有值就提前退出"，`Result` 是普通
+    // 类型，不参与（ADR-029）。没写返回类型就不限制 —— 半强类型的约定是"标了才管"。
+    c.ret_try_ok = decl.ret.as_ref().is_none_or(|t| t.nullable);
     let rt = c.resolve_opt(&decl.ret);
     c.ret_ty = rt;
     c.scope();
@@ -1432,7 +1428,7 @@ impl<'a> FnCompiler<'a> {
             ExprKind::Try(inner) => {
                 if !self.ret_try_ok {
                     return Err(CompileError::new(
-                        "`?` 只能用在返回 `Result` 或可空标注（`T?` / `any?`）的函数里",
+                        "`?` 只能用在返回可空标注（`T?` / `any?`）的函数里",
                     ));
                 }
                 // 静态已经证明非空（`int` / `str` / 具名……）：`?` 恒真，
@@ -1449,14 +1445,7 @@ impl<'a> FnCompiler<'a> {
                         self.expr_tys.insert(dst, ty);
                     }
                 } else {
-                    // `c` 带"成功变体的 tag"：VM 只比数字，不假设 `Ok` 是第 0 个。
-                    // 变体顺序是 ABI，未来 `Result` 换顺序不该让 `?` 静默反过来。
-                    let ok_tag = self
-                        .types
-                        .result_variant("Ok")
-                        .map(|(_, tag, _)| tag as u8)
-                        .unwrap_or(0);
-                    self.emit(Instr::new(Op::TryPropagate, dst, t, ok_tag, 0), e.span);
+                    self.emit(Instr::new(Op::TryPropagate, dst, t, 0, 0), e.span);
                 }
             }
             // `x has Shape`：调一次内建 `Implements`，false 就 `Panic`。

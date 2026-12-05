@@ -153,6 +153,8 @@ else:
 
 三个分支正好对应 `?` 的两种用法：
 
+> **以下三条已在 ADR-029 作废**，`?` 现在只剩 `None` 一条分支；保留原文作为设计演进记录。
+
 - `Result?`：失败上抛 `Err`，成功取值；
 - `Option?`：取到 `None` 上抛 `None`，有值则透传；
 - 普通值（既不是 `Result` 也不是 `None`）直接过，所以 `?` 用在确定有值的表达式上不会崩。
@@ -168,6 +170,9 @@ TryPropagate dst, t
 ```
 
 ### 约束
+
+> **本节已被 ADR-025（`Option` 退役）与 ADR-029（`?` 只管 `None`）两次修订。**
+> 现行规则只有一条：`?` 只能出现在返回可空标注（`T?` / `any?`）的函数里，其余都是硬错误。
 
 `?` 只能出现在返回类型标注为 `Result` **或 `Option`** 的函数里：
 
@@ -240,3 +245,28 @@ TryPropagate dst, t
 - 内建编号顺移：`ToIntVal` 8 / `ToFloatVal` 9 / `Implements` 10。
 
 要"可能为空"就写 `T?`；要"带错误"就写 `Result`。这两件事本来就不该共用一套语法。
+
+## 12. 修订（ADR-029）：`?` 只管 `None`
+
+ADR-025 的最后一句"这两件事本来就不该共用一套语法"，被 ADR-029 落到了实处：
+**`?` 从 `Result` 上撤出来，只处理 `None`**。
+
+- **`?` 的规则只剩一条**：值是 `None` 就提前 `return None`，其余原样透传。
+  `Ok(5)?` 还是 `Ok(5)`，既不解包载荷也不上抛 `Err`。
+- **`?` 只能用在返回可空标注（`T?` / `any?`）的函数里**。§5 原来写"返回
+  `Result` 或可空"两条，现在只剩后一条。
+- **`TryPropagate` 去掉 `ok_tag`**：VM 不读 `$tag`、不看 `desc.name`，只判
+  `None`。
+- **`Result` 的错误传播是 `match` + `return`**，不再是 `?`：
+
+      fn half(a: int) -> Result {
+          return match divide(a, 2) {
+              Ok(q) => Ok(q),
+              Err(e) => Err(e),
+          };
+      }
+
+§4 里"`?` 对 `Result` 的三条行为"（取 `Ok` 载荷、上抛 `Err`、整值上抛）作废，
+其余（`Result` 的表示、`T?` 的可空标注、`None` 作值）继续有效。`Result` 本身
+在 ADR-028 第 5 步之后已经是 `std.result` 里的普通 enum，ADR-029 只是把它最后一点
+编译器特权收掉。

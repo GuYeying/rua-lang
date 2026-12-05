@@ -189,19 +189,25 @@ scrutinee 也是那个 enum。
 `Builtin::OkVal` / `ErrVal` 删掉，后面的编号顺移（`ToIntVal` 6、`ToFloatVal` 7、
 `Implements` 8）。`Call` 的 aux 是编译产物，不跨版本持久化，顺移没有兼容问题。
 
-### `?` 读 `$tag`
+### `?` 读 `$tag`（**已被 ADR-029 撤掉**）
 
-`Op::TryPropagate` 的 `c` 现在带「成功变体的 tag」，由 emit 查 `Types::result_variant("Ok")` 填。
+> 下面两节记录的是 5b 当时的做法：`?` 认 `Result` 的变体，`Ok` 取载荷、`Err` 整值上抛。
+> **ADR-029 把这一层收掉了** —— `?` 只看返回类型是否可空，值是 `None` 就早退，其余
+> 原样透传；`TryPropagate` 不再带 tag，`Result` 也不再参与。`Result` 回到普通类型，
+> 错误传播靠 `match` + `return`。保留原文是为了说明"为什么当初会往这个方向走"。
+
+`Op::TryPropagate` 的 `c` 当时带「成功变体的 tag」，由 emit 查 `Types::result_variant("Ok")` 填。
 VM 只比数字，不假设 `Ok` 是第 0 个 —— 变体顺序是 ABI，以后改顺序不该让 `?` 静默反过来。
 
 判「是不是 `Result`」用 `desc.name` 的末段（descriptor 名是 `std.result::Result`）。
 不是就原样透传，和改之前一样宽容。
 
-### `?` 的静态类型是载荷
+### `?` 的静态类型是载荷（**同样已撤**）
 
-原来的 `Try` 直接返回内层的类型，于是 `let v = f()?; v + 1` 会把 `v` 当成 `Result`
-去查运算符重载。现在：内层是 `Named(...Result)` 时返回 `Ok` 变体第一个载荷的类型
-（`any` → `Dynamic`）；不是 `Result` 的（`T?` 可空值）保持内层类型。
+原来（5b 时）的 `Try` 直接返回内层的类型，于是 `let v = f()?; v + 1` 会把 `v` 当成 `Result`
+去查运算符重载。当时改成：内层是 `Named(...Result)` 时返回 `Ok` 变体第一个载荷的类型
+（`any` → `Dynamic`）；不是 `Result` 的（`T?` 可空值）保持内层类型。ADR-029 之后统一
+回到「内层类型去掉 nullable」，没有这一支。
 
 ### 第一个 `impl Display`
 
@@ -237,4 +243,5 @@ impl Display for Result {
 - 诊断逐条验过：个数、类型、缺字段、多字段、括号用错、单元变体加括号、变体名拼错、模式里写变体却漏载荷、载荷个数对不上、漏变体（点名）、`Msg?` 仍需 `_`、`any` 仍需 `_`、重复变体、或模式带绑定。
 - 变体模式实测：四种变体各自命中；`Move(a, b) => a + b` 得 7、`Point { x, y } => x * y` 得 30（不需要 `as`，证明载荷绑定的静态类型是对的）。
 - 5a 实测：`use std::result::Result;` → `Result::Ok(42)` / `Result::Err("boom")` 构造正常，`reflect::name(type_of(..))` 得 `Result`，两个不写 `_` 的 `match` 分别得 `42` / `boom`；`mod m { pub enum E { A, B(int) } }` 里 `m::E::A` / `m::E::B(2)` 得 `<E#0>` / `<E#1>`；真跨模块（`a.rua` 定义 `pub enum R`、`b.rua` 用 `R::Ok(1)`）得 `<R#0>`。
-- 5b 实测：`print(Ok(5))` 得 `Ok(5)`、`print(Err("x"))` 得 `Err(x)`；`?` 三层链成功取到载荷、失败原样上抛；`reflect::name(reflect::type_of(Ok(1)))` 是 `Result`；`Ok(1)` 与 `Result::Ok(1)` 同类型、同 tag；`examples/try.rua` 输出 `Ok(42)` / `Err(必须为正数)` / `必须为正数`；`doc/examples/all.rua` 输出 `Ok(5)` / `Ok(1)` / `Err(除以零)`、末行仍是 `6`。
+- 5b 实测：`print(Ok(5))` 得 `Ok(5)`、`print(Err("x"))` 得 `Err(x)`；`reflect::name(reflect::type_of(Ok(1)))` 是 `Result`；`Ok(1)` 与 `Result::Ok(1)` 同类型、同 tag；`examples/try.rua` 输出 `Ok(42)` / `Err(必须为正数)` / `失败：必须为正数`；`doc/examples/all.rua` 输出 `Ok(5)` / `Ok(1)` / `Err(除以零)`、末行仍是 `6`。（当时那版还有「`?` 三层链取载荷/上抛」的实测，ADR-029 之后已不适用。）
+- ADR-029 之后：**370** 全过；`?` 的用例改成可空语义（解包、上抛、三层、`Result` 不被解包、`-> Result` 里用 `?` 报错），`Result` 的传播改由 `match` 覆盖。

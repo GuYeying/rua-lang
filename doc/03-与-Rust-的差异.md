@@ -55,7 +55,7 @@ Rua 的语法是"照 Rust 抄的"，所以**看着像、写起来经常不一样
 | --- | --- |
 | `fn f() -> Result<i32, String>` | `fn f() -> Result` —— **`Result` 没有类型参数** |
 | `Ok(1)` / `Err(e)` | 一样 —— `Result` 是标准库 enum，`Ok` / `Err` 是它的变体 |
-| `?` | 一样，但只能用在返回 `Result` 或可空（`T?`）的函数里 |
+| `?` | 不一样：只管 `None`（返回类型要标 `T?` / `any?`），**不碰 `Result`** |
 | `Option<T>` / `Some(x)` | ❌ **没有**：可能为空写 `T?`，值直接返回，不包 `Some` |
 | `if let Some(v) = x` | ❌ 没有 `if let`，用 `match` + `_` |
 | `unwrap()` / `expect()` | ❌ 没有；用 `match r { Ok(v) => .., Err(e) => .. }` |
@@ -158,18 +158,34 @@ match r {
 `Ok` / `Err` 是变体，不是 `#{ ok, value }` 的字典 —— 所以不能 `r["ok"]`。
 好处是能穷尽检查（两个分支列全就不用写 `_`），也不会被业务字典里恰好同名的键误伤。
 
-### 6. `?` 的位置有限制
+### 6. `?` 不管 `Result`，只管 `None`
+
+Rust 的 `?` 是对返回类型的一次"尝试"：`Ok` 解包、`Err` 早退。Rua 没有 `Try`，
+`?` 只剩一件事 —— 值是 `None` 就早退：
 
 ```rua
-fn main() {                    // 返回 None
-    let x = f()?;              // ❌ 编译错误
+fn work(a: array<int>) -> int? {
+    let x = a.pop()?;          // 空数组就在这里返回 None
+    return x + 1;
 }
 
-fn work() -> Result {
-    let x = f()?;              // ✅
-    return Ok(x);
+fn boom(a: array<int>) -> Result {
+    let x = a.pop()?;          // ❌ 编译错误：`Result` 不可空，接不住 None
 }
 ```
+
+所以 `Result` 的错误传播一律 `match` + `return`（见 §5 下面那段）：
+
+```rua
+fn work() -> Result {
+    return match may_fail() {
+        Ok(v) => Ok(v + 1),
+        Err(e) => Err(e),
+    };
+}
+```
+
+`Ok(5)?` 不会变成 `5` —— 它就是 `Ok(5)`。
 
 Rust 允许 `fn main() -> Result<(), E>`，Rua 的 `main` 也可以标 `-> Result`，但那样 `rua run` 不会打印错误，只返回这个 `Result` 值。
 
@@ -233,4 +249,4 @@ print(f(1.9));       // 输出 1.9，不报错
 11. 所有 `x.method(&self)` 改成 `fn method(self)`。
 12. 补分号。
 
-改完还有报错，大概率落在两个地方：**泛型**（一律退成 `any` + `as`）和 **`?` 的返回类型约束**。
+改完还有报错，大概率落在三个地方：**泛型**（一律退成 `any` + `as`）、**`?` 的返回类型约束**（只能用在 `T?` 函数里），以及每个 `?` 都得展开成 `match` + `return`。

@@ -82,8 +82,11 @@ fn main() {
     print(p);                 // Point(3, 4)      —— 走了自定义 Display
     print(p.area());          // 12
 
-    let r = divide(10, 2)?;   // 失败会直接上抛
-    print(r);                 // 5
+    // `?` 只管 None；Result 靠 match 处理
+    match divide(10, 2) {
+        Ok(v) => print(v),    // 5
+        Err(e) => print(e),
+    }
 
     match p {
         Point { x: 0, .. } => print("x 为 0"),
@@ -118,7 +121,7 @@ rua run doc\examples\all.rua
 | trait | `trait T { fn m(self) -> int }` + `impl T for P { ... }` |
 | 匿名函数 | `\|x: int\| x * 2` |
 | 可调用对象 | 有 `fn call(self, ...)` 的对象可以直接 `obj(args)` |
-| 错误处理 | `Result` + `Ok(v)` / `Err(e)` + `?` |
+| 错误处理 | `Result` + `Ok(v)` / `Err(e)`，靠 `match` 传播；`?` 只管可空（`T?`） |
 | 模式匹配 | 字面量、绑定、`P { x, .. }`、`A \| B`、`if` guard |
 | Display | `fn fmt(self) -> string` |
 | 模块 | `use game::entity::Entity;`，`pub` 默认私有 |

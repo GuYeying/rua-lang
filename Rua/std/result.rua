@@ -1,11 +1,20 @@
-// 标准库 `std::result`（ADR-028 第 5 步）。
+// 标准库 `std::result`（ADR-028 第 5 步 / ADR-029）。
 //
-// `Result` 是普通 enum：`Ok` / `Err` 是变体，值是 `Object { $tag, $0 }`，
-// 能 `match`、能穷尽检查。
+// `Result` 是**普通 enum**：`Ok` / `Err` 是变体，值是 `Object { $tag, $0 }`，
+// 能 `match`、能穷尽检查、能被 `print`。
 //
 // `Ok` / `Err` 这两个名字是 prelude 里的裸名 —— 不写 `use` 也能写
-// `Ok(1)`，它和 `Result::Ok(1)` 编译成同一个东西。`?` 认的也是这个类型：
-// `$tag == Ok 的 tag` 就取载荷往下走，否则整个值上抛。
+// `Ok(1)`，它和 `Result::Ok(1)` 编译成同一个东西。
+//
+// 它没有语法特权：`?` 不管 `Result`（ADR-029 已经把 `?` 收窄到只管 `None`），
+// 往外传错误就是 `match` + `return`：
+//
+//     fn half(a: int) -> Result {
+//         return match divide(a, 2) {
+//             Ok(q) => Ok(q),
+//             Err(e) => Err(e),
+//         };
+//     }
 //
 // 两个载荷都是 `any`：`Ok` 装任何值，`Err` 也不强制字符串（旧内建
 // `Err(e)` 就是这么放的，收紧会打断已有代码）。

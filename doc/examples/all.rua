@@ -28,10 +28,12 @@ fn divide(a: int, b: int) -> Result {
     return Ok(a / b);
 }
 
-// `?` 只能用在返回 Result 或可空类型（`T?`）的函数里
+// `Result` 是普通类型：传播错误就是 match + return，没有语法特权
 fn half(a: int) -> Result {
-    let q = divide(a, 2)?;
-    return Ok(q);
+    return match divide(a, 2) {
+        Ok(q) => Ok(q),
+        Err(e) => Err(e),
+    };
 }
 
 fn main() {

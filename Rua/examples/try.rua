@@ -1,7 +1,9 @@
-// `?` 与 Result（ADR-007 / ADR-028）
+// `Result`（ADR-007 / ADR-028 / ADR-029）
 //
-// `Result` 是标准库 enum：`Ok(v)` / `Err(e)` 是两个变体。`?` 在失败时
-// 把整个值交回去，成功时取出载荷。
+// `Result` 是标准库 enum：`Ok(v)` / `Err(e)`，**普通类型** —— 没有语法特权，
+// 传播错误就是 `match` + `return`。
+//
+// `?` 不管它。`?` 只管"没有值"：值是 `None` 就提前返回（见 `match.rua` 末尾）。
 
 fn parse_positive(n: int) -> Result {
     if n <= 0 {
@@ -11,17 +13,18 @@ fn parse_positive(n: int) -> Result {
 }
 
 fn double(n: int) -> Result {
-    let v = parse_positive(n)?;
-    return Ok(v * 2);
+    return match parse_positive(n) {
+        Ok(v) => Ok(v * 2),
+        Err(e) => Err(e),
+    };
 }
 
 fn main() {
     print(double(21));
     print(double(0));
 
-    let r = double(-3);
-    match r {
-        Ok(v) => print("不该到这"),
-        Err(e) => print(e),
+    match double(-3) {
+        Ok(v) => print(v),
+        Err(e) => print("失败：" + e),
     }
 }

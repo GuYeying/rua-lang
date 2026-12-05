@@ -772,43 +772,109 @@ fn main() -> int {
     match v { Value::Int(i) => assert_eq!(i, 2), other => panic!("期望 int，实际 {other:?}") }
 }
 
-// ---------------------------------------------------------------- `?`（ADR-007）
+// ------------------------------------------------ `?` 与可空（ADR-007 / ADR-029）
+//
+// `?` 只管"没有值"：值是 `None` 就提前返回，其余原样透传。
+// `Result` 是普通类型，不参与 —— 错误传播走 `match`（见下面 `result_*` 几条）。
 
 #[test]
-fn try_operator_unwraps_on_success() {
+fn try_operator_unwraps_nullable() {
     let src = "\
-fn f(x: int) -> Result {
-    return Ok(x * 2);
+fn f(x: int) -> int? {
+    if x < 0 { return None; }
+    return x * 2;
 }
-fn g(x: int) -> Result {
+fn g(x: int) -> int? {
     let a = f(x)?;
-    return Ok(a + 1);
+    return a + 1;
 }
 fn main() -> int {
     let r = g(3);
-    match r {
-        Ok(v) => v as int,
-        Err(e) => 0,
-    }
+    if r == None { 0 } else { r as int }
 }
 ";
     assert_eq!(run_int(src), 7);
 }
 
 #[test]
-fn try_operator_propagates_err() {
+fn try_operator_propagates_none_upward() {
+    let src = "\
+fn f(x: int) -> int? {
+    if x < 0 { return None; }
+    return x;
+}
+fn g(x: int) -> int? {
+    let a = f(x)?;
+    return a + 100;
+}
+fn main() -> int {
+    if g(-1) == None { 0 } else { 1 }
+}
+";
+    assert_eq!(run_int(src), 0);
+}
+
+#[test]
+fn try_operator_propagates_through_three_levels() {
+    let src = "\
+fn lvl1() -> int? { return None; }
+fn lvl2() -> int? { let v = lvl1()?; return v; }
+fn lvl3() -> int? { let v = lvl2()?; return v; }
+fn main() -> int {
+    if lvl3() == None { 0 } else { 1 }
+}
+";
+    assert_eq!(run_int(src), 0);
+}
+
+/// `?` 对 `Result` 已经没有特权：`Ok(1)?` 就是 `Ok(1)` 本身。
+///
+/// 这一条锁住语义边界 —— 哪天有人再把 `Result` 塞回 `TryPropagate`，
+/// 这里会立刻红。
+#[test]
+fn try_operator_does_not_unwrap_result() {
+    let src = "\
+fn f() -> Result { return Ok(41); }
+fn g() -> any? {
+    let r = f()?;
+    if reflect::name(reflect::type_of(r)) == \"Result\" { return 1; }
+    return None;
+}
+fn main() -> int {
+    let r = g();
+    if r == None { 0 } else { r as int }
+}
+";
+    assert_eq!(run_int(src), 1);
+}
+
+/// `?` 用在返回 `Result` 的函数里是编译错误（`-> Result` 不可空）。
+#[test]
+fn try_operator_rejects_result_return() {
+    let e = compile_err(
+        "fn f() -> int? { return None; }\n\
+         fn g() -> Result { let v = f()?; return Ok(v); }\n\
+         fn main() { }\n",
+    );
+    assert!(e.contains("可空标注"), "{e}");
+}
+
+#[test]
+fn result_propagates_with_match() {
+    // 没有 `?`，错误传播就是 match + return —— 这行是写法的样板
     let src = "\
 fn f(x: int) -> Result {
     if x < 0 { return Err(\"neg\"); }
     return Ok(x);
 }
 fn g(x: int) -> Result {
-    let a = f(x)?;
-    return Ok(a + 100);
+    return match f(x) {
+        Ok(a) => Ok(a + 100),
+        Err(e) => Err(e),
+    };
 }
 fn main() -> int {
-    let r = g(-1);
-    match r {
+    match g(-1) {
         Ok(v) => 1,
         Err(e) => 0,
     }
@@ -818,14 +884,13 @@ fn main() -> int {
 }
 
 #[test]
-fn try_operator_propagates_through_three_levels() {
+fn result_chain_keeps_the_first_error() {
     let src = "\
 fn lvl1() -> Result { return Err(\"deep\"); }
-fn lvl2() -> Result { let v = lvl1()?; return Ok(v); }
-fn lvl3() -> Result { let v = lvl2()?; return Ok(v); }
+fn lvl2() -> Result { return match lvl1() { Ok(v) => Ok(v), Err(e) => Err(e) }; }
+fn lvl3() -> Result { return match lvl2() { Ok(v) => Ok(v), Err(e) => Err(e) }; }
 fn main() -> int {
-    let r = lvl3();
-    match r {
+    match lvl3() {
         Ok(v) => 1,
         Err(e) => 0,
     }
@@ -2830,27 +2895,22 @@ fn main() -> string {
     assert_eq!(vm.display_value(&v), "Ok(1)|Err(boom)");
 }
 
-/// `?` 之后是载荷，不是 `Result` 本身。
-///
-/// 判据用的是渲染：`v` 若是 `Result`，`to_string` 会走它的 `fmt` 打印
-/// `Ok(41)`；是载荷才会打印 `41`。
+/// `?` 不碰 `Result`：`Ok(41)?` 还是 `Ok(41)`，打印出来带 `Ok(`。
 #[test]
-fn try_operator_yields_payload() {
+fn try_operator_leaves_result_alone() {
     let src = r#"
 fn f() -> Result { return Ok(41); }
-fn g() -> Result {
+fn g() -> any? {
     let v = f()?;
-    return Ok(to_string(v));
+    return to_string(v);
 }
 fn main() -> string {
-    match g() {
-        Ok(s) => s as string,
-        Err(e) => "",
-    }
+    let s = g();
+    if s == None { "" } else { s as string }
 }
 "#;
     let (vm, v) = run_graph_src(src);
-    assert_eq!(vm.display_value(&v), "41");
+    assert_eq!(vm.display_value(&v), "Ok(41)");
 }
 
 /// 单元变体后面多写括号：它不是一个函数。

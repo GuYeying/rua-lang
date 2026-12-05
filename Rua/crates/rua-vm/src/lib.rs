@@ -521,7 +521,7 @@ impl Vm {
                 // 留在主循环里会把解释器的代码撑大、挤掉分派热点。
                 Op::TryPropagate => {
                     if let Some(out) =
-                        self.try_propagate(unit, r!(a), r!(b), c as u32, &mut func, &mut ip)?
+                        self.try_propagate(unit, r!(a), r!(b), &mut func, &mut ip)?
                     {
                         return Ok(out);
                     }
@@ -1180,14 +1180,11 @@ impl Vm {
         Ok(())
     }
 
-    /// `?`：Result 失败上抛、None 上抛、普通值透传（ADR-007 §5）。
+    /// `?`：值是 `None` 就上抛，其余原样透传（ADR-029）。
     ///
-    /// `Result` 是普通的 enum：`Object { $tag: 0|1, $0: 载荷 }`。`$tag` 等于
-    /// `ok_tag` 就是成功，取 `$0` 往下走；否则整个值上抛。`ok_tag` 由 emit
-    /// 编进指令（`c`），不假设"成功一定是第 0 个变体"。
-    ///
-    /// 不是 `Result` 的值原样透传 —— 和改之前一样宽容，静态没拦住的写法
-    /// 不至于在运行期炸掉。
+    /// **`?` 只管"没有值"**，不看类型。`Result` 是普通 enum，`Ok` / `Err`
+    /// 由 `match` 处理 —— 早前这里还按 `$tag` 拆过 `Result`，那是把类型
+    /// 当成了语法特权，已收掉。
     ///
     /// `inline(never)`：它留在主循环里会把解释器撑大、挤掉分派热点。
     #[inline(never)]
@@ -1196,43 +1193,11 @@ impl Vm {
         unit: &Unit,
         dst: usize,
         src: usize,
-        ok_tag: u32,
         func: &mut Arc<Function>,
         ip: &mut usize,
     ) -> Result<Option<Value>, RuaError> {
-        let v = self.stack[src].clone();
-        match v {
+        match self.stack[src].clone() {
             Value::None => self.unwind(unit, Value::None, func, ip),
-            Value::Object(r) => {
-                let is_result = self.objects.get(r).is_some_and(|o| {
-                    unit.symbol(o.desc.name)
-                        .rsplit("::")
-                        .next()
-                        .is_some_and(|n| n == "Result")
-                });
-                if !is_result {
-                    self.stack[dst] = Value::Object(r);
-                    return Ok(None);
-                }
-                let mut tag = None;
-                let mut payload = Value::None;
-                if let Some(o) = self.objects.get(r) {
-                    for (i, fd) in o.desc.fields.iter().enumerate() {
-                        match unit.symbol(fd.name) {
-                            "$tag" => tag = Some(o.fields[i].clone()),
-                            "$0" => payload = o.fields[i].clone(),
-                            _ => {}
-                        }
-                    }
-                }
-                match tag {
-                    Some(Value::Int(t)) if t as u32 == ok_tag => {
-                        self.stack[dst] = payload;
-                        Ok(None)
-                    }
-                    _ => self.unwind(unit, Value::Object(r), func, ip),
-                }
-            }
             other => {
                 self.stack[dst] = other;
                 Ok(None)
