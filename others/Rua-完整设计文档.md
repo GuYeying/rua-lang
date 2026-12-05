@@ -1476,7 +1476,7 @@ lib.get(name, sig) -> fn        // sig: "int(int, float)"
 | **M1** ✅ | lexer + parser + 诊断 + 行号映射 | 能解析本文 §2.3 的示例并输出 AST；错误带行列；`rua check` 可用 |
 | **M1.5** ✅ | 顶层符号收集 + impl/trait 一致性检查 | 重名、缺方法、多方法、参数个数不符都能报；外部 trait 放行 |
 | **M2** ✅ | 模块图 + 类型推导 + codegen + VM | 模块图（含 SCC 环判定：声明环放行、初始化环报错）、`use` 名字解析（`::`、三种形态、可见性三来源）、`pub` 与模块级精确诊断、trait 实现静态检查（§3.6.1）、表达式级类型推导（含 `SlotType` 标注）、整数/浮点/字符串/数组、分支与循环、`match`、递归、`print` 全部跑通；`rua run` / `rua disasm` 可用 |
-| **M2.5** 🔶 | 对象模型（descriptor / 字段 / 方法分派）+ 一等函数 + 错误栈 | struct 字面量、`obj.field`、显式 `self`、`x.method()` / `Type::f(x)`（✅）、静态与动态分派（✅）、`CallDyn` / 函数值（✅）、`reflect` 四件套 + `to_string`（✅）、**Dict（compact dict）+ Array 方法（✅）**、`?` / `Result`（✅ ADR-007）、匿名函数 + 可调用对象（✅ ADR-008）、`Display` 接入（✅ ADR-009）、模式匹配解构 + or + guard（✅ ADR-010）；`reflect::implements`（待）；错误打在源码行 |
+| **M2.5** 🔶 | 对象模型（descriptor / 字段 / 方法分派）+ 一等函数 + 错误栈 | struct 字面量、`obj.field`、显式 `self`、`x.method()` / `Type::f(x)`（✅）、静态与动态分派（✅）、`CallDyn` / 函数值（✅）、`reflect` 四件套 + `to_string`（✅）、**Dict（compact dict）+ Array 方法（✅）**、`?`（只管 None）/ `Result`（✅ ADR-007 → ADR-028 → ADR-029）、匿名函数 + 可调用对象（✅ ADR-008）、`Display` 接入（✅ ADR-009）、模式匹配解构 + or + guard（✅ ADR-010）；`reflect::implements`（待）；错误打在源码行 |
 | **M3** | GC 标记-清除（§7）+ 行号定位 + 字符串单次分配 | 环能被回收；长跑脚本堆不涨；`rua bench` 守住 `number` 分支命中为 0 |
 | **M4** | FFI 注册宏 + `Shared` + `Vm::send` + `std.module` + `std.gc` | 宿主用宏注册函数，脚本调用；热重载不崩 |
 
