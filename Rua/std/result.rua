@@ -1,12 +1,29 @@
 // 标准库 `std::result`（ADR-028 第 5 步）。
 //
-// 这是**过渡版本**：只立表示。`Result::Ok(v)` / `Result::Err(e)` 是普通 enum
-// 变体 —— 有 `$tag`、有字段区、能 `match`。
+// `Result` 是普通 enum：`Ok` / `Err` 是变体，值是 `Object { $tag, $0 }`，
+// 能 `match`、能穷尽检查。
 //
-// 还没接的：`?` 和内建的 `Ok` / `Err` 仍是 ADR-007 的 dict 形状
-// （`{"ok": true, "value": ...}`）。两者合并是第 5 步的后半段。
+// `Ok` / `Err` 这两个名字是 prelude 里的裸名 —— 不写 `use` 也能写
+// `Ok(1)`，它和 `Result::Ok(1)` 编译成同一个东西。`?` 认的也是这个类型：
+// `$tag == Ok 的 tag` 就取载荷往下走，否则整个值上抛。
+//
+// 两个载荷都是 `any`：`Ok` 装任何值，`Err` 也不强制字符串（旧内建
+// `Err(e)` 就是这么放的，收紧会打断已有代码）。
 
 pub enum Result {
     Ok(any),
-    Err(string),
+    Err(any),
+}
+
+// `print(Ok(1))` 打印 `Ok(1)` 而不是 `<Result#3>`。
+//
+// 这是标准库的第一个 `impl Display` —— 也顺带证明 `.rua` 模块能正常参与
+// trait 实现与跨模块方法表（`fmt` 的 descriptor 挂在 `Result` 上）。
+impl Display for Result {
+    fn fmt(self) -> string {
+        match self {
+            Ok(v) => "Ok(" + to_string(v) + ")",
+            Err(e) => "Err(" + to_string(e) + ")",
+        }
+    }
 }

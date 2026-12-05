@@ -521,7 +521,7 @@ impl Vm {
                 // 留在主循环里会把解释器的代码撑大、挤掉分派热点。
                 Op::TryPropagate => {
                     if let Some(out) =
-                        self.try_propagate(unit, r!(a), r!(b), &mut func, &mut ip)?
+                        self.try_propagate(unit, r!(a), r!(b), c as u32, &mut func, &mut ip)?
                     {
                         return Ok(out);
                     }
@@ -1182,9 +1182,12 @@ impl Vm {
 
     /// `?`：Result 失败上抛、None 上抛、普通值透传（ADR-007 §5）。
     ///
-    /// Result 的表示是 `#{ ok: bool, value: any }` —— 零新 `Value` 变体、
-    /// 零 descriptor、零 GC 改动。两次 `intern` 查找可以接受，因为这条指令
-    /// 只出现在错误处理处，不在循环热路径上。
+    /// `Result` 是普通的 enum：`Object { $tag: 0|1, $0: 载荷 }`。`$tag` 等于
+    /// `ok_tag` 就是成功，取 `$0` 往下走；否则整个值上抛。`ok_tag` 由 emit
+    /// 编进指令（`c`），不假设"成功一定是第 0 个变体"。
+    ///
+    /// 不是 `Result` 的值原样透传 —— 和改之前一样宽容，静态没拦住的写法
+    /// 不至于在运行期炸掉。
     ///
     /// `inline(never)`：它留在主循环里会把解释器撑大、挤掉分派热点。
     #[inline(never)]
@@ -1193,38 +1196,41 @@ impl Vm {
         unit: &Unit,
         dst: usize,
         src: usize,
+        ok_tag: u32,
         func: &mut Arc<Function>,
         ip: &mut usize,
     ) -> Result<Option<Value>, RuaError> {
         let v = self.stack[src].clone();
         match v {
             Value::None => self.unwind(unit, Value::None, func, ip),
-            Value::Dict(r) => {
-                let ok_key = self.intern("ok");
-                let is_ok = {
-                    let st = Strings(&self.strings);
-                    self.dicts
-                        .get(r)
-                        .and_then(|d| d.get(&st, &Value::Str(ok_key)).cloned())
-                };
-                match is_ok {
-                    Some(Value::Bool(false)) => self.unwind(unit, v, func, ip),
-                    Some(Value::Bool(true)) => {
-                        let val_key = self.intern("value");
-                        let payload = {
-                            let st = Strings(&self.strings);
-                            self.dicts
-                                .get(r)
-                                .and_then(|d| d.get(&st, &Value::Str(val_key)).cloned())
-                        };
-                        self.stack[dst] = payload.unwrap_or(Value::None);
+            Value::Object(r) => {
+                let is_result = self.objects.get(r).is_some_and(|o| {
+                    unit.symbol(o.desc.name)
+                        .rsplit("::")
+                        .next()
+                        .is_some_and(|n| n == "Result")
+                });
+                if !is_result {
+                    self.stack[dst] = Value::Object(r);
+                    return Ok(None);
+                }
+                let mut tag = None;
+                let mut payload = Value::None;
+                if let Some(o) = self.objects.get(r) {
+                    for (i, fd) in o.desc.fields.iter().enumerate() {
+                        match unit.symbol(fd.name) {
+                            "$tag" => tag = Some(o.fields[i].clone()),
+                            "$0" => payload = o.fields[i].clone(),
+                            _ => {}
+                        }
+                    }
+                }
+                match tag {
+                    Some(Value::Int(t)) if t as u32 == ok_tag => {
+                        self.stack[dst] = payload;
                         Ok(None)
                     }
-                    // 不是 Result：当普通值透传，别误伤恰好有 `ok` 键的字典
-                    _ => {
-                        self.stack[dst] = Value::Dict(r);
-                        Ok(None)
-                    }
+                    _ => self.unwind(unit, Value::Object(r), func, ip),
                 }
             }
             other => {
@@ -1589,25 +1595,6 @@ impl Vm {
                     }
                 }
                 Ok(Value::None)
-            }
-
-            // `Ok(v)` / `Err(e)`：构造 `#{ ok: bool, value: any }`（ADR-007 §4）。
-            //
-            // 用 Dict 而不是新 `Value` 变体：零表示改动、零 descriptor、零 GC 改动，
-            // 且用户可以直接 `print` 出来看到 `#{ "ok": true, "value": 1 }`。
-            Builtin::OkVal | Builtin::ErrVal => {
-                let payload = self.stack[base].clone();
-                let ok = matches!(b, Builtin::OkVal);
-                let k_ok = self.intern("ok");
-                let k_val = self.intern("value");
-                let mut d = Dict::new();
-                {
-                    let st = Strings(&self.strings);
-                    d.insert(&st, Value::Str(k_ok), Value::Bool(ok)).ok();
-                    d.insert(&st, Value::Str(k_val), payload).ok();
-                }
-                let r = self.alloc_dict(d);
-                Ok(Value::Dict(r))
             }
 
             // 转换函数和指令走同一段逻辑：`to_int(1.9)` 与 `1.9` 上的 `ToInt` 等价

@@ -63,7 +63,7 @@ Suit::Spades  →  Object { desc: Suit, "$tag": 1 }
 | 2 | 载荷变体：Tuple / Struct 的构造与字段布局 | ✅ 完成 |
 | 3 | 变体模式：`match s { Suit::Hearts => }` | ✅ 完成 |
 | 4 | 穷尽检查：变体集合封闭，不需要 `_` | ✅ 完成 |
-| 5 | `Result` 迁移：`Ok` / `Err` 从 `Builtin` 降成标准库 enum | 5a 完成 / 5b 未开始 |
+| 5 | `Result` 迁移：`Ok` / `Err` 从 `Builtin` 降成标准库 enum | ✅ 完成 |
 
 第 5 步依赖 `.rua` 标准库源码注入机制，那是独立工程。
 
@@ -155,16 +155,86 @@ const MODULES: &[(&str, &str)] = &[
 ### 过渡期的 `std/result.rua`
 
 ```rua
-pub enum Result { Ok(any), Err(string) }
+pub enum Result { Ok(any), Err(any) }
 ```
 
-**这只是表示，不是语义。** 内建的 `Ok` / `Err` 仍是 dict（`Ty::Dict`，`?` 在 `try_propagate` 里读 `ok` / `value` 键），`std::result::Result` 是真正的 enum（对象 + `$tag`）。两套并存、互不转换，合并是 5b。
+5a 阶段这只是表示，内建的 `Ok` / `Err` 还是 dict。5b 之后两套合并成这一套，见 3f。
+
+## 3f. 第 5 步 5b：`Ok` / `Err` 改走 enum
+
+### 一个类型只能有一份 descriptor
+
+`Result` 有两条来源：`std.result` 模块里的声明，和给「没有模块图的单文件编译」兜底用的
+`EnumInfo::builtin_result()`（`analyze_source` / `Compiler::compile` 走这条）。
+
+**不能两边都注入**：`Types::build` 会为每个模块的 `Result` 各建一个 descriptor，
+`Result::Ok(1)` 与 `Ok(1)` 拿到两个不同的 `type_id`，`match` 的 `IsType` 全部落空。
+
+所以注入条件是「本模块没有 **且** 外部表也没有」。多模块路径下 `analyze_all` 先把
+`std.result` 的符号 `export_into` 给每个模块，注入就被跳过，全程序只有一份。
+
+### 裸名 `Ok` / `Err`
+
+它们是 prelude 里的名字，不带 `use` 也要能写，所以不走模块路径解析。三处各认一次：
+
+- 分析层 `Call`：单段 `Ok` / `Err` → `enum_variant("Result", name)`，返回 `Ty::Named`。
+- 分析层 `variant_ref`：单段路径直接当作 `("Result", name)`（`variant_path` 仍要求 ≥2 段，
+  `StructLit` 那条路不能放宽，否则 `Point { x }` 会被当成变体去找）。
+- emit `enum_variant_of_path`：单段走 `Types::result_variant`。
+
+`variant_tag`（穷尽检查用）从「只认两段」放宽到「只看末段、段数不限」：单段小写是
+`Binding` 走不到那里，单段大写 `Point` 只有在它是某个 enum 的变体名时才命中，而那时
+scrutinee 也是那个 enum。
+
+`Builtin::OkVal` / `ErrVal` 删掉，后面的编号顺移（`ToIntVal` 6、`ToFloatVal` 7、
+`Implements` 8）。`Call` 的 aux 是编译产物，不跨版本持久化，顺移没有兼容问题。
+
+### `?` 读 `$tag`
+
+`Op::TryPropagate` 的 `c` 现在带「成功变体的 tag」，由 emit 查 `Types::result_variant("Ok")` 填。
+VM 只比数字，不假设 `Ok` 是第 0 个 —— 变体顺序是 ABI，以后改顺序不该让 `?` 静默反过来。
+
+判「是不是 `Result`」用 `desc.name` 的末段（descriptor 名是 `std.result::Result`）。
+不是就原样透传，和改之前一样宽容。
+
+### `?` 的静态类型是载荷
+
+原来的 `Try` 直接返回内层的类型，于是 `let v = f()?; v + 1` 会把 `v` 当成 `Result`
+去查运算符重载。现在：内层是 `Named(...Result)` 时返回 `Ok` 变体第一个载荷的类型
+（`any` → `Dynamic`）；不是 `Result` 的（`T?` 可空值）保持内层类型。
+
+### 第一个 `impl Display`
+
+```rua
+impl Display for Result {
+    fn fmt(self) -> string {
+        match self {
+            Ok(v) => "Ok(" + to_string(v) + ")",
+            Err(e) => "Err(" + to_string(e) + ")",
+        }
+    }
+}
+```
+
+不写它的话 `print(Ok(5))` 是 `<Result#3>`（默认渲染带对象槽号），教程里没法写例子。
+
+顺带修了 `fmt_of_expr`：它原来只认 `static_ty_of` 的字面量 / 路径 / struct 字面量，
+构造表达式（`Ok(1)`、`Msg::Move(..)`）与「返回 `Result` 的函数调用」都拿不到静态类型，
+所以永远走默认渲染。现在 `Call` 分三种情况：enum 变体构造 → 查变体表；`Ok`/`Err` →
+查 `Result`；普通函数 → 查签名返回类型。
+
+### `Result` 对 `use` 是幂等的
+
+注入的 `Result` 是语言级名字，不是本模块的声明。`use std::result::Result;` 再绑一次
+应该允许（用户可能为了让来源显式而写），所以 `local_kind` 对「span 为空且名字是
+`Result`」的那份返回 `None`，跳过冲突检查。
 
 ## 4. 验证
 
-- `cargo test -q --workspace`：**363** 全过（第 1 步 341、第 2 步 345、第 3 步 350、第 4 步 357、5a 净增 6：`std_lib` 3 + e2e 3）。
+- `cargo test -q --workspace`：**366** 全过（第 1 步 341、第 2 步 345、第 3 步 350、第 4 步 357、5a 363、5b 366）。
 - `examples/*.rua` 12 个全过；`doc/examples/all.rua` 末行 `6`。
 - 手工：`Msg` 四个变体的 tag 是 `0/1/2/3`；`Move(3, 4)` 的 `$0=3`、`$1=4`；`Point { x: 7, y: 8 }` 的 `p.x=7`、`p.y=8`；字段区 `["$tag", "$0", "$1", "x", "y"]`。
 - 诊断逐条验过：个数、类型、缺字段、多字段、括号用错、单元变体加括号、变体名拼错、模式里写变体却漏载荷、载荷个数对不上、漏变体（点名）、`Msg?` 仍需 `_`、`any` 仍需 `_`、重复变体、或模式带绑定。
 - 变体模式实测：四种变体各自命中；`Move(a, b) => a + b` 得 7、`Point { x, y } => x * y` 得 30（不需要 `as`，证明载荷绑定的静态类型是对的）。
 - 5a 实测：`use std::result::Result;` → `Result::Ok(42)` / `Result::Err("boom")` 构造正常，`reflect::name(type_of(..))` 得 `Result`，两个不写 `_` 的 `match` 分别得 `42` / `boom`；`mod m { pub enum E { A, B(int) } }` 里 `m::E::A` / `m::E::B(2)` 得 `<E#0>` / `<E#1>`；真跨模块（`a.rua` 定义 `pub enum R`、`b.rua` 用 `R::Ok(1)`）得 `<R#0>`。
+- 5b 实测：`print(Ok(5))` 得 `Ok(5)`、`print(Err("x"))` 得 `Err(x)`；`?` 三层链成功取到载荷、失败原样上抛；`reflect::name(reflect::type_of(Ok(1)))` 是 `Result`；`Ok(1)` 与 `Result::Ok(1)` 同类型、同 tag；`examples/try.rua` 输出 `Ok(42)` / `Err(必须为正数)` / `必须为正数`；`doc/examples/all.rua` 输出 `Ok(5)` / `Ok(1)` / `Err(除以零)`、末行仍是 `6`。

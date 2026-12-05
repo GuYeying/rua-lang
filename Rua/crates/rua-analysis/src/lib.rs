@@ -222,6 +222,43 @@ impl EnumInfo {
     pub fn has_variant(&self, name: &str) -> bool {
         self.variant(name).is_some()
     }
+
+    /// 语言内建的 `Result`：`Ok(any)` / `Err(any)`。
+    ///
+    /// `Ok` / `Err` 是 prelude 里的名字（不写 `use` 也能用），`?` 也认这个
+    /// 类型，所以**单模块编译**（没有模块图、`std/result.rua` 没进图）时必须
+    /// 有一份定义。多模块时 `std.result` 会导出同名定义，`collect` 先到先得，
+    /// 这份只是个兜底 —— 两边形状一致，由 `std_lib` 的单测锁住。
+    ///
+    /// 载荷用 `any`：`Ok` 装任何值，`Err` 也允许字符串以外的值（旧内建
+    /// `Err(e)` 就是这么放的）。
+    pub fn builtin_result(span: Span) -> Self {
+        let any = || rua_syntax::ast::TypeRef {
+            name: "any".to_string(),
+            nullable: false,
+            is_dyn: false,
+            args: Vec::new(),
+            fn_sig: None,
+            span,
+        };
+        Self {
+            variants: vec![
+                VariantInfo {
+                    name: "Ok".to_string(),
+                    tag: 0,
+                    shape: VariantShape::Tuple(vec![any()]),
+                    span,
+                },
+                VariantInfo {
+                    name: "Err".to_string(),
+                    tag: 1,
+                    shape: VariantShape::Tuple(vec![any()]),
+                    span,
+                },
+            ],
+            span,
+        }
+    }
 }
 
 /// enum 的一个变体。
@@ -521,6 +558,16 @@ pub fn analyze_parts(
         diags: Vec::new(),
     };
     a.collect(module);
+    // `Result` 是语言级类型：`Ok` / `Err` 与 `?` 都认它，不写 `use` 也要在。
+    //
+    // 外部表里已经有（`std.result` 导出了它）就用那一份：**一个类型只能有
+    // 一份 descriptor**，两边各注入一份会让 `Result::Ok(1)` 与 `Ok(1)` 造出
+    // 两种 `type_id`，`match` 的分支全部落空。
+    if !a.symbols.enums.contains_key("Result") && !external.enums.contains_key("Result") {
+        a.symbols
+            .enums
+            .insert("Result".to_string(), EnumInfo::builtin_result(Span::empty()));
+    }
     a.check_alias_cycles();
     a.check_import_conflicts();
     a.check_field_types(module);
@@ -676,6 +723,18 @@ impl Analyzer<'_> {
 
     /// 本模块里这个名字已经被什么占了（`use` 冲突检查用）。
     fn local_kind(&self, name: &str) -> Option<&'static str> {
+        // 注入的 `Result` 是语言级名字，不是本模块的声明：`use std::result::Result;`
+        // 再绑一次是幂等的（用户可能为了让来源显式而写）。注入的那份 span
+        // 是空的，用户自己声明的一定有真 span。
+        if name == "Result"
+            && self
+                .symbols
+                .enums
+                .get(name)
+                .is_some_and(|e| e.span.start == 0 && e.span.end == 0)
+        {
+            return None;
+        }
         if self.symbols.structs.contains_key(name) {
             Some(" struct ")
         } else if self.symbols.enums.contains_key(name) {

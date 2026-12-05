@@ -128,6 +128,13 @@ pub fn load_with(entry: &str, loader: &dyn ModuleLoader, globals: &ExternalSymbo
         order: Vec::new(),
     };
 
+    // `std.result` 是 prelude 的一部分：`Result` 这个类型名与 `Ok` / `Err`
+    // 两个变体名不写 `use` 也要在（`?` 也认它）。没人 `use` 也得进图，
+    // 否则纯用 `Ok(1)` 的程序会构造不出值。loader 没这份源码时（内置空 loader）
+    // 跳过 —— 分析层自己有一份同形状的兜底定义。
+    if l.loader.exists("std.result") {
+        l.visit("std.result", None, Span::empty());
+    }
     l.visit(entry, None, Span::empty());
 
     // 环在 DFS 阶段只标记不判罚：算出 SCC 才知道"这个环里有没有会执行的东西"
@@ -402,6 +409,15 @@ impl Loader<'_> {
 
             let mut ext = ExternalSymbols::default();
             merge(globals, &mut ext);
+            // 标准库 prelude：`Result` / `Ok` / `Err` 对所有模块可见。
+            //
+            // 走 `export_into` 而不是依赖某个模块 `use` 了它 —— 它们是语言级的
+            // 名字，不是"某个模块的导出"。`prelude` 里也登记 `Result`，让
+            // 「无需 use 即可见的类型名」这条判定认得它。
+            if let Some(&i) = self.index.get("std.result") {
+                export_into("std.result", &self.modules[i].symbols, &mut ext);
+            }
+            ext.prelude.insert("Result".to_string());
             let mut complete = true;
             for dep in &deps {
                 match self.index.get(dep).map(|i| *i) {

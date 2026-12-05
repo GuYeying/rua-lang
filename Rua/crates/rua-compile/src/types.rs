@@ -140,6 +140,15 @@ impl Types {
             .is_some_and(|d| d.kind == TypeKind::Enum)
     }
 
+    /// `Ok` / `Err` 这种**裸变体名**：只认 `Result`。
+    ///
+    /// 它们是 prelude 里的名字（不写 `use` 也能用），所以 `symbols` / 模块
+    /// 路径都指不到。限定在 `Result` 上是有意的：`match` 里的 `Ok` 不该
+    /// 指到用户别的 enum 上去。
+    pub fn result_variant(&self, variant: &str) -> Option<(usize, u32, &rua_analysis::VariantInfo)> {
+        self.enum_variant_info("Result", variant)
+    }
+
     pub fn len(&self) -> usize {
         self.descs.len()
     }

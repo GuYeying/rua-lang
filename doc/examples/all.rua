@@ -39,9 +39,9 @@ fn main() {
     print(p);            // Point(3, 4)   —— 走了自定义 Display
     print(p.area());     // 12
 
-    print(half(10));     // {"ok": true, "value": 5}
-    print(half(3));      // {"ok": true, "value": 1}
-    print(divide(1, 0)); // {"ok": false, "value": "除以零"}
+    print(half(10));     // Ok(5)
+    print(half(3));      // Ok(1)
+    print(divide(1, 0)); // Err(除以零)
 
     match p {
         Point { x: 0, .. } => print("x 为 0"),

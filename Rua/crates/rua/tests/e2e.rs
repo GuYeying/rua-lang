@@ -41,7 +41,7 @@ fn run_int(src: &str) -> i64 {
 ///
 /// 走 `compile_graph` 而不是 `compile`：`std.result` 是另一个模块，
 /// 它的 enum 要进全程序的类型表才构造得出来。
-fn run_graph_int(src: &str) -> i64 {
+fn run_graph_src(src: &str) -> (Vm, Value) {
     let inner = MemoryLoader::new(vec![("main".to_string(), src.to_string())]);
     let loader = rua::StdLoader::new(Box::new(inner));
     let graph = rua::load_module_graph_with("main", &loader, &rua::ExternalSymbols::default());
@@ -55,7 +55,13 @@ fn run_graph_int(src: &str) -> i64 {
         .compile_graph(&graph)
         .unwrap_or_else(|e| panic!("编译失败：{}", e.message));
     let mut vm = Vm::new();
-    match vm.call(&unit, "main::main").expect("运行时不该报错") {
+    let v = vm.call(&unit, "main::main").expect("运行时不该报错");
+    (vm, v)
+}
+
+fn run_graph_int(src: &str) -> i64 {
+    let (_, v) = run_graph_src(src);
+    match v {
         Value::Int(i) => i,
         other => panic!("期望 int，实际 {other:?}"),
     }
@@ -595,9 +601,13 @@ fn array_method_arity_is_checked() {
 fn object_model_sees_type_table() {
     // 类型表与函数表是同一份编译产物；对象里存的是 &'static descriptor
     let unit = unit_of("struct S { a: int }\n\nfn main() { let s = S { a: 1 }; }\n");
-    assert_eq!(unit.types.len(), 1);
-    assert_eq!(unit.types[0].fields.len(), 1);
-    assert_eq!(unit.symbol(unit.types[0].name), "S");
+    // `Result` 是注入的（语言级），所以不能数个数，按名字找
+    let s = unit
+        .types
+        .iter()
+        .find(|d| unit.symbol(d.name) == "S")
+        .expect("S 应当有 descriptor");
+    assert_eq!(s.fields.len(), 1);
 }
 
 #[test]
@@ -776,7 +786,10 @@ fn g(x: int) -> Result {
 }
 fn main() -> int {
     let r = g(3);
-    r[\"value\"] as int
+    match r {
+        Ok(v) => v as int,
+        Err(e) => 0,
+    }
 }
 ";
     assert_eq!(run_int(src), 7);
@@ -795,7 +808,10 @@ fn g(x: int) -> Result {
 }
 fn main() -> int {
     let r = g(-1);
-    if r[\"ok\"] { 1 } else { 0 }
+    match r {
+        Ok(v) => 1,
+        Err(e) => 0,
+    }
 }
 ";
     assert_eq!(run_int(src), 0);
@@ -809,7 +825,10 @@ fn lvl2() -> Result { let v = lvl1()?; return Ok(v); }
 fn lvl3() -> Result { let v = lvl2()?; return Ok(v); }
 fn main() -> int {
     let r = lvl3();
-    if r[\"ok\"] { 1 } else { 0 }
+    match r {
+        Ok(v) => 1,
+        Err(e) => 0,
+    }
 }
 ";
     assert_eq!(run_int(src), 0);
@@ -831,13 +850,16 @@ fn main() -> int {
 
 #[test]
 fn ok_and_err_carry_payload() {
+    // `Ok` / `Err` 是 `Result` 的变体（ADR-028 5b），载荷靠 `match` 取，
+    // 不再是 `#{ ok, value }` 的字典下标。
     let src = "\
 fn main() -> int {
     let a = Ok(41);
     let b = Err(\"boom\");
-    if a[\"ok\"] == false { return 0; }
-    if b[\"ok\"] == true { return 0; }
-    a[\"value\"] as int + 1
+    match a {
+        Ok(v) => v as int + 1,
+        Err(e) => 0,
+    }
 }
 ";
     assert_eq!(run_int(src), 42);
@@ -2768,6 +2790,67 @@ fn main() -> int {
 }
 "#;
     assert_eq!(run_graph_int(src), 7);
+}
+
+/// `Ok` / `Err` 就是 `Result` 的变体：类型名一样，`Result::Ok` 与 `Ok` 同构。
+#[test]
+fn ok_and_err_are_result_variants() {
+    let src = r#"
+fn main() -> int {
+    if reflect::name(reflect::type_of(Ok(1))) != "Result" { return 0; }
+    if reflect::name(reflect::type_of(Err("x"))) != "Result" { return 0; }
+    let a = Ok(1);
+    let b = Result::Ok(2);
+    let x = match a {
+        Ok(v) => v as int,
+        Err(e) => 0,
+    };
+    let y = match b {
+        Ok(v) => v as int,
+        Err(e) => 0,
+    };
+    x * 10 + y
+}
+"#;
+    assert_eq!(run_graph_int(src), 12);
+}
+
+/// `print` / `to_string` 对 `Result` 走标准库的 `impl Display`。
+///
+/// 这一条同时证明「`.rua` 模块里的 impl 能进全程序方法表」——
+/// `Result` 的 descriptor 在 `std.result` 名下，`fmt` 挂在它上面。
+#[test]
+fn result_display_comes_from_std() {
+    let src = r#"
+fn main() -> string {
+    to_string(Ok(1)) + "|" + to_string(Err("boom"))
+}
+"#;
+    let (vm, v) = run_graph_src(src);
+    assert_eq!(vm.display_value(&v), "Ok(1)|Err(boom)");
+}
+
+/// `?` 之后是载荷，不是 `Result` 本身。
+///
+/// 判据用的是渲染：`v` 若是 `Result`，`to_string` 会走它的 `fmt` 打印
+/// `Ok(41)`；是载荷才会打印 `41`。
+#[test]
+fn try_operator_yields_payload() {
+    let src = r#"
+fn f() -> Result { return Ok(41); }
+fn g() -> Result {
+    let v = f()?;
+    return Ok(to_string(v));
+}
+fn main() -> string {
+    match g() {
+        Ok(s) => s as string,
+        Err(e) => "",
+    }
+}
+"#;
+    let (vm, v) = run_graph_src(src);
+    assert_eq!(vm.display_value(&v), "41");
 }
 
 /// 单元变体后面多写括号：它不是一个函数。

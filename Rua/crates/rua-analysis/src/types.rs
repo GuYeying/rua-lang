@@ -908,8 +908,6 @@ fn builtin_call_ret(name: &str) -> Option<Ty> {
         "to_int" => Ty::Int,
         "to_float" => Ty::Float,
         "to_string" => Ty::Str,
-        // `Result` 就是 `#{ ok, value }`：给 `dict`，不再一路 `any`
-        "Ok" | "Err" => Ty::Dict,
         // `panic` 永不返回：`match` 的兜底分支不该把整体拖成 `any`（ADR-027）
         "panic" => Ty::Never,
         _ => return None,
@@ -989,6 +987,17 @@ fn variant_path(path: &rua_syntax::ast::Path) -> Option<(String, &str)> {
     Some((path.segments[..n - 1].join("::"), path.segments[n - 1].as_str()))
 }
 
+/// 变体的"引用"：多段按原样拆；单段只在 `Result` 上认（`Ok` / `Err`）。
+///
+/// `Ok(v)` / `Err(e)` 是 prelude 里的裸名，不用 `use`、也不用写 `Result::`。
+/// 别的单段名字（`Point`）拿去查 `Result` 自然查不到，行为与改之前一致。
+fn variant_ref(path: &rua_syntax::ast::Path) -> Option<(String, &str)> {
+    if path.segments.len() == 1 {
+        return Some(("Result".to_string(), path.segments[0].as_str()));
+    }
+    variant_path(path)
+}
+
 /// 一个模式在某个 enum 上覆盖到多少变体。
 enum Coverage {
     /// 全覆盖：`_`、`v`，或或模式里含一个全覆盖的。
@@ -999,14 +1008,14 @@ enum Coverage {
 
 /// 路径是不是这个 enum 的变体，是就返回 tag。
 ///
-/// 末段是变体名，前面的段是 enum 的名字：`Msg::Quit`、`m::E::A`、
-/// `result::Result::Ok` 都算 —— 段数不设上限，enum 可能定义在别的模块里。
-/// 单段小写 `q` 在语法层已是 `Binding`，单段大写 `Point` 是 struct 名，
-/// 都不能当变体算。
+/// 只看**末段**：前面几段是 enum 的名字（`Msg::Quit`、`m::E::A`、
+/// `result::Result::Ok` 都算），段数不设上限 —— enum 可能定义在别的模块里。
+///
+/// 单段也能中：`Ok` / `Err` 是 prelude 里的裸名，`match r { Ok(v) => .. }`
+/// 不用写 `Result::`。单段小写 `q` 在语法层是 `Binding` 走不到这里；
+/// 单段大写 `Point` 是 struct 名，只有它正好是某个 enum 的变体名才会命中，
+/// 而那时 `match` 的 scrutinee 也是那个 enum，不会误判。
 fn variant_tag(path: &rua_syntax::ast::Path, variants: &[(String, u32)]) -> Option<u32> {
-    if path.segments.len() < 2 {
-        return None;
-    }
     let last = path.segments.last()?;
     variants
         .iter()
@@ -1269,10 +1278,24 @@ impl FnScope<'_, '_> {
             // `impl X { fn m(self) }` 里它的类型就是 `X`（见 `Infer::function`）
             ExprKind::SelfValue => self.lookup("self"),
 
-            // `e?`：内层是 Result（无静态类型）就退化成 Dynamic，否则保持内层的类型
-            // —— `Option<T>?` 之后是 `T`，但 Rua 的 `T?` 只写在标注里，表达式上没有
-            // 静态区分，所以保守返回内层类型（ADR-007 §5）。
-            ExprKind::Try(inner) => self.expr(inner),
+            // `e?`：静态类型是**载荷**（`Result` 的 `Ok` 里装的），不是 `Result`
+            // 本身 —— 否则 `let v = f()?; v + 1` 会把 `v` 当成 enum 去查运算符。
+            //
+            // `T?` 的可空值（`any?` / `Player?`）不走这条：它们不是 enum，
+            // 保持内层类型（ADR-007 §5）。
+            ExprKind::Try(inner) => {
+                let t = self.expr(inner);
+                let is_result = matches!(&t.ty, Ty::Named(n)
+                    if n.rsplit("::").next() == Some("Result"));
+                if is_result
+                    && let Some(info) = self.owner.enum_info("Result")
+                    && let Some(ok) = info.variant("Ok")
+                    && let Some(p) = ok.shape.field_ty(0)
+                {
+                    return TyRef::resolve(p, self.owner.aliases);
+                }
+                t
+            }
 
             // `e as T`：这是**类型断言的出口**，静态类型直接就是 `T`。
             //
@@ -1568,6 +1591,33 @@ impl FnScope<'_, '_> {
                 }
                 // 内建函数的返回类型是固定的（`to_int` 永远给 int）。
                 // 少了这张表，`to_string(x)` 一路 `any`，外面每层检查都赔进去。
+                // `Ok(v)` / `Err(e)`：`Result` 的两个变体，写裸名（prelude 里的名字）。
+                //
+                // 与 `Result::Ok(v)` 完全同构 —— 载荷检查、返回类型都走同一套，
+                // 否则 `Ok(1)` 与 `Result::Ok(1)` 会推成两种类型。
+                if let Some((full, info)) = self.owner.enum_variant("Result", name) {
+                    match &info.shape {
+                        VariantShape::Tuple(tys) if tys.len() == args.len() => {
+                            for (i, t) in tys.iter().enumerate() {
+                                let want = TyRef::resolve(t, self.owner.aliases);
+                                self.check_value(&arg_tys[i], &want, args[i].span, "载荷");
+                            }
+                        }
+                        VariantShape::Tuple(tys) => self.owner.error(
+                            format!(
+                                "`{name}` 需要 {} 个载荷，实际传了 {} 个",
+                                tys.len(),
+                                args.len()
+                            ),
+                            e.span,
+                        ),
+                        _ => self.owner.error(
+                            format!("`{name}` 是 enum 变体，不是函数：去掉括号直接写 `{name}`"),
+                            e.span,
+                        ),
+                    }
+                    return TyRef::new(Ty::Named(full));
+                }
                 if let Some(t) = builtin_call_ret(name) {
                     return TyRef::new(t);
                 }
@@ -1647,7 +1697,7 @@ impl FnScope<'_, '_> {
                 // 必须先于"把路径当类型名"那一步：`qualify("Msg::Move")` 会
                 // 得到一个不存在的类型名，`struct_field_tys` 查不到，于是静默
                 // 放行成 `Ty::Named("Msg::Move")` —— 那个类型的值永远造不出来。
-                if let Some((en, v)) = variant_path(path) {
+                if let Some((en, v)) = variant_ref(path) {
                     let hit = self
                         .owner
                         .enum_variant(&en, v)
@@ -2030,7 +2080,7 @@ impl FnScope<'_, '_> {
                 let name = path.segments.join("::");
                 // `Msg::Quit`：enum 单元变体。它匹配的是**值**，不是类型，
                 // 所以不能走下面"类型模式"那条路（那条会用 `IsType` 比类型）。
-                if let Some((en, var)) = variant_path(path) {
+                if let Some((en, var)) = variant_ref(path) {
                     let hit = self
                         .owner
                         .enum_variant(&en, var)
@@ -2095,7 +2145,7 @@ impl FnScope<'_, '_> {
             // 少绑一个会让后面的载荷静默变成"读不到"。
             PatternKind::Variant { path, items } => {
                 let q = path.segments.join("::");
-                let hit = variant_path(path).and_then(|(en, v)| {
+                let hit = variant_ref(path).and_then(|(en, v)| {
                     self.owner
                         .enum_variant(&en, v)
                         .map(|(f, v)| (f, v.name, v.shape))
@@ -2154,7 +2204,7 @@ impl FnScope<'_, '_> {
             PatternKind::Struct { path, fields, .. } => {
                 // `Msg::Point { x, y }`：enum 的结构变体。
                 // 字段类型来自变体声明，不是 struct 表 —— 这两张表互不相干。
-                if let Some((en, v)) = variant_path(path) {
+                if let Some((en, v)) = variant_ref(path) {
                     let hit = self
                         .owner
                         .enum_variant(&en, v)

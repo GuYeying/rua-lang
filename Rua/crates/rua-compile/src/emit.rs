@@ -577,8 +577,43 @@ impl<'a> FnCompiler<'a> {
     /// 这个表达式如果有 `fmt` 方法（`impl Display for T` / `impl T { fn fmt }`），
     /// 返回它的函数下标。`print` 靠它决定要不要先调 `fmt`（ADR-009）。
     fn fmt_of_expr(&self, e: &Expr) -> Option<u32> {
-        let Some(rua_analysis::Ty::Named(name)) = self.static_ty_of(e) else {
-            return None;
+        // `Ok(1)` / `Msg::Move(..)`：构造点是静态的，类型当场就知道 ——
+        // `static_ty_of` 只认字面量与路径（求值前后不会变），构造表达式
+        // 得在这里补一刀，否则 `print(Ok(1))` 永远走默认渲染。
+        let name = match &e.kind {
+            ExprKind::Call { callee, .. } => {
+                let ExprKind::Path(p) = &callee.kind else {
+                    return None;
+                };
+                let ti = if let Some((en, v)) = split_variant(&p.segments) {
+                    self.types.enum_variant_of(&en, v)?.0
+                } else if p.segments.len() == 1 {
+                    if let Some((ti, _, _)) = self.types.result_variant(p.segments[0].as_str()) {
+                        ti
+                    } else {
+                        // 普通函数调用：返回类型标注是具名类型（`-> Result`）才继续
+                        let sig = self.symbols.function(p.last())?;
+                        let ret = sig.ret.as_ref()?;
+                        let rua_analysis::Ty::Named(n) =
+                            rua_analysis::types::TyRef::resolve(ret, self.aliases).ty
+                        else {
+                            return None;
+                        };
+                        self.types.by_name(&n).or_else(|| {
+                            self.types.by_name(n.rsplit("::").next().unwrap_or(&n))
+                        })?
+                    }
+                } else {
+                    return None;
+                };
+                self.names.name_of(self.types.descs[ti].name)?.to_string()
+            }
+            _ => {
+                let rua_analysis::Ty::Named(name) = self.static_ty_of(e)? else {
+                    return None;
+                };
+                name
+            }
         };
         let short = name.rsplit("::").next().unwrap_or(&name).to_string();
         let ti = self
@@ -1414,7 +1449,14 @@ impl<'a> FnCompiler<'a> {
                         self.expr_tys.insert(dst, ty);
                     }
                 } else {
-                    self.emit(Instr::new(Op::TryPropagate, dst, t, 0, 0), e.span);
+                    // `c` 带"成功变体的 tag"：VM 只比数字，不假设 `Ok` 是第 0 个。
+                    // 变体顺序是 ABI，未来 `Result` 换顺序不该让 `?` 静默反过来。
+                    let ok_tag = self
+                        .types
+                        .result_variant("Ok")
+                        .map(|(_, tag, _)| tag as u8)
+                        .unwrap_or(0);
+                    self.emit(Instr::new(Op::TryPropagate, dst, t, ok_tag, 0), e.span);
                 }
             }
             // `x has Shape`：调一次内建 `Implements`，false 就 `Panic`。
@@ -1809,39 +1851,57 @@ impl<'a> FnCompiler<'a> {
         span: Span,
     ) -> Result<(), CompileError> {
         if let ExprKind::Path(path) = &callee.kind {
-            // `Msg::Move(1, 2)`：enum 元组变体的构造；`Suit::Hearts()`：多写了括号。
+            // `Msg::Move(1, 2)`：enum 元组变体的构造；`Ok(v)`：`Result` 的裸变体名。
             //
             // 必须在 `resolve` 之前拦 —— 走到 `resolve` 只会得到"未知函数"，
             // 而写对变体名的人最不需要这句话。
-            if let Some((en, v)) = split_variant(&path.segments) {
-                let hit = self
-                    .types
+            let variant_hit = if let Some((en, v)) = split_variant(&path.segments) {
+                self.types
                     .enum_variant_info(&en, v)
-                    .map(|(ti, tag, info)| (ti, tag, info.name.clone(), info.shape.clone()));
-                if let Some((ti, tag, vname, shape)) = hit {
-                    let q = format!("{en}::{vname}");
-                    match &shape {
-                        rua_analysis::VariantShape::Unit => {
+                    .map(|(ti, tag, info)| {
+                        (
+                            format!("{en}::{}", info.name),
+                            ti,
+                            tag,
+                            info.shape.clone(),
+                        )
+                    })
+            } else if path.segments.len() == 1 {
+                self.types
+                    .result_variant(path.segments[0].as_str())
+                    .map(|(ti, tag, info)| {
+                        (
+                            format!("Result::{}", info.name),
+                            ti,
+                            tag,
+                            info.shape.clone(),
+                        )
+                    })
+            } else {
+                None
+            };
+            if let Some((q, ti, tag, shape)) = variant_hit {
+                match &shape {
+                    rua_analysis::VariantShape::Unit => {
+                        return Err(CompileError::new(format!(
+                            "`{q}` 是 enum 变体，不是函数：去掉括号直接写 `{q}`"
+                        )));
+                    }
+                    rua_analysis::VariantShape::Struct(_) => {
+                        return Err(CompileError::new(format!(
+                            "变体 `{q}` 是结构变体，要用 `{q} {{ ... }}` 构造"
+                        )));
+                    }
+                    rua_analysis::VariantShape::Tuple(tys) => {
+                        if tys.len() != args.len() {
                             return Err(CompileError::new(format!(
-                                "`{q}` 是 enum 变体，不是函数：去掉括号直接写 `{q}`"
+                                "变体 `{q}` 需要 {} 个载荷，实际传了 {} 个",
+                                tys.len(),
+                                args.len()
                             )));
                         }
-                        rua_analysis::VariantShape::Struct(_) => {
-                            return Err(CompileError::new(format!(
-                                "变体 `{q}` 是结构变体，要用 `{q} {{ ... }}` 构造"
-                            )));
-                        }
-                        rua_analysis::VariantShape::Tuple(tys) => {
-                            if tys.len() != args.len() {
-                                return Err(CompileError::new(format!(
-                                    "变体 `{q}` 需要 {} 个载荷，实际传了 {} 个",
-                                    tys.len(),
-                                    args.len()
-                                )));
-                            }
-                            self.variant_tuple(dst, ti, tag, args, span)?;
-                            return Ok(());
-                        }
+                        self.variant_tuple(dst, ti, tag, args, span)?;
+                        return Ok(());
                     }
                 }
             }
@@ -2132,6 +2192,14 @@ impl<'a> FnCompiler<'a> {
     /// 末段是变体，前面所有段是 enum 名：`a::Suit::Hearts`、`std::result::Result::Ok`
     /// 都能落到这里。enum 名用 `.` 连接去查 `Types` 的表，拼不到再退末段。
     fn enum_variant_of_path(&self, p: &Path) -> Option<(usize, u32)> {
+        // 单段只认 `Result` 的变体：`Ok` / `Err` 是 prelude 里的裸名，
+        // `match r { Ok(v) => .. }` 不用写 `Result::`。
+        if p.segments.len() == 1 {
+            return self
+                .types
+                .result_variant(p.segments[0].as_str())
+                .map(|(ti, tag, _)| (ti, tag));
+        }
         let (en, v) = split_variant(&p.segments)?;
         self.types.enum_variant_of(&en, v).or_else(|| {
             let short = en.rsplit("::").next().unwrap_or(&en);

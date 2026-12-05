@@ -46,19 +46,19 @@ Rua 的语法是"照 Rust 抄的"，所以**看着像、写起来经常不一样
 | `trait T { fn m(&self) {} }` | ❌ 没有默认方法实现 |
 | `&dyn T` / `Box<dyn T>` | `T` —— 直接写 trait 名 |
 | `#[derive(Debug)]` | ❌ 没有任何属性 |
-| `enum E { A, B }` | ❌ 没有 `enum` |
-| `match x { E::A => .. }` | ❌ 没有变体模式 |
+| `enum E { A, B }` | 一样，但值是 `Object { $tag: 0 }`（不是 Rust 的 niche 优化） |
+| `match x { E::A => .. }` | 一样，`m::E::A` 这种多段路径也认 |
 
 ### 错误处理
 
 | Rust | Rua |
 | --- | --- |
 | `fn f() -> Result<i32, String>` | `fn f() -> Result` —— **`Result` 没有类型参数** |
-| `Ok(1)` / `Err(e)` | 一样，但它们是**函数**，产出 `#{ ok: bool, value: _ }` |
+| `Ok(1)` / `Err(e)` | 一样 —— `Result` 是标准库 enum，`Ok` / `Err` 是它的变体 |
 | `?` | 一样，但只能用在返回 `Result` 或可空（`T?`）的函数里 |
 | `Option<T>` / `Some(x)` | ❌ **没有**：可能为空写 `T?`，值直接返回，不包 `Some` |
 | `if let Some(v) = x` | ❌ 没有 `if let`，用 `match` + `_` |
-| `unwrap()` / `expect()` | ❌ 没有；`Result` 是字典，用 `r["ok"]` 判断 |
+| `unwrap()` / `expect()` | ❌ 没有；用 `match r { Ok(v) => .., Err(e) => .. }` |
 
 ### 模块
 
@@ -144,25 +144,19 @@ let b: [int] = [1, 2, 3];     // ❌ 语法错误
 
 `array` / `dict` 就是名字，没有参数。元素类型全靠运行期。
 
-### 5. `Result` 是字典，不是 enum
+### 5. `Result` 是标准库 enum
 
 ```rua
 let r = divide(1, 0);
-print(r["ok"]);        // false
-print(r["value"]);     // "除以零"
-```
 
-所以 `match r { Ok(v) => .. }` **不合法** —— 没有变体模式。要分支就自己判：
-
-```rua
-if r["ok"] {
-    print(r["value"]);
-} else {
-    print("失败：" + r["value"]);
+match r {
+    Ok(v) => print(v),
+    Err(e) => print("失败：" + e),
 }
 ```
 
-或者用 `?` 把错误抛给上层。
+`Ok` / `Err` 是变体，不是 `#{ ok, value }` 的字典 —— 所以不能 `r["ok"]`。
+好处是能穷尽检查（两个分支列全就不用写 `_`），也不会被业务字典里恰好同名的键误伤。
 
 ### 6. `?` 的位置有限制
 
@@ -177,7 +171,7 @@ fn work() -> Result {
 }
 ```
 
-Rust 允许 `fn main() -> Result<(), E>`，Rua 的 `main` 也可以标 `-> Result`，但那样 `rua run` 不会打印错误，只返回这个字典。
+Rust 允许 `fn main() -> Result<(), E>`，Rua 的 `main` 也可以标 `-> Result`，但那样 `rua run` 不会打印错误，只返回这个 `Result` 值。
 
 ### 7. 没有宏，`println!` 不存在
 
@@ -232,11 +226,11 @@ print(f(1.9));       // 输出 1.9，不报错
 4. `&str`/`String` → `string`；`format!` → 字符串插值。
 5. `println!` → `print`。
 6. `Result<T, E>` → `Result`；`Option<T>` → `T?`（没有 `Option` 这个类型）。
-7. `enum` 改成 `struct` + `trait`（或者直接用 `Result` 字典）。
-8. `#[derive(...)]` 全删；需要 `Debug` 就写 `fn fmt`。
+7. `enum` 基本能直接用（值变成对象，载荷都是 `any`）；`#[derive]` 没有。
+8. `#[derive(...)]` 全删；需要 `Debug` 就自己写 `fn fmt`。
 9. `mod xxx;` 全删；文件名就是模块名。
 10. 闭包改可调用对象（`struct` + `impl { fn call(self, ..) }`）。
 11. 所有 `x.method(&self)` 改成 `fn method(self)`。
 12. 补分号。
 
-改完还有报错，大概率落在两个地方：**模式匹配**（没有变体模式）和 **`?` 的返回类型约束**。
+改完还有报错，大概率落在两个地方：**泛型**（一律退成 `any` + `as`）和 **`?` 的返回类型约束**。
