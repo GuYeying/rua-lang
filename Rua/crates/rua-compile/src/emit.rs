@@ -2536,12 +2536,12 @@ impl<'a> FnCompiler<'a> {
             PatternKind::Path(path) => {
                 // `Msg::Quit`：判 tag，不判"是不是这个类型" —— 整个 enum 的
                 // 类型是 `IsType` 能判的，但这里要的是"哪个变体"。
-                if path.segments.len() == 2 {
-                    if let Some((ti, tag)) =
-                        self.types.enum_variant_of(&path.segments[0], &path.segments[1])
-                    {
-                        return self.enum_tag_miss(s, ti, tag, sp, misses);
-                    }
+                if path.segments.len() == 2
+                    && let Some((ti, tag)) =
+                        self.types
+                            .enum_variant_of(&path.segments[0], &path.segments[1])
+                {
+                    return self.enum_tag_miss(s, ti, tag, sp, misses);
                 }
                 let name = path.segments.join("::");
                 let tid =
@@ -2638,42 +2638,44 @@ impl<'a> FnCompiler<'a> {
                 //
                 // 和下面 struct 解构的区别只有一处：先判 tag。字段读取完全
                 // 一样，因为 enum 的字段区就是按名字查的。
-                if path.segments.len() == 2 {
-                    if let Some((ti, tag)) =
-                        self.types.enum_variant_of(&path.segments[0], &path.segments[1])
-                    {
-                        let desc = self.types.descs[ti];
-                        for f in fields {
-                            if !desc
-                                .fields
-                                .iter()
-                                .any(|d| self.names.name_of(d.name) == Some(f.name.as_str()))
-                            {
-                                return Err(CompileError::new(format!(
-                                    "enum `{}` 没有字段 `{}`",
-                                    path.segments[0], f.name
-                                )));
-                            }
+                let hit = if path.segments.len() == 2 {
+                    self.types
+                        .enum_variant_of(&path.segments[0], &path.segments[1])
+                } else {
+                    None
+                };
+                if let Some((ti, tag)) = hit {
+                    let desc = self.types.descs[ti];
+                    for f in fields {
+                        if !desc
+                            .fields
+                            .iter()
+                            .any(|d| self.names.name_of(d.name) == Some(f.name.as_str()))
+                        {
+                            return Err(CompileError::new(format!(
+                                "enum `{}` 没有字段 `{}`",
+                                path.segments[0], f.name
+                            )));
                         }
-                        self.enum_tag_miss(s, ti, tag, sp, misses)?;
-                        for f in fields {
-                            let fv = self.field_of(s, &f.name, f.span)?;
-                            match &f.pat {
-                                None => {
-                                    let slot = self.alloc()?;
-                                    self.emit(Instr::three(Op::Move, slot, fv, 0), f.span);
-                                    self.bind(f.name.clone(), slot);
-                                    self.slot_types.push((
-                                        slot,
-                                        f.name.clone(),
-                                        TyRef::new(rua_analysis::Ty::Dynamic),
-                                    ));
-                                }
-                                Some(sub) => self.pat_test(sub, fv, misses)?,
-                            }
-                        }
-                        return Ok(());
                     }
+                    self.enum_tag_miss(s, ti, tag, sp, misses)?;
+                    for f in fields {
+                        let fv = self.field_of(s, &f.name, f.span)?;
+                        match &f.pat {
+                            None => {
+                                let slot = self.alloc()?;
+                                self.emit(Instr::three(Op::Move, slot, fv, 0), f.span);
+                                self.bind(f.name.clone(), slot);
+                                self.slot_types.push((
+                                    slot,
+                                    f.name.clone(),
+                                    TyRef::new(rua_analysis::Ty::Dynamic),
+                                ));
+                            }
+                            Some(sub) => self.pat_test(sub, fv, misses)?,
+                        }
+                    }
+                    return Ok(());
                 }
                 let name = path.display();
                 let short = name.rsplit("::").next().unwrap_or(&name).to_string();
@@ -2843,6 +2845,8 @@ fn pat_has_binding(p: &Pattern) -> bool {
     match &p.kind {
         PatternKind::Binding(_) => true,
         PatternKind::Or(alts) => alts.iter().any(pat_has_binding),
+        // 变体模式里的载荷也可能绑定：`A(x) | B(x)` 同样对不上槽
+        PatternKind::Variant { items, .. } => items.iter().any(pat_has_binding),
         PatternKind::Struct { fields, .. } => fields.iter().any(|f| match &f.pat {
             // 简写 `{ x }` 本身就是绑定
             None => true,

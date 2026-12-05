@@ -22,7 +22,7 @@
 use std::collections::HashMap;
 
 use rua_syntax::ast::{
-    Block, Expr, ExprKind, FnDecl, Item, Module, PatternKind, Stmt, TypeRef,
+    Block, Expr, ExprKind, FnDecl, Item, MatchArm, Module, PatternKind, Stmt, TypeRef,
 };
 use rua_syntax::{Diagnostic, Span};
 
@@ -922,6 +922,68 @@ fn is_catch_all(p: &rua_syntax::ast::Pattern) -> bool {
     }
 }
 
+/// 一个模式在某个 enum 上覆盖到多少变体。
+enum Coverage {
+    /// 全覆盖：`_`、`v`，或或模式里含一个全覆盖的。
+    All,
+    /// 只覆盖这几个 tag（可能是空集）。
+    Partial(Vec<u32>),
+}
+
+/// 路径是不是这个 enum 的变体，是就返回 tag。
+///
+/// 只认两段（`Msg::Quit`）：单段小写 `q` 在语法层已是 `Binding`，
+/// 单段大写 `Point` 是 struct 名，都不能当变体算。
+fn variant_tag(path: &rua_syntax::ast::Path, variants: &[(String, u32)]) -> Option<u32> {
+    if path.segments.len() != 2 {
+        return None;
+    }
+    let last = path.segments.last()?;
+    variants
+        .iter()
+        .find(|(n, _)| n == last)
+        .map(|(_, t)| *t)
+}
+
+/// 这个模式在 enum 上覆盖到哪些变体。
+///
+/// 载荷里带常量或子模式（`Move(0, b)`）只算"部分覆盖" —— 它盖不住整个变体，
+/// 所以既不能凑穷尽，也不算重复分支。
+fn enum_coverage(p: &rua_syntax::ast::Pattern, variants: &[(String, u32)]) -> Coverage {
+    use rua_syntax::ast::PatternKind;
+    match &p.kind {
+        PatternKind::Wild | PatternKind::Binding(_) => Coverage::All,
+        PatternKind::Or(items) => {
+            let mut tags = Vec::new();
+            for it in items {
+                match enum_coverage(it, variants) {
+                    Coverage::All => return Coverage::All,
+                    Coverage::Partial(t) => tags.extend(t),
+                }
+            }
+            Coverage::Partial(tags)
+        }
+        PatternKind::Path(path) => {
+            Coverage::Partial(variant_tag(path, variants).into_iter().collect())
+        }
+        PatternKind::Variant { path, items } => {
+            match variant_tag(path, variants) {
+                Some(t) if items.iter().all(is_catch_all) => Coverage::Partial(vec![t]),
+                _ => Coverage::Partial(Vec::new()),
+            }
+        }
+        PatternKind::Struct { path, fields, .. } => {
+            match variant_tag(path, variants) {
+                Some(t) if fields.iter().all(|f| f.pat.as_ref().is_none_or(is_catch_all)) => {
+                    Coverage::Partial(vec![t])
+                }
+                _ => Coverage::Partial(Vec::new()),
+            }
+        }
+        _ => Coverage::Partial(Vec::new()),
+    }
+}
+
 /// 块尾的无分号值语句（它就是块的值）。
 fn last_value_expr(body: &Block) -> Option<&Expr> {
     match body.stmts.last() {
@@ -1653,11 +1715,30 @@ impl FnScope<'_, '_> {
                     .iter()
                     .any(|a| a.guard.is_none() && is_catch_all(&a.pattern));
                 if !covered {
-                    let at = arms.last().map(|a| a.span).unwrap_or(scrutinee.span);
-                    self.owner.error(
-                        "`match` 不穷尽：补一个 `_ => ...` 或 `v => ...` 兜住剩下的情况".to_string(),
-                        at,
-                    );
+                    // enum 的变体集合是编译期封闭的：把变体列全就不用写 `_`。
+                    // 但 `Msg?` 不行 —— 它可能是 `None`，那是变体表之外的另一个值；
+                    // `any` 更不行，静态根本不知道里头是什么。
+                    let target = match (&s.ty, s.nullable) {
+                        (Ty::Named(n), false) => self.owner.symbols.enum_info(n).map(|e| {
+                            let vs: Vec<(String, u32)> =
+                                e.variants.iter().map(|v| (v.name.clone(), v.tag)).collect();
+                            (n.clone(), vs)
+                        }),
+                        _ => None,
+                    };
+                    match target {
+                        Some((enum_name, vs)) => {
+                            self.check_enum_exhaustive(arms, &enum_name, &vs, scrutinee.span)
+                        }
+                        None => {
+                            let at = arms.last().map(|a| a.span).unwrap_or(scrutinee.span);
+                            self.owner.error(
+                                "`match` 不穷尽：补一个 `_ => ...` 或 `v => ...` 兜住剩下的情况"
+                                    .to_string(),
+                                at,
+                            );
+                        }
+                    }
                 }
                 let mut out: Option<Ty> = None;
                 for arm in arms {
@@ -1799,6 +1880,71 @@ impl FnScope<'_, '_> {
                 };
                 TyRef::new(Ty::Func(Some(Box::new(ft))))
             }
+        }
+    }
+
+    /// enum 的穷尽检查（ADR-028 第 4 步）。
+    ///
+    /// `variants` 是 `(名字, tag)` 摘要，先拷出来再判 —— 后面要 `&mut self.owner`
+    /// 报错，不能同时挂着 `&EnumInfo`。
+    ///
+    /// 三条规矩：
+    ///
+    /// * 无 guard 的 `_` / `v` 直接算全覆盖；
+    /// * 变体模式只在其载荷全是"什么都收"时才算覆盖整个变体 ——
+    ///   `Move(0, b)` 只盖住一部分值，既不构成覆盖，也不算重复；
+    /// * 同一个变体被两个分支完整覆盖才是"不会命中"（保守：宁可少报）。
+    fn check_enum_exhaustive(
+        &mut self,
+        arms: &[MatchArm],
+        enum_name: &str,
+        variants: &[(String, u32)],
+        scrutinee_span: Span,
+    ) {
+        let short = short_name(enum_name).to_string();
+        let mut hit: Vec<u32> = Vec::new();
+        for arm in arms {
+            // 带 guard 的分支不保证覆盖，跳过
+            if arm.guard.is_some() {
+                continue;
+            }
+            match enum_coverage(&arm.pattern, variants) {
+                Coverage::All => return,
+                Coverage::Partial(tags) => {
+                    for t in tags {
+                        if hit.contains(&t) {
+                            let name = variants
+                                .iter()
+                                .find(|(_, x)| *x == t)
+                                .map(|(n, _)| n.as_str())
+                                .unwrap_or("?");
+                            self.owner.error(
+                                format!(
+                                    "变体 `{short}::{name}` 前面已经完整匹配过，这个分支不会命中"
+                                ),
+                                arm.span,
+                            );
+                        } else {
+                            hit.push(t);
+                        }
+                    }
+                }
+            }
+        }
+        let missing: Vec<&str> = variants
+            .iter()
+            .filter(|(_, t)| !hit.contains(t))
+            .map(|(n, _)| n.as_str())
+            .collect();
+        if !missing.is_empty() {
+            let at = arms.last().map(|a| a.span).unwrap_or(scrutinee_span);
+            self.owner.error(
+                format!(
+                    "`match` 不穷尽：enum `{short}` 还有变体 `{}` 没有分支（补上它们，或加一个 `_ => ...`）",
+                    missing.join("`、`")
+                ),
+                at,
+            );
         }
     }
 

@@ -1,4 +1,4 @@
-// enum：单元变体 + 载荷变体 + match 变体模式
+// enum：单元变体 + 载荷变体 + match 变体模式 + 穷尽检查
 //
 // 表示：`Suit::Hearts` → `Object { desc: Suit, $tag: 0 }`
 //
@@ -11,7 +11,8 @@
 // 绑到的变量拿到的是**声明里的类型**（载荷写了 `int` 就是 int），不用 `as`。
 // 载荷位置还能放子模式：`Msg::Move(a, 0)`、`Msg::Move(1 | 3, b)`。
 //
-// 还没接：穷尽检查。所以每个 match 仍要写 `_`。
+// 穷尽检查：scrutinee 是 `Msg`（不是 `Msg?`、不是 `any`）时，把变体列全就能省掉 `_`。
+// 下面的 `axis` 只列了 Move 的几种模式，没盖住别的变体，所以它仍要 `_`。
 
 enum Msg {
     Quit,
@@ -24,15 +25,13 @@ fn tag_of(m: Msg) -> int {
     reflect::get(m, "$tag") as int
 }
 
-// 变体模式直接分派，载荷绑定带静态类型
+// 四个变体列全，不需要 `_`
 fn label(m: Msg) -> string {
     match m {
         Msg::Quit => "quit",
         Msg::Move(a, b) => "move({a}, {b})",
         Msg::Say(s) => "say({s})",
         Msg::Point { x, y } => "point({x}, {y})",
-        // 穷尽检查还没接，`_` 是必须的；接上之后这四个分支就能省掉它
-        _ => "?",
     }
 }
 

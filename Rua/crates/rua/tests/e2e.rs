@@ -2583,6 +2583,105 @@ fn enum_pattern_diagnostics() {
     assert!(unit.contains("不是元组变体"), "{unit}");
 }
 
+/// 变体列全就不需要 `_`：enum 的变体集合是编译期封闭的。
+#[test]
+fn enum_exhaustive_needs_no_wildcard() {
+    let src = r#"
+enum Msg { Quit, Move(int, int), Say(string), Point { x: int, y: int } }
+fn label(m: Msg) -> string {
+    match m {
+        Msg::Quit => "quit",
+        Msg::Move(a, b) => "move",
+        Msg::Say(s) => s,
+        Msg::Point { x, y } => "point",
+    }
+}
+fn main() -> int {
+    let ok = 0;
+    if label(Msg::Quit) == "quit" { ok = ok + 1; }
+    if label(Msg::Move(1, 2)) == "move" { ok = ok + 1; }
+    if label(Msg::Say("hi")) == "hi" { ok = ok + 1; }
+    if label(Msg::Point { x: 3, y: 4 }) == "point" { ok = ok + 1; }
+    ok
+}
+"#;
+    assert_eq!(run_int(src), 4);
+}
+
+/// 漏一个变体就报，并点名漏的是谁。
+#[test]
+fn enum_missing_variant_is_named() {
+    let e = compile_err(
+        "enum Msg { Quit, Move(int, int), Say(string) }\n\
+         fn f(m: Msg) -> int {\n    match m {\n        Msg::Quit => 0,\n        \
+         Msg::Move(a, b) => 1,\n    }\n}\nfn main() { }\n",
+    );
+    assert!(e.contains("不穷尽"), "{e}");
+    assert!(e.contains("`Say`"), "{e}");
+}
+
+/// `Msg?` 可能是 `None`，那是变体表之外的另一个值，所以仍要 `_`。
+#[test]
+fn enum_nullable_still_needs_wildcard() {
+    let e = compile_err(
+        "enum Msg { Quit, Move(int, int) }\n\
+         fn f(m: Msg?) -> int {\n    match m {\n        Msg::Quit => 0,\n        \
+         Msg::Move(a, b) => 1,\n    }\n}\nfn main() { }\n",
+    );
+    assert!(e.contains("不穷尽"), "{e}");
+}
+
+/// 载荷里带了子模式只盖住一部分值，不能凑穷尽。
+#[test]
+fn enum_payload_subpattern_never_covers() {
+    let e = compile_err(
+        "enum Msg { Quit, Move(int, int) }\n\
+         fn f(m: Msg) -> int {\n    match m {\n        Msg::Quit => 0,\n        \
+         Msg::Move(0, b) => 1,\n        Msg::Move(a, 0) => 2,\n    }\n}\nfn main() { }\n",
+    );
+    assert!(e.contains("不穷尽"), "{e}");
+    assert!(e.contains("`Move`"), "{e}");
+}
+
+/// 同一变体被两个分支完整覆盖：后一个永不命中。
+#[test]
+fn enum_duplicate_variant_arm_is_reported() {
+    let e = compile_err(
+        "enum Msg { Quit, Move(int, int) }\n\
+         fn f(m: Msg) -> int {\n    match m {\n        Msg::Quit => 0,\n        \
+         Msg::Quit => 1,\n        Msg::Move(a, b) => 2,\n    }\n}\nfn main() { }\n",
+    );
+    assert!(e.contains("不会命中"), "{e}");
+}
+
+/// 或模式里每个变体都算覆盖。
+#[test]
+fn enum_or_pattern_contributes_coverage() {
+    let src = r#"
+enum M { A, B, C }
+fn f(m: M) -> int {
+    match m {
+        M::A | M::B => 1,
+        M::C => 2,
+    }
+}
+fn main() -> int {
+    f(M::A) * 100 + f(M::B) * 10 + f(M::C)
+}
+"#;
+    assert_eq!(run_int(src), 112);
+}
+
+/// 或模式里带绑定要被拒：各分支绑到不同槽，读出来是脏的。
+#[test]
+fn enum_or_pattern_binding_is_rejected() {
+    let e = compile_err(
+        "enum M { A(int), B(int) }\n\
+         fn f(m: M) -> int {\n    match m {\n        M::A(x) | M::B(x) => x,\n        _ => 0,\n    }\n}\nfn main() { }\n",
+    );
+    assert!(e.contains("不能绑定"), "{e}");
+}
+
 /// 单元变体后面多写括号：它不是一个函数。
 #[test]
 fn enum_unit_variant_with_parens_is_reported() {
