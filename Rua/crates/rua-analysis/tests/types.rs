@@ -868,6 +868,19 @@ fn main() -> int {
     assert!(e.iter().any(|m| m.contains("没法判断何时结束")), "{e:?}");
 }
 
+#[test]
+fn display_fmt_returning_non_string_is_reported() {
+    // `fmt` 的返回值要直接拼进字符串流，写成 int 会到运行期才炸
+    let src = "\
+struct P { n: int }
+impl Display for P {
+    fn fmt(self) -> int { 1 }
+}
+";
+    let e = errors(src);
+    assert!(e.iter().any(|m| m.contains("返回类型不符")), "{e:?}");
+}
+
 
 
 

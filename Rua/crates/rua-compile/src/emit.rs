@@ -1830,14 +1830,22 @@ impl<'a> FnCompiler<'a> {
                         b.arity()
                     )));
                 }
-                // `print(x)`：静态知道 x 的类型、且这个类型有带 self 的 `fmt`，
-                // 就先调 `fmt` 再打印它的返回值（ADR-009）。
+                // `print(x)` / `to_string(x)`：静态知道 x 的类型、且这个类型有带
+                // self 的 `fmt`，就先调 `fmt`（ADR-009 / ADR-027）。
                 //
                 // 为什么在编译期特化而不是在 VM 里现查：内建函数是同步返回值的，
                 // 要调脚本函数就得压帧，而主循环没法在内建里同步跑完一个帧。
                 // 特化的代价是"动态类型（trait 对象）传进来的对象走默认格式"，
                 // 这在半强类型的约定里可以接受 —— 标注了类型就按标注来。
-                if matches!(b, rua_bytecode::Builtin::Print) && args.len() == 1 {
+                //
+                // `to_string` 必须和 `print` 走同一条路：以前只有 `print` 特化，
+                // 于是 `print(p)` 打印 `P!`、`to_string(p)` 返回 `<P#0>`，
+                // 同一个对象两种文本，拼字符串和直接打印对不上。
+                if matches!(
+                    b,
+                    rua_bytecode::Builtin::Print | rua_bytecode::Builtin::ToStr
+                ) && args.len() == 1
+                {
                     if let Some(fmt) = self.fmt_of_expr(&args[0]) {
                         let v = self.expr(&args[0])?;
                         // `Call dst, 1` 的参数窗口固定是 `dst+1`；`dst` 是刚分配的
@@ -1846,8 +1854,10 @@ impl<'a> FnCompiler<'a> {
                             self.emit(Instr::new(Op::Move, dst + 1, v, 0, 0), span);
                         }
                         self.emit(Instr::new(Op::Call, dst, 1, 0, fmt), span);
-                        self.emit(Instr::new(Op::Move, dst + 1, dst, 0, 0), span);
-                        self.emit(call_builtin(dst, 1, rua_bytecode::Builtin::Print), span);
+                        if b == rua_bytecode::Builtin::Print {
+                            self.emit(Instr::new(Op::Move, dst + 1, dst, 0, 0), span);
+                            self.emit(call_builtin(dst, 1, rua_bytecode::Builtin::Print), span);
+                        }
                         return Ok(());
                     }
                     for a in args {
@@ -2432,6 +2442,35 @@ impl<'a> FnCompiler<'a> {
         Ok(())
     }
 
+    /// 把一段插值求值成字符串：有 `Display::fmt` 就先调它。
+    ///
+    /// `print` / `to_string` 已经在调用点做了同样的特化（ADR-009），插值这里
+    /// 不跟上就会出现 `to_string(p)` 是 `P!`、`"${p}"` 是 `<P#0>` —— 同一个
+    /// 对象三种文本。`fmt` 的返回值已是字符串，末尾的 `ToString` 对它是恒等。
+    fn interp_piece_str(
+        &mut self,
+        e: &Expr,
+        dst: u8,
+        sp: Span,
+    ) -> Result<(), CompileError> {
+        let fmt = self.fmt_of_expr(e);
+        // 有 `fmt` 时必须走 `expr`（复制到新槽）：`Call` 的窗口要求返回值与
+        // 接收者相邻，而 `operand` 返回的可能是变量自己的槽，`+1` 不受控。
+        let s = match fmt {
+            Some(_) => self.expr(e)?,
+            None if pure_operand(e) => self.operand(e)?,
+            None => self.expr(e)?,
+        };
+        if let Some(fmt) = fmt {
+            let recv = self.alloc()?;
+            debug_assert_eq!(recv, s + 1, "`fmt` 的接收者必须紧接返回值");
+            self.emit(Instr::new(Op::Move, recv, s, 0, 0), sp);
+            self.emit(Instr::new(Op::Call, s, 1, 0, fmt), sp);
+        }
+        self.emit(Instr::three(Op::ToString, dst, s, 0), sp);
+        Ok(())
+    }
+
     /// `"r={v}"` → 各段求值到连续槽，一条 `ConcatN` 拼出结果。
     ///
     /// 这是设计文档 §2.7 承诺的"编译期分段 + 单次分配"：`Add` 链要分配
@@ -2453,12 +2492,7 @@ impl<'a> FnCompiler<'a> {
                     self.load_const(dst, Const::Str(idx), span);
                 }
                 rua_syntax::ast::StrPiece::Expr(e) => {
-                    let s = if pure_operand(e) {
-                        self.operand(e)?
-                    } else {
-                        self.expr(e)?
-                    };
-                    self.emit(Instr::three(Op::ToString, dst, s, 0), e.span);
+                    self.interp_piece_str(e, dst, e.span)?;
                 }
             }
             return Ok(());
@@ -2472,12 +2506,7 @@ impl<'a> FnCompiler<'a> {
                     self.load_const(slot, Const::Str(idx), span);
                 }
                 rua_syntax::ast::StrPiece::Expr(e) => {
-                    let s = if pure_operand(e) {
-                        self.operand(e)?
-                    } else {
-                        self.expr(e)?
-                    };
-                    self.emit(Instr::three(Op::ToString, slot, s, 0), e.span);
+                    self.interp_piece_str(e, slot, e.span)?;
                 }
             }
             // 归还本段里 `expr` 用过的临时槽，保证下一段紧接在后面。

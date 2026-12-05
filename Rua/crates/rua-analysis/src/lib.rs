@@ -1438,7 +1438,10 @@ pub fn builtin_trait(name: &str) -> Option<TraitInfo> {
         }),
     };
     let methods: Vec<MethodSig> = match name {
-        "Display" => vec![sig("fmt", 0)],
+        "Display" => vec![typed("fmt", 0, "string")],
+        // `Debug` 是"给开发者看的表示"：`print` / `to_string` / 插值都走
+        // `Display`，这个只在显式调用时用，将来 derive 会展开它。
+        "Debug" => vec![typed("debug", 0, "string")],
         "Drop" => vec![sig("drop", 0)],
         "Add" => vec![sig("add", 1)],
         "Sub" => vec![sig("sub", 1)],

@@ -1038,6 +1038,27 @@ fn main() -> int {
 }
 
 #[test]
+fn display_fmt_is_used_by_print_to_string_and_interp() {
+    // 三条路必须同一份文本：`print` / `to_string` / 插值。
+    // 以前只有 `print` 特化，另外两条会打出 `<P#0>`（ADR-027 第 7 步之三）。
+    let src = "\
+struct P { x: int }
+
+impl Display for P {
+    fn fmt(self) -> string { \"P!\" }
+}
+
+fn main() -> int {
+    let p = P { x: 1 };
+    let a = to_string(p);
+    let b = \"v={p}\";
+    if a == \"P!\" && b == \"v=P!\" { 1 } else { 0 }
+}
+";
+    assert_eq!(run_int(src), 1);
+}
+
+#[test]
 fn match_destructure_with_literal_field_and_rest() {
     let src = "\
 struct P { x: int, y: int }
