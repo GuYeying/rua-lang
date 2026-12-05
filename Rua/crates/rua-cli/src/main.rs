@@ -82,6 +82,8 @@ struct Invocation {
     time: bool,
     /// `--profile`：执行完打印类型反馈旁表（需要 `--features jit-hooks`）。
     profile: bool,
+    /// `--jit`：打开 baseline JIT（需要 `--features jit` 构建）。
+    jit: bool,
     /// `--out`：`export` 的落盘路径。缺省是输入同名的 `.ruab`。
     out: Option<String>,
 }
@@ -93,6 +95,7 @@ fn parse_args(cmd: &str, args: &[String]) -> Option<Invocation> {
     let mut no_check = false;
     let mut time = false;
     let mut profile = false;
+    let mut jit = false;
     let mut out: Option<String> = None;
     let mut i = 0;
     while i < args.len() {
@@ -111,6 +114,7 @@ fn parse_args(cmd: &str, args: &[String]) -> Option<Invocation> {
             "--no-check" => no_check = true,
             "--time" => time = true,
             "--profile" => profile = true,
+            "--jit" => jit = true,
             "-o" | "--out" => {
                 i += 1;
                 match args.get(i) {
@@ -145,6 +149,7 @@ fn parse_args(cmd: &str, args: &[String]) -> Option<Invocation> {
         no_check,
         time,
         profile,
+        jit,
         out,
     })
 }
@@ -565,6 +570,20 @@ fn print_profile(_unit: &rua::Unit, _vm: &rua::Vm) {
     eprintln!("--profile 需要带类型反馈的构建：cargo build -p rua-cli --features jit-hooks");
 }
 
+/// JIT 干了什么：编了几个、拒了几个。
+///
+/// 只报数字不报名字 —— 名字一张表要跟着 `Unit` 走，而真正想知道的是
+/// "这次热路径有没有落到机器码上"，一个比例就够。
+#[cfg(feature = "jit")]
+fn print_jit_stats(vm: &rua::Vm) {
+    match vm.jit_stats() {
+        Some((compiled, refused)) => {
+            eprintln!("jit: 编了 {compiled} 个函数，{refused} 个不含支持的指令（走解释器）");
+        }
+        None => eprintln!("jit: 没开"),
+    }
+}
+
 fn run(args: &[String]) -> ExitCode {
     let Some(inv) = parse_args("run", args) else {
         return ExitCode::from(2);
@@ -581,6 +600,14 @@ fn run(args: &[String]) -> ExitCode {
     if inv.profile {
         vm.set_op_stats(true);
     }
+    #[cfg(feature = "jit")]
+    if inv.jit {
+        vm.set_jit(true);
+    }
+    #[cfg(not(feature = "jit"))]
+    if inv.jit {
+        eprintln!("--jit 需要带 JIT 的构建：cargo build -p rua-cli --features jit");
+    }
     // 函数名带模块前缀：`main.rua` 的入口是 `main::main`。
     // 镜像也走这一条：`Unit::name` 就是编译时的入口模块名，产物不额外记。
     let entry_fn = format!("{}::main", unit.name);
@@ -589,6 +616,10 @@ fn run(args: &[String]) -> ExitCode {
             if inv.profile {
                 print_op_stats(&vm);
                 print_profile(&unit, &vm);
+            }
+            #[cfg(feature = "jit")]
+            if inv.jit {
+                print_jit_stats(&vm);
             }
             ExitCode::SUCCESS
         }
@@ -673,6 +704,7 @@ fn bench(args: &[String]) -> ExitCode {
     let mut n: i64 = 1_000_000;
     let mut iters: u32 = 5;
     let mut profile = false;
+    let mut jit = false;
 
     let mut i = 0;
     while i < args.len() {
@@ -711,6 +743,7 @@ fn bench(args: &[String]) -> ExitCode {
             "--no-check" => no_check = true,
             "--time" => time = true,
             "--profile" => profile = true,
+            "--jit" => jit = true,
             other if path.is_none() => path = Some(other.to_string()),
             other => {
                 eprintln!("rua bench: 多余的参数 `{other}`");
@@ -736,6 +769,7 @@ fn bench(args: &[String]) -> ExitCode {
         no_check,
         time,
         profile,
+        jit,
         out: None,
     };
     let Some(unit) = build(&inv) else {
@@ -778,6 +812,10 @@ fn bench(args: &[String]) -> ExitCode {
         #[cfg(feature = "jit-hooks")]
         if profile {
             vm.set_op_stats(true);
+        }
+        #[cfg(feature = "jit")]
+        if jit {
+            vm.set_jit(true);
         }
         let t0 = std::time::Instant::now();
         let out = vm.run(&unit, idx, vec![rua::Value::Int(n)]);
@@ -901,3 +939,5 @@ fn read(path: &str) -> Option<String> {
         }
     }
 }
+
+

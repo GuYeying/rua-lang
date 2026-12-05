@@ -89,6 +89,12 @@ impl Kind {
     }
 }
 
+/// 值的表示。
+///
+/// 布局是**对外契约**：`#[repr(C, u8)]` 保证 `tag: u8` 在偏移 0、载荷在偏移 8，
+/// 总长 16。JIT（ADR-046）与 AOT（ADR-047）生成的机器码按这两个偏移读写槽位，
+/// 不做运行期探查——所以这个 `repr` 不能拿掉，改了就等于改了 ABI。
+#[repr(C, u8)]
 #[derive(Clone, Debug)]
 pub enum Value {
     None,
@@ -107,6 +113,13 @@ pub enum Value {
 
 impl Value {
     pub const NONE: Value = Value::None;
+
+    /// 槽位宽度。机器码按它算 `slot * SLOT_SIZE` 的字节偏移。
+    pub const SLOT_SIZE: usize = 16;
+    /// 判别字节的偏移（`Kind` 的编号就写在这里）。
+    pub const TAG_OFFSET: usize = 0;
+    /// 载荷的偏移。`Int` / `Float` / `GcRef` 占满 8 字节，`Bool` 只用最低字节。
+    pub const PAYLOAD_OFFSET: usize = 8;
 
     pub fn kind(&self) -> Kind {
         match self {
@@ -166,6 +179,38 @@ mod tests {
     #[test]
     fn value_is_16_bytes() {
         assert_eq!(core::mem::size_of::<Value>(), 16);
+        assert_eq!(core::mem::align_of::<Value>(), 8);
+        assert_eq!(core::mem::size_of::<Value>(), Value::SLOT_SIZE);
+    }
+
+    /// JIT / AOT 的机器码直接按偏移读写槽位，**不**做运行期探查。
+    /// 所以这条测试是那一整层的 ABI 断言：`repr` 换了、字段顺序换了，
+    /// 这里必须红。
+    #[test]
+    fn tag_at_0_payload_at_8() {
+        fn dump(v: Value) -> [u8; 16] {
+            // SAFETY: `Value` 是 16 字节的 `repr(C, u8)` 枚举，没有内部指针，
+            // 按字节复制只是读。
+            unsafe { core::mem::transmute(v) }
+        }
+
+        let b = dump(Value::Int(0x0102_0304_0506_0708));
+        assert_eq!(b[Value::TAG_OFFSET], Kind::Int as u8);
+        assert_eq!(
+            &b[Value::PAYLOAD_OFFSET..],
+            &0x0102_0304_0506_0708u64.to_le_bytes()
+        );
+
+        let b = dump(Value::Float(1.5));
+        assert_eq!(b[Value::TAG_OFFSET], Kind::Float as u8);
+        assert_eq!(&b[Value::PAYLOAD_OFFSET..], &1.5f64.to_le_bytes());
+
+        let b = dump(Value::Bool(true));
+        assert_eq!(b[Value::TAG_OFFSET], Kind::Bool as u8);
+        assert_eq!(b[Value::PAYLOAD_OFFSET], 1);
+
+        let b = dump(Value::None);
+        assert_eq!(b[Value::TAG_OFFSET], Kind::None as u8);
     }
 
     #[test]

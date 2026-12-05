@@ -11,6 +11,11 @@ use std::collections::HashMap;
 use std::rc::Rc;
 use std::sync::Arc;
 
+#[cfg(feature = "jit")]
+mod jit;
+#[cfg(feature = "jit")]
+pub use jit::supported as jit_supported_op;
+
 #[cfg(feature = "jit-hooks")]
 use rua_bytecode::ProfileSlot;
 #[cfg(feature = "jit-hooks")]
@@ -151,6 +156,20 @@ pub struct Vm {
     /// 内层值带**显式参数个数**：宿主函数实现按位置取 `args[1]`，个数不对会
     /// 直接索引越界 panic，所以必须在调用前挡住。
     type_methods: HashMap<&'static str, HashMap<String, (usize, HostFn)>>,
+
+    /// baseline JIT 的状态（ADR-046）。None = 关着（默认）、或者这台机器
+    /// 起不来 ISA —— 两种情况对上层都是"没有 JIT"，不用区分。
+    #[cfg(feature = "jit")]
+    jit: Option<jit::Jit>,
+    /// JIT 里的 native 代码要 `&Unit` 才能抛带跨度的错、读常量池。
+    /// 生命周期借不进来（`run(&Unit)` 是临时借），所以存裸指针，
+    /// **每次 `run` / `run_nested` / 调用落地都重设一遍**。
+    #[cfg(feature = "jit")]
+    jit_unit: *const Unit,
+    #[cfg(feature = "jit")]
+    jit_ret: Value,
+    #[cfg(feature = "jit")]
+    jit_err: Option<RuaError>,
 }
 
 impl Vm {
@@ -179,6 +198,14 @@ impl Vm {
             op_counts: [0; OP_COUNT],
             #[cfg(feature = "jit-hooks")]
             op_stats_on: false,
+            #[cfg(feature = "jit")]
+            jit: None,
+            #[cfg(feature = "jit")]
+            jit_unit: std::ptr::null(),
+            #[cfg(feature = "jit")]
+            jit_ret: Value::None,
+            #[cfg(feature = "jit")]
+            jit_err: None,
         }
     }
 
@@ -518,6 +545,18 @@ impl Vm {
             self.stack[slot] = Value::None;
         }
 
+        #[cfg(feature = "jit")]
+        {
+            self.jit_unit = unit as *const Unit;
+            // 入口函数不等热度：CLI 往往只跑一次，等就白等。
+            if let Some(j) = self.jit.as_mut() {
+                j.try_compile(unit, func);
+            }
+            if let Some(r) = self.jit_invoke(unit, func, 0, entry.params as usize) {
+                return r;
+            }
+        }
+
         self.execute(unit)
     }
 
@@ -585,6 +624,10 @@ impl Vm {
 
         let prev_floor = self.nest_floor;
         self.nest_floor = floor;
+        #[cfg(feature = "jit")]
+        {
+            self.jit_unit = unit as *const Unit;
+        }
         self.frames.push(Frame {
             func,
             base: base as u32,
@@ -927,6 +970,20 @@ impl Vm {
                     let Some(callee) = unit.functions.get(idx as usize) else {
                         return Err(self.err(&func, ip, ErrorKind::Arity, "调用目标不在函数表里"));
                     };
+
+                    // 编过的函数：native 直调。帧仍然由 Rust 这边压 —— 这里
+                    // 只把"算"这一半交给机器码，栈与帧的所有权不动（ADR-046）。
+                    //
+                    // 只查一次表：`jit_lookup` 拿到入口就直接调，不再让
+                    // `jit_invoke` 回头查第二遍（调用密集的基准对这张表的
+                    // 每一次多余查找都敏感）。
+                    #[cfg(feature = "jit")]
+                    if let Some(native) = self.jit_lookup(idx as usize) {
+                        let r = self.jit_call(unit, native, idx as usize, frame_base + a + 1, argc);
+                        self.stack[r!(a)] = r?;
+                        continue;
+                    }
+
                     // 被调帧的 r0 = 调用者的窗口起点（调用约定第 1 步）
                     let new_base = (frame_base + a + 1) as u32;
                     self.ensure(new_base as usize + callee.frame_slots as usize);
@@ -943,6 +1000,12 @@ impl Vm {
                     });
                     func = Arc::clone(callee);
                     ip = 0;
+
+                    // 热度计数：到阈值就把这个函数编出来（下一次调用直调）。
+                    #[cfg(feature = "jit")]
+                    if let Some(j) = self.jit.as_mut() {
+                        j.note_call(unit, idx as usize);
+                    }
                 }
 
                 Op::CallDyn => {
@@ -1607,6 +1670,27 @@ impl Vm {
     #[cfg(feature = "jit-hooks")]
     pub fn op_stats(&self) -> &[u64; OP_COUNT] {
         &self.op_counts
+    }
+
+    /// 打开 / 关闭 baseline JIT（ADR-046）。
+    ///
+    /// 默认**关**。两个理由：一次性脚本编一次纯亏；而且这是全仓库唯一会引外部
+    /// 依赖的 feature，默认构建必须保持零依赖（wasm 与跨平台的前提）。
+    ///
+    /// 开与不开，**语义必须完全一致** —— 不一样的只有快慢，以及"哪些函数被编"。
+    #[cfg(feature = "jit")]
+    pub fn set_jit(&mut self, on: bool) {
+        match (on, self.jit.is_some()) {
+            (true, false) => self.jit = jit::Jit::new(true),
+            (false, true) => self.jit = None,
+            _ => {}
+        }
+    }
+
+    /// (已编函数数, 判过"不能编"的函数数)。没开 JIT 是 `None`。
+    #[cfg(feature = "jit")]
+    pub fn jit_stats(&self) -> Option<(usize, usize)> {
+        self.jit.as_ref().map(|j| j.stats())
     }
 
     fn unwind(
@@ -3168,3 +3252,5 @@ impl Default for Vm {
 fn _kind_is_used(k: Kind) -> u8 {
     k as u8
 }
+
+

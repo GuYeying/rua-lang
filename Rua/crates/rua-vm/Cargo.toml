@@ -7,7 +7,23 @@ license.workspace = true
 [features]
 default = []
 jit-hooks = []
+jit = [
+    "dep:cranelift-codegen",
+    "dep:cranelift-jit",
+    "dep:cranelift-module",
+    "dep:cranelift-frontend",
+    "dep:cranelift-native",
+]
 
 [dependencies]
 rua-core.workspace = true
 rua-bytecode.workspace = true
+
+# baseline JIT 的后端（ADR-046）。**只有 jit feature 打开时才进依赖图** ——
+# 默认构建仍然是零外部依赖，这是 wasm 与跨平台的前提。
+cranelift-codegen = { version = "0.116", optional = true }
+cranelift-jit = { version = "0.116", optional = true }
+cranelift-module = { version = "0.116", optional = true }
+cranelift-frontend = { version = "0.116", optional = true }
+cranelift-native = { version = "0.116", optional = true }
+

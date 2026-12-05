@@ -4551,3 +4551,101 @@ fn main() -> int {
     let two = rua::bytecode::image::encode(&graph_std_unit(src));
     assert_eq!(one, two, "同一进程里编两次，产物字节必须逐字节相同");
 }
+
+// ---------------------------------------------------------------------------
+// baseline JIT（ADR-046）：**语义必须与解释器逐字一致**
+// ---------------------------------------------------------------------------
+
+/// 同一份源码，JIT 开着跑一遍、关着跑一遍，输出与返回值都对齐。
+///
+/// 这是 JIT 唯一必须守的红线。覆盖面按"容易编错的地方"选：分支、回边、
+/// 调用（宿主 / 内建 / Rua 函数 / 递归）、负数与浮点、除零这类**抛错路径**。
+#[cfg(feature = "jit")]
+fn run_capture_jit(
+    unit: &std::sync::Arc<rua::Unit>,
+    entry: &str,
+) -> (String, Result<rua::Value, String>, usize, u64) {
+    let mut vm = Vm::new();
+    rua::std::install(&mut vm);
+    vm.set_jit(true);
+    let buf = std::sync::Arc::new(std::sync::Mutex::new(String::new()));
+    let sink = buf.clone();
+    vm.set_output(move |s| {
+        let mut g = sink.lock().unwrap();
+        g.push_str(s);
+        g.push('\n');
+    });
+    let r = vm.call(unit, entry).map_err(|e| e.to_string());
+    let text = buf.lock().unwrap().clone();
+    // (编了几个函数, 走了多少条指令) —— 两个数都是"这条测试有没有真的在测 JIT"
+    // 的证据。第一版这里没断言：探测失败时 JIT 静默关掉，测试比的是
+    // 解释器对解释器，全绿但一条机器码都没跑。
+    let compiled = vm.jit_stats().map(|(c, _)| c).unwrap_or(0);
+    (text, r, compiled, vm.steps())
+}
+
+#[cfg(feature = "jit")]
+#[test]
+fn jit_matches_the_interpreter() {
+    // 每个程序都带一个"会反复跑"的循环：成本模型只编内联比例过门槛的函数，
+    // 没有循环的形状会被判"编了更慢"而不编 —— 那样这条测试就退化成
+    // 解释器对解释器了。下面的 `jitted.2 > 0` 就是防止这种退化。
+    let programs = [
+        // 算术 + 回边
+        "fn main() -> int { let s = 0; let i = 0; while i < 100 { s = s + i; i = i + 1; } print(s); return 0; }",
+        // 浮点：`Add` 走 helper（浮点快路径还没做），比较也是
+        "fn main() -> int { let x = 0.0; let i = 0; while i < 10 { x = x + 1.5; i = i + 1; } print(x); return 0; }",
+        // 负数 / 取模 / 位运算：helper 的参数映射（a/b/c/op 谁是谁）
+        "fn main() -> int { let i = 0; let s = 0; while i < 50 { s = s + i; s = s ^ (i % 5); i = i + 1; } print(s); print(-7 % 3); return 0; }",
+        // 递归：native 里再 `Call` 自己
+        "fn fib(n: int) -> int { if n < 2 { return n; } return fib(n - 1) + fib(n - 2); }
+         fn main() -> int { let i = 0; let s = 0; while i < 5 { s = s + fib(10); i = i + 1; } print(s); return 0; }",
+        // 普通调用 + 参数
+        "fn add(a: int, b: int) -> int { return a + b; }
+         fn main() -> int { let i = 0; let s = 0; while i < 50 { s = add(s, i); i = i + 1; } print(s); return 0; }",
+        // 比较组合 + 布尔
+        "fn main() -> int { let i = 0; while i < 6 { let b = i > 2; if b == true { print(i); } i = i + 1; } return 0; }",
+        // 短路求值（`and` / `or` 走的是分支，不是一条指令）
+        "fn main() -> int { let a = 1; let b = 0; let i = 0; while i < 2 { if a > 0 { if b > 0 { print(1); } else { print(2); } } else { print(3); } i = i + 1; } return 0; }",
+        // 一次都不进循环：回边一次都不走，出口仍要对
+        "fn main() -> int { let s = 0; let i = 10; while i < 3 { s = s + 1; i = i + 1; } print(s); return 0; }",
+    ];
+    for src in programs {
+        let unit = graph_std_unit(src);
+        let entry = format!("{}::main", unit.name);
+        let interp = run_capture(&unit, &entry);
+        let jitted = run_capture_jit(&unit, &entry);
+        assert_eq!(interp.0, jitted.0, "输出不一致：\n{src}");
+        assert!(
+            jitted.2 > 0,
+            "一个函数都没编 —— 这条测试就变成解释器对解释器了：\n{src}"
+        );
+        assert!(jitted.3 > 0, "步数没被记回来，`h_steps` 没生效：\n{src}");
+        assert_eq!(
+            interp.1.as_ref().map(|v| format!("{v:?}")).ok(),
+            jitted.1.as_ref().map(|v| format!("{v:?}")).ok(),
+            "返回值不一致：\n{src}"
+        );
+    }
+}
+
+/// 抛错的路径也要一致：除零在 JIT 里必须报同一句。
+///
+/// 除零放在**热循环里面**：这样它一定是从机器码里那个 `h_arith` 抛的，
+/// 而不是"函数没编、错误其实来自解释器"。
+#[cfg(feature = "jit")]
+#[test]
+fn jit_reports_the_same_runtime_error() {
+    let src = "fn main() -> int { let z = 0; let i = 0; let s = 0; while i < 50 { s = s + (10 / z); i = i + 1; } print(s); return 0; }";
+    let unit = graph_std_unit(src);
+    let entry = format!("{}::main", unit.name);
+    let interp = run_capture(&unit, &entry);
+    let jitted = run_capture_jit(&unit, &entry);
+    let a = interp.1.expect_err("解释器应当抛错");
+    let b = jitted.1.expect_err("JIT 应当抛错");
+    assert_eq!(a, b, "错误文案必须逐字相同");
+    assert!(jitted.2 > 0, "函数没编，这条错误不是从机器码里抛的");
+}
+
+
+
