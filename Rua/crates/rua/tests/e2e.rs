@@ -41,7 +41,8 @@ fn run_int(src: &str) -> i64 {
 ///
 /// 走 `compile_graph` 而不是 `compile`：`std.result` 是另一个模块，
 /// 它的 enum 要进全程序的类型表才构造得出来。
-fn run_graph_src(src: &str) -> (Vm, Value) {
+/// 带 std 编译一遍，**不**跑 `main`。要断言运行期错误时用这个再自己 `call`。
+fn graph_std_unit(src: &str) -> std::sync::Arc<rua::Unit> {
     let inner = MemoryLoader::new(vec![("main".to_string(), src.to_string())]);
     let loader = rua::StdLoader::new(Box::new(inner));
     // 标准库两层：签名进外部表（检查），实现挂 VM（运行）。两个都得有，
@@ -59,9 +60,12 @@ fn run_graph_src(src: &str) -> (Vm, Value) {
     for h in rua::std::hosts() {
         cc = cc.with_host(h.name, h.params.len());
     }
-    let unit = cc
-        .compile_graph(&graph)
-        .unwrap_or_else(|e| panic!("编译失败：{}", e.message));
+    cc.compile_graph(&graph)
+        .unwrap_or_else(|e| panic!("编译失败：{}", e.message))
+}
+
+fn run_graph_src(src: &str) -> (Vm, Value) {
+    let unit = graph_std_unit(src);
     let mut vm = Vm::new();
     rua::std::install(&mut vm);
     let v = vm.call(&unit, "main::main").expect("运行时不该报错");
@@ -1455,11 +1459,13 @@ fn main() -> int {
 ";
     let unit = unit_of(src);
     let mut vm = Vm::new();
-    let e = vm.call(&unit, "main").expect_err("应当运行时报错");
+    let err = vm.call(&unit, "main").expect_err("应当运行时报错");
+    // `int` 上没有被注册过的 `next`（ADR-043 之后数字也走注册表分派）：
+    // 报错要带实际类型，用户才知道自己在 for 一个 int。
     assert!(
-        e.message.contains("不能在 `int` 上调用"),
+        err.message.contains("`int`") && err.message.contains("next"),
         "实际：{}",
-        e.message
+        err.message
     );
 }
 
@@ -4167,6 +4173,100 @@ fn main() {
     let err = vm.call(&unit, "main").expect_err("对 None 取字段应当报错");
     let text = format!("{err}");
     assert!(text.contains("None"), "报错要点出这个值是 None：{text}");
+}
+
+#[test]
+fn int_methods_match_the_free_functions() {
+    // `x.abs()` 和 `math::abs(x)` 是同一份实现（ADR-043）：差别只在少一次
+    // 模块导入，链式调用才写得顺。
+    let (_, v) = run_graph_src(
+        "\
+fn main() -> int {
+    let n = -7;
+    let a = n.abs();                 // 7
+    let b = n.clamp(0, 5);           // 0
+    let c = 8.clamp(0, 5);           // 5
+    let d = n.max(3) + n.min(3);     // 3 + (-7)
+    let e = (42).to_string().len();  // 2
+    a + b + c + d + e
+}
+",
+    );
+    match v {
+        Value::Int(i) => assert_eq!(i, 7 + 0 + 5 - 4 + 2),
+        other => panic!("期望 int，实际 {other:?}"),
+    }
+}
+
+#[test]
+fn int_clamp_rejects_reversed_bounds() {
+    let unit = graph_std_unit(
+        "\
+fn main() {
+    print(5.clamp(10, 0));
+}
+",
+    );
+    let mut vm = Vm::new();
+    rua::std::install(&mut vm);
+    let err = vm
+        .call(&unit, "main::main")
+        .expect_err("下界大于上界要报错");
+    assert!(
+        err.message.contains("下界不能大于上界"),
+        "实际：{}",
+        err.message
+    );
+}
+
+#[test]
+fn array_slice_returns_a_new_array() {
+    // 切片是**新数组**不是视图：语言里没有引用语义，改动原数组不该影响切片
+    let (_, v) = run_graph_src(
+        "\
+fn main() -> int {
+    let xs = [10, 20, 30, 40, 50];
+    let s = xs.slice(1, 3);
+    xs[1] = 99;
+    let t = xs.slice(3, 99);        // 越界截断：只剩两个
+    s.len() * 100 + t.len() * 10 + (s[0] as int)
+}
+",
+    );
+    match v {
+        Value::Int(i) => assert_eq!(i, 300 + 20 + 20),
+        other => panic!("期望 int，实际 {other:?}"),
+    }
+}
+
+#[test]
+fn method_on_the_wrong_builtin_type_is_a_check_error() {
+    // `abs` 是 `int` 的方法，名字在全局符号表里 —— 接收者是 string 时
+    // 必须在**检查期**说清楚，不能留到运行期说"宿主没挂实现"
+    for (src, want) in [
+        (
+            "fn main() { print(\"abc\".abs()); }",
+            "`string` 没有方法 `abs`",
+        ),
+        (
+            "fn main() { let n = 3; print(n.split(\",\")); }",
+            "`int` 没有方法 `split`",
+        ),
+        ("fn main() { print(1.5.abs()); }", "`float` 没有方法 `abs`"),
+    ] {
+        let inner = MemoryLoader::new(vec![("main".to_string(), src.to_string())]);
+        let loader = rua::StdLoader::new(Box::new(inner));
+        let mut ext = rua::ExternalSymbols::default();
+        rua::std::declare(&mut ext);
+        let graph = rua::load_module_graph_with("main", &loader, &ext);
+        let text = graph
+            .modules
+            .iter()
+            .flat_map(|m| m.diagnostics.iter().map(|d| d.message.clone()))
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(text.contains(want), "期望 `{want}`，实际：{text}");
+    }
 }
 
 #[test]

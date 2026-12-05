@@ -203,9 +203,41 @@ fn string_method_of(host: &str) -> Option<(&'static str, &'static str)> {
     })
 }
 
+/// 不挂在任何 feature 下的一组：`int` 上的方法与 `array.slice`（ADR-043）。
+///
+/// 不设 feature 的理由：这几个是"语言基本盘"而不是可选能力 —— `x.abs()` 在
+/// 任何构建里都该能写。挂在 `math` 下的话，`--no-default-features` 之后就只剩
+/// `math::abs(x)` 一种写法，同一门语言两副脸。
+const CORE_HOSTS: &[HostDecl] = &[
+    HostDecl { name: "__std_int_abs", params: &["int"], ret: Some("int") },
+    HostDecl { name: "__std_int_clamp", params: &["int", "int", "int"], ret: Some("int") },
+    HostDecl { name: "__std_int_min", params: &["int", "int"], ret: Some("int") },
+    HostDecl { name: "__std_int_max", params: &["int", "int"], ret: Some("int") },
+    HostDecl { name: "__std_int_to_string", params: &["int"], ret: Some("string") },
+    HostDecl { name: "__std_int_to_float", params: &["int"], ret: Some("float") },
+    // 切片是**新数组**，不是视图：语言里没有引用语义（`array` 是值语义的
+    // 宿主对象），开一个视图会引出"改了切片原数组也变"的意外。
+    HostDecl { name: "__std_array_slice", params: &["array", "int", "int"], ret: Some("array") },
+];
+
+/// `__std_int_abs` → `("int", "abs")`，`__std_array_slice` → `("array", "slice")`。
+fn core_method_of(host: &str) -> Option<(&'static str, &'static str)> {
+    Some(match host {
+        "__std_int_abs" => ("int", "abs"),
+        "__std_int_clamp" => ("int", "clamp"),
+        "__std_int_min" => ("int", "min"),
+        "__std_int_max" => ("int", "max"),
+        "__std_int_to_string" => ("int", "to_string"),
+        "__std_int_to_float" => ("int", "to_float"),
+        "__std_array_slice" => ("array", "slice"),
+        _ => return None,
+    })
+}
+
 /// 这一版启用了哪些宿主函数。CLI 用它逐个 `Compiler::with_host`。
 pub fn hosts() -> Vec<&'static HostDecl> {
     let mut v: Vec<&'static HostDecl> = Vec::new();
+    v.extend(CORE_HOSTS.iter());
     #[cfg(feature = "math")]
     v.extend(MATH_HOSTS.iter());
     #[cfg(feature = "string")]
@@ -222,6 +254,13 @@ pub fn declare(ext: &mut ExternalSymbols) {
     for h in hosts() {
         ext.declare_host_fn_full(h.name, h.params, h.ret);
     }
+    // 内建类型的方法形式：宿主函数那条是完整签名（含接收者），这条去掉
+    // 接收者那一位 —— 方法调用点只写显式参数。两条并列存在，互不覆盖。
+    for h in CORE_HOSTS {
+        if let Some((ty, m)) = core_method_of(h.name) {
+            ext.declare_builtin_method(ty, m, &h.params[1..], h.ret);
+        }
+    }
     // `string` 的方法形式（`s.split(",")`）。`params` 去掉接收者那一位 ——
     // 方法调用点只写显式参数。宿主函数那条声明是完整签名（含接收者），
     // 两条并列存在，互不覆盖。
@@ -236,6 +275,7 @@ pub fn declare(ext: &mut ExternalSymbols) {
 
 /// 把实现挂到 VM 上。**必须在编译之后**——编译产物只记名字，实现随时可换。
 pub fn install(vm: &mut Vm) {
+    install_core(vm);
     #[cfg(feature = "math")]
     install_math(vm);
     #[cfg(feature = "string")]
@@ -264,7 +304,6 @@ fn need_str(vm: &Vm, name: &str, v: &Value) -> Result<String, RuaError> {
         .ok_or_else(|| mismatch(name, "string", v))
 }
 
-#[cfg(feature = "string")]
 fn need_int(name: &str, v: &Value) -> Result<i64, RuaError> {
     match v {
         Value::Int(i) => Ok(*i),
@@ -294,6 +333,140 @@ fn need_number(name: &str, v: &Value) -> Result<f64, RuaError> {
 /// `"x".repeat(1 << 40)` 会先把进程吃掉再报错。
 #[cfg(feature = "string")]
 const REPEAT_LIMIT: u64 = 64 * 1024 * 1024;
+
+// ---------------------------------------------------------------- 核心方法
+
+/// `int` 上的方法与 `array.slice`（ADR-043）。
+///
+/// 挂法和 `install_string` 一样：一份实现两个入口（`__std_int_abs` 宿主函数名
+/// + `int` 上的 `abs` 类型方法）。`int` 的方法不是给语言加语法糖 ——
+/// `x.abs()` 比 `math::abs(x)` 少一次模块导入，链式调用（`n.clamp(0, 255)
+/// .to_string()`）才写得顺。
+fn install_core(vm: &mut Vm) {
+    fn both(vm: &mut Vm, host: &'static str, method: &'static str, f: HostFn) {
+        let (ty, name) = core_method_of(host).expect("CORE_HOSTS 里每条都该有方法形式");
+        debug_assert_eq!(name, method, "`{host}` 的方法名两张表不一致");
+        let arity = CORE_HOSTS
+            .iter()
+            .find(|h| h.name == host)
+            .map(|h| h.params.len().saturating_sub(1))
+            .unwrap_or(0);
+        vm.register_rc(host, f.clone());
+        vm.register_type_method(ty, name, arity, f);
+    }
+
+    both(
+        vm,
+        "__std_int_abs",
+        "abs",
+        Rc::new(|_vm: &mut Vm, args: &[Value]| {
+            let x = need_int("int.abs", &args[0])?;
+            // `i64::MIN` 没有对应的正数 —— 和算术溢出一个口径（ADR-033），
+            // 不给一个"看着像对的"负数。
+            x.checked_abs().map(Value::Int).ok_or_else(|| {
+                RuaError::new(
+                    ErrorKind::Overflow,
+                    format!("`({x}).abs()` 超出 64 位整数范围"),
+                    Span::empty(),
+                )
+            })
+        }),
+    );
+
+    both(
+        vm,
+        "__std_int_clamp",
+        "clamp",
+        Rc::new(|_vm: &mut Vm, args: &[Value]| {
+            let x = need_int("int.clamp", &args[0])?;
+            let lo = need_int("int.clamp", &args[1])?;
+            let hi = need_int("int.clamp", &args[2])?;
+            // 下界大于上界是**写错了**，不是"夹不出来"：静默返回 lo 会把一个
+            // 参数颠倒的 bug 变成一个合法值（同 ADR-032 的饱和取舍）。
+            if lo > hi {
+                return Err(RuaError::new(
+                    ErrorKind::TypeMismatch,
+                    format!("`int.clamp({lo}, {hi})` 的下界不能大于上界"),
+                    Span::empty(),
+                ));
+            }
+            Ok(Value::Int(x.clamp(lo, hi)))
+        }),
+    );
+
+    both(
+        vm,
+        "__std_int_min",
+        "min",
+        Rc::new(|_vm: &mut Vm, args: &[Value]| {
+            let x = need_int("int.min", &args[0])?;
+            let y = need_int("int.min", &args[1])?;
+            Ok(Value::Int(x.min(y)))
+        }),
+    );
+
+    both(
+        vm,
+        "__std_int_max",
+        "max",
+        Rc::new(|_vm: &mut Vm, args: &[Value]| {
+            let x = need_int("int.max", &args[0])?;
+            let y = need_int("int.max", &args[1])?;
+            Ok(Value::Int(x.max(y)))
+        }),
+    );
+
+    both(
+        vm,
+        "__std_int_to_string",
+        "to_string",
+        Rc::new(|vm: &mut Vm, args: &[Value]| {
+            let x = need_int("int.to_string", &args[0])?;
+            Ok(vm.host_string(&x.to_string()))
+        }),
+    );
+
+    both(
+        vm,
+        "__std_int_to_float",
+        "to_float",
+        Rc::new(|_vm: &mut Vm, args: &[Value]| {
+            let x = need_int("int.to_float", &args[0])?;
+            // 超出 f64 精确表示的范围也不报错：`int → float` 本来就会丢精度，
+            // 这和 `float → int` 的截断不同 —— 后者才是"悄悄改值"。
+            Ok(Value::Float(x as f64))
+        }),
+    );
+
+    both(
+        vm,
+        "__std_array_slice",
+        "slice",
+        Rc::new(|vm: &mut Vm, args: &[Value]| {
+            let start = need_int("array.slice", &args[1])?;
+            let count = need_int("array.slice", &args[2])?;
+            if start < 0 || count < 0 {
+                return Err(RuaError::new(
+                    ErrorKind::TypeMismatch,
+                    format!("`array.slice({start}, {count})` 的两个下标不能是负数"),
+                    Span::empty(),
+                ));
+            }
+            // 先把子区间**拷出来**再碰 `vm`：`host_array_get` 借的是 `vm`，
+            // 而 `host_array` 要 `&mut vm`。`Value` 是 16 字节的标签，克隆很便宜。
+            let picked: Vec<Value> = match vm.host_array_get(&args[0]) {
+                Some(items) => items
+                    .iter()
+                    .skip(start as usize)
+                    .take(count as usize)
+                    .cloned()
+                    .collect(),
+                None => return Err(mismatch("array.slice", "array", &args[0])),
+            };
+            Ok(vm.host_array(picked))
+        }),
+    );
+}
 
 // ---------------------------------------------------------------- std.math
 

@@ -941,6 +941,11 @@ fn builtin_ty_name(ty: &Ty) -> Option<&'static str> {
     match ty {
         Ty::Str => Some("string"),
         Ty::Array | Ty::ArrayOf(_) => Some("array"),
+        // `int` 的方法（ADR-043）。`float` 只用来**说清楚"没有这个方法"** ——
+        // 它还没有任何方法，但 `1.5.abs()` 该在编译期被点名，而不是留到
+        // 运行期说"宿主没挂实现"。`number` 不给：int 与 float 不是同一批方法。
+        Ty::Int => Some("int"),
+        Ty::Float => Some("float"),
         _ => None,
     }
 }
@@ -1796,6 +1801,15 @@ impl FnScope<'_, '_> {
                     Ty::Array | Ty::ArrayOf(_) | Ty::Dict | Ty::DictOf(_, _)
                 ) {
                     return self.container_method(name, &arg_tys, args, recv, &r.ty);
+                }
+                // `string` / `int` 的方法**全部**由 std 挂（VM 里没有硬编码），
+                // 走到这里就是"这个类型没有这个方法"。必须当场报：方法名是全局
+                // 符号（`abs` 也是 `int` 的方法名），编译器那边认得出名字、
+                // 认不出类型，放过去只会变成运行期的"宿主没挂这个实现"。
+                if let Some(ty_name) = builtin_ty_name(&r.ty) {
+                    self.owner
+                        .error(format!("`{ty_name}` 没有方法 `{name}`"), e.span);
+                    return TyRef::new(Ty::Dynamic);
                 }
                 // 接收者类型已知就查方法签名：返回类型与**实参**都能查。
                 //

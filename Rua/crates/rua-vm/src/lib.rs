@@ -967,11 +967,32 @@ impl Vm {
                         self.stack[r!(a)] = v;
                         continue;
                     }
-                    // 内建类型的可注册方法（目前只有 string，由 `rua-std` 挂）。
-                    // 放在对象路径之前：字符串没有 descriptor，走不到下面。
+                    // 内建类型的可注册方法（`string` 由 `rua-std` 挂，`int`
+                    // 上的 `abs` / `clamp` 之类也是，ADR-043）。
+                    // 放在对象路径之前：字符串和数字都没有 descriptor，走不到下面。
                     if matches!(self.stack[r!(a + 1)], Value::Str(_)) {
                         let v = self.builtin_type_method(
                             "string",
+                            frame_base,
+                            a,
+                            argc - 1,
+                            name,
+                            unit,
+                            &func,
+                            ip,
+                        )?;
+                        self.stack[r!(a)] = v;
+                        continue;
+                    }
+                    // 数字按**运行期**的值类型分桶，不按静态标注：`number` 标注
+                    // 的变量可能装着 int 也可能装着 float，`abs` 两边不是同一份实现。
+                    if let Value::Int(_) | Value::Float(_) = self.stack[r!(a + 1)] {
+                        let ty = match self.stack[r!(a + 1)] {
+                            Value::Int(_) => "int",
+                            _ => "float",
+                        };
+                        let v = self.builtin_type_method(
+                            ty,
                             frame_base,
                             a,
                             argc - 1,
@@ -2495,14 +2516,15 @@ fn null_access(&self, f: &Function, ip: usize) -> RuaError {
             .and_then(|m| m.get(who))
             .map(|(n, f)| (*n, Rc::clone(f)))
         else {
+            // 只说"这个类型没有这个方法"。以前这里还挂一句"宿主没挂这个实现，
+            // `rua-std` 的 `install` 要跑过" —— 对"忘了 install"有帮助，但对
+            // "方法根本不存在"（`for x in 3` 里的 `next`）是把人往错方向带。
+            // 现在静态层已经能点出绝大多数写错的方法名，运行期说事实就够。
             return Err(self.err(
                 f,
                 ip,
                 ErrorKind::FieldNotFound,
-                format!(
-                    "`{ty}` 没有方法 `{who}`（宿主没挂这个实现 —— \
-                     `rua-std` 的 `install` 要跑过）"
-                ),
+                format!("`{ty}` 没有方法 `{who}`"),
             ));
         };
         if argc != want {

@@ -263,6 +263,15 @@ const BUILTIN_METHODS: &[&str] = &[
     "substr",
     "parse_int",
     "parse_float",
+    // `int` 上的方法（ADR-043）：`x.abs()` / `x.clamp(0, 255)` / `x.to_string()`
+    "abs",
+    "clamp",
+    "min",
+    "max",
+    "to_string",
+    "to_float",
+    // `array.slice(1, 2)`（ADR-043）
+    "slice",
 ];
 
 /// `for` 每轮怎么调 `next`。
@@ -3068,6 +3077,10 @@ impl<'a> FnCompiler<'a> {
             Some(rua_analysis::Ty::Str) => Some("string"),
             Some(rua_analysis::Ty::Array | rua_analysis::Ty::ArrayOf(_)) => Some("array"),
             Some(rua_analysis::Ty::Dict | rua_analysis::Ty::DictOf(_, _)) => Some("dict"),
+            // `int` 上的方法（ADR-043）。`number` 不给：它可能是 int 也可能
+            // 是 float，而 int 方法和 float 方法不是同一批，静态定不下来。
+            Some(rua_analysis::Ty::Int) => Some("int"),
+            Some(rua_analysis::Ty::Float) => Some("float"),
             _ => None,
         };
         let Some(rua_analysis::Ty::Named(type_name)) = ty else {
