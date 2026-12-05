@@ -914,7 +914,7 @@ fn callable_object_passes_as_param() {
 trait Fn1 { fn call(self, x: int) -> int }
 struct Scale { k: int }
 impl Fn1 for Scale { fn call(self, x: int) -> int { return self.k * x; } }
-fn apply(f: Fn1, x: int) -> int { return f(x); }
+fn apply(f: dyn Fn1, x: int) -> int { return f(x); }
 fn main() -> int {
     let s = Scale { k: 6 };
     apply(s, 7)
@@ -1392,7 +1392,7 @@ struct Sq { s: int }
 impl Shape for Sq {
     fn area(self) -> int { self.s * self.s }
 }
-fn run(s: impl Shape) -> int { s.area() }
+fn run(s: dyn Shape) -> int { s.area() }
 fn main() -> int { run(Sq { s: 3 }) }
 ";
     assert_eq!(run_int(src), 9);
@@ -1405,7 +1405,7 @@ trait Shape { fn area(self) -> int }
 struct Sq { s: int }
 impl Shape for Sq { fn area(self) -> int { self.s } }
 struct Nope { v: int }
-fn run(s: impl Shape) -> int { s.area() }
+fn run(s: dyn Shape) -> int { s.area() }
 fn main() -> int { run(Nope { v: 1 }) }
 ";
     let e = analyze_errors(src);
@@ -1672,7 +1672,7 @@ fn trait_object_method_returns_declared_type() {
 trait Shape { fn area(self) -> string }
 struct Sq { s: int }
 impl Shape for Sq { fn area(self) -> string { \"x\" } }
-fn want_int(s: impl Shape) -> int { s.area() }
+fn want_int(s: dyn Shape) -> int { s.area() }
 fn main() {}
 ";
     let e = analyze_errors(src);
@@ -1685,7 +1685,7 @@ fn trait_method_arg_type_is_checked() {
 trait Adder { fn add(self, o: int) -> int }
 struct Sq { s: int }
 impl Adder for Sq { fn add(self, o: int) -> int { o } }
-fn run(a: impl Adder) -> int { a.add(\"x\") }
+fn run(a: dyn Adder) -> int { a.add(\"x\") }
 fn main() {}
 ";
     let e = analyze_errors(src);

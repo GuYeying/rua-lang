@@ -298,9 +298,9 @@ impl TyRef {
                     None => Ty::Dynamic,
                 }),
             })))
-        } else if r.is_impl {
-            // `impl Shape`：以前这里抹成 `Object`，把 trait 身份丢了。
-            // 保留名字后，`array<impl Shape>` 才有意义，静态检查也能回答
+        } else if r.is_dyn {
+            // `dyn Shape`：以前这里抹成 `Object`，把 trait 身份丢了。
+            // 保留名字后，`array<dyn Shape>` 才有意义，静态检查也能回答
             // "这个参数要一个实现了 Shape 的对象"。`Named` 本身放行，
             // 所以不会因为"看起来像 struct 名"就误报。
             Ty::Named(r.name.clone())
@@ -339,8 +339,8 @@ impl TyRef {
         if depth > 32 {
             return Self::new(Ty::Dynamic);
         }
-        // `impl X` 不是别名位置：它要的是"实现了 X"这个约束，不是 X 本身。
-        if !r.is_impl {
+        // `dyn X` 不是别名位置：它要的是"实现了 X"这个约束，不是 X 本身。
+        if !r.is_dyn {
             if let Some(info) = aliases.get(&r.name) {
                 let mut t = Self::resolve_depth(&info.ty, aliases, depth + 1);
                 // `type X = int;` 之后写 `X?` 仍是可空 —— 可空位挂在**使用处**，
@@ -361,7 +361,7 @@ impl TyRef {
                     None => Ty::Dynamic,
                 }),
             })))
-        } else if r.is_impl {
+        } else if r.is_dyn {
             Ty::Named(r.name.clone())
         } else if r.name == "array" && r.args.len() == 1 {
             Ty::ArrayOf(Box::new(
@@ -963,7 +963,7 @@ impl FnScope<'_, '_> {
         let saved = std::mem::replace(&mut self.owner.current, name.to_string());
         for (i, a) in args.iter().enumerate() {
             let Some(pt) = &sig.params[i].ty else { continue };
-            if pt.is_impl {
+            if pt.is_dyn {
                 // `impl Shape` 是约束：具名类型才查，其余放行
                 self.impl_bound(&pt.name, &arg_tys[i], a.span);
             } else {
@@ -1413,7 +1413,7 @@ impl FnScope<'_, '_> {
                         } else {
                             for (i, got) in arg_tys.iter().enumerate() {
                                 let Some(pt) = &sig.params[i] else { continue };
-                                if pt.is_impl {
+                                if pt.is_dyn {
                                     self.impl_bound(&pt.name, got, args[i].span);
                                 } else {
                                     let al = self.owner.aliases;

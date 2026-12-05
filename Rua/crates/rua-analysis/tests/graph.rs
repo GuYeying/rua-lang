@@ -357,7 +357,7 @@ fn impl_written_in_third_module_still_counts() {
 use lib::{Shape, Circle};
 use impls;
 
-fn show(s: impl Shape) {
+fn show(s: dyn Shape) {
     print(s);
 }
 

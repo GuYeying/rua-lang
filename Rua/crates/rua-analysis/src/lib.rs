@@ -1328,13 +1328,26 @@ pub(crate) fn short_name(name: &str) -> &str {
 /// 只在**标注位置**用：参数、返回、局部变量、字段声明、`as` 目标。
 /// 推导出来的 `Ty` 不检查 —— 那是"我们看到了什么"，不是"用户承诺了什么"。
 pub(crate) fn check_type_ref(k: &KnownTypes, r: &TypeRef, out: &mut Vec<Diagnostic>) {
-    if r.is_impl {
+    if r.is_dyn {
         if !k.is_trait(&r.name) && !k.has(&r.name) {
             out.push(
                 Diagnostic::error(format!("未定义的 trait `{}`", r.name), r.span)
-                    .with_note("`impl` 参数要一个 trait：检查拼写，或补一个 `trait` 声明"),
+                    .with_note("`dyn` 后面要一个 trait：检查拼写，或补一个 `trait` 声明"),
             );
         }
+        return;
+    }
+    // trait 当类型用必须写 `dyn`：`Shape` 和 `Sq` 在类型位置同形，
+    // 读者分不出"接口约束"和"具体类型"（ADR-027）。
+    // 判定要放在 `has` 之前 —— `has` 对 trait 名也返回 true（内建 trait 随时可写）。
+    if k.is_trait(&r.name) && !k.is_struct(&r.name) {
+        out.push(
+            Diagnostic::error(
+                format!("trait `{}` 当类型用要写 `dyn {}`", r.name, r.name),
+                r.span,
+            )
+            .with_note("`dyn Shape` 表示\"任何实现了 Shape 的\"；具体类型直接写 `Sq`"),
+        );
         return;
     }
     // 容器的名字是关键字，不是符号：只检查实参

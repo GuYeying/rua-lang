@@ -605,12 +605,12 @@ impl<'a> Parser<'a> {
 
     fn parse_type(&mut self) -> Option<TypeRef> {
         let start = self.span();
-        if self.eat_kw(Kw::Impl) {
+        if self.eat_kw(Kw::Dyn) {
             let (segs, ns) = self.parse_path_segs("trait 名")?;
             return Some(TypeRef {
                 name: segs.join("::"),
                 nullable: false,
-                is_impl: true,
+                is_dyn: true,
                 args: Vec::new(),
                 fn_sig: None,
                 span: start.to(ns),
@@ -627,7 +627,7 @@ impl<'a> Parser<'a> {
             return Some(TypeRef {
                 name: String::new(),
                 nullable,
-                is_impl: false,
+                is_dyn: false,
                 args: Vec::new(),
                 fn_sig: None,
                 span: start.to(self.prev_span()),
@@ -668,7 +668,7 @@ impl<'a> Parser<'a> {
             return Some(TypeRef {
                 name,
                 nullable,
-                is_impl: false,
+                is_dyn: false,
                 args: Vec::new(),
                 fn_sig: Some(Box::new(sig)),
                 span: start.to(self.prev_span()),
@@ -697,7 +697,7 @@ impl<'a> Parser<'a> {
         Some(TypeRef {
             name,
             nullable,
-            is_impl: false,
+            is_dyn: false,
             args,
             fn_sig: None,
             span: start.to(self.prev_span()),

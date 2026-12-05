@@ -52,6 +52,11 @@ pub enum Keyword {
     /// **纯编译期**：别名在分析阶段展开成目标类型，运行期没有任何痕迹
     /// —— 没有新类型、没有新 descriptor、没有新指令，见 ADR-014。
     Type,
+    /// `dyn`：trait 当类型用（`s: dyn Shape` / `match v { dyn Shape => ... }`）。
+    ///
+    /// 裸写 trait 名报错 —— `Shape` 和 `Sq` 在类型位置长得一样，
+    /// 必须区分"接口约束"和"具体类型"（ADR-027）。
+    Dyn,
 }
 
 impl Keyword {
@@ -85,6 +90,7 @@ impl Keyword {
             "mod" => Self::Mod,
             "as" => Self::As,
             "type" => Self::Type,
+            "dyn" => Self::Dyn,
             _ => return None,
         })
     }
@@ -119,6 +125,7 @@ impl Keyword {
             Self::Mod => "mod",
             Self::As => "as",
             Self::Type => "type",
+            Self::Dyn => "dyn",
         }
     }
 

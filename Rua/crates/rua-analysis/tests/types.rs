@@ -226,7 +226,7 @@ impl Shape for Circle {
     }
 }
 
-fn show(s: impl Shape) {
+fn show(s: dyn Shape) {
     print(1);
 }
 
@@ -255,7 +255,7 @@ impl Shape for Circle {
 
 struct Square { side: float }
 
-fn show(s: impl Shape) {
+fn show(s: dyn Shape) {
     print(1);
 }
 
@@ -280,7 +280,7 @@ trait Shape {
     fn area() -> float
 }
 
-fn show(s: impl Shape) {
+fn show(s: dyn Shape) {
     print(1);
 }
 
@@ -507,7 +507,7 @@ trait Shape { fn area(self) -> int }
 struct Sq { n: int }
 impl Shape for Sq { fn area(self) -> int { self.n * self.n } }
 
-fn draw(s: impl Shape) -> int {
+fn draw(s: dyn Shape) -> int {
     let t = s as Sq;
     t.n
 }
@@ -646,7 +646,7 @@ fn f(p: P) -> string {
 
 #[test]
 fn array_element_must_implement_trait() {
-    // `array<Shape>` 以前对元素不做 trait 检查：`compatible` 里
+    // `array<dyn Shape>` 以前对元素不做 trait 检查：`compatible` 里
     // `Named` vs `Named` 一律放行（trait 分派要收任何实现者），
     // 所以 `Bad` 能静默混进去。现在逐层递归走 `check_value`。
     let src = "\
@@ -662,7 +662,7 @@ impl Shape for Sq {
 }
 
 fn main() -> int {
-    let a: array<Shape> = [Bad { s: 1 }];
+    let a: array<dyn Shape> = [Bad { s: 1 }];
     a.len()
 }
 ";
@@ -684,7 +684,7 @@ impl Shape for Sq {
 }
 
 fn main() -> int {
-    let a: array<Shape> = [Sq { s: 1 }];
+    let a: array<dyn Shape> = [Sq { s: 1 }];
     a.len()
 }
 ";
@@ -728,6 +728,49 @@ impl Shape for Sq {
     let e = errors(src);
     assert!(e.iter().any(|m| m.contains("同名")), "{e:?}");
 }
+
+#[test]
+fn bare_trait_name_as_type_is_rejected() {
+    // `Shape` 和 `Sq` 在类型位置同形，读者分不出约束和具体类型
+    let src = "\
+trait Shape {
+    fn area(self) -> int
+}
+
+struct Sq { s: int }
+
+impl Shape for Sq {
+    fn area(self) -> int { 1 }
+}
+
+fn f(s: Shape) -> int { 1 }
+";
+    let e = errors(src);
+    assert!(e.iter().any(|m| m.contains("要写 `dyn Shape`")), "{e:?}");
+}
+
+#[test]
+fn dyn_trait_param_is_clean() {
+    let src = "\
+trait Shape {
+    fn area(self) -> int
+}
+
+struct Sq { s: int }
+
+impl Shape for Sq {
+    fn area(self) -> int { self.s * self.s }
+}
+
+fn f(s: dyn Shape) -> int { s.area() }
+
+fn main() -> int {
+    f(Sq { s: 3 })
+}
+";
+    assert!(errors(src).is_empty(), "{:?}", errors(src));
+}
+
 
 
 

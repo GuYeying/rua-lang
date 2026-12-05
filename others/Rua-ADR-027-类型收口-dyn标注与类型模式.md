@@ -50,6 +50,12 @@ fn b(s: Sq) -> int       // 这是"必须是 Sq"？
 
 静态化在 Rua 里是 **AOT 的自动优化**，不是语法标记。`dyn Shape` 恰好是给 AOT 的信息：允许按调用点特化。
 
+### 改名记录：原本已有 `impl Shape`
+
+实施时发现 `impl Shape` 作为类型前缀**早就实现了**（`parser.rs` 的 `parse_type` 吃 `impl`，`TypeRef.is_impl`，`call_sig` 里调 `impl_bound`）。它的实际语义恰好就是"编译期约束 + 运行期查表"，没有单态化。
+
+本次改名的理由不是功能，是**措辞**：`impl` 在 Rust 里意味着单态化，会误导读者以为有静态分派。统一改成 `dyn`，全仓库 `is_impl` → `is_dyn`，`Keyword::Impl` 仍保留给 impl 块。
+
 ### 三个层级
 
 ```rua
@@ -310,12 +316,12 @@ trait Ord { fn cmp(self, other: any) -> int }    // -1 / 0 / 1，永远有结果
 
 | 步 | 内容 | 依赖 | 状态 |
 | --- | --- | --- | --- |
-| 1 | `Ty::Never` + `panic` 返回它 + 合流/兼容规则 | — | 本文档同批 |
-| 2 | `dyn` 标注（类型位置 + 模式位置） | — | 待做 |
+| 1 | `Ty::Never` + `panic` 返回它 + 合流/兼容规则 | — | **已完成**（`20f986e`） |
+| 2 | `dyn` 标注（类型位置）：`impl` → `dyn`，裸 trait 名报错 | — | **已完成** |
 | 3 | 类型模式 → `IsType` / `Implements` | 2 | 待做 |
 | 4 | `has` / `as` 合并 emit，文档改写成糖 | 3 | 待做 |
 | 5 | 删 `reflect::implements`，文档改指 `match` | 3 | 待做 |
-| 6 | 修洞：容器元素查 trait、`impl for int` 拒绝、inherent/trait 同名冲突 | 2 | 待做 |
+| 6 | 修洞：容器元素查 trait、`impl for int` 拒绝、inherent/trait 同名冲突 | 2 | **已完成**（`af4edd3`） |
 | 7 | `Eq` / `Ord` → 算术运算符 → `Iter` → `Display`/`Debug` | 2 | 待做 |
 | 8 | 宏 → `derive` → `Clone`/`Default`/`Hash` | — | 待做 |
 

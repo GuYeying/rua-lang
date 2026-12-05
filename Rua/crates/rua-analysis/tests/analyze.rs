@@ -48,7 +48,7 @@ impl Damageable for Player {
     }
 }
 
-fn total_area(shapes: array<Shape>) -> float {
+fn total_area(shapes: array<dyn Shape>) -> float {
     let sum = 0.0;
     for s in shapes {
         sum = sum + s.area();

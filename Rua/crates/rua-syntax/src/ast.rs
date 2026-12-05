@@ -111,8 +111,8 @@ pub struct TypeRef {
     pub name: String,
     /// `T?`
     pub nullable: bool,
-    /// `impl Shape`：trait 约束的参数
-    pub is_impl: bool,
+    /// `dyn Shape`：trait 当类型用（能力约束，不是具体类型，ADR-027）
+    pub is_dyn: bool,
     /// 容器类型实参：`array<int>` 是 `[int]`，`dict<string, int>` 是 `[string, int]`。
     ///
     /// **只用于静态检查，不改变运行期表示**（ADR-013）：`array<int>` 在 VM 里
