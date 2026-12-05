@@ -120,6 +120,35 @@ checksum u32          // FNV-1a over 前面全部字节
    `{unit.name}::main`。`run` 因此从"用文件路径推包名"改成"用 `unit.name`"——
    源码与镜像走同一条。
 
+### 3.1 产物确定性（补做，"可复现"的前提）
+
+2.3 声称"不写路径和时间戳，所以产物是确定的"。这句话当时只对了一半：
+**确实没写外部状态，但产物本身当时是不可复现的**。
+
+证据：同一进程里把同一份源码编两次再 `encode`，字节不同。差在
+`Unit.symbols` / `Unit.types` 的顺序上（`main::A` / `main::B` 会换位，连带所有
+`SymbolId` 与类型下标一起位移）。根因在 `types::build`：
+
+```rust
+for (name, info) in &symbols.structs { ... }   // HashMap，每进程随机种子
+for (name, info) in &symbols.enums   { ... }
+```
+
+`HashMap` 的迭代序**每个进程不同**，而这两个循环决定了类型在 `descs` 里的排列，
+进而决定 `names.intern` 的先后，也就是整张符号表。
+
+这一点必须修，因为后面三件事全建在"字节可复现"上：内容寻址的缓存键、
+跨平台产物的同一性、AOT 的增量比较（比不了字节就只能全量重编）。
+
+修法：这两处按**名字排序**后再建表（`sort_by(|a, b| a.0.cmp(b.0))`）。
+下标怎么排都自洽——`NewObject.aux` 本来就是"本次编译的下标"，`Unit::type_at`
+按下标取——但必须每次都排成同一个样子。函数下标不受影响：`jobs` 是 `Vec`，
+顺序来自模块图遍历，本来就是确定的。
+
+配一条常驻测试 `same_source_compiles_to_identical_bytes_twice`（e2e）。
+注意这条测试**只能证同进程两次一致**：跨进程的随机种子它测不到，
+靠的是"代码里不再有任何决定顺序的 `HashMap` 迭代"这个前提。
+
 ---
 
 ## 4. 验收

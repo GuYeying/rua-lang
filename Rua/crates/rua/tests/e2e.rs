@@ -4531,3 +4531,23 @@ fn main() -> int {
     // 没跑过的指令必须是 0：直方图不能靠"静态扫一遍"凑数。
     assert_eq!(counts[rua::Op::Div as usize], 0);
 }
+
+#[test]
+fn same_source_compiles_to_identical_bytes_twice() {
+    // 产物字节必须可复现 —— 缓存键、跨平台一致性、AOT 的增量比较全建在这条上。
+    // 它曾经是坏的：`types::build` 按 `HashMap` 迭代序建类型表，每个进程随机，
+    // 于是同一份源码编两次，`Unit.symbols` / `Unit.types` 的顺序都可能不同。
+    let src = "
+struct A { x: int }
+struct B { y: int }
+enum E { P, Q(int) }
+fn main() -> int {
+    let a = A { x: 1 };
+    let b = B { y: 2 };
+    a.x + b.y
+}
+";
+    let one = rua::bytecode::image::encode(&graph_std_unit(src));
+    let two = rua::bytecode::image::encode(&graph_std_unit(src));
+    assert_eq!(one, two, "同一进程里编两次，产物字节必须逐字节相同");
+}

@@ -399,7 +399,14 @@ pub fn build(
     let mut enum_variant: HashMap<(String, String), (usize, u32)> = HashMap::new();
     let mut enum_infos: HashMap<String, rua_analysis::EnumInfo> = HashMap::new();
     for (mi, (logical, symbols)) in modules.iter().enumerate() {
-        for (name, info) in &symbols.structs {
+        // 按**名字排序**再建表：`symbols.structs` / `enums` 是 `HashMap`，
+        // 直接迭代的顺序每个进程都不一样，于是同一份源码编两次产物字节不同。
+        // 下标本身怎么排都自洽（`NewObject.aux` 是"本次编译的下标"），
+        // 但必须每次排成同一个样子 —— 否则缓存键、跨平台的产物一致性、
+        // AOT 的增量比较全部无从谈起。
+        let mut structs: Vec<_> = symbols.structs.iter().collect();
+        structs.sort_by(|a, b| a.0.cmp(b.0));
+        for (name, info) in structs {
             let (short, full) = split_name(logical, name);
             let at = pending.len();
             index.insert(full.clone(), at);
@@ -407,7 +414,9 @@ pub fn build(
             index.insert(short.clone(), at);
             pending.push((mi, logical.to_string(), short, full, Pending::Struct(info)));
         }
-        for (name, info) in &symbols.enums {
+        let mut enums: Vec<_> = symbols.enums.iter().collect();
+        enums.sort_by(|a, b| a.0.cmp(b.0));
+        for (name, info) in enums {
             let (short, full) = split_name(logical, name);
             let at = pending.len();
             index.insert(full.clone(), at);
