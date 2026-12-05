@@ -406,17 +406,29 @@ pub enum PatternKind {
     Int(i64),
     Float(f64),
     Str(StrLit),
-    /// 大写开头但不是 struct 解构：类型常量。Rua v1 没有枚举，编译期报错。
+    /// 大写开头但不是 struct 解构：类型常量或 enum 单元变体。
+    ///
+    /// `Sq` 是类型模式，`Msg::Quit` 是变体模式 —— parser 没有符号表，
+    /// 分不清这两者，交给分析层判定（见 `PatternKind::Variant`）。
     Path(Path),
     /// 小写开头：绑定。
     Binding(String),
     /// `Point { x, y: inner, .. }`：struct 解构（ADR-010）。
+    ///
+    /// path 是 enum 时（`Msg::Point { x, y }`），语义是**变体解构**：
+    /// 先判 `$tag`，再按字段名绑定载荷。两种形态共用这个节点是因为
+    /// 语法完全一样，差异只在语义层。
     Struct {
         path: Path,
         fields: Vec<FieldPat>,
         /// 写了 `..`
         rest: bool,
     },
+    /// `Msg::Move(a, b)`：enum 元组变体的解构。
+    ///
+    /// 和 `Struct` 分开是因为括号不同、载荷语义不同：`Struct` 按字段名，
+    /// 这个按位置。合并会在分析层和 emit 里反复分支。
+    Variant { path: Path, items: Vec<Pattern> },
     /// `1 | 2 | 3`：任一分支匹配即命中。
     Or(Vec<Pattern>),
     /// 类型模式：`int` / `Sq` / `dyn Shape`（ADR-027）。

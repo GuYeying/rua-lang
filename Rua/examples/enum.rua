@@ -1,17 +1,17 @@
-// enum：单元变体 + 载荷变体
+// enum：单元变体 + 载荷变体 + match 变体模式
 //
-// 现在支持到这一层：
-//   * `Suit::Hearts` → `Object { desc: Suit, $tag: 0 }`
+// 表示：`Suit::Hearts` → `Object { desc: Suit, $tag: 0 }`
+//
 //   * `Msg::Move(3, 4)` → 载荷按位置写进 `$0` / `$1`
 //   * `Msg::Point { x: 7, y: 8 }` → 载荷用字段名
-//   * 静态类型就是那个 enum：能标注、能 `as`、`type_of` 拿得到
-//   * `$tag` 按声明顺序从 0 编
+//   * 载荷字段区是**所有变体载荷的并集**，同名字段共享 offset
+//   * `$tag` 按声明顺序从 0 编，进 layout_hash
 //
-// 还没接：`match` 上的变体模式、穷尽检查。所以判断变体只能读 `$tag`，
-// 等变体模式接上，`label` 就能直接写成 `match m { Msg::Quit => ..., ... }`。
+// match 变体模式：`Msg::Move(a, b)` 按位置绑，`Msg::Point { x, y }` 按名字绑，
+// 绑到的变量拿到的是**声明里的类型**（载荷写了 `int` 就是 int），不用 `as`。
+// 载荷位置还能放子模式：`Msg::Move(a, 0)`、`Msg::Move(1 | 3, b)`。
 //
-// 注意：`m.x` 的静态类型是 `any` —— 别的变体没有 `x`，可能读到空槽。
-// 要进确定类型的运算，得 `as int` 断言（半强类型：标了才管）。
+// 还没接：穷尽检查。所以每个 match 仍要写 `_`。
 
 enum Msg {
     Quit,
@@ -22,6 +22,29 @@ enum Msg {
 
 fn tag_of(m: Msg) -> int {
     reflect::get(m, "$tag") as int
+}
+
+// 变体模式直接分派，载荷绑定带静态类型
+fn label(m: Msg) -> string {
+    match m {
+        Msg::Quit => "quit",
+        Msg::Move(a, b) => "move({a}, {b})",
+        Msg::Say(s) => "say({s})",
+        Msg::Point { x, y } => "point({x}, {y})",
+        // 穷尽检查还没接，`_` 是必须的；接上之后这四个分支就能省掉它
+        _ => "?",
+    }
+}
+
+// 载荷位置可以用子模式：字面量或或模式
+fn axis(m: Msg) -> string {
+    match m {
+        Msg::Move(0, 0) => "origin",
+        Msg::Move(0, b) => "on y",
+        Msg::Move(a, 0) => "on x",
+        Msg::Move(a, b) => "free",
+        _ => "not a move",
+    }
 }
 
 fn main() {
@@ -37,9 +60,20 @@ fn main() {
     print(reflect::get(m, "$0"));
     print(reflect::get(m, "$1"));
 
-    // 结构变体的字段名直接用
+    // 结构变体的字段名直接用（`p.x` 的静态类型是 any，要 as 才进确定运算）
     print(p.x);
     print(p.y);
+
+    print(label(Msg::Quit));
+    print(label(m));
+    print(label(Msg::Say("hi")));
+    print(label(p));
+
+    print(axis(Msg::Move(0, 0)));
+    print(axis(Msg::Move(0, 5)));
+    print(axis(Msg::Move(6, 0)));
+    print(axis(Msg::Move(6, 5)));
+    print(axis(Msg::Quit));
 
     // descriptor 的字段区是所有变体载荷的并集（同名字段共享）
     print(reflect::fields(reflect::type_of(m)));

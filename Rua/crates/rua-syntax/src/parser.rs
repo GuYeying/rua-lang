@@ -1316,6 +1316,10 @@ impl<'a> Parser<'a> {
     }
 
     fn parse_args(&mut self) -> Option<Vec<Expr>> {
+        // 参数列表的括号同样解除 `if x {` 的 struct 字面量限制：
+        // `if f(Point { x: 1 }) == p {`。与 `parse_paren` 的括号一致。
+        let saved = self.no_struct;
+        self.no_struct = false;
         let mut args = Vec::new();
         while !self.at_punct(P::RParen) && !self.at_eof() {
             let before = self.pos;
@@ -1329,6 +1333,7 @@ impl<'a> Parser<'a> {
                 break;
             }
         }
+        self.no_struct = saved;
         self.expect_punct(P::RParen, "参数列表结尾")?;
         Some(args)
     }
@@ -1984,7 +1989,12 @@ impl<'a> Parser<'a> {
                 self.bump();
                 let mut segments = vec![name];
                 let mut end = span;
-                while self.at_punct(P::Dot) && matches!(self.nth_kind(1), TokenKind::Ident(_)) {
+                // 模式路径的分隔符：`::` 是正牌（`Msg::Quit`），`.` 是早期
+                // 写法（`Msg.Quit`），两个都认 —— 不认 `::` 的话 `Msg::Quit`
+                // 会停在 `Msg`，然后卡在 `::` 上报"分支需要 =>"
+                while (self.at_punct(P::PathSep) || self.at_punct(P::Dot))
+                    && matches!(self.nth_kind(1), TokenKind::Ident(_))
+                {
                     self.bump();
                     let (seg, sp) = self.expect_ident("模式路径")?;
                     segments.push(seg);
@@ -1998,13 +2008,28 @@ impl<'a> Parser<'a> {
                 if self.at_punct(P::LBrace) {
                     return self.parse_struct_pattern(path, span);
                 }
-                // 大写开头视为类型常量，小写视为绑定
+                // 大写开头视为类型常量 / 变体，小写视为绑定
                 let is_variant = path
                     .segments
                     .first()
                     .and_then(|s| s.chars().next())
                     .is_some_and(|c| c.is_uppercase());
                 let single = path.segments.len() == 1;
+                // `Msg::Move(a, b)`：enum 元组变体解构。
+                //
+                // 单段小写 `f(x)` 不是模式 —— 报清楚，比让它落到"绑定 f
+                // 然后 `(x)` 无处安放"好。
+                if self.at_punct(P::LParen) {
+                    if single && !is_variant {
+                        let d = path.last().to_string();
+                        self.err(
+                            format!("模式里不能写函数调用；`{d}(...)` 只用于 enum 变体解构"),
+                            self.span(),
+                        );
+                        return None;
+                    }
+                    return self.parse_variant_pattern(path, span);
+                }
                 let kind = if !single || is_variant {
                     // 大写 / 多段：交给分析层判定是"类型模式"还是"没有枚举"。
                     // parser 没有符号表，不知道 `Sq` 是 struct 还是 enum 常量。
@@ -2067,6 +2092,24 @@ impl<'a> Parser<'a> {
         self.expect_punct(P::RBrace, "struct 模式")?;
         Some(Pattern {
             kind: PatternKind::Struct { path, fields, rest },
+            span: start.to(self.prev_span()),
+        })
+    }
+
+    /// `(a, b)` —— 调用时 `(` 还没吃。
+    fn parse_variant_pattern(&mut self, path: Path, start: Span) -> Option<Pattern> {
+        self.bump(); // `(`
+        let mut items = Vec::new();
+        while !self.at_punct(P::RParen) && !self.at_eof() {
+            let p = self.parse_pattern()?;
+            items.push(p);
+            if !self.eat_punct(P::Comma) {
+                break;
+            }
+        }
+        self.expect_punct(P::RParen, "变体模式")?;
+        Some(Pattern {
+            kind: PatternKind::Variant { path, items },
             span: start.to(self.prev_span()),
         })
     }

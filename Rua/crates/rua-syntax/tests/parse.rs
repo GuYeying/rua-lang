@@ -220,6 +220,13 @@ fn struct_literal_in_condition_needs_parens() {
 }
 
 #[test]
+fn struct_literal_in_call_args_inside_condition() {
+    // 条件里**调用参数**的 `(` 同样解除限制：`if f(Point { x: 1 }) == p {`
+    let (_, bag) = parse_expr_source("if f(Point { x: 1 }) == p { 1 }");
+    assert!(!bag.has_errors(), "{:?}", bag.items());
+}
+
+#[test]
 fn closures_and_ranges() {
     let (e, bag) = parse_expr_source("apply(0..10, |x| x * 2)");
     assert!(!bag.has_errors(), "{:?}", bag.items());

@@ -1817,9 +1817,31 @@ impl FnScope<'_, '_> {
             PatternKind::Str(_) => {}
             PatternKind::Lit(_) => {}
             PatternKind::Wild => {}
-            // 大写名字在 parser 里是 `Path`：分析层才知道它是 struct 还是"没有枚举"
+            // 大写名字在 parser 里是 `Path`：分析层才知道它是 struct、enum
+            // 变体，还是"什么都没有"
             PatternKind::Path(path) => {
                 let name = path.segments.join("::");
+                // `Msg::Quit`：enum 单元变体。它匹配的是**值**，不是类型，
+                // 所以不能走下面"类型模式"那条路（那条会用 `IsType` 比类型）。
+                if path.segments.len() == 2 {
+                    let hit = self
+                        .owner
+                        .symbols
+                        .enum_variant(&path.segments[0], &path.segments[1])
+                        .map(|(f, v)| (f.to_string(), v.shape.clone()));
+                    if let Some((en_full, shape)) = hit {
+                        if shape != VariantShape::Unit {
+                            self.owner.error(
+                                format!(
+                                    "变体 `{name}` 带载荷，要写 `{name}(...)` 或 `{name} {{ ... }}`"
+                                ),
+                                p.span,
+                            );
+                        }
+                        self.narrow(&TyRef::new(Ty::Named(en_full)), src, p.span);
+                        return;
+                    }
+                }
                 if self.owner.known.is_struct(&name) {
                     self.narrow(&TyRef::new(Ty::Named(name)), src, p.span);
                 } else if self.owner.is_known_trait(&name) {
@@ -1831,10 +1853,90 @@ impl FnScope<'_, '_> {
                         .with_note("`dyn Shape` 匹配\"实现了 Shape 的\"；具体类型直接写 `Sq`"),
                     );
                 } else {
-                    self.owner
-                        .error(format!("`{name}` 不能作为模式：Rua 没有枚举"), p.span);
+                    // 首段是 enum、变体名拼错：报得具体一点
+                    let have = if path.segments.len() == 2 {
+                        self.owner.symbols.enum_info(&path.segments[0]).map(|info| {
+                            info.variants
+                                .iter()
+                                .map(|v| v.name.clone())
+                                .collect::<Vec<String>>()
+                        })
+                    } else {
+                        None
+                    };
+                    match have {
+                        Some(have) => self.owner.error(
+                            format!(
+                                "enum `{}` 没有变体 `{}`（它有：{}）",
+                                path.segments[0],
+                                path.segments[1],
+                                have.join(", ")
+                            ),
+                            p.span,
+                        ),
+                        None => self.owner.error(
+                            format!(
+                                "`{name}` 不能作为模式（类型模式直接写 `{name}`，\
+                                 能力模式写 `dyn Trait`，变体写 `枚举::变体`）"
+                            ),
+                            p.span,
+                        ),
+                    }
                 }
             }
+            // `Msg::Move(a, b)`：enum 元组变体解构。
+            //
+            // 载荷按位置绑：第 i 个模式的类型就是 `Tuple[i]`。个数不符要报 ——
+            // 少绑一个会让后面的载荷静默变成"读不到"。
+            PatternKind::Variant { path, items } => {
+                let q = path.segments.join("::");
+                let hit = if path.segments.len() == 2 {
+                    self.owner.symbols
+                        .enum_variant(&path.segments[0], &path.segments[1])
+                        .map(|(f, v)| (f.to_string(), v.name.clone(), v.shape.clone()))
+                } else {
+                    None
+                };
+                let Some((en_full, vname, shape)) = hit else {
+                    self.owner.error(
+                        format!("`{q}` 不是 enum 变体（要写 `枚举::变体(...)`）"),
+                        p.span,
+                    );
+                    for i in items {
+                        self.pattern(i, &TyRef::new(Ty::Dynamic), None);
+                    }
+                    return;
+                };
+                let tys = match &shape {
+                    VariantShape::Tuple(tys) => tys.clone(),
+                    _ => {
+                        self.owner.error(
+                            format!("变体 `{vname}` 不是元组变体，要用 `{vname} {{ ... }}` 解构"),
+                            p.span,
+                        );
+                        Vec::new()
+                    }
+                };
+                if !tys.is_empty() && tys.len() != items.len() {
+                    self.owner.error(
+                        format!(
+                            "变体 `{vname}` 有 {} 个载荷，模式里绑了 {} 个",
+                            tys.len(),
+                            items.len()
+                        ),
+                        p.span,
+                    );
+                }
+                for (i, sub) in items.iter().enumerate() {
+                    let ty = tys
+                        .get(i)
+                        .map(|t| TyRef::resolve(t, self.owner.aliases))
+                        .unwrap_or_else(|| TyRef::new(Ty::Dynamic));
+                    self.pattern(sub, &ty, None);
+                }
+                self.narrow(&TyRef::new(Ty::Named(en_full)), src, p.span);
+            }
+
             // 类型模式（ADR-027）：`int` / `Sq` / `dyn Shape`
             PatternKind::Type(r) => {
                 let narrowed = TyRef::resolve(r, self.owner.aliases);
@@ -1846,7 +1948,49 @@ impl FnScope<'_, '_> {
             }
             // 解构出来的字段按 struct 声明取类型：`match p { P { x, y } => x * 10 + y }`
             // 里 `x` / `y` 就是字段类型。取不到（trait 对象 / 未知类型）才 Dynamic。
-            PatternKind::Struct { fields, .. } => {
+            PatternKind::Struct { path, fields, .. } => {
+                // `Msg::Point { x, y }`：enum 的结构变体。
+                // 字段类型来自变体声明，不是 struct 表 —— 这两张表互不相干。
+                if path.segments.len() == 2 {
+                    let hit = self
+                        .owner
+                        .symbols
+                        .enum_variant(&path.segments[0], &path.segments[1])
+                        .map(|(f, v)| (f.to_string(), v.name.clone(), v.shape.clone()));
+                    if let Some((en_full, vname, shape)) = hit {
+                        let fs = match &shape {
+                            VariantShape::Struct(fs) => fs.clone(),
+                            _ => {
+                                self.owner.error(
+                                    format!(
+                                        "变体 `{vname}` 不是结构变体，要用 `{vname}(...)` 解构"
+                                    ),
+                                    p.span,
+                                );
+                                Vec::new()
+                            }
+                        };
+                        for f in fields {
+                            let ty = fs
+                                .iter()
+                                .find(|(n, _)| n == &f.name)
+                                .map(|(_, t)| TyRef::resolve(t, self.owner.aliases));
+                            if ty.is_none() && !fs.is_empty() {
+                                self.owner.error(
+                                    format!("变体 `{vname}` 没有字段 `{}`", f.name),
+                                    f.span,
+                                );
+                            }
+                            let ty = ty.unwrap_or_else(|| TyRef::new(Ty::Dynamic));
+                            match &f.pat {
+                                None => self.define(f.name.clone(), ty, false, f.span),
+                                Some(sub) => self.pattern(sub, &ty, None),
+                            }
+                        }
+                        self.narrow(&TyRef::new(Ty::Named(en_full)), src, p.span);
+                        return;
+                    }
+                }
                 let decl = match &scrutinee.ty {
                     Ty::Named(n) => self.owner.struct_field_tys(n),
                     _ => None,

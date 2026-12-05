@@ -61,7 +61,7 @@ Suit::Spades  →  Object { desc: Suit, "$tag": 1 }
 | --- | --- | --- |
 | 1 | 单元变体：构造 + 存储 + `type_of` + `as` | ✅ 完成 |
 | 2 | 载荷变体：Tuple / Struct 的构造与字段布局 | ✅ 完成 |
-| 3 | 变体模式：`match s { Suit::Hearts => }` | 未开始 |
+| 3 | 变体模式：`match s { Suit::Hearts => }` | ✅ 完成 |
 | 4 | 穷尽检查：变体集合封闭，不需要 `_` | 未开始 |
 | 5 | `Result` 迁移：`Ok` / `Err` 从 `Builtin` 降成标准库 enum | 未开始 |
 
@@ -89,9 +89,26 @@ Suit::Spades  →  Object { desc: Suit, "$tag": 1 }
 
 **四条新诊断**：载荷个数不符、载荷类型不符、结构变体缺字段 / 多字段、括号用错（元组用 `{}` 或结构用 `()`）。
 
+## 3c. 第 3 步的实现要点
+
+**AST**：`PatternKind::Variant { path, items }`（元组变体专用），结构变体复用已有的 `PatternKind::Struct { path, fields, rest }` —— 同一个节点按 `path` 解析成 struct 还是 enum 变体。这样 `Msg::Point { x, y }` 不必新增节点，struct 的 `..` 语法也免费继承。
+
+**语法**：标识符后面跟 `(` 时，若「路径多段」或「首字母大写」就当变体模式解析；单段小写 `f(x)` 报「模式里不能写函数调用」，防止把谓词误当解构。
+
+**踩到的 parser bug**：模式路径的循环只吃 `.`、不吃 `::`，`Msg::Quit` 只解析出 `Msg` 就停在 `::` 上，报「match 分支需要 `=>`」。修好后同一处一并支持两种分隔符。
+
+**静态类型收窄**：`Msg::Quit` 这类模式会把 scrutinee 的静态类型 `narrow` 到 enum 全名；载荷子模式按 `VariantShape` 里记的 `TypeRef` 逐个 `resolve`，所以 `Msg::Move(a, b)` 里的 `a`、`b` 就是 `int`，`a + b` 不用 `as`。这是第 2 步保留完整 `TypeRef` 换来的收益 —— 只存类型名的话，`Move(array<int>)` 这种载荷就绑不出正确的容器类型。
+
+**emit 的两块积木**：`enum_tag_miss`（`IsType` 比类型 + `GetFieldDyn("$tag")` + 比编号，**两步都必要**：`IsType` 挡掉"根本不是这个 enum"的值，tag 挡掉别的变体）和 `field_of`（把载荷读进新槽）。元组分支再按 `$i` 取值，结构分支按字段名取，两者之后都递归 `pat_test` 处理子模式。
+
+**诊断**：变体名拼错（列出全部变体）、载荷个数不符、把元组变体写成 `{}` 或反过来、以及把类型名当模式写时明确指路「类型模式直接写 `X`，能力模式写 `dyn Trait`，变体写 `枚举::变体`」。
+
+**顺带修的 parser bug**：`if f(Point { x: 1 }) == p {` 解析不了 —— `if` 条件里置的 `no_struct` 没有在调用参数的 `(` 里解除，`{` 被当成块的开始。`parse_args` 现在和 `parse_paren` 一样存/清/恢复该标志。变体模式测试撞上它才暴露。
+
 ## 4. 验证
 
-- `cargo test -q --workspace`：**345** 全过（第 1 步后 341，第 2 步净增 4）。
+- `cargo test -q --workspace`：**350** 全过（第 1 步后 341，第 2 步 345，第 3 步净增 5：e2e 4 + parse 1）。
 - `examples/*.rua` 12 个全过；`doc/examples/all.rua` 末行 `6`。
 - 手工：`Msg` 四个变体的 tag 是 `0/1/2/3`；`Move(3, 4)` 的 `$0=3`、`$1=4`；`Point { x: 7, y: 8 }` 的 `p.x=7`、`p.y=8`；字段区 `["$tag", "$0", "$1", "x", "y"]`。
-- 诊断逐条验过：个数、类型、缺字段、多字段、括号用错、单元变体加括号、变体名拼错。
+- 诊断逐条验过：个数、类型、缺字段、多字段、括号用错、单元变体加括号、变体名拼错、模式里写变体却漏载荷、载荷个数对不上。
+- 变体模式实测：四种变体各自命中；`Move(a, b) => a + b` 得 7、`Point { x, y } => x * y` 得 30（不需要 `as`，证明载荷绑定的静态类型是对的）。

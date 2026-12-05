@@ -1208,7 +1208,8 @@ fn main() -> int {
 
 #[test]
 fn bare_type_path_is_not_a_pattern() {
-    // 大写名字：是 struct 就是类型模式（ADR-027）；未知名字仍报"没有枚举"
+    // 大写名字：是 struct 就是类型模式（ADR-027）；既不是 struct 也不是
+    // enum 变体的名字仍然不能当模式，报错要指出三条正路。
     let src = "\
 struct P { x: int }
 fn main() -> int {
@@ -1216,7 +1217,8 @@ fn main() -> int {
     match p { Q => 0, _ => 1 }
 }
 ";
-    assert!(analyze_errors(src).contains("没有枚举"));
+    let msg = analyze_errors(src);
+    assert!(msg.contains("不能作为模式") && msg.contains("dyn Trait"), "{msg}");
 }
 
 
@@ -2493,6 +2495,92 @@ fn enum_variant_brackets_are_checked() {
 
     let b = compile_err("enum M { P { x: int } }\nfn main() {\n    let p = M::P(1);\n}\n");
     assert!(b.contains("结构变体"), "{b}");
+}
+
+/// 四种变体在同一个 match 里各自命中。
+#[test]
+fn enum_match_dispatches_variants() {
+    let src = r#"
+enum Msg { Quit, Move(int, int), Say(string), Point { x: int, y: int } }
+fn label(m: Msg) -> string {
+    match m {
+        Msg::Quit => "quit",
+        Msg::Move(a, b) => "move",
+        Msg::Say(s) => s,
+        Msg::Point { x, y } => "point",
+        _ => "?",
+    }
+}
+fn main() -> int {
+    let ok = 0;
+    if label(Msg::Quit) == "quit" { ok = ok + 1; }
+    if label(Msg::Move(1, 2)) == "move" { ok = ok + 1; }
+    if label(Msg::Say("hi")) == "hi" { ok = ok + 1; }
+    if label(Msg::Point { x: 3, y: 4 }) == "point" { ok = ok + 1; }
+    ok
+}
+"#;
+    assert_eq!(run_int(src), 4);
+}
+
+/// 载荷绑定拿的是**声明里的类型**，不是 `any`：`a + b` 不用写 `as`。
+#[test]
+fn enum_payload_binds_with_declared_type() {
+    let src = r#"
+enum Msg { Move(int, int), Point { x: int, y: int } }
+fn sum(m: Msg) -> int {
+    match m {
+        Msg::Move(a, b) => a + b,
+        Msg::Point { x, y } => x * y,
+        _ => 0,
+    }
+}
+fn main() -> int {
+    sum(Msg::Move(3, 4)) * 100 + sum(Msg::Point { x: 5, y: 6 })
+}
+"#;
+    assert_eq!(run_int(src), 730);
+}
+
+/// 载荷位置能放任意子模式：字面量、或模式都行。
+#[test]
+fn enum_payload_subpattern_works() {
+    let src = r#"
+enum Msg { Move(int, int) }
+fn f(m: Msg) -> string {
+    match m {
+        Msg::Move(a, 0) => "y0",
+        Msg::Move(1 | 3, b) => "x13",
+        Msg::Move(a, b) => "other",
+        _ => "?",
+    }
+}
+fn main() -> int {
+    let ok = 0;
+    if f(Msg::Move(7, 0)) == "y0" { ok = ok + 1; }
+    if f(Msg::Move(3, 5)) == "x13" { ok = ok + 1; }
+    if f(Msg::Move(7, 5)) == "other" { ok = ok + 1; }
+    ok
+}
+"#;
+    assert_eq!(run_int(src), 3);
+}
+
+/// 变体模式的诊断：变体名错、载荷个数错、单元变体也写了括号。
+#[test]
+fn enum_pattern_diagnostics() {
+    let bad_var =
+        compile_err("enum M { A, B(int) }\nfn main() {\n    match M::A { M::C => 0, _ => 1 }\n}\n");
+    assert!(bad_var.contains("没有变体 `C`"), "{bad_var}");
+
+    let arity = compile_err(
+        "enum M { B(int, int) }\nfn main() {\n    match M::B(1, 2) { M::B(a) => 0, _ => 1 }\n}\n",
+    );
+    assert!(arity.contains("2 个载荷"), "{arity}");
+
+    let unit =
+        compile_err("enum M { A }\nfn main() {\n    match M::A { M::A(x) => 0, _ => 1 }\n}\n");
+    assert!(unit.contains("不是元组变体"), "{unit}");
 }
 
 /// 单元变体后面多写括号：它不是一个函数。

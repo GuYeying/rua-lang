@@ -2448,6 +2448,40 @@ impl<'a> FnCompiler<'a> {
         })
     }
 
+    /// 判"这是 enum 的哪个变体"：先 `IsType` 比类型，再读 `$tag` 比编号。
+    ///
+    /// 两步都必要：`$tag` 只有类型对了才有意义（别的对象也有 `$tag` 字段，
+    /// 只是值不同）；而类型对了也必须再比 tag，否则一个 enum 的任一变体都会
+    /// 命中每个分支。
+    fn enum_tag_miss(
+        &mut self,
+        s: u8,
+        ti: usize,
+        tag: u32,
+        sp: Span,
+        misses: &mut Vec<usize>,
+    ) -> Result<(), CompileError> {
+        let tid = self.types.descs[ti].type_id.0;
+        let ok = self.alloc()?;
+        self.emit(Instr::new(Op::IsType, ok, s, 0, tid), sp);
+        misses.push(self.jump(Op::JumpIfNot, ok, sp));
+
+        let sid = self.symbol("$tag")?;
+        let g = self.alloc()?;
+        self.emit(Instr::new(Op::GetFieldDyn, g, s, 0, sid.0), sp);
+        let c = self.alloc()?;
+        self.load_const(c, Const::Int(tag as i64), sp);
+        self.emit_eq_miss(g, c, sp, misses)
+    }
+
+    /// 读一个字段到新槽。`GetFieldDyn` 按名字查，缺字段运行期给 `None`。
+    fn field_of(&mut self, s: u8, name: &str, sp: Span) -> Result<u8, CompileError> {
+        let sid = self.symbol(name)?;
+        let fv = self.alloc()?;
+        self.emit(Instr::new(Op::GetFieldDyn, fv, s, 0, sid.0), sp);
+        Ok(fv)
+    }
+
     /// 一个模式的"测试 + 绑定"。**不命中时把跳转追加到 `misses`**，命中则顺序往下走。
     ///
     /// 之所以不在这里 patch：`A | B` 需要"某个分支命中就跳过其余分支"，
@@ -2498,14 +2532,48 @@ impl<'a> FnCompiler<'a> {
                 self.emit_eq_miss(s, c, sp, misses)
             }
 
-            // 大写名字：分析层已经判定它是 struct（否则会报"没有枚举"）
+            // 大写名字：struct 的类型模式，或 enum 的单元变体
             PatternKind::Path(path) => {
+                // `Msg::Quit`：判 tag，不判"是不是这个类型" —— 整个 enum 的
+                // 类型是 `IsType` 能判的，但这里要的是"哪个变体"。
+                if path.segments.len() == 2 {
+                    if let Some((ti, tag)) =
+                        self.types.enum_variant_of(&path.segments[0], &path.segments[1])
+                    {
+                        return self.enum_tag_miss(s, ti, tag, sp, misses);
+                    }
+                }
                 let name = path.segments.join("::");
                 let tid =
                     self.pattern_type_id(&rua_analysis::Ty::Named(name), sp)?;
                 let ok = self.alloc()?;
                 self.emit(Instr::new(Op::IsType, ok, s, 0, tid), sp);
                 misses.push(self.jump(Op::JumpIfNot, ok, sp));
+                Ok(())
+            }
+
+            // `Msg::Move(a, b)`：判 tag，再按位置把载荷绑到子模式。
+            //
+            // 载荷用 `GetFieldDyn("$0")` 读 —— descriptor 的字段区是按名字
+            // 去重的并集，`$0` 在任何一个元组变体里都指第一个载荷。
+            PatternKind::Variant { path, items } => {
+                let q = path.segments.join("::");
+                let hit = if path.segments.len() == 2 {
+                    self.types
+                        .enum_variant_of(&path.segments[0], &path.segments[1])
+                } else {
+                    None
+                };
+                let Some((ti, tag)) = hit else {
+                    return Err(CompileError::new(format!(
+                        "`{q}` 不是 enum 变体（要写 `枚举::变体(...)`）"
+                    )));
+                };
+                self.enum_tag_miss(s, ti, tag, sp, misses)?;
+                for (i, sub) in items.iter().enumerate() {
+                    let fv = self.field_of(s, &format!("${i}"), sub.span)?;
+                    self.pat_test(sub, fv, misses)?;
+                }
                 Ok(())
             }
 
@@ -2566,6 +2634,47 @@ impl<'a> FnCompiler<'a> {
             }
 
             PatternKind::Struct { path, fields, .. } => {
+                // `Msg::Point { x, y }`：enum 的结构变体。
+                //
+                // 和下面 struct 解构的区别只有一处：先判 tag。字段读取完全
+                // 一样，因为 enum 的字段区就是按名字查的。
+                if path.segments.len() == 2 {
+                    if let Some((ti, tag)) =
+                        self.types.enum_variant_of(&path.segments[0], &path.segments[1])
+                    {
+                        let desc = self.types.descs[ti];
+                        for f in fields {
+                            if !desc
+                                .fields
+                                .iter()
+                                .any(|d| self.names.name_of(d.name) == Some(f.name.as_str()))
+                            {
+                                return Err(CompileError::new(format!(
+                                    "enum `{}` 没有字段 `{}`",
+                                    path.segments[0], f.name
+                                )));
+                            }
+                        }
+                        self.enum_tag_miss(s, ti, tag, sp, misses)?;
+                        for f in fields {
+                            let fv = self.field_of(s, &f.name, f.span)?;
+                            match &f.pat {
+                                None => {
+                                    let slot = self.alloc()?;
+                                    self.emit(Instr::three(Op::Move, slot, fv, 0), f.span);
+                                    self.bind(f.name.clone(), slot);
+                                    self.slot_types.push((
+                                        slot,
+                                        f.name.clone(),
+                                        TyRef::new(rua_analysis::Ty::Dynamic),
+                                    ));
+                                }
+                                Some(sub) => self.pat_test(sub, fv, misses)?,
+                            }
+                        }
+                        return Ok(());
+                    }
+                }
                 let name = path.display();
                 let short = name.rsplit("::").next().unwrap_or(&name).to_string();
                 let ti = self
