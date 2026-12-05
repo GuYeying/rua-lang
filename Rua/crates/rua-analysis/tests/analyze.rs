@@ -184,6 +184,10 @@ fn builtin_traits_are_known() {
     assert!(builtin_trait("Drop").is_some());
     assert!(builtin_trait("Add").is_some());
     assert_eq!(builtin_trait("Add").unwrap().methods[0].arity, 1);
+    // 比较类：`==`/`!=` 用 `eq`，`<` `<=` `>` `>=` 用 `cmp`
+    assert_eq!(builtin_trait("Eq").unwrap().methods[0].name, "eq");
+    assert_eq!(builtin_trait("Ord").unwrap().methods[0].name, "cmp");
+    assert_eq!(builtin_trait("Eq").unwrap().methods[0].arity, 1);
     assert!(builtin_trait("Nope").is_none());
 }
 

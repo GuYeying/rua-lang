@@ -1421,6 +1421,22 @@ pub fn builtin_trait(name: &str) -> Option<TraitInfo> {
         params: vec![None; arity],
         ret: None,
     };
+    // 比较类 trait 的语义是钉死的（`eq` 归 bool、`cmp` 归 int），返回类型
+    // 写进契约：实现写错类型编译期就报，而不是等到 `match` 分支里拿它当 bool 用。
+    let typed = |name: &str, arity: usize, ret: &str| MethodSig {
+        name: name.into(),
+        arity,
+        has_self: true,
+        params: vec![None; arity],
+        ret: Some(rua_syntax::ast::TypeRef {
+            name: ret.into(),
+            nullable: false,
+            is_dyn: false,
+            args: Vec::new(),
+            fn_sig: None,
+            span: Span::empty(),
+        }),
+    };
     let methods: Vec<MethodSig> = match name {
         "Display" => vec![sig("fmt", 0)],
         "Drop" => vec![sig("drop", 0)],
@@ -1430,6 +1446,9 @@ pub fn builtin_trait(name: &str) -> Option<TraitInfo> {
         "Div" => vec![sig("div", 1)],
         "Rem" => vec![sig("rem", 1)],
         "Neg" => vec![sig("neg", 0)],
+        // `==` / `!=` 走 `eq`，`<` `<=` `>` `>=` 走 `cmp`（-1/0/1）
+        "Eq" => vec![typed("eq", 1, "bool")],
+        "Ord" => vec![typed("cmp", 1, "int")],
         _ => return None,
     };
     Some(TraitInfo {

@@ -821,6 +821,35 @@ fn f(v: any) -> int {
     assert!(e.iter().any(|m| m.contains("要写 `dyn Shape`")), "{e:?}");
 }
 
+#[test]
+fn eq_impl_returning_non_bool_is_reported() {
+    // `Eq::eq` 的返回类型是契约的一部分：写成 int 会让 `if a == b` 拿 int 当条件
+    let src = "\
+struct P { n: int }
+impl Eq for P {
+    fn eq(self, other: P) -> int { 1 }
+}
+";
+    let e = errors(src);
+    assert!(e.iter().any(|m| m.contains("返回类型不符")), "{e:?}");
+}
+
+#[test]
+fn eq_and_ord_impls_are_clean() {
+    let src = "\
+struct P { n: int }
+impl Eq for P {
+    fn eq(self, other: P) -> bool { self.n == other.n }
+}
+impl Ord for P {
+    fn cmp(self, other: P) -> int {
+        if self.n < other.n { -1 } else { if self.n > other.n { 1 } else { 0 } }
+    }
+}
+";
+    assert!(errors(src).is_empty(), "{:?}", errors(src));
+}
+
 
 
 

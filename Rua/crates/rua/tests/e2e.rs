@@ -974,6 +974,41 @@ fn main() -> int { area_of(Sq { s: 6 }) }
 }
 
 #[test]
+fn comparison_operators_use_eq_and_ord() {
+    // `==`/`!=` 走 `Eq::eq`，`<` `<=` `>` `>=` 走 `Ord::cmp`（-1/0/1）。
+    // 每条命中的放进 r 的不同二进制位，一次跑完 7 个判断。
+    let src = "\
+struct V { x: int }
+
+impl Eq for V {
+    fn eq(self, other: V) -> bool { self.x == other.x }
+}
+
+impl Ord for V {
+    fn cmp(self, other: V) -> int {
+        if self.x < other.x { -1 } else { if self.x > other.x { 1 } else { 0 } }
+    }
+}
+
+fn main() -> int {
+    let a = V { x: 1 };
+    let b = V { x: 2 };
+    let c = V { x: 1 };
+    let r = 0;
+    if a == c { r = r + 1 }
+    if a != b { r = r + 2 }
+    if a < b { r = r + 4 }
+    if a <= c { r = r + 8 }
+    if b > a { r = r + 16 }
+    if b >= a { r = r + 32 }
+    if a == b { r = r + 64 }
+    r
+}
+";
+    assert_eq!(run_int(src), 63);
+}
+
+#[test]
 fn match_destructure_with_literal_field_and_rest() {
     let src = "\
 struct P { x: int, y: int }

@@ -1044,7 +1044,28 @@ impl<'a> FnCompiler<'a> {
                             self.emit(Instr::new(Op::Move, a1, rv, 0, 0), e.span);
                         }
                         self.emit(Instr::new(Op::Call, dst, 2, 0, idx as u32), e.span);
-                        self.expr_tys.insert(dst, want);
+                        // 收尾按运算种类：算术直接就是结果（同类型），比较要落到 bool。
+                        // `eq` 已经返回 bool；`cmp` 返回 -1/0/1，得再和 0 比一次。
+                        // 这一步不新增操作码 —— `Not` / `Lt` / `Le` / `Gt` / `Ge` 都在。
+                        match op {
+                            BinOp::Eq => {
+                                self.expr_tys.insert(dst, rua_analysis::Ty::Bool);
+                            }
+                            BinOp::Ne => {
+                                self.emit(Instr::new(Op::Not, dst, dst, 0, 0), e.span);
+                                self.expr_tys.insert(dst, rua_analysis::Ty::Bool);
+                            }
+                            BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge => {
+                                let zero = self.alloc()?;
+                                self.load_const(zero, Const::Int(0), e.span);
+                                let o = bin_op(*op);
+                                self.emit(Instr::three(o, dst, dst, zero), e.span);
+                                self.expr_tys.insert(dst, rua_analysis::Ty::Bool);
+                            }
+                            _ => {
+                                self.expr_tys.insert(dst, want);
+                            }
+                        }
                     } else {
                         // 两侧都"纯"（不读堆、不写任何槽）时可以直接引用操作数槽。
                         // 只要有一侧有副作用就必须都走 `expr`：`x + (x = 1)` 这种
@@ -2437,6 +2458,10 @@ fn op_method(op: BinOp) -> Option<&'static str> {
         BinOp::Mul => "mul",
         BinOp::Div => "div",
         BinOp::Rem => "rem",
+        // `Eq` trait 的方法就是 `eq`；`!=` 复用它再取反
+        BinOp::Eq | BinOp::Ne => "eq",
+        // `Ord` trait 的方法，返回 -1/0/1，四个比较运算符都基于它
+        BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge => "cmp",
         _ => return None,
     })
 }
