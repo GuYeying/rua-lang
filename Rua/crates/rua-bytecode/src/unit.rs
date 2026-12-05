@@ -30,17 +30,7 @@ pub struct SlotType {
 }
 
 /// 类型反馈槽（`feature = "jit-hooks"`）。v1 只写不读。
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub struct ProfileSlot {
-    /// 最近见到的 kind 组合计数，索引为空间很小的直方图。
-    pub counts: [u32; 4],
-    /// `Call` 的实际目标；`u32::MAX` 表示未记录。
-    pub target: u32,
-}
-
-impl ProfileSlot {
-    pub const NONE_TARGET: u32 = u32::MAX;
-}
+pub use crate::profile::ProfileSlot;
 
 /// 一个函数体的全部编译产物。
 pub struct Function {
@@ -99,7 +89,10 @@ pub struct Unit {
 
 impl Unit {
     pub fn symbol(&self, id: SymbolId) -> &'static str {
-        self.symbols.get(id.0 as usize).copied().unwrap_or("<未知符号>")
+        self.symbols
+            .get(id.0 as usize)
+            .copied()
+            .unwrap_or("<未知符号>")
     }
 
     /// 按**本次编译的下标**取 descriptor。`NewObject` 的 `aux` 就是这个下标。
@@ -113,10 +106,7 @@ impl Unit {
     /// 跨编译稳定；下标只保证这一次编译内自洽。类型数量是个位数到几十，
     /// 线性查找比维护一张反向索引表便宜，也不会因为表不同步出错。
     pub fn type_by_id(&self, type_id: u32) -> Option<&'static ClassDescriptor> {
-        self.types
-            .iter()
-            .copied()
-            .find(|d| d.type_id.0 == type_id)
+        self.types.iter().copied().find(|d| d.type_id.0 == type_id)
     }
 }
 
@@ -157,8 +147,16 @@ mod tests {
             ],
             consts: ConstantPool::new(),
             lines: vec![
-                LineEntry { ip: 0, line: 2, col: 5 },
-                LineEntry { ip: 3, line: 3, col: 5 },
+                LineEntry {
+                    ip: 0,
+                    line: 2,
+                    col: 5,
+                },
+                LineEntry {
+                    ip: 3,
+                    line: 3,
+                    col: 5,
+                },
             ],
             type_meta: Vec::new(),
             profile: Vec::new(),

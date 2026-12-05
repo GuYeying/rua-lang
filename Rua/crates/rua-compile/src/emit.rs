@@ -15,16 +15,17 @@ use std::sync::Arc;
 
 use rua_analysis::{AnalyzedProgram, LoadedModule, ModuleGraph, TyRef, TypeTable};
 use rua_bytecode::{
-    call_builtin, call_host, unit::LineEntry, CompileError, Const, ConstantPool, Function, Instr,
-    Op, SlotType, Unit,
+    CompileError, Const, ConstantPool, Function, Instr, Op, SlotType, Unit, call_builtin,
+    call_host, unit::LineEntry,
 };
 
 use crate::HostSig;
+use rua_syntax::Span;
 use rua_syntax::ast::{
-    BinOp, Block, Expr, ExprKind, FnDecl, MatchArm, Path, Pattern, PatternKind, Stmt, UnOp,
+    BinOp, Block, Expr, ExprKind, FnDecl, MatchArm, Path, Pattern, PatternKind, Stmt, StrPiece,
+    UnOp,
 };
 use rua_syntax::lexer::Lit;
-use rua_syntax::Span;
 
 /// 函数表：**全局下标** + 本模块可见名。
 ///
@@ -171,6 +172,15 @@ pub fn compile_program_with(
     let (types, mut names) = crate::types::build(&[("", &program.symbols)], &by_module)?;
     intern_builtin_methods(&mut names);
 
+    let escaped = scan_value_paths(decls.iter().map(|(n, d, hs)| (n.as_str(), *d, *hs)));
+    let needs_entry = |name: &str, has_self: bool| {
+        has_self
+            || name
+                .rsplit("::")
+                .next()
+                .is_some_and(|s| escaped.iter().any(|e| e == s))
+    };
+
     // 2. 逐个编译
     let mut functions = Vec::with_capacity(decls.len());
     let mut lambda_buffer: Vec<Function> = Vec::new();
@@ -179,6 +189,7 @@ pub fn compile_program_with(
             name,
             decl,
             *has_self,
+            needs_entry(name, *has_self),
             &index,
             &program.types,
             &types,
@@ -189,7 +200,8 @@ pub fn compile_program_with(
         )?;
         let base = decls.len() + lambda_buffer.len();
         for (cidx, k) in fixups {
-            f.consts.set(cidx, rua_bytecode::Const::Func((base + k) as u32));
+            f.consts
+                .set(cidx, rua_bytecode::Const::Func((base + k) as u32));
         }
         lambda_buffer.extend(lambdas);
         functions.push(Arc::new(f));
@@ -223,13 +235,32 @@ pub fn compile_program_with(
 /// `next` 不是 `array` / `dict` 的方法，但动态 `for`（类型未知时）要用这个
 /// 名字去查接收者的 descriptor，所以也得在表里留一个符号（ADR-036）。
 const BUILTIN_METHODS: &[&str] = &[
-    "len", "push", "pop", "contains", "insert", "remove", "has", "keys", "values", "next",
+    "len",
+    "push",
+    "pop",
+    "contains",
+    "insert",
+    "remove",
+    "has",
+    "keys",
+    "values",
+    "next",
     // `std.string` 的方法形式（ADR-037）：`"a,b".split(",")`。
     // 名字在这里登记一次，`rua-std` 的 `install` 负责挂实现 —— 两边缺一边
     // 都是"编译能过、运行报没有这个方法"。没开 `string` feature 时这几个
     // 名字照样 intern：多一个符号无害，而挂不上实现会在运行期说清楚。
-    "split", "join", "trim", "starts_with", "ends_with", "index_of", "replace", "repeat",
-    "to_upper", "to_lower", "parse_int", "parse_float",
+    "split",
+    "join",
+    "trim",
+    "starts_with",
+    "ends_with",
+    "index_of",
+    "replace",
+    "repeat",
+    "to_upper",
+    "to_lower",
+    "parse_int",
+    "parse_float",
 ];
 
 /// `for` 每轮怎么调 `next`。
@@ -245,6 +276,168 @@ enum NextCall {
 fn intern_builtin_methods(names: &mut crate::types::Names) {
     for m in BUILTIN_METHODS {
         names.intern(m);
+    }
+}
+
+/// 字段 descriptor 里的 `Kind` 就是运行期表示，反推回静态类型只对内建类型
+/// 有意义；`Object` 之外的复合类型（`Future` 之类）一律不猜。
+fn ty_of_kind(k: rua_core::Kind) -> Option<rua_analysis::Ty> {
+    use rua_analysis::Ty;
+    use rua_core::Kind;
+    Some(match k {
+        Kind::None => Ty::None,
+        Kind::Bool => Ty::Bool,
+        Kind::Int => Ty::Int,
+        Kind::Float => Ty::Float,
+        Kind::Number => Ty::Number,
+        Kind::Str => Ty::Str,
+        Kind::Array => Ty::Array,
+        Kind::Dict => Ty::Dict,
+        Kind::Object => Ty::Object,
+        Kind::Func => Ty::Func(None),
+        Kind::Type => Ty::Type,
+        Kind::Future => return None,
+    })
+}
+
+/// 全程序扫描：哪些名字**被当成值用过**（`let g = f`、`#{k: f}`、`arr.push(f)`）。
+///
+/// 这是 [`FnCompiler::entry_checks`] 的判定依据（ADR-041）。只有逃逸出去的
+/// 函数才可能在"编译期看不见类型"的调用点被调用，入口检查才有东西可查；
+/// 其余函数的实参类型在每个 `Call` 处都已经查过（ADR-032），入口再查纯属
+/// 给每次调用白加一条指令 —— `03_call` 实测 +25%。
+///
+/// 只记路径**末段**：跨模块 `use b::odd` 之后写的是裸名 `odd`，末段对得上。
+/// 同名变量会被误记成"逃逸"，代价只是多插一条检查，不会漏。
+fn scan_value_paths<'a>(decls: impl Iterator<Item = (&'a str, &'a FnDecl, bool)>) -> Vec<String> {
+    let mut out = std::collections::HashSet::new();
+    for (_, d, _) in decls {
+        if let Some(b) = &d.body {
+            walk_block(b, &mut out);
+        }
+    }
+    out.into_iter().collect()
+}
+
+fn walk_block(b: &Block, out: &mut std::collections::HashSet<String>) {
+    for s in &b.stmts {
+        match s {
+            Stmt::Let(l) => walk_expr(&l.value, true, out),
+            Stmt::Value { expr, .. } => walk_expr(expr, true, out),
+        }
+    }
+}
+
+fn walk_expr(e: &Expr, value: bool, out: &mut std::collections::HashSet<String>) {
+    match &e.kind {
+        ExprKind::Path(p) => {
+            if value {
+                if let Some(last) = p.segments.last() {
+                    out.insert(last.clone());
+                }
+            }
+        }
+        ExprKind::Lit(_)
+        | ExprKind::Int(_)
+        | ExprKind::Float(_)
+        | ExprKind::Str(_)
+        | ExprKind::SelfValue
+        | ExprKind::Continue => {}
+        ExprKind::Interp(pieces) => {
+            for p in pieces {
+                if let StrPiece::Expr(x) = p {
+                    walk_expr(x, true, out);
+                }
+            }
+        }
+        ExprKind::Unary { rhs, .. } => walk_expr(rhs, true, out),
+        ExprKind::Binary { lhs, rhs, .. } => {
+            walk_expr(lhs, true, out);
+            walk_expr(rhs, true, out);
+        }
+        ExprKind::Assign {
+            target, value: v, ..
+        } => {
+            walk_expr(target, true, out);
+            walk_expr(v, true, out);
+        }
+        ExprKind::Range { start, end, .. } => {
+            if let Some(x) = start {
+                walk_expr(x, true, out);
+            }
+            if let Some(x) = end {
+                walk_expr(x, true, out);
+            }
+        }
+        ExprKind::Field { obj, .. } => walk_expr(obj, true, out),
+        ExprKind::Index { obj, index } => {
+            walk_expr(obj, true, out);
+            walk_expr(index, true, out);
+        }
+        // 被调位置上的路径是**调用**，不是取值 —— 这正是本扫描要区分的东西
+        ExprKind::Call { callee, args } => {
+            walk_expr(callee, false, out);
+            for a in args {
+                walk_expr(a, true, out);
+            }
+        }
+        ExprKind::MethodCall { recv, args, .. } => {
+            walk_expr(recv, true, out);
+            for a in args {
+                walk_expr(a, true, out);
+            }
+        }
+        ExprKind::StructLit { fields, .. } => {
+            for f in fields {
+                walk_expr(&f.value, true, out);
+            }
+        }
+        ExprKind::Array(xs) => {
+            for x in xs {
+                walk_expr(x, true, out);
+            }
+        }
+        ExprKind::Block(b) => walk_block(b, out),
+        ExprKind::If { cond, then, else_ } => {
+            walk_expr(cond, true, out);
+            walk_block(then, out);
+            if let Some(x) = else_ {
+                walk_expr(x, true, out);
+            }
+        }
+        ExprKind::Match { scrutinee, arms } => {
+            walk_expr(scrutinee, true, out);
+            for a in arms {
+                if let Some(g) = &a.guard {
+                    walk_expr(g, true, out);
+                }
+                walk_expr(&a.body, true, out);
+            }
+        }
+        ExprKind::While { cond, body } => {
+            walk_expr(cond, true, out);
+            walk_block(body, out);
+        }
+        ExprKind::Loop { body } => walk_block(body, out),
+        ExprKind::For { iter, body, .. } => {
+            walk_expr(iter, true, out);
+            walk_block(body, out);
+        }
+        ExprKind::Return(x) | ExprKind::Break(x) => {
+            if let Some(x) = x {
+                walk_expr(x, true, out);
+            }
+        }
+        ExprKind::Dict(kv) => {
+            for (k, v) in kv {
+                walk_expr(k, true, out);
+                walk_expr(v, true, out);
+            }
+        }
+        ExprKind::Closure { body, .. } => walk_expr(body, true, out),
+        ExprKind::Try(x) => walk_expr(x, true, out),
+        ExprKind::Cast { expr, .. } => walk_expr(expr, true, out),
+        ExprKind::Has { expr, .. } => walk_expr(expr, true, out),
     }
 }
 
@@ -316,6 +509,10 @@ pub fn compile_graph_with(
     intern_builtin_methods(&mut names);
 
     // 3. 每个模块编译时只看"它自己 + 它 use 进来的"
+    let escaped = scan_value_paths(
+        jobs.iter()
+            .map(|j| (j.qualified.as_str(), j.decl, j.has_self)),
+    );
     let mut functions = Vec::with_capacity(jobs.len());
     // 匿名函数要排在所有具名函数之后（函数下标即数组下标），所以先攒着
     let mut lambda_buffer: Vec<Function> = Vec::new();
@@ -365,10 +562,16 @@ pub fn compile_graph_with(
             methods,
             aliases,
         };
+        // 带 `self` 的方法一律保留入口检查：方法表是运行期按 descriptor 查的
+        // （`dyn` / 类型未知的接收者），静态调用点不覆盖全部可达路径。
+        // 关联函数（`P::new`）没有接收者，动态分派调不到它（`CallMethodDyn`
+        // 只认带 self 的方法），所以和普通函数同一套规则。
+        let entry_checks = job.has_self || escaped.iter().any(|e| e == &job.decl.name);
         let (mut f, lambdas, fixups) = compile_fn(
             &job.qualified,
             job.decl,
             job.has_self,
+            entry_checks,
             &index,
             &job.module.types,
             &types,
@@ -380,7 +583,8 @@ pub fn compile_graph_with(
         // 回填匿名函数的真实下标：具名函数占 `0..jobs.len()`，其余按出现顺序排在后面
         let base = jobs.len() + lambda_buffer.len();
         for (cidx, k) in fixups {
-            f.consts.set(cidx, rua_bytecode::Const::Func((base + k) as u32));
+            f.consts
+                .set(cidx, rua_bytecode::Const::Func((base + k) as u32));
         }
         lambda_buffer.extend(lambdas);
         functions.push(Arc::new(f));
@@ -404,6 +608,7 @@ fn compile_fn<'a>(
     name: &str,
     decl: &FnDecl,
     has_self: bool,
+    entry_checks: bool,
     index: &'a FnIndex,
     types_table: &'a TypeTable,
     types: &'a crate::types::Types,
@@ -414,6 +619,7 @@ fn compile_fn<'a>(
 ) -> Result<(Function, Vec<Function>, Vec<(u32, usize)>), CompileError> {
     let mut c = FnCompiler::new(index, types, names, symbols, aliases, host_sigs);
     c.fn_name = name.to_string();
+    c.entry_checks = entry_checks;
     c.types_table = Some(types_table);
     // `?` 只管可空（`T?` / `any?`）：它是"没有值就提前退出"，`Result` 是普通
     // 类型，不参与（ADR-029）。没写返回类型就不限制 —— 半强类型的约定是"标了才管"。
@@ -425,8 +631,11 @@ fn compile_fn<'a>(
     if has_self {
         let slot = c.alloc()?;
         c.bind("self".to_string(), slot);
-        c.slot_types
-            .push((slot, "self".to_string(), TyRef::new(rua_analysis::Ty::Object)));
+        c.slot_types.push((
+            slot,
+            "self".to_string(),
+            TyRef::new(rua_analysis::Ty::Object),
+        ));
     }
     // 参数占 `0..argc` —— 这是调用约定的一半（另一半在 `Call` 的窗口上）。
     // `self` 就是第 0 个参数，没有特殊槽位，只是绑定名固定。
@@ -440,6 +649,20 @@ fn compile_fn<'a>(
         }
         c.bind(p.name.clone(), slot);
         let st = c.resolve_opt(&p.ty);
+        // 入口检查（ADR-004 §6.4）：一个被调方入口覆盖所有调用点，比在
+        // 每个调用点各查一次省代码。`T?` 与未标注跳过 —— 它们本来就不承诺。
+        //
+        // 这条指令同时是 `type_meta.checked_at` 的落点：JIT 从它之后可以
+        // 无条件信任这个槽（ADR-004 §11.1 的"第 2 级真值"）。
+        if c.entry_checks && !st.ty.is_dynamic() && !st.nullable && st.ty != rua_analysis::Ty::None
+        {
+            let ip = c.code.len() as u32;
+            c.emit(
+                Instr::new(Op::CheckType, slot, 0, 0, st.ty.type_id()),
+                p.span,
+            );
+            c.checked.push((slot, ip));
+        }
         c.slot_types.push((slot, p.name.clone(), st));
     }
 
@@ -449,6 +672,11 @@ fn compile_fn<'a>(
     c.block_value(body, ret, true)?;
     let want = c.ret_ty.clone();
     c.coerce_numeric(ret, tail.as_ref(), &want, decl.span)?;
+    // `block_tail_ty` 只给得出 `expr_tys` 里的类型；尾表达式是算术时它什么
+    // 都不说，于是每个带 `-> T` 的函数都要在返回前多一条 `CheckType` ——
+    // 方法调用密集的基准上这就是十几个百分点。这里再问一次 `proven_ty`。
+    let vty = tail.or_else(|| c.block_tail_proven(body));
+    c.emit_check(ret, &want, vty, decl.span);
     c.emit(Instr::unary(Op::Return, ret, 0), decl.span);
 
     let mut type_meta = Vec::new();
@@ -472,7 +700,13 @@ fn compile_fn<'a>(
                 slot: *slot as u16,
                 type_id: resolved.ty.type_id(),
                 nullable: resolved.nullable,
-                checked_at: 0,
+                // `ip + 1`：0 保留给"未插检查（静态可证）"。入口检查常常
+                // 正好落在 ip 0，直接用 ip 会把它误读成"没查过"。
+                checked_at: c
+                    .checked
+                    .iter()
+                    .find(|(s, _)| s == slot)
+                    .map_or(0, |(_, ip)| ip + 1),
             });
         }
     }
@@ -539,6 +773,13 @@ struct FnCompiler<'a> {
     lambdas: Vec<Function>,
     /// 占位常量回填表：`(consts 下标, 该 lambda 的全局序号)`。
     lambda_fixups: Vec<(u32, usize)>,
+    /// 槽号 → 插入 `CheckType` 的 ip。生成 `type_meta.checked_at` 用
+    /// （ADR-004 §11.3）：JIT 从这条指令之后可以无条件信任该槽的标注。
+    checked: Vec<(u8, u32)>,
+    /// 是否给参数插入口检查（ADR-041）。只有"函数值逃逸出去"的函数才需要：
+    /// 纯静态调用的函数，每个调用点的实参类型编译期已经查过（ADR-032），
+    /// 入口再查一遍等于给每次调用白加一条指令。
+    entry_checks: bool,
 }
 
 impl<'a> FnCompiler<'a> {
@@ -573,6 +814,8 @@ impl<'a> FnCompiler<'a> {
             ret_try_ok: false,
             lambdas: Vec::new(),
             lambda_fixups: Vec::new(),
+            checked: Vec::new(),
+            entry_checks: false,
         }
     }
 
@@ -685,9 +928,9 @@ impl<'a> FnCompiler<'a> {
                         else {
                             return None;
                         };
-                        self.types.by_name(&n).or_else(|| {
-                            self.types.by_name(n.rsplit("::").next().unwrap_or(&n))
-                        })?
+                        self.types
+                            .by_name(&n)
+                            .or_else(|| self.types.by_name(n.rsplit("::").next().unwrap_or(&n)))?
                     }
                 } else {
                     return None;
@@ -711,6 +954,150 @@ impl<'a> FnCompiler<'a> {
             .iter()
             .find(|m| m.has_self && self.names.name_of(m.name) == Some("fmt"))
             .map(|m| m.func.0)
+    }
+
+    /// 只有**写在源码里的标注**算契约。`var_tyref` 会退到类型表里的推导
+    /// 结果，那条不能当契约用 —— 未标注变量在 ADR-030 下是可以换类型的
+    /// （`let x = "s"; x = 41`），拿推导类型去查会把脚本式写法全判死。
+    fn annotation_of(&self, var: &str) -> Option<rua_analysis::TyRef> {
+        let (_, _, t) = self.slot_types.iter().find(|(_, n, _)| n == var)?;
+        if t.is_dynamic() {
+            None
+        } else {
+            Some(t.clone())
+        }
+    }
+
+    /// 标注的运行时兜底（ADR-004 §6.4）：静态能证就省掉这条指令，证不了
+    /// 就让它在运行时炸，而不是让一个假承诺一路骗到字段访问。
+    ///
+    /// `value_ty` 是**值**的静态类型（不是槽的标注）：`Int` 装进 `int` 是
+    /// 静态可证，插指令纯属浪费；`Dynamic`（来自 FFI / 未标注函数 / `any`）
+    /// 才真需要查。
+    fn emit_check(&mut self, slot: u8, want: &TyRef, value_ty: Option<rua_analysis::Ty>, sp: Span) {
+        if want.is_dynamic() || want.nullable || want.ty == rua_analysis::Ty::None {
+            return;
+        }
+        if matches!(&value_ty, Some(t) if !t.is_dynamic() && t.compatible(&want.ty)) {
+            return;
+        }
+        let ip = self.code.len() as u32;
+        self.emit(Instr::new(Op::CheckType, slot, 0, 0, want.ty.type_id()), sp);
+        self.checked.push((slot, ip));
+    }
+
+    /// 比 `static_ty_of` 多认一层算术：`a + b` 两侧都是 `int` 时结果就是
+    /// `int`，不用为了一条 `CheckType` 把好端端的返回值检查留在热路径里。
+    ///
+    /// **只用来省检查，不用来定分派**：猜错的方向必须是"多插一条检查"，
+    /// 不能是"少查一次"。所以 `Div` 一律按 `float` 报（`7/2` 到底是 3 还是
+    /// 3.5 这里不去猜），猜错了顶多是把检查留下来。
+    fn proven_ty(&self, e: &Expr) -> Option<rua_analysis::Ty> {
+        if let Some(t) = self.static_ty_of(e) {
+            return Some(t);
+        }
+        // 标注过的变量/参数：标注就是它的静态类型。这条让 `a + b`（两个
+        // `int` 参数）不必在返回前再查一次。
+        // `self` 的类型不在标注里，在函数名里（`P::double` → `P`）
+        if matches!(e.kind, ExprKind::SelfValue) {
+            if let Some((owner, _)) = self.fn_name.rsplit_once("::") {
+                return Some(rua_analysis::Ty::Named(owner.to_string()));
+            }
+            return None;
+        }
+        if let ExprKind::Path(p) = &e.kind {
+            if p.segments.len() == 1 {
+                // `self` 的类型不在标注里，在函数名里（`P::double` → `P`）
+                if p.last() == "self" {
+                    if let Some((owner, _)) = self.fn_name.rsplit_once("::") {
+                        return Some(rua_analysis::Ty::Named(owner.to_string()));
+                    }
+                }
+                if let Some(a) = self.annotation_of(p.last()) {
+                    return Some(a.ty);
+                }
+            }
+        }
+        // 字段：`self.x` 的类型在 descriptor 里，是编译期事实（ADR-004 §11.1
+        // 的第 1 级）。有了它 `self.x * 2` 就能静态定成 `int`。
+        if let ExprKind::Field { obj, name, .. } = &e.kind {
+            if let Some(rua_analysis::Ty::Named(tn)) = self.proven_ty(obj) {
+                let short = tn.rsplit("::").next().unwrap_or(&tn).to_string();
+                let ti = self
+                    .types
+                    .by_name(&tn)
+                    .or_else(|| self.types.by_name(&short))?;
+                let field = self.types.descs[ti]
+                    .fields
+                    .iter()
+                    .find(|f| self.names.name_of(f.name) == Some(name.as_str()))?;
+                return ty_of_kind(field.kind);
+            }
+            return None;
+        }
+        // 已知函数的调用：返回标注就是结果的静态类型
+        if let ExprKind::Call { callee, .. } = &e.kind {
+            if let ExprKind::Path(p) = &callee.kind {
+                if let Some(sig) = self.symbols.function(p.last()) {
+                    let r = self.resolve_opt(&sig.ret);
+                    if !r.ty.is_dynamic() && !r.nullable {
+                        return Some(r.ty);
+                    }
+                }
+            }
+            return None;
+        }
+        // 分支表达式：各分支的值类型一致时整体就是那个类型。`fib` 的
+        // `if n < 2 { n } else { fib(n-1) + fib(n-2) }` 正靠这条省掉检查。
+        if let ExprKind::If { then, else_, .. } = &e.kind {
+            let a = self.block_tail_proven(then)?;
+            let b = self.proven_ty(else_.as_ref()?)?;
+            return (a == b).then_some(a);
+        }
+        if let ExprKind::Block(b) = &e.kind {
+            return self.block_tail_proven(b);
+        }
+        let ExprKind::Binary { op, lhs, rhs } = &e.kind else {
+            return None;
+        };
+        match op {
+            BinOp::Eq | BinOp::Ne | BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge => {
+                Some(rua_analysis::Ty::Bool)
+            }
+            BinOp::Add | BinOp::Sub | BinOp::Mul | BinOp::Rem => {
+                let l = self.proven_ty(lhs)?;
+                let r = self.proven_ty(rhs)?;
+                if l == rua_analysis::Ty::Int && r == rua_analysis::Ty::Int {
+                    Some(rua_analysis::Ty::Int)
+                } else if l.is_numeric() && r.is_numeric() {
+                    Some(rua_analysis::Ty::Float)
+                } else {
+                    None
+                }
+            }
+            BinOp::Div => {
+                let l = self.proven_ty(lhs)?;
+                let r = self.proven_ty(rhs)?;
+                if l.is_numeric() && r.is_numeric() {
+                    Some(rua_analysis::Ty::Float)
+                } else {
+                    None
+                }
+            }
+            BinOp::And | BinOp::Or => None,
+        }
+    }
+
+    /// 块的值类型（顺着最后一条语句往回收 `return`）。
+    fn block_tail_proven(&self, b: &Block) -> Option<rua_analysis::Ty> {
+        match b.stmts.last()? {
+            Stmt::Value { expr, .. } => match &expr.kind {
+                ExprKind::Return(Some(inner)) => self.proven_ty(inner),
+                ExprKind::Return(None) | ExprKind::Break(_) | ExprKind::Continue => None,
+                _ => self.proven_ty(expr),
+            },
+            Stmt::Let(_) => None,
+        }
     }
 
     /// 某槽里变量的**推导**类型（不是标注）。方法分派靠它做单态化。
@@ -1063,6 +1450,11 @@ impl<'a> FnCompiler<'a> {
                     let v = self.expr(&l.value)?;
                     let v = self.coerce_numeric(v, from.as_ref(), &want, l.value.span)?;
                     self.emit(Instr::three(Op::Move, slot, v, 0), l.span);
+                    let vty = self
+                        .slot_ty(v)
+                        .or(from)
+                        .or_else(|| self.proven_ty(&l.value));
+                    self.emit_check(slot, &want, vty, l.span);
                     self.bind(l.name.clone(), slot);
                     self.slot_types.push((slot, l.name.clone(), want));
                     self.free_to(slot + 1);
@@ -1145,9 +1537,7 @@ impl<'a> FnCompiler<'a> {
                 }
             }
             ExprKind::Lit(lit) => match lit {
-                Lit::Bool(b) => {
-                    self.emit(Instr::new(Op::LoadBool, dst, *b as u8, 0, 0), e.span)
-                }
+                Lit::Bool(b) => self.emit(Instr::new(Op::LoadBool, dst, *b as u8, 0, 0), e.span),
                 Lit::None => self.emit(Instr::unary(Op::LoadNone, dst, 0), e.span),
             },
             ExprKind::Interp(pieces) => {
@@ -1312,9 +1702,9 @@ impl<'a> FnCompiler<'a> {
                             self.operand(rhs)?
                         } else {
                             self.expr(rhs)?
-                    };
-                    let o = bin_op(*op);
-                    self.emit(Instr::three(o, dst, l, r), e.span);
+                        };
+                        let o = bin_op(*op);
+                        self.emit(Instr::three(o, dst, l, r), e.span);
                     }
                 }
             },
@@ -1414,6 +1804,15 @@ impl<'a> FnCompiler<'a> {
                     match op {
                         rua_syntax::ast::AssignOp::Assign => {
                             self.emit(Instr::three(Op::Move, slot, v, 0), e.span);
+                            // 只有**标注过的**变量才是契约：未标注的 `let` 在
+                            // `slot_types` 里是 `Dynamic`，`emit_check` 会跳过，
+                            // 所以 ADR-030 的"赋值放宽"不受影响。
+                            let vty = self.slot_ty(v).or_else(|| self.proven_ty(value));
+                            if let ExprKind::Path(p) = &target.kind {
+                                if let Some(want) = self.annotation_of(p.last()) {
+                                    self.emit_check(slot, &want, vty, e.span);
+                                }
+                            }
                         }
                         other => {
                             let o = assign_op(*other);
@@ -1502,7 +1901,8 @@ impl<'a> FnCompiler<'a> {
             ExprKind::While { cond, body } => {
                 let start = self.here();
                 let c = self.operand(cond)?;
-                let to_end = self.jump(Op::JumpIfNot, c, e.span);                self.loops.push(LoopCtx {
+                let to_end = self.jump(Op::JumpIfNot, c, e.span);
+                self.loops.push(LoopCtx {
                     breaks: Vec::new(),
                     continues: Vec::new(),
                 });
@@ -1565,37 +1965,35 @@ impl<'a> FnCompiler<'a> {
                                 return Err(CompileError::new(format!(
                                     "`{}` 没有 `next` 方法，不能 `for`：要迭代它就得写 `fn next(self) -> T?`",
                                     ty.display()
-                                )))
+                                )));
                             }
                         }
                     }
                     Some(rua_analysis::Ty::Array) | Some(rua_analysis::Ty::ArrayOf(_)) => {
                         self.for_array(dst, it, bind, body, e.span)?
                     }
-                    Some(rua_analysis::Ty::Dynamic)
-                    | Some(rua_analysis::Ty::Object)
-                    | None => self.for_dyn(dst, it, bind, body, e.span)?,
+                    Some(rua_analysis::Ty::Dynamic) | Some(rua_analysis::Ty::Object) | None => {
+                        self.for_dyn(dst, it, bind, body, e.span)?
+                    }
                     Some(t) => {
                         return Err(CompileError::new(format!(
                             "`{}` 不能 `for`：只有数组和实现了 `next` 的类型可以迭代",
                             t.display()
-                        )))
+                        )));
                     }
                 }
             }
 
-            ExprKind::Return(v) => {
-                match v {
-                    Some(v) => {
-                        let from = self.static_ty_of(v);
-                        let s = self.expr(v)?;
-                        let want = self.ret_ty.clone();
-                        let s = self.coerce_numeric(s, from.as_ref(), &want, v.span)?;
-                        self.emit(Instr::unary(Op::Return, s, 0), e.span);
-                    }
-                    None => self.emit(Instr::new(Op::ReturnNone, 0, 0, 0, 0), e.span),
+            ExprKind::Return(v) => match v {
+                Some(v) => {
+                    let from = self.static_ty_of(v);
+                    let s = self.expr(v)?;
+                    let want = self.ret_ty.clone();
+                    let s = self.coerce_numeric(s, from.as_ref(), &want, v.span)?;
+                    self.emit(Instr::unary(Op::Return, s, 0), e.span);
                 }
-            }
+                None => self.emit(Instr::new(Op::ReturnNone, 0, 0, 0, 0), e.span),
+            },
             ExprKind::Break(v) => {
                 if let Some(v) = v {
                     self.expr(v)?;
@@ -1623,12 +2021,11 @@ impl<'a> FnCompiler<'a> {
                 let o = self.expr(obj)?;
                 let ty = self.expr_tys.get(&o).cloned();
                 let sid = self.field_sym(name, ty.as_ref())?;
-                self.emit(
-                    Instr::new(Op::GetFieldDyn, dst, o, 0, sid.0),
-                    e.span,
-                );
+                self.emit(Instr::new(Op::GetFieldDyn, dst, o, 0, sid.0), e.span);
             }
-            ExprKind::MethodCall { recv, name, args, .. } => {
+            ExprKind::MethodCall {
+                recv, name, args, ..
+            } => {
                 self.method_call(dst, recv, name, args, e.span)?;
             }
             ExprKind::StructLit { path, fields } => {
@@ -1729,19 +2126,16 @@ impl<'a> FnCompiler<'a> {
                     let tid: u32 = match &target.ty {
                         rua_analysis::Ty::Named(n) => {
                             let short = n.rsplit("::").next().unwrap_or(n);
-                            match self
-                                .types
-                                .by_name(n)
-                                .or_else(|| self.types.by_name(short))
-                            {
+                            match self.types.by_name(n).or_else(|| self.types.by_name(short)) {
                                 Some(i) => self.types.descs[i].type_id.0,
                                 None => {
                                     // 名字是 trait 时单独说：`Shape` 不是"拼错了"，
                                     // 而是它根本不能当 `as` 的目标 —— 运行期没有
                                     // trait 身份，`IsType` 永远为假。
-                                    let is_trait = self.symbols.traits.keys().any(|k| {
-                                        k == n || k.rsplit("::").next() == Some(short)
-                                    });
+                                    let is_trait =
+                                        self.symbols.traits.keys().any(|k| {
+                                            k == n || k.rsplit("::").next() == Some(short)
+                                        });
                                     return Err(CompileError::new(if is_trait {
                                         format!(
                                             "`as` 不能用于 trait `{n}`：trait 在运行期没有身份。\
@@ -1810,15 +2204,14 @@ impl<'a> FnCompiler<'a> {
                 // 无捕获版：函数体只能引用自己的参数与模块级名字，看不见外层局部变量。
                 let k = self.lambdas.len();
                 let lname = format!("{}::__lambda_{k}", self.fn_name);
-                let mut sub =
-                    FnCompiler::new(
-                        self.index,
-                        self.types,
-                        self.names,
-                        self.symbols,
-                        self.aliases,
-                        self.hosts,
-                    );
+                let mut sub = FnCompiler::new(
+                    self.index,
+                    self.types,
+                    self.names,
+                    self.symbols,
+                    self.aliases,
+                    self.hosts,
+                );
                 sub.fn_name = lname.clone();
                 sub.scope();
                 for p in params {
@@ -1922,13 +2315,7 @@ impl<'a> FnCompiler<'a> {
         let next = self.symbol("next")?;
         let is_arr = self.alloc()?;
         self.emit(
-            Instr::new(
-                Op::IsType,
-                is_arr,
-                it,
-                0,
-                rua_analysis::Ty::Array.type_id(),
-            ),
+            Instr::new(Op::IsType, is_arr, it, 0, rua_analysis::Ty::Array.type_id()),
             sp,
         );
         let to_dyn = self.jump(Op::JumpIfNot, is_arr, sp);
@@ -2007,7 +2394,8 @@ impl<'a> FnCompiler<'a> {
         Ok(())
     }
 
-    fn assign_target(&mut self, target: &Expr) -> Result<u8, CompileError> {        match &target.kind {
+    fn assign_target(&mut self, target: &Expr) -> Result<u8, CompileError> {
+        match &target.kind {
             ExprKind::Path(p) => self
                 .lookup(p.last())
                 .ok_or_else(|| CompileError::new(format!("赋值目标 `{}` 未定义", p.last()))),
@@ -2093,16 +2481,9 @@ impl<'a> FnCompiler<'a> {
             // 必须在 `resolve` 之前拦 —— 走到 `resolve` 只会得到"未知函数"，
             // 而写对变体名的人最不需要这句话。
             let variant_hit = if let Some((en, v)) = split_variant(&path.segments) {
-                self.types
-                    .enum_variant_info(&en, v)
-                    .map(|(ti, tag, info)| {
-                        (
-                            format!("{en}::{}", info.name),
-                            ti,
-                            tag,
-                            info.shape.clone(),
-                        )
-                    })
+                self.types.enum_variant_info(&en, v).map(|(ti, tag, info)| {
+                    (format!("{en}::{}", info.name), ti, tag, info.shape.clone())
+                })
             } else if path.segments.len() == 1 {
                 self.types
                     .result_variant(path.segments[0].as_str())
@@ -2313,10 +2694,7 @@ impl<'a> FnCompiler<'a> {
             let v = self.expr(a)?;
             debug_assert_eq!(v, self.next - 1);
         }
-        self.emit(
-            Instr::new(Op::CallDyn, dst, args.len() as u8, dst, 0),
-            span,
-        );
+        self.emit(Instr::new(Op::CallDyn, dst, args.len() as u8, dst, 0), span);
         Ok(())
     }
 
@@ -2400,7 +2778,10 @@ impl<'a> FnCompiler<'a> {
         // 限定名：`mod a` 里写 `Point` 要落到 `a::Point`，不能靠末段名撞
         let full = self.qualify_type_name(&path.segments.join("::"));
         let ti = self.types.by_name(&full).ok_or_else(|| {
-            CompileError::new(format!("未知类型 `{}`（是 struct 吗？拼写对吗？）", path.display()))
+            CompileError::new(format!(
+                "未知类型 `{}`（是 struct 吗？拼写对吗？）",
+                path.display()
+            ))
         })?;
         let desc = self.types.descs[ti];
 
@@ -2666,7 +3047,11 @@ impl<'a> FnCompiler<'a> {
             return Ok(());
         };
 
-        let short = type_name.rsplit("::").next().unwrap_or(&type_name).to_string();
+        let short = type_name
+            .rsplit("::")
+            .next()
+            .unwrap_or(&type_name)
+            .to_string();
         let ti = self
             .types
             .by_name(&type_name)
@@ -2675,9 +3060,10 @@ impl<'a> FnCompiler<'a> {
             // 类型名不是 struct —— 可能是 trait 名（`f: Fn1`），也可能是纯注解。
             // 半强类型的约定是"静态解析不到就退到运行期"，**不是报错**：
             // trait 对象的方法调用本来就该按 descriptor 现查（ADR-004 的 CallMethodDyn）。
-            let sid = self.names.get(name).ok_or_else(|| {
-                CompileError::new(format!("方法名 `{name}` 不在符号表里"))
-            })?;
+            let sid = self
+                .names
+                .get(name)
+                .ok_or_else(|| CompileError::new(format!("方法名 `{name}` 不在符号表里")))?;
             self.emit(
                 Instr::new(Op::CallMethodDyn, dst, args.len() as u8 + 1, 0, sid.0),
                 span,
@@ -2735,7 +3121,10 @@ impl<'a> FnCompiler<'a> {
                 self.patch(at);
             }
             if arm.guard.is_none()
-                && matches!(arm.pattern.kind, PatternKind::Wild | PatternKind::Binding(_))
+                && matches!(
+                    arm.pattern.kind,
+                    PatternKind::Wild | PatternKind::Binding(_)
+                )
             {
                 has_default = true;
                 break;
@@ -2752,19 +3141,11 @@ impl<'a> FnCompiler<'a> {
     }
 
     /// 类型模式的目标 id（ADR-027）：`Named` 查 descriptor，其余用内建编号。
-    fn pattern_type_id(
-        &mut self,
-        ty: &rua_analysis::Ty,
-        _span: Span,
-    ) -> Result<u32, CompileError> {
+    fn pattern_type_id(&mut self, ty: &rua_analysis::Ty, _span: Span) -> Result<u32, CompileError> {
         Ok(match ty {
             rua_analysis::Ty::Named(n) => {
                 let short = n.rsplit("::").next().unwrap_or(n);
-                match self
-                    .types
-                    .by_name(n)
-                    .or_else(|| self.types.by_name(short))
-                {
+                match self.types.by_name(n).or_else(|| self.types.by_name(short)) {
                     Some(i) => self.types.descs[i].type_id.0,
                     None => {
                         return Err(CompileError::new(format!(
@@ -2856,7 +3237,9 @@ impl<'a> FnCompiler<'a> {
             }
             PatternKind::Str(text) => {
                 let c = self.alloc()?;
-                let idx = self.consts.intern_str(single_text(text).as_deref().unwrap_or(""));
+                let idx = self
+                    .consts
+                    .intern_str(single_text(text).as_deref().unwrap_or(""));
                 self.load_const(c, Const::Str(idx), sp);
                 self.emit_eq_miss(s, c, sp, misses)
             }
@@ -2869,8 +3252,7 @@ impl<'a> FnCompiler<'a> {
                     return self.enum_tag_miss(s, ti, tag, sp, misses);
                 }
                 let name = path.segments.join("::");
-                let tid =
-                    self.pattern_type_id(&rua_analysis::Ty::Named(name), sp)?;
+                let tid = self.pattern_type_id(&rua_analysis::Ty::Named(name), sp)?;
                 let ok = self.alloc()?;
                 self.emit(Instr::new(Op::IsType, ok, s, 0, tid), sp);
                 misses.push(self.jump(Op::JumpIfNot, ok, sp));
@@ -2910,10 +3292,7 @@ impl<'a> FnCompiler<'a> {
                         self.emit(Instr::new(Op::Move, a0, s, 0, 0), sp);
                     }
                     self.load_const(a1, Const::Str(sid), sp);
-                    self.emit(
-                        call_builtin(base, 2, rua_bytecode::Builtin::Implements),
-                        sp,
-                    );
+                    self.emit(call_builtin(base, 2, rua_bytecode::Builtin::Implements), sp);
                     misses.push(self.jump(Op::JumpIfNot, base, sp));
                 } else {
                     let ty = rua_analysis::Ty::from_name(&r.name);
@@ -2999,7 +3378,9 @@ impl<'a> FnCompiler<'a> {
                     .types
                     .by_name(&name)
                     .or_else(|| self.types.by_name(&short))
-                    .ok_or_else(|| CompileError::new(format!("解构模式里的 `{name}` 不是已知类型")))?;
+                    .ok_or_else(|| {
+                        CompileError::new(format!("解构模式里的 `{name}` 不是已知类型"))
+                    })?;
                 let desc = self.types.descs[ti];
 
                 // 字段名写错要在编译期报，不能等 `GetFieldDyn` 在运行期炸
@@ -3058,10 +3439,14 @@ impl<'a> FnCompiler<'a> {
         Ok(())
     }
 
-
     // ------------------------------------------------------------ 字符串插值
 
-    fn interp(&mut self, s: &rua_syntax::lexer::StrLit, dst: u8, span: Span) -> Result<(), CompileError> {
+    fn interp(
+        &mut self,
+        s: &rua_syntax::lexer::StrLit,
+        dst: u8,
+        span: Span,
+    ) -> Result<(), CompileError> {
         // `StrLit` 里存的是源码片段；插值表达式由 parser 展开过时走 `Interp`
         let text = single_text(s).unwrap_or_default();
         let idx = self.consts.intern_str(&text);
@@ -3074,12 +3459,7 @@ impl<'a> FnCompiler<'a> {
     /// `print` / `to_string` 已经在调用点做了同样的特化（ADR-009），插值这里
     /// 不跟上就会出现 `to_string(p)` 是 `P!`、`"${p}"` 是 `<P#0>` —— 同一个
     /// 对象三种文本。`fmt` 的返回值已是字符串，末尾的 `ToString` 对它是恒等。
-    fn interp_piece_str(
-        &mut self,
-        e: &Expr,
-        dst: u8,
-        sp: Span,
-    ) -> Result<(), CompileError> {
+    fn interp_piece_str(&mut self, e: &Expr, dst: u8, sp: Span) -> Result<(), CompileError> {
         let fmt = self.fmt_of_expr(e);
         // 有 `fmt` 时必须走 `expr`（复制到新槽）：`Call` 的窗口要求返回值与
         // 接收者相邻，而 `operand` 返回的可能是变量自己的槽，`+1` 不受控。
@@ -3104,12 +3484,7 @@ impl<'a> FnCompiler<'a> {
     /// 每个中间串都要在 arena 占一格并参与 GC，而 `"{i}:{s}"` 这种在循环里
     /// 每轮就会多出一次分配。只有静态类型确定为 `string` / 标量时才省这一步；
     /// 其余（`any`、对象、trait 对象）仍走 `ToString`，语义完全不变。
-    fn interp_piece_raw(
-        &mut self,
-        e: &Expr,
-        dst: u8,
-        sp: Span,
-    ) -> Result<(), CompileError> {
+    fn interp_piece_raw(&mut self, e: &Expr, dst: u8, sp: Span) -> Result<(), CompileError> {
         let fmt = self.fmt_of_expr(e);
         let s = match fmt {
             Some(_) => self.expr(e)?,
@@ -3188,10 +3563,7 @@ impl<'a> FnCompiler<'a> {
             let idx = self.consts.intern_str("");
             self.load_const(dst, Const::Str(idx), span);
         } else {
-            self.emit(
-                Instr::three(Op::ConcatN, dst, base, n.min(255) as u8),
-                span,
-            );
+            self.emit(Instr::three(Op::ConcatN, dst, base, n.min(255) as u8), span);
         }
         self.free_to(base);
         Ok(())
@@ -3272,7 +3644,8 @@ fn op_method(op: BinOp) -> Option<&'static str> {
     })
 }
 
-fn bin_op(op: BinOp) -> Op {    match op {
+fn bin_op(op: BinOp) -> Op {
+    match op {
         BinOp::Add => Op::Add,
         BinOp::Sub => Op::Sub,
         BinOp::Mul => Op::Mul,

@@ -11,8 +11,10 @@ use std::collections::HashMap;
 use std::rc::Rc;
 use std::sync::Arc;
 
+#[cfg(feature = "jit-hooks")]
+use rua_bytecode::ProfileSlot;
 use rua_bytecode::builtin::decode_callee;
-use rua_bytecode::{host_index, is_host, Builtin, Const, Function, Op, Unit};
+use rua_bytecode::{Builtin, Const, Function, Op, Unit, host_index, is_host};
 use rua_core::arena::Arena;
 use rua_core::descriptor::ClassDescriptor;
 use rua_core::dict::Dict;
@@ -96,6 +98,16 @@ pub struct Vm {
     /// 到了阈值、等下一个指令边界再扫。
     gc_pending: bool,
     steps: u64,
+
+    /// 类型反馈旁表（`feature = "jit-hooks"`）：按"函数下标 → ip"索引。
+    ///
+    /// 为什么不放进 `Function`（ADR-004 §10.1 原写法）：`Unit` 是 `Arc` 共享的
+    /// 编译产物，必须保持不可变与 `Sync`；每写一次 profile 都要原子操作或锁，
+    /// 代价和收益完全不成比例。反馈本来就是**一次运行**的观察，放 `Vm` 上也
+    /// 不会把两次运行的样本混在一起。JIT 起来后从 `Vm` 读，格式与 ADR 一致。
+    #[cfg(feature = "jit-hooks")]
+    profiles: Vec<Vec<ProfileSlot>>,
+
     /// 嵌套执行的"返回地板"：`frames.len()` 降到这个值就停。
     ///
     /// 只给 `run_nested` 用（动态 `Display` 要在 `print` 内部跑一段脚本）。
@@ -148,6 +160,8 @@ impl Vm {
             out: None,
             hosts: HashMap::new(),
             type_methods: HashMap::new(),
+            #[cfg(feature = "jit-hooks")]
+            profiles: Vec::new(),
         }
     }
 
@@ -386,10 +400,8 @@ impl Vm {
         self.gc_pending = false;
         self.alloc_since_gc = 0;
         let live = self.strings.len() + self.arrays.len() + self.objects.len() + self.dicts.len();
-        let slots = self.strings.slots()
-            + self.arrays.slots()
-            + self.objects.slots()
-            + self.dicts.slots();
+        let slots =
+            self.strings.slots() + self.arrays.slots() + self.objects.slots() + self.dicts.slots();
         self.gc_threshold = slots.max(DEFAULT_GC_THRESHOLD);
         let _ = live;
     }
@@ -449,12 +461,7 @@ impl Vm {
     }
 
     /// 跑一个函数，返回它的返回值。
-    pub fn run(
-        &mut self,
-        unit: &Unit,
-        func: usize,
-        args: Vec<Value>,
-    ) -> Result<Value, RuaError> {
+    pub fn run(&mut self, unit: &Unit, func: usize, args: Vec<Value>) -> Result<Value, RuaError> {
         let Some(entry) = unit.functions.get(func) else {
             return Err(RuaError::new(
                 ErrorKind::Arity,
@@ -618,7 +625,8 @@ impl Vm {
                 let Some(d) = self.dicts.get(*r) else {
                     return "<dict?>".into();
                 };
-                let pairs: Vec<(Value, Value)> = d.iter().map(|(k, v)| (k.clone(), v.clone())).collect();
+                let pairs: Vec<(Value, Value)> =
+                    d.iter().map(|(k, v)| (k.clone(), v.clone())).collect();
                 let inner: Vec<String> = pairs
                     .iter()
                     .map(|(k, v)| {
@@ -644,7 +652,9 @@ impl Vm {
                     })
                     .map(|m| m.func.0 as usize);
                 match idx {
-                    Some(idx) if let Ok(Value::Str(s)) = self.run_nested(unit, idx, vec![v.clone()]) => {
+                    Some(idx)
+                        if let Ok(Value::Str(s)) = self.run_nested(unit, idx, vec![v.clone()]) =>
+                    {
                         match self.strings.get(s) {
                             Some(text) => text.to_string(),
                             None => "<object?>".into(),
@@ -662,8 +672,12 @@ impl Vm {
     fn execute(&mut self, unit: &Unit) -> Result<Value, RuaError> {
         // 从**最后一帧**起跑：顶层时它就是唯一一帧；`run_nested` 在已有帧之上
         // 压一帧再进来，那时必须从新帧开始，不能回头重跑外层的入口函数。
-        let mut func: Arc<Function> = Arc::clone(&unit.functions[self.frames[self.frames.len() - 1].func]);
+        let mut func: Arc<Function> =
+            Arc::clone(&unit.functions[self.frames[self.frames.len() - 1].func]);
         let mut ip: usize = 0;
+
+        #[cfg(feature = "jit-hooks")]
+        self.ensure_profiles(unit);
 
         loop {
             // GC 安全点：只在两条指令之间扫。分配点是"对象进了 arena、还没
@@ -684,6 +698,14 @@ impl Vm {
             };
             self.steps += 1;
             ip += 1;
+
+            // 类型反馈：只写旁表，不参与任何判断（ADR-004 §10.1）。
+            // feature 关掉时整段不编进来，连一次条件判断都不留。
+            #[cfg(feature = "jit-hooks")]
+            if instr.op.profiles() {
+                let fi = self.frames[self.frames.len() - 1].func;
+                self.observe(fi, ip - 1, instr, frame_base);
+            }
 
             let a = instr.a as usize;
             let b = instr.b as usize;
@@ -738,7 +760,7 @@ impl Vm {
                                     ip,
                                     ErrorKind::Overflow,
                                     format!("`-({i})` 超出 64 位整数范围"),
-                                ))
+                                ));
                             }
                         },
                         Value::Float(f) => Value::Float(-f),
@@ -748,7 +770,7 @@ impl Vm {
                                 ip,
                                 ErrorKind::TypeMismatch,
                                 "一元 `-` 需要数字",
-                            ))
+                            ));
                         }
                     };
                     self.stack[r!(a)] = v;
@@ -757,9 +779,12 @@ impl Vm {
                     let v = match &self.stack[r!(b)] {
                         Value::Bool(x) => Value::Bool(!x),
                         _ => {
-                            return Err(
-                                self.err(&func, ip, ErrorKind::TypeMismatch, "`!` 需要 bool")
-                            )
+                            return Err(self.err(
+                                &func,
+                                ip,
+                                ErrorKind::TypeMismatch,
+                                "`!` 需要 bool",
+                            ));
                         }
                     };
                     self.stack[r!(a)] = v;
@@ -789,6 +814,9 @@ impl Vm {
                 Op::IsType => {
                     self.op_is_type(r!(a), r!(b), aux);
                 }
+                Op::CheckType => {
+                    self.op_check_type(r!(a), aux, unit, &func, ip)?;
+                }
 
                 Op::Jump => {
                     ip = (ip as i64 + instr.rel() as i64) as usize;
@@ -803,7 +831,7 @@ impl Vm {
                                 ip,
                                 ErrorKind::TypeMismatch,
                                 "分支条件必须是 bool（Rua 没有 truthiness）",
-                            ))
+                            ));
                         }
                     };
                     if take == (instr.op == Op::JumpIf) {
@@ -828,9 +856,7 @@ impl Vm {
                 // 逻辑抽到 `#[inline(never)]` 的函数里：它几乎不在热路径上，
                 // 留在主循环里会把解释器的代码撑大、挤掉分派热点。
                 Op::TryPropagate => {
-                    if let Some(out) =
-                        self.try_propagate(unit, r!(a), r!(b), &mut func, &mut ip)?
-                    {
+                    if let Some(out) = self.try_propagate(unit, r!(a), r!(b), &mut func, &mut ip)? {
                         return Ok(out);
                     }
                 }
@@ -839,8 +865,14 @@ impl Vm {
                     let (is_builtin, idx) = decode_callee(aux);
                     let argc = b;
                     if is_host(aux) {
-                        let v =
-                            self.call_host(unit, host_index(aux), frame_base + a + 1, argc, &func, ip)?;
+                        let v = self.call_host(
+                            unit,
+                            host_index(aux),
+                            frame_base + a + 1,
+                            argc,
+                            &func,
+                            ip,
+                        )?;
                         self.stack[r!(a)] = v;
                         continue;
                     }
@@ -859,17 +891,13 @@ impl Vm {
                     }
 
                     let Some(callee) = unit.functions.get(idx as usize) else {
-                        return Err(self.err(
-                            &func,
-                            ip,
-                            ErrorKind::Arity,
-                            "调用目标不在函数表里",
-                        ));
+                        return Err(self.err(&func, ip, ErrorKind::Arity, "调用目标不在函数表里"));
                     };
                     // 被调帧的 r0 = 调用者的窗口起点（调用约定第 1 步）
                     let new_base = (frame_base + a + 1) as u32;
                     self.ensure(new_base as usize + callee.frame_slots as usize);
-                    for slot in (new_base as usize + argc)..(new_base as usize + callee.frame_slots as usize)
+                    for slot in (new_base as usize + argc)
+                        ..(new_base as usize + callee.frame_slots as usize)
                     {
                         self.stack[slot] = Value::None;
                     }
@@ -958,10 +986,7 @@ impl Vm {
                         return Err(self.err(&func, ip, ErrorKind::HostError, "对象引用已失效"));
                     };
                     let (owner, target) = (obj.name, obj.desc);
-                    let found = target
-                        .methods
-                        .iter()
-                        .find(|m| m.name == name && m.has_self);
+                    let found = target.methods.iter().find(|m| m.name == name && m.has_self);
                     let Some(md) = found else {
                         return Err(self.err(
                             &func,
@@ -972,12 +997,7 @@ impl Vm {
                     };
                     let idx = md.func.0;
                     let Some(callee) = unit.functions.get(idx as usize) else {
-                        return Err(self.err(
-                            &func,
-                            ip,
-                            ErrorKind::Arity,
-                            "方法目标不在函数表里",
-                        ));
+                        return Err(self.err(&func, ip, ErrorKind::Arity, "方法目标不在函数表里"));
                     };
                     if argc as usize != callee.params as usize {
                         return Err(self.err(
@@ -1022,14 +1042,26 @@ impl Vm {
                     match self.arrays.get_mut(r) {
                         Some(vec) => vec.push(v),
                         None => {
-                            return Err(self.err(&func, ip, ErrorKind::HostError, "array 引用已失效"))
+                            return Err(self.err(
+                                &func,
+                                ip,
+                                ErrorKind::HostError,
+                                "array 引用已失效",
+                            ));
                         }
                     }
                 }
                 Op::ArrayLen => {
                     let n = match self.stack[r!(b)] {
                         Value::Array(r) => self.arrays.get(r).map(|v| v.len()).unwrap_or(0),
-                        _ => return Err(self.err(&func, ip, ErrorKind::TypeMismatch, "`len` 需要 array")),
+                        _ => {
+                            return Err(self.err(
+                                &func,
+                                ip,
+                                ErrorKind::TypeMismatch,
+                                "`len` 需要 array",
+                            ));
+                        }
                     };
                     self.stack[r!(a)] = Value::Int(n as i64);
                 }
@@ -1052,7 +1084,7 @@ impl Vm {
                                 ip,
                                 ErrorKind::TypeMismatch,
                                 "`len` 需要 dict",
-                            ))
+                            ));
                         }
                     };
                     self.stack[r!(a)] = Value::Int(n as i64);
@@ -1077,7 +1109,7 @@ impl Vm {
                                 ip,
                                 ErrorKind::HostError,
                                 "dict 引用已失效",
-                            ))
+                            ));
                         }
                     };
                     // 缺键读返回 `None`，不报错（§5.4）；要区分"没有"和"存了 None"
@@ -1104,7 +1136,7 @@ impl Vm {
                                 ip,
                                 ErrorKind::TypeMismatch,
                                 format!("键值遍历的下标需要非负 int，实际是 {:?}", other.kind()),
-                            ))
+                            ));
                         }
                     };
                     // 下标是 emit 侧循环变量，越界只可能是编译器算错 ——
@@ -1118,7 +1150,7 @@ impl Vm {
                                     ip,
                                     ErrorKind::IndexOutOfBounds,
                                     format!("dict 键值遍历下标 {idx} 越界（编译器内部错误）"),
-                                ))
+                                ));
                             }
                         },
                         None => {
@@ -1127,7 +1159,7 @@ impl Vm {
                                 ip,
                                 ErrorKind::HostError,
                                 "dict 引用已失效",
-                            ))
+                            ));
                         }
                     };
                     self.stack[r!(a)] = picked.expect("上面两个分支已覆盖");
@@ -1160,7 +1192,7 @@ impl Vm {
                                 ip,
                                 ErrorKind::HostError,
                                 "dict 引用已失效",
-                            ))
+                            ));
                         }
                         Some(Ok(_)) => {}
                         Some(Err(_)) => {
@@ -1169,7 +1201,7 @@ impl Vm {
                                 ip,
                                 ErrorKind::TypeMismatch,
                                 "字典的键只能是 None / bool / int / string（§5.4）",
-                            ))
+                            ));
                         }
                     }
                 }
@@ -1216,7 +1248,7 @@ impl Vm {
                                         ip,
                                         ErrorKind::HostError,
                                         "dict 引用已失效",
-                                    ))
+                                    ));
                                 }
                             };
                             self.stack[r!(a)] = got.unwrap_or(Value::None);
@@ -1227,7 +1259,7 @@ impl Vm {
                                 ip,
                                 ErrorKind::TypeMismatch,
                                 "下标取值需要 array 或 dict",
-                            ))
+                            ));
                         }
                     }
                 }
@@ -1273,7 +1305,7 @@ impl Vm {
                                         ip,
                                         ErrorKind::HostError,
                                         "dict 引用已失效",
-                                    ))
+                                    ));
                                 }
                                 Some(Ok(_)) => {}
                                 Some(Err(_)) => {
@@ -1282,7 +1314,7 @@ impl Vm {
                                         ip,
                                         ErrorKind::TypeMismatch,
                                         "字典的键只能是 None / bool / int / string（§5.4）",
-                                    ))
+                                    ));
                                 }
                             }
                         }
@@ -1292,7 +1324,7 @@ impl Vm {
                                 ip,
                                 ErrorKind::TypeMismatch,
                                 "下标赋值需要 array 或 dict",
-                            ))
+                            ));
                         }
                     }
                 }
@@ -1317,7 +1349,12 @@ impl Vm {
                 Op::InitField => {
                     let (slot, value) = (r!(a), self.stack[r!(b)].clone());
                     let Value::Object(r) = self.stack[slot].clone() else {
-                        return Err(self.err(&func, ip, ErrorKind::TypeMismatch, "字面量构造需要对象"));
+                        return Err(self.err(
+                            &func,
+                            ip,
+                            ErrorKind::TypeMismatch,
+                            "字面量构造需要对象",
+                        ));
                     };
                     let sym = SymbolId(aux);
                     let Some(obj) = self.objects.get_mut(r) else {
@@ -1399,13 +1436,107 @@ impl Vm {
                         ip,
                         ErrorKind::HostError,
                         format!("指令 `{}` 尚未在 VM 中实现", other.mnemonic()),
-                    ))
+                    ));
                 }
             }
         }
     }
 
     /// 弹帧。栈空即整个调用结束（返回 `Some`），否则继续跑调用者（返回 `None`）。
+    // ------------------------------------------------ 类型反馈（jit-hooks）
+
+    /// 旁表按"函数 → ip"分配，第一条指令执行前就绪。
+    #[cfg(feature = "jit-hooks")]
+    fn ensure_profiles(&mut self, unit: &Unit) {
+        if self.profiles.len() != unit.functions.len() {
+            self.profiles = unit
+                .functions
+                .iter()
+                .map(|f| vec![ProfileSlot::default(); f.code.len()])
+                .collect();
+        }
+    }
+
+    /// 执行前记一笔（语义见 ADR-005 §6）。
+    ///
+    /// 只读栈上的操作数，不改变任何执行状态；`#[inline(never)]` 是为了在
+    /// feature 打开时也别把主循环撑大（上一轮实测过布局对热循环的影响）。
+    #[cfg(feature = "jit-hooks")]
+    #[inline(never)]
+    fn observe(
+        &mut self,
+        func_idx: usize,
+        ip: usize,
+        instr: rua_bytecode::Instr,
+        frame_base: usize,
+    ) {
+        enum Obs {
+            /// 算术/比较：左右操作数的 kind。
+            Pair(Kind, Kind),
+            /// 唯一目标：函数下标 / 字段槽号 / 元素 kind / 被调值的 kind。
+            Id(u32),
+            None,
+        }
+
+        let a = frame_base + instr.a as usize;
+        let b = frame_base + instr.b as usize;
+        let c = frame_base + instr.c as usize;
+
+        let obs = match instr.op {
+            Op::Add | Op::Sub | Op::Mul | Op::Div | Op::Rem => {
+                Obs::Pair(self.stack[b].kind(), self.stack[c].kind())
+            }
+            Op::Eq | Op::Ne | Op::Lt | Op::Le | Op::Gt | Op::Ge => {
+                Obs::Pair(self.stack[b].kind(), self.stack[c].kind())
+            }
+            // 直接调用：目标在指令里，记它只为拿到"这个点被调了多少次"。
+            Op::Call => Obs::Id(instr.aux),
+            // 字段：记命中的**槽号**（不是符号 id）——JIT 要的是固定偏移。
+            Op::GetFieldDyn | Op::SetFieldDyn => {
+                let owner = if instr.op == Op::GetFieldDyn { b } else { a };
+                let sym = SymbolId(instr.aux);
+                match self.stack[owner] {
+                    Value::Object(r) => self
+                        .objects
+                        .get(r)
+                        .and_then(|o| o.desc.fields.iter().position(|f| f.name == sym))
+                        .map_or(Obs::None, |i| Obs::Id(i as u32)),
+                    _ => Obs::None,
+                }
+            }
+            // 容器：记元素 kind（空容器没有元素，留空）。
+            Op::ArrayGet => match self.stack[b] {
+                Value::Array(r) => self
+                    .arrays
+                    .get(r)
+                    .and_then(|items| items.first())
+                    .map_or(Obs::None, |v| Obs::Id(v.kind() as u32)),
+                _ => Obs::None,
+            },
+            Op::DictGet => match self.stack[b] {
+                Value::Dict(r) => self
+                    .dicts
+                    .get(r)
+                    .and_then(|d| d.values().next())
+                    .map_or(Obs::None, |v| Obs::Id(v.kind() as u32)),
+                _ => Obs::None,
+            },
+            _ => Obs::None,
+        };
+
+        match obs {
+            Obs::Pair(x, y) => self.profiles[func_idx][ip].note_pair(x, y),
+            Obs::Id(v) => self.profiles[func_idx][ip].note_id(v),
+            Obs::None => {}
+        }
+    }
+
+    /// 读反馈旁表（`Vm` 上一次执行留下的）。JIT / 报表用。
+    #[cfg(feature = "jit-hooks")]
+    pub fn profiles(&self) -> &[Vec<ProfileSlot>] {
+        &self.profiles
+    }
+
     fn unwind(
         &mut self,
         unit: &Unit,
@@ -1578,11 +1709,24 @@ impl Vm {
         }
         let new_base = (a + 1) as u32;
         self.ensure(new_base as usize + callee.frame_slots as usize);
-        for slot in (new_base as usize + want_args)..(new_base as usize + callee.frame_slots as usize)
+        for slot in
+            (new_base as usize + want_args)..(new_base as usize + callee.frame_slots as usize)
         {
             self.stack[slot] = Value::None;
         }
         let callee = Arc::clone(callee);
+        // 动态调用点真正的目标：devirtualize 的唯一依据（ADR-005 §6）。
+        #[cfg(feature = "jit-hooks")]
+        {
+            let caller = self.frames[self.frames.len() - 1].func;
+            if let Some(slot) = self
+                .profiles
+                .get_mut(caller)
+                .and_then(|f| f.get_mut(*ip - 1))
+            {
+                slot.note_id(idx);
+            }
+        }
         self.frames.push(Frame {
             func: idx as usize,
             base: new_base,
@@ -1658,6 +1802,85 @@ impl Vm {
         }
     }
 
+    /// 内建类型编号 → 语言里的写法。编号契约见 `Ty::type_id()`：`0x101 + Kind`。
+    fn builtin_type_name(type_id: u32) -> Option<&'static str> {
+        Some(match type_id {
+            0x101 => "None",
+            0x102 => "bool",
+            0x103 => "int",
+            0x104 => "float",
+            0x105 => "number",
+            0x106 => "string",
+            0x107 => "array",
+            0x108 => "dict",
+            0x109 => "object",
+            0x10a => "function",
+            0x10b => "type",
+            0x10c => "future",
+            _ => return None,
+        })
+    }
+
+    /// `CheckType`：标注的运行时兜底（ADR-004 §6.4、ADR-005 §3.4）。
+    ///
+    /// 只有**浅层**判断：是不是那个类型，不逐元素查容器（那是 `as` 的活）。
+    /// 静态可证的位置编译期就不发这条指令，所以它只在"编译器不知道"的地方
+    /// 出现：参数入口、标注变量赋值后、返回前。
+    ///
+    /// 抽成 `#[inline(never)]` 是 M3.6 规则：写进主循环的 `match` 里，
+    /// 哪怕一次都不执行，也会因为主循环体积变大拖慢无关的数值循环
+    /// （实测 `03_call` 从 +25% 变成 +37%）。
+    #[inline(never)]
+    fn op_check_type(
+        &self,
+        slot: usize,
+        type_id: u32,
+        unit: &Unit,
+        func: &Function,
+        ip: usize,
+    ) -> Result<(), RuaError> {
+        let v = &self.stack[slot];
+        // `number`（`0x105`）是纯静态标注，运行期只可能是 int / float
+        let ok = match *v {
+            Value::Object(g) => self
+                .objects
+                .get(g)
+                .is_some_and(|o| o.desc.type_id.0 == type_id),
+            _ => {
+                (type_id == 0x105 && matches!(v, Value::Int(_) | Value::Float(_)))
+                    || 0x101 + v.kind() as u32 == type_id
+            }
+        };
+        if ok {
+            return Ok(());
+        }
+        let want = match Self::builtin_type_name(type_id) {
+            Some(n) => n.to_string(),
+            None => unit
+                .types
+                .iter()
+                .find(|d| d.type_id.0 == type_id)
+                .map(|d| unit.symbol(d.name).to_string())
+                .unwrap_or_else(|| format!("#{type_id}")),
+        };
+        let got = match *v {
+            Value::Object(g) => self
+                .objects
+                .get(g)
+                .and_then(|o| unit.types.iter().find(|d| d.type_id == o.desc.type_id))
+                .map(|d| unit.symbol(d.name).to_string()),
+            _ => None,
+        }
+        .or_else(|| Self::builtin_type_name(0x101 + v.kind() as u32).map(str::to_string))
+        .unwrap_or_else(|| format!("#{}", 0x101 + v.kind() as u32));
+        Err(self.err(
+            func,
+            ip,
+            ErrorKind::TypeMismatch,
+            format!("标注是 `{want}`，实际是 `{got}`"),
+        ))
+    }
+
     fn err(&self, f: &Function, ip: usize, kind: ErrorKind, msg: impl Into<String>) -> RuaError {
         let span = f
             .locate(ip.saturating_sub(1) as u32)
@@ -1726,7 +1949,12 @@ impl Vm {
                     }
                     Op::Rem => {
                         if y == 0 {
-                            return Err(self.err(f, ip, ErrorKind::DivideByZero, "整数取余的除数为 0"));
+                            return Err(self.err(
+                                f,
+                                ip,
+                                ErrorKind::DivideByZero,
+                                "整数取余的除数为 0",
+                            ));
                         }
                         x.checked_rem(y)
                     }
@@ -1782,7 +2010,12 @@ impl Vm {
                 f,
                 ip,
                 ErrorKind::TypeMismatch,
-                format!("`{}` 不支持 {:?} 与 {:?}", op.mnemonic(), lhs.kind(), rhs.kind()),
+                format!(
+                    "`{}` 不支持 {:?} 与 {:?}",
+                    op.mnemonic(),
+                    lhs.kind(),
+                    rhs.kind()
+                ),
             )),
         }
     }
@@ -2036,9 +2269,11 @@ impl Vm {
                                 // 只对 `syntactic` 那几条生效：`Drop` / `Debug` 没有语法
                                 // 结构隐式调它们，凭一个同名方法就说"实现了"是在说假话。
                                 match rua_core::descriptor::builtin_trait(want) {
-                                    Some(t) if t.syntactic => obj.desc.methods.iter().any(|md| {
-                                        md.has_self && unit.symbol(md.name) == t.method
-                                    }),
+                                    Some(t) if t.syntactic => {
+                                        obj.desc.methods.iter().any(|md| {
+                                            md.has_self && unit.symbol(md.name) == t.method
+                                        })
+                                    }
                                     _ => false,
                                 }
                             }
@@ -2096,7 +2331,11 @@ impl Vm {
                         "`reflect.get` 的字段名必须是 string",
                     ));
                 };
-                let name = self.strings.get(k).map(|s| s.to_string()).unwrap_or_default();
+                let name = self
+                    .strings
+                    .get(k)
+                    .map(|s| s.to_string())
+                    .unwrap_or_default();
                 let Some(o) = self.objects.get(r) else {
                     return Err(self.err(f, ip, ErrorKind::HostError, "对象引用已失效"));
                 };
@@ -2128,7 +2367,10 @@ impl Vm {
                 f,
                 ip,
                 ErrorKind::TypeMismatch,
-                format!("`{who}` 需要 type 参数，实际是 {:?}", self.stack[base].kind()),
+                format!(
+                    "`{who}` 需要 type 参数，实际是 {:?}",
+                    self.stack[base].kind()
+                ),
             ));
         };
         unit.type_by_id(t.0).ok_or_else(|| {
@@ -2198,7 +2440,8 @@ impl Vm {
     /// 没有 `ClassDescriptor`，也不该为它造一个 —— 它的"方法"其实是语言运行时
     /// 的一部分，和 `print` 同级。
     #[allow(clippy::too_many_arguments)]
-    fn array_method(        &mut self,
+    fn array_method(
+        &mut self,
         frame_base: usize,
         a: usize,
         argc: usize,
@@ -2218,14 +2461,14 @@ impl Vm {
             "len" | "pop" => 0,
             "push" | "contains" | "remove" => 1,
             "insert" => 2,
-            other => {
-                return Err(self.err(
-                    f,
-                    ip,
-                    ErrorKind::FieldNotFound,
-                    format!("array 没有方法 `{other}`（有：len / push / pop / contains / insert / remove）"),
-                ))
-            }
+            other => return Err(self.err(
+                f,
+                ip,
+                ErrorKind::FieldNotFound,
+                format!(
+                    "array 没有方法 `{other}`（有：len / push / pop / contains / insert / remove）"
+                ),
+            )),
         };
         if argc != want {
             return Err(self.err(
@@ -2265,7 +2508,12 @@ impl Vm {
                 let at = self.stack[base + 1].clone();
                 let v = self.stack[base + 2].clone();
                 let Value::Int(i) = at else {
-                    return Err(self.err(f, ip, ErrorKind::TypeMismatch, "`insert` 的位置必须是 int"));
+                    return Err(self.err(
+                        f,
+                        ip,
+                        ErrorKind::TypeMismatch,
+                        "`insert` 的位置必须是 int",
+                    ));
                 };
                 // 先量长度、判越界，再拿可变借用：借用一旦活到 `self.err` 就冲突。
                 let len = self.arrays.get(r).map(|v| v.len()).unwrap_or(0);
@@ -2289,7 +2537,12 @@ impl Vm {
             "remove" => {
                 let at = self.stack[base + 1].clone();
                 let Value::Int(i) = at else {
-                    return Err(self.err(f, ip, ErrorKind::TypeMismatch, "`remove` 的位置必须是 int"));
+                    return Err(self.err(
+                        f,
+                        ip,
+                        ErrorKind::TypeMismatch,
+                        "`remove` 的位置必须是 int",
+                    ));
                 };
                 let len = self.arrays.get(r).map(|v| v.len()).unwrap_or(0);
                 if i < 0 || i as usize >= len {
@@ -2337,7 +2590,7 @@ impl Vm {
                     ip,
                     ErrorKind::FieldNotFound,
                     format!("dict 没有方法 `{other}`（有：len / has / keys / values）"),
-                ))
+                ));
             }
         };
         if argc != want {
@@ -2394,9 +2647,7 @@ impl Vm {
             (Value::Bool(x), Value::Bool(y)) => x == y,
             (Value::Int(x), Value::Int(y)) => x == y,
             (Value::Float(x), Value::Float(y)) => x == y,
-            (Value::Str(x), Value::Str(y)) => {
-                self.strings.get(*x) == self.strings.get(*y)
-            }
+            (Value::Str(x), Value::Str(y)) => self.strings.get(*x) == self.strings.get(*y),
             (Value::Array(x), Value::Array(y)) => x == y,
             (Value::Dict(x), Value::Dict(y)) => x == y,
             (Value::Object(x), Value::Object(y)) => x == y,
@@ -2425,19 +2676,22 @@ impl Vm {
             Value::Int(i) => i.to_string(),
             Value::Float(f) => fmt_float(*f),
             Value::Str(r) => {
-                let s = self.strings.get(*r).map(|s| s.to_string()).unwrap_or_default();
-                if quoted {
-                    format!("\"{s}\"")
-                } else {
-                    s
-                }
+                let s = self
+                    .strings
+                    .get(*r)
+                    .map(|s| s.to_string())
+                    .unwrap_or_default();
+                if quoted { format!("\"{s}\"") } else { s }
             }
             Value::Array(r) => match self.arrays.get(*r) {
                 Some(items) if depth >= CONTAINER_MAX_DEPTH => {
                     format!("[…{} 项]", items.len())
                 }
                 Some(items) => {
-                    let inner: Vec<String> = items.iter().map(|i| self.render_at(i, true, depth + 1)).collect();
+                    let inner: Vec<String> = items
+                        .iter()
+                        .map(|i| self.render_at(i, true, depth + 1))
+                        .collect();
                     format!("[{}]", inner.join(", "))
                 }
                 None => "<array?>".into(),
@@ -2449,7 +2703,7 @@ impl Vm {
                     // 显示短名：`geo::a::Point` → `Point`（限定名只用于身份比较）
                     let short = o.name.rsplit("::").next().unwrap_or(o.name);
                     format!("<{short}#{}>", r.index())
-                },
+                }
                 None => "<object?>".into(),
             },
             // 打印按插入顺序：`{"a": 1, "b": 2}`。删过的空洞自然被跳过。
@@ -2517,7 +2771,8 @@ fn push_i64(out: &mut String, v: i64) {
     out.push_str(std::str::from_utf8(&buf[i..]).expect("ASCII digits"));
 }
 
-fn fmt_float(f: f64) -> String {    if f.is_finite() && f.fract() == 0.0 && f.abs() < 1e16 {
+fn fmt_float(f: f64) -> String {
+    if f.is_finite() && f.fract() == 0.0 && f.abs() < 1e16 {
         format!("{}", f as i64)
     } else {
         format!("{f}")

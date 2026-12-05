@@ -4,6 +4,11 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 
+[features]
+# 打开解释器的类型反馈旁表，并让 `run --profile` 能把它打出来。
+# 默认关闭：它会改变编译产物形状，且每轮多一次旁表写。
+jit-hooks = ["rua/jit-hooks"]
+
 [[bin]]
 name = "rua"
 path = "src/main.rs"

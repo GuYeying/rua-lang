@@ -211,7 +211,7 @@ impl Ty {
     /// `Fn1` 的类型，而"谁实现了谁"要查符号表，`Ty` 这一层没有上下文。
     /// 收紧成"两个 struct 名不同即不兼容"会误伤 trait 分派，
     /// 这类检查必须放在有 `Symbols` 的地方，见 ADR-012。
-    fn compatible(&self, other: &Ty) -> bool {
+    pub fn compatible(&self, other: &Ty) -> bool {
         // `never` 永不返回（`panic`、`return` 之后），可以出现在任何位置。
         if *self == Ty::Never || *other == Ty::Never {
             return true;

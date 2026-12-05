@@ -61,6 +61,25 @@ pub enum Kind {
 }
 
 impl Kind {
+    /// 从判别编号还原。用于 profile 旁表的解码与诊断输出。
+    pub const fn from_u8(v: u8) -> Option<Kind> {
+        Some(match v {
+            0 => Kind::None,
+            1 => Kind::Bool,
+            2 => Kind::Int,
+            3 => Kind::Float,
+            4 => Kind::Number,
+            5 => Kind::Str,
+            6 => Kind::Array,
+            7 => Kind::Dict,
+            8 => Kind::Object,
+            9 => Kind::Func,
+            10 => Kind::Type,
+            11 => Kind::Future,
+            _ => return None,
+        })
+    }
+
     /// 是否是需要 GC 管理的堆对象分类。
     pub const fn is_heap(self) -> bool {
         matches!(

@@ -234,22 +234,39 @@ fn integer_overflow_is_a_runtime_error() {
     let mut vm = Vm::new();
     let e = vm.call(&unit, "main").expect_err("应该报错");
     assert_eq!(e.kind, rua::ErrorKind::Overflow);
-    assert!(e.message.contains("9223372036854775807 + 1"), "{}", e.message);
+    assert!(
+        e.message.contains("9223372036854775807 + 1"),
+        "{}",
+        e.message
+    );
 }
 
 #[test]
 fn integer_overflow_covers_sub_mul_and_neg() {
     // `-i64::MIN` 是唯一一个"取负溢出"：它连结果都表示不出来
     for (src, needle) in [
-        ("fn main() -> int {\n    let x = -9223372036854775807 - 1;\n    0 - x\n}\n", "0 - -9223372036854775808"),
-        ("fn main() -> int {\n    let x = 3037000500;\n    x * x\n}\n", "3037000500 * 3037000500"),
-        ("fn main() -> int {\n    let x = -9223372036854775807 - 1;\n    -x\n}\n", "-( -9223372036854775808 )"),
+        (
+            "fn main() -> int {\n    let x = -9223372036854775807 - 1;\n    0 - x\n}\n",
+            "0 - -9223372036854775808",
+        ),
+        (
+            "fn main() -> int {\n    let x = 3037000500;\n    x * x\n}\n",
+            "3037000500 * 3037000500",
+        ),
+        (
+            "fn main() -> int {\n    let x = -9223372036854775807 - 1;\n    -x\n}\n",
+            "-( -9223372036854775808 )",
+        ),
     ] {
         let unit = unit_of(src);
         let mut vm = Vm::new();
         let e = vm.call(&unit, "main").expect_err("应该报错");
         assert_eq!(e.kind, rua::ErrorKind::Overflow, "{src}");
-        assert!(e.message.contains(needle) || e.message.contains("超出"), "{src} → {}", e.message);
+        assert!(
+            e.message.contains(needle) || e.message.contains("超出"),
+            "{src} → {}",
+            e.message
+        );
     }
 }
 
@@ -336,7 +353,8 @@ fn annotated_var_still_rejects_other_types() {
 #[test]
 fn inference_still_reports_at_first_use() {
     // 放宽只发生在"赋值"这一处；初值推出来的类型照样能查
-    let e = compile_err("fn take(n: int) { }\n\nfn main() {\n    let c = \"s\";\n    take(c);\n}\n");
+    let e =
+        compile_err("fn take(n: int) { }\n\nfn main() {\n    let c = \"s\";\n    take(c);\n}\n");
     assert!(e.contains("类型不匹配"), "{e}");
 }
 
@@ -350,7 +368,8 @@ fn any_rejects_none_return() {
 
 #[test]
 fn any_nullable_accepts_none_return() {
-    let (vm, v) = run_src("fn f() -> any? {\n    return None;\n}\n\nfn main() {\n    print(f());\n}\n");
+    let (vm, v) =
+        run_src("fn f() -> any? {\n    return None;\n}\n\nfn main() {\n    print(f());\n}\n");
     assert_eq!(vm.display_value(&v), "None");
 }
 
@@ -444,7 +463,9 @@ fn calling_a_non_function_is_a_runtime_error() {
 fn dynamic_call_checks_arity() {
     // 函数值的形状是 `function(int,int)->int`，静态会报；要走运行期这条，
     // 必须显式把它当成 `any`（这是唯一一条绕过静态检查的路）
-    let unit = unit_of("fn add(a: int, b: int) -> int { a + b }\n\nfn main() {\n    let g: any = add;\n    g(1);\n}\n");
+    let unit = unit_of(
+        "fn add(a: int, b: int) -> int { a + b }\n\nfn main() {\n    let g: any = add;\n    g(1);\n}\n",
+    );
     let mut vm = Vm::new();
     let e = vm.call(&unit, "main").expect_err("应该报错");
     assert_eq!(e.kind, rua::ErrorKind::Arity);
@@ -487,9 +508,12 @@ fn method_receiver_and_first_param_are_the_same_slot() {
     );
     let f = &unit.functions[Vm::find(&unit, "P::get").unwrap()];
     assert_eq!(f.params, 2, "self + k");
-    assert_eq!(run_int(
-        "struct P { x: int }\n\nimpl P {\n    fn get(self, k: int) -> int { self.x + k }\n}\n\nfn main() -> int {\n    let p = P { x: 1 };\n    P::get(p, 41)\n}\n"
-    ), 42);
+    assert_eq!(
+        run_int(
+            "struct P { x: int }\n\nimpl P {\n    fn get(self, k: int) -> int { self.x + k }\n}\n\nfn main() -> int {\n    let p = P { x: 1 };\n    P::get(p, 41)\n}\n"
+        ),
+        42
+    );
 }
 
 #[test]
@@ -802,7 +826,16 @@ fn cross_module_call_runs() {
     ]);
 
     let graph = rua::load_module_graph("main", &loader);
-    assert!(!graph.has_errors(), "{:?}", graph.modules.iter().flat_map(|m| &m.diagnostics).map(|d| d.message.clone()).collect::<Vec<_>>());
+    assert!(
+        !graph.has_errors(),
+        "{:?}",
+        graph
+            .modules
+            .iter()
+            .flat_map(|m| &m.diagnostics)
+            .map(|d| d.message.clone())
+            .collect::<Vec<_>>()
+    );
 
     let unit = Compiler::new(Box::new(MemoryLoader::new(Vec::new())))
         .compile_graph(&graph)
@@ -825,7 +858,10 @@ fn cross_module_private_fn_is_not_callable() {
             "main".to_string(),
             "use util::{ bump };\n\nfn main() -> int {\n    bump(1)\n}\n".to_string(),
         ),
-        ("util".to_string(), "fn bump(n: int) -> int { n + 1 }\n".to_string()),
+        (
+            "util".to_string(),
+            "fn bump(n: int) -> int { n + 1 }\n".to_string(),
+        ),
     ]);
     let graph = rua::load_module_graph("main", &loader);
     assert!(graph.has_errors(), "私有函数不该能被 use");
@@ -857,7 +893,10 @@ fn main() -> int {
 }
 ";
     let (vm, v) = run_src(src);
-    match v { Value::Int(i) => assert_eq!(i, 60000), other => panic!("期望 int，实际 {other:?}") }
+    match v {
+        Value::Int(i) => assert_eq!(i, 60000),
+        other => panic!("期望 int，实际 {other:?}"),
+    }
     assert!(vm.gc_runs() > 0, "应当触发过回收");
     let (_, arr, _, _) = vm.heap_stats();
     assert!(arr < 5000, "死数组应被回收，实际活着 {}", arr);
@@ -893,7 +932,10 @@ fn main() -> int {
 }
 ";
     let (vm, v) = run_src(src);
-    match v { Value::Int(i) => assert_eq!(i, 20000), other => panic!("期望 int，实际 {other:?}") }
+    match v {
+        Value::Int(i) => assert_eq!(i, 20000),
+        other => panic!("期望 int，实际 {other:?}"),
+    }
     let (_, arr, _, _) = vm.heap_stats();
     assert!(arr < 5000, "自引用环也该被回收，实际 {}", arr);
 }
@@ -928,10 +970,16 @@ fn main() -> int {
     let unit = unit_of(src);
     let mut vm = Vm::new();
     let v = vm.call(&unit, "main").expect("不该报错");
-    match &v { Value::Int(i) => assert_eq!(*i, 2), other => panic!("期望 int，实际 {other:?}") }
+    match &v {
+        Value::Int(i) => assert_eq!(*i, 2),
+        other => panic!("期望 int，实际 {other:?}"),
+    }
     vm.collect();
     let v = vm.call(&unit, "main").expect("回收后重跑不该报错");
-    match v { Value::Int(i) => assert_eq!(i, 2), other => panic!("期望 int，实际 {other:?}") }
+    match v {
+        Value::Int(i) => assert_eq!(i, 2),
+        other => panic!("期望 int，实际 {other:?}"),
+    }
 }
 
 // ------------------------------------------------ `?` 与可空（ADR-007 / ADR-029）
@@ -1388,7 +1436,10 @@ fn main() -> int {
 ";
     let err = compile_err(src);
     assert!(err.contains("没有 `next` 方法"), "实际：{err}");
-    assert!(err.contains("fn next(self) -> T?"), "错误里要给出修法：{err}");
+    assert!(
+        err.contains("fn next(self) -> T?"),
+        "错误里要给出修法：{err}"
+    );
 }
 
 #[test]
@@ -1574,10 +1625,11 @@ fn main() -> int {
 }
 ";
     let msg = analyze_errors(src);
-    assert!(msg.contains("不能作为模式") && msg.contains("dyn Trait"), "{msg}");
+    assert!(
+        msg.contains("不能作为模式") && msg.contains("dyn Trait"),
+        "{msg}"
+    );
 }
-
-
 
 #[test]
 fn mod_groups_functions_and_allows_inner_calls() {
@@ -1686,7 +1738,11 @@ fn main() -> int {
     let mut vm = Vm::new();
     let e = vm.call(&unit, "main").unwrap_err();
     assert!(e.message.contains("断言失败"), "实际：{}", e.message);
-    assert!(e.message.contains("int"), "消息里该有目标类型：{}", e.message);
+    assert!(
+        e.message.contains("int"),
+        "消息里该有目标类型：{}",
+        e.message
+    );
 }
 
 #[test]
@@ -1852,7 +1908,10 @@ fn dist(p: Point) -> int { p.x }
 fn main() -> int { dist(Plane { a: 1 }) }
 ";
     let e = analyze_errors(src);
-    assert!(e.contains("类型不匹配：期望 Point，实际 Plane"), "实际：{e}");
+    assert!(
+        e.contains("类型不匹配：期望 Point，实际 Plane"),
+        "实际：{e}"
+    );
 }
 
 #[test]
@@ -2122,7 +2181,11 @@ fn main() {
         Ok(_) => panic!("trait 不能当 as 的目标，应该编译失败"),
         Err(e) => e,
     };
-    assert!(err.message.contains("不能用于 trait"), "实际：{}", err.message);
+    assert!(
+        err.message.contains("不能用于 trait"),
+        "实际：{}",
+        err.message
+    );
 }
 
 #[test]
@@ -2272,7 +2335,11 @@ fn main() -> int {
     let unit = unit_of(src);
     let mut vm = Vm::new();
     let e = vm.call(&unit, "main").unwrap_err();
-    assert!(e.message.contains("dict<string, int>"), "实际：{}", e.message);
+    assert!(
+        e.message.contains("dict<string, int>"),
+        "实际：{}",
+        e.message
+    );
 }
 
 #[test]
@@ -2313,7 +2380,11 @@ fn main() -> int {
     let unit = unit_of(bad);
     let mut vm = Vm::new();
     let e = vm.call(&unit, "main").unwrap_err();
-    assert!(e.message.contains("dict<string, array<int>>"), "实际：{}", e.message);
+    assert!(
+        e.message.contains("dict<string, array<int>>"),
+        "实际：{}",
+        e.message
+    );
 }
 
 #[test]
@@ -2328,7 +2399,11 @@ fn main() -> int {
     let unit = unit_of(src);
     let mut vm = Vm::new();
     let e = vm.call(&unit, "main").unwrap_err();
-    assert!(e.message.contains("dict<string, int>"), "实际：{}", e.message);
+    assert!(
+        e.message.contains("dict<string, int>"),
+        "实际：{}",
+        e.message
+    );
 }
 
 #[test]
@@ -2389,7 +2464,11 @@ fn has_trait_unknown_name_is_compile_error() {
             .iter()
             .any(|d| d.message.contains("未定义的 trait `Nope`")),
         "实际：{:?}",
-        program.diagnostics.iter().map(|d| &d.message).collect::<Vec<_>>()
+        program
+            .diagnostics
+            .iter()
+            .map(|d| &d.message)
+            .collect::<Vec<_>>()
     );
 }
 
@@ -2534,7 +2613,10 @@ fn op_overload_across_modules() {
         .compile_graph(&graph)
         .unwrap_or_else(|e| panic!("编译失败：{}", e.message));
     let mut vm = Vm::new();
-    match vm.call(&unit, "main::main").expect("跨模块运算符重载应当跑通") {
+    match vm
+        .call(&unit, "main::main")
+        .expect("跨模块运算符重载应当跑通")
+    {
         Value::Int(i) => assert_eq!(i, 3162),
         other => panic!("期望 int，实际 {other:?}"),
     }
@@ -2547,7 +2629,10 @@ fn use_binding_conflicts_with_local_name() {
     let main = "use a::foo;\n\nfn foo() -> int {\n    2\n}\n\nfn main() -> int {\n    foo()\n}\n";
     let loader = MemoryLoader::new(vec![
         ("main".to_string(), main.to_string()),
-        ("a".to_string(), "pub fn foo() -> int {\n    1\n}\n".to_string()),
+        (
+            "a".to_string(),
+            "pub fn foo() -> int {\n    1\n}\n".to_string(),
+        ),
     ]);
     let graph = rua::load_module_graph("main", &loader);
     let msgs: Vec<String> = graph
@@ -2884,7 +2969,10 @@ fn main() -> int {
 #[test]
 fn enum_unknown_variant_is_reported() {
     let msg = compile_err("enum S { A, B }\nfn main() {\n    let x = S::C;\n}\n");
-    assert!(msg.contains("没有变体 `C`") && msg.contains("A, B"), "{msg}");
+    assert!(
+        msg.contains("没有变体 `C`") && msg.contains("A, B"),
+        "{msg}"
+    );
 }
 
 /// 元组载荷按位置写进 `$0` / `$1`，`$tag` 同时写。
@@ -2919,8 +3007,7 @@ fn main() -> int {
 /// 载荷的个数与类型都要对得上。
 #[test]
 fn enum_payload_arity_and_type_are_checked() {
-    let arity =
-        compile_err("enum M { Move(int, int) }\nfn main() {\n    let m = M::Move(1);\n}\n");
+    let arity = compile_err("enum M { Move(int, int) }\nfn main() {\n    let m = M::Move(1);\n}\n");
     assert!(
         arity.contains("2 个载荷") && arity.contains("1 个"),
         "{arity}"
@@ -2934,9 +3021,13 @@ fn enum_payload_arity_and_type_are_checked() {
 /// 结构变体的字段多了或少了，都要点名是哪个变体。
 #[test]
 fn enum_struct_payload_fields_are_checked() {
-    let miss =
-        compile_err("enum M { P { x: int, y: int } }\nfn main() {\n    let p = M::P { x: 1 };\n}\n");
-    assert!(miss.contains("缺少字段 y") && miss.contains("M::P"), "{miss}");
+    let miss = compile_err(
+        "enum M { P { x: int, y: int } }\nfn main() {\n    let p = M::P { x: 1 };\n}\n",
+    );
+    assert!(
+        miss.contains("缺少字段 y") && miss.contains("M::P"),
+        "{miss}"
+    );
 
     let extra =
         compile_err("enum M { P { x: int } }\nfn main() {\n    let p = M::P { x: 1, z: 2 };\n}\n");
@@ -3372,7 +3463,10 @@ fn std_host_functions_are_type_checked() {
 #[test]
 fn missing_std_module_is_reported_at_the_use_line() {
     let msg = graph_err("use std::net;\nfn main() -> int { 0 }\n");
-    assert!(msg.contains("std.net") && msg.contains("未找到"), "实际：{msg}");
+    assert!(
+        msg.contains("std.net") && msg.contains("未找到"),
+        "实际：{msg}"
+    );
 }
 
 /// `min` / `max` 保留数值种类：两个 `int` 给 `int`，任一侧是 `float` 就给
@@ -3483,7 +3577,11 @@ fn main() -> int {
     let unit = unit_with_hosts(src, &[("host_add", 2, "int")]);
     let mut vm = Vm::new();
     let e = vm.call(&unit, "main").expect_err("没注册就该报错");
-    assert!(e.message.contains("host_add"), "错误里要带名字：{}", e.message);
+    assert!(
+        e.message.contains("host_add"),
+        "错误里要带名字：{}",
+        e.message
+    );
 }
 
 #[test]
@@ -3505,7 +3603,10 @@ fn host_function_param_types_are_checked() {
     let bad = rua::analyze_source_with("fn main() -> int { clock(\"x\") }", &ext);
     let msg: Vec<_> = bad.diagnostics.iter().map(|d| d.message.clone()).collect();
     assert!(!bad.is_clean(), "传 string 不该通过");
-    assert!(msg.iter().any(|m| m.contains("参数类型不匹配")), "实际：{msg:?}");
+    assert!(
+        msg.iter().any(|m| m.contains("参数类型不匹配")),
+        "实际：{msg:?}"
+    );
 
     let good = rua::analyze_source_with("fn main() -> int { clock(1) }", &ext);
     let msg: Vec<_> = good.diagnostics.iter().map(|d| d.message.clone()).collect();
@@ -3580,8 +3681,6 @@ fn main() -> int {
     let e = vm.call(&unit, "main").expect_err("应当断言失败");
     assert!(e.message.contains("Drop"), "实际：{}", e.message);
 }
-
-
 
 /// `array` → `array<T>` 隐式传参要报错：`array` 的元素类型未知，放进去等于
 /// 让 `take` 里的每个 `xs[i] + 1` 都可能撞运行期类型错。
@@ -3703,19 +3802,23 @@ fn main() -> int {
 /// 现在直接报错而不是静默无效果。
 #[test]
 fn inline_mod_pub_fn_is_rejected() {
-    let err = compile_err("\
+    let err = compile_err(
+        "\
 mod m { pub fn f() -> int { 1 } }
 fn main() -> int { m::f() }
-");
+",
+    );
     assert!(err.contains("内联 `mod` 不支持 `pub`"), "实际：{err}");
 }
 
 #[test]
 fn inline_mod_pub_mod_is_rejected() {
-    let err = compile_err("\
+    let err = compile_err(
+        "\
 mod a { pub mod b { fn deep() -> int { 1 } } }
 fn main() -> int { 0 }
-");
+",
+    );
     assert!(err.contains("内联 `mod` 不支持 `pub`"), "实际：{err}");
 }
 
@@ -3806,16 +3909,20 @@ fn different_layout_gets_a_new_type_id() {
 /// 当成同一个类型会让 `p.method()` 静默调到别的函数上。
 #[test]
 fn different_method_table_gets_a_new_type_id() {
-    let one = unit_of("\
+    let one = unit_of(
+        "\
 struct P { x: int }
 impl P { fn a(self) -> int { self.x } }
 fn main() -> int { 0 }
-");
-    let two = unit_of("\
+",
+    );
+    let two = unit_of(
+        "\
 struct P { x: int }
 impl P { fn b(self) -> int { self.x } }
 fn main() -> int { 0 }
-");
+",
+    );
     assert_ne!(type_id_of(&one, "P"), type_id_of(&two, "P"));
 }
 
@@ -3869,4 +3976,111 @@ fn unknown_value_still_requires_as() {
         "fn f(x: any) -> any {\n    return x;\n}\n\nfn main() {\n    let a: array<int> = f([]);\n}\n",
     );
     assert!(e.contains("推不出类型") || e.contains("类型"), "{e}");
+}
+
+// --------------------------------- 类型反馈旁表（feature = jit-hooks）
+//
+// 旁表是 JIT 的唯一第一手数据：解释器只写不读，这里确认它真的在写。
+
+#[cfg(feature = "jit-hooks")]
+#[test]
+fn profile_records_hot_sites() {
+    let src = "\
+fn add(a: int, b: int) -> int {
+    a + b
+}
+fn main() -> int {
+    let i = 0;
+    let total = 0;
+    while i < 200 {
+        total = add(total, i);
+        i = i + 1;
+    }
+    total
+}
+";
+    let (vm, _) = run_src(src);
+    let slots: Vec<_> = vm
+        .profiles()
+        .iter()
+        .flatten()
+        .filter(|s| !s.is_empty())
+        .collect();
+    assert!(!slots.is_empty(), "开了 jit-hooks 却一条反馈都没记到");
+    // 循环体里的 `Add` 至少被看到 200 次，且是 int + int
+    let hot = slots
+        .iter()
+        .max_by_key(|s| s.counts[0])
+        .expect("至少一个点");
+    assert!(hot.counts[0] >= 200, "最热点的计数只有 {}", hot.counts[0]);
+    assert_eq!(
+        hot.dominant_pair(),
+        Some((rua::core::Kind::Int, rua::core::Kind::Int)),
+        "热点应该是 int + int"
+    );
+}
+
+// ---------------------------------------------------------------- 标注的运行期兜底
+//
+// `Op::CheckType` 是 ADR-004 §6.4 的入口检查，也是 `type_meta.checked_at`
+// 指向的指令。ADR-041 把它真正接上了线：静态证不了的地方才发，发了就一定会
+// 在运行期执行。
+
+#[test]
+fn annotated_param_is_checked_when_the_function_escapes() {
+    // `takes` 被放进字典 = 函数值逃逸，入口检查保留。
+    // `array<int>` 可以退化成 `array` 再 push 进字符串：静态类型仍是 `int`，
+    // 分析层看不出问题 —— 这条检查是唯一能拦住它的东西。
+    let src = "\
+fn takes(x: int) -> int { x * 2 }
+fn main() -> int {
+    let a: array<int> = [1];
+    let b: array = a;
+    b.push(\"s\");
+    let m = #{\"f\": takes};
+    let g = m[\"f\"];
+    g(a[1])
+}
+";
+    let unit = unit_of(src);
+    let mut vm = Vm::new();
+    let err = vm.call(&unit, "main").expect_err("应当报类型不匹配");
+    let text = format!("{err}");
+    assert!(text.contains("int"), "报错要指出标注类型：{text}");
+    assert!(text.contains("string"), "报错要指出实际类型：{text}");
+}
+
+#[test]
+fn type_meta_records_where_the_check_landed() {
+    let src = "\
+fn checked(x: int) -> int { x }
+fn static_ok(x: int) -> int { x + 1 }
+fn main() {
+    let m = #{\"f\": checked};
+    print(m.len());
+}
+";
+    let unit = unit_of(src);
+    let find = |n: &str| {
+        unit.functions
+            .iter()
+            .find(|f| f.name.ends_with(n))
+            .unwrap_or_else(|| panic!("函数表里要有 {n}"))
+    };
+    // 逃逸的函数：参数标注有运行期检查点，`checked_at` 指向真实 ip（存的是 ip+1）
+    let f = find("checked");
+    let slot = f
+        .type_meta
+        .iter()
+        .find(|s| s.slot == 0)
+        .expect("参数 0 有标注");
+    assert!(slot.checked_at > 0, "逃逸函数的参数应当有检查点");
+    // 静态可证的函数：`x + 1` 两侧都是 int，不插检查，0 = 没查过
+    let g = find("static_ok");
+    let slot = g
+        .type_meta
+        .iter()
+        .find(|s| s.slot == 0)
+        .expect("参数 0 有标注");
+    assert_eq!(slot.checked_at, 0, "静态可证的参数不该插检查");
 }

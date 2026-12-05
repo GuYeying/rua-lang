@@ -45,13 +45,17 @@ fn main() -> ExitCode {
             println!("rua {} — 前端 + 模块图 + 字节码", rua::VERSION);
             println!("用法:");
             println!("  rua check <file.rua> [--stub <file.ruai>] [--cache]");
-            println!("  rua run <file.rua> [--stub <file.ruai>] [--cache] [--no-check] [--time]");
+            println!(
+                "  rua run <file.rua> [--stub <file.ruai>] [--cache] [--no-check] [--time] [--profile]"
+            );
             println!("  rua disasm <file.rua> [--stub <file.ruai>]");
             println!("  rua bench <file.rua> [--n <次数>] [--iters <轮数>] [--no-check]");
             println!("  rua parse <file.rua>");
             println!();
             println!("`ruai/` 下的 `.ruai` 自动加载；`ruac/` 是缓存目录（`--cache`）");
-            println!("`--no-check` 让静态错误不阻断执行（推导照跑，代码不变）；`--time` 打阶段耗时");
+            println!(
+                "`--no-check` 让静态错误不阻断执行（推导照跑，代码不变）；`--time` 打阶段耗时"
+            );
             ExitCode::SUCCESS
         }
     }
@@ -68,6 +72,8 @@ struct Invocation {
     no_check: bool,
     /// `--time`：把解析 / 图 / 编译 / 执行各阶段耗时打到 stderr。
     time: bool,
+    /// `--profile`：执行完打印类型反馈旁表（需要 `--features jit-hooks`）。
+    profile: bool,
 }
 
 fn parse_args(cmd: &str, args: &[String]) -> Option<Invocation> {
@@ -76,6 +82,7 @@ fn parse_args(cmd: &str, args: &[String]) -> Option<Invocation> {
     let mut cache = false;
     let mut no_check = false;
     let mut time = false;
+    let mut profile = false;
     let mut i = 0;
     while i < args.len() {
         match args[i].as_str() {
@@ -92,6 +99,7 @@ fn parse_args(cmd: &str, args: &[String]) -> Option<Invocation> {
             "--cache" => cache = true,
             "--no-check" => no_check = true,
             "--time" => time = true,
+            "--profile" => profile = true,
             other if path.is_none() => path = Some(other.to_string()),
             other => {
                 eprintln!("rua {cmd}: 多余的参数 `{other}`");
@@ -115,6 +123,7 @@ fn parse_args(cmd: &str, args: &[String]) -> Option<Invocation> {
         cache,
         no_check,
         time,
+        profile,
     })
 }
 
@@ -182,7 +191,9 @@ fn merge_stub(into: &mut ExternalSymbols, from: ExternalSymbols, from_path: &str
 
     for (name, info) in from.traits {
         if into.traits.contains_key(&name) {
-            eprintln!("warning: trait `{name}` 在多个 `.ruai` 里重复声明（{from_path}），取先声明的那份");
+            eprintln!(
+                "warning: trait `{name}` 在多个 `.ruai` 里重复声明（{from_path}），取先声明的那份"
+            );
         } else {
             into.traits.insert(name, info);
         }
@@ -233,7 +244,9 @@ fn check(args: &[String]) -> ExitCode {
     }
 
     if cycles > 0 {
-        println!("检查通过：{modules} 个模块，{warnings} warning(s)，{cycles} 个声明环（已按 SCC 检查）");
+        println!(
+            "检查通过：{modules} 个模块，{warnings} warning(s)，{cycles} 个声明环（已按 SCC 检查）"
+        );
     } else {
         println!("检查通过：{modules} 个模块，{warnings} warning(s)");
     }
@@ -364,6 +377,77 @@ fn build(inv: &Invocation) -> Option<std::sync::Arc<rua::Unit>> {
     }
 }
 
+/// 打类型反馈旁表（`--profile`）。
+///
+/// 只读 `Vm` 上一次执行留下的观察，不做任何推断：数字就是解释器实际见过的
+/// 次数，JIT 拿它做特化的第一手依据（ADR-004 §10.1 / ADR-005 §6）。
+#[cfg(feature = "jit-hooks")]
+fn print_profile(unit: &rua::Unit, vm: &rua::Vm) {
+    let mut rows: Vec<(u32, String, String)> = Vec::new();
+    for (fi, f) in unit.functions.iter().enumerate() {
+        let Some(slots) = vm.profiles().get(fi) else {
+            continue;
+        };
+        for (ip, slot) in slots.iter().enumerate() {
+            if slot.is_empty() {
+                continue;
+            }
+            let at = match f.locate(ip as u32) {
+                Some((line, col)) => format!("{}:{line}:{col}", f.name),
+                None => format!("{}:+{ip}", f.name),
+            };
+            let op = f.code.get(ip).map(|i| i.op.mnemonic()).unwrap_or("?");
+            // 算术/比较槽存的是 kind 组合，其余槽存的是 id —— 不能只看
+            // `dominant_pair`：id 的低 16 位会被误读成一对 kind。
+            let is_pair = matches!(
+                op,
+                "Add" | "Sub" | "Mul" | "Div" | "Rem" | "Eq" | "Ne" | "Lt" | "Le" | "Gt" | "Ge"
+            );
+            let saw = if is_pair {
+                match (slot.dominant_pair(), slot.second_pair()) {
+                    (Some((a, b)), Some((c2, d))) if slot.counts[1] > 0 => {
+                        format!("{a:?}+{b:?} / {c2:?}+{d:?}（双态）")
+                    }
+                    (Some((a, b)), _) => format!("{a:?}+{b:?}"),
+                    _ => "?".to_string(),
+                }
+            } else {
+                match slot.dominant() {
+                    Some(id) => match op {
+                        "GetFieldDyn" | "SetFieldDyn" => format!("字段槽 #{id}"),
+                        "CallDyn" => format!("函数 #{id}"),
+                        // 高位是内建/宿主标记（`BUILTIN_BIT` / `HOST_BIT`）
+                        _ if id & 0x8000_0000 != 0 => "内建 / 宿主".to_string(),
+                        _ => format!("目标 #{id}"),
+                    },
+                    None => format!("多态（另一目标 {} 次）", slot.counts[2]),
+                }
+            };
+            let total = slot.counts[0] + slot.counts[1];
+            rows.push((total, at.clone(), format!("{op:<12} {saw}")));
+        }
+    }
+    if rows.is_empty() {
+        println!("类型反馈：这次执行没有产生可记录的指令");
+        return;
+    }
+    rows.sort_by(|a, b| b.0.cmp(&a.0));
+    println!();
+    println!("类型反馈（旁表，共 {} 个点，按命中次数）", rows.len());
+    println!("{:>10}  {:<30}  {}", "次数", "位置", "指令 / 观察");
+    for (n, at, what) in rows.iter().take(20) {
+        println!("{n:>10}  {at:<30}  {what}");
+    }
+    if rows.len() > 20 {
+        println!("… 其余 {} 个点略", rows.len() - 20);
+    }
+}
+
+#[cfg(not(feature = "jit-hooks"))]
+fn print_profile(_unit: &rua::Unit, _vm: &rua::Vm) {
+    eprintln!("--profile 需要带类型反馈的构建：cargo build -p rua-cli --features jit-hooks");
+}
+
 fn run(args: &[String]) -> ExitCode {
     let Some(inv) = parse_args("run", args) else {
         return ExitCode::from(2);
@@ -379,7 +463,12 @@ fn run(args: &[String]) -> ExitCode {
     // 函数名带模块前缀：`main.rua` 的入口是 `main::main`
     let entry_fn = format!("{}::main", package_root(&inv.path).1);
     match vm.call(&unit, &entry_fn) {
-        Ok(_) => ExitCode::SUCCESS,
+        Ok(_) => {
+            if inv.profile {
+                print_profile(&unit, &vm);
+            }
+            ExitCode::SUCCESS
+        }
         Err(e) => {
             eprintln!("运行时错误：{e}");
             ExitCode::FAILURE
@@ -481,6 +570,7 @@ fn bench(args: &[String]) -> ExitCode {
         cache,
         no_check,
         time,
+        profile: false,
     };
     let Some(unit) = build(&inv) else {
         return ExitCode::FAILURE;

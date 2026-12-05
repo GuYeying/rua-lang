@@ -9,14 +9,14 @@ pub mod disasm;
 pub mod instr;
 pub mod op;
 pub mod pool;
+pub mod profile;
 pub mod unit;
 
 pub use builtin::{
-    call_builtin, call_host, decode_callee, host_index, is_host, Builtin, BUILTIN_BIT, HOST_BIT,
+    BUILTIN_BIT, Builtin, HOST_BIT, call_builtin, call_host, decode_callee, host_index, is_host,
 };
 pub use instr::Instr;
 pub use op::Op;
 pub use pool::{Const, ConstantPool};
-pub use unit::{
-    CompileError, CompiledFunction, Function, ModuleCompiler, ProfileSlot, SlotType, Unit,
-};
+pub use profile::ProfileSlot;
+pub use unit::{CompileError, CompiledFunction, Function, ModuleCompiler, SlotType, Unit};
