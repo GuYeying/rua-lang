@@ -789,6 +789,43 @@ impl<'a> FnCompiler<'a> {
         self.emit(Instr::unary(Op::LoadConst, dst, idx), span);
     }
 
+    /// 断言收尾（ADR-027 决定三）：`fails` 里的跳转点全部落到这里。
+    ///
+    /// 通过 → 把**原值**搬到 `dst`（不是 bool、不是包装）；不通过 → `Panic(msg)`。
+    /// `has` 与 `as` 共用这一份，"两者严格对等"才有一处可改的保证：都交原值、
+    /// 失败都 panic、消息都在编译期拼好（运行期只负责抛）。
+    ///
+    /// `pass_jumps` 是提前成功的出口（`as T?` 的 `None` 分支：值合法，跳过类型检查
+    /// 直接到末尾），和正常路径的 `Jump` 一起补到 panic 之后。
+    fn assert_tail(
+        &mut self,
+        src: u8,
+        dst: u8,
+        fails: Vec<usize>,
+        pass_jumps: Vec<usize>,
+        msg: &str,
+        sp: Span,
+    ) -> Result<(), CompileError> {
+        if src != dst {
+            self.emit(Instr::new(Op::Move, dst, src, 0, 0), sp);
+        }
+        let to_end = self.jump(Op::Jump, 0, sp);
+
+        for f in fails {
+            self.patch(f);
+        }
+        let m = self.alloc()?;
+        let sid = self.consts.intern_str(msg);
+        self.load_const(m, Const::Str(sid), sp);
+        self.emit(Instr::unary(Op::Panic, m, 0), sp);
+
+        self.patch(to_end);
+        for j in pass_jumps {
+            self.patch(j);
+        }
+        Ok(())
+    }
+
     // ------------------------------------------------------------ 块
 
     /// 块的值写进 `dst`；块尾不是无分号值语句时写 `None`。
@@ -1401,20 +1438,11 @@ impl<'a> FnCompiler<'a> {
                     e.span,
                 );
 
-                // 成功直接跳到收尾（`Move dst, base`），失败落到 `Panic`。
-                let to_ok = self.jump(Op::JumpIf, base, e.span);
-                let m = self.alloc()?;
+                // 失败跳、成功顺序走到收尾 —— 与 `as` 走同一个 `assert_tail`，
+                // 两者严格对等（ADR-027 决定三）。
+                let fail = self.jump(Op::JumpIfNot, base, e.span);
                 let msg = format!("`has` 断言失败：这个值没有实现 {}", trait_name);
-                let msid = self.consts.intern_str(&msg);
-                self.load_const(m, Const::Str(msid), e.span);
-                self.emit(Instr::unary(Op::Panic, m, 0), e.span);
-                self.patch(to_ok);
-
-                // 和 `as` 一致：断言通过，交出的是**原值**，不是 bool。
-                // `as` 靠 `Move` 把值搬到 `dst`，这里同理。
-                if v != dst {
-                    self.emit(Instr::new(Op::Move, dst, v, 0, 0), e.span);
-                }
+                self.assert_tail(v, dst, vec![fail], Vec::new(), &msg, e.span)?;
 
                 self.expr_tys.insert(dst, vt);
             }
@@ -1533,27 +1561,9 @@ impl<'a> FnCompiler<'a> {
                         self.patch(done);
                     }
 
-                    if s != dst {
-                        self.emit(Instr::new(Op::Move, dst, s, 0, 0), e.span);
-                    }
-                    end_jumps.push(self.jump(Op::Jump, 0, e.span));
-
-                    // 失败分支：消息在编译期拼好，运行期只负责抛
-                    for f in fails {
-                        self.patch(f);
-                    }
-                    let m = self.alloc()?;
-                    let msg = format!(
-                        "`as` 断言失败：这个值不是 {}",
-                        target.ty.display()
-                    );
-                    let sid = self.consts.intern_str(&msg);
-                    self.load_const(m, Const::Str(sid), e.span);
-                    self.emit(Instr::unary(Op::Panic, m, 0), e.span);
-
-                    for j in end_jumps {
-                        self.patch(j);
-                    }
+                    // 收尾交给共用的 `assert_tail`：交原值、失败 panic。
+                    let msg = format!("`as` 断言失败：这个值不是 {}", target.ty.display());
+                    self.assert_tail(s, dst, fails, end_jumps, &msg, e.span)?;
                 }
 
                 // 静态类型从这里**重启**：`x as int` 之后就是 `int`，
