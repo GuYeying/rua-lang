@@ -4270,6 +4270,90 @@ fn method_on_the_wrong_builtin_type_is_a_check_error() {
 }
 
 #[test]
+fn array_map_filter_and_sort() {
+    // `map` / `filter` 产出新数组，`sort` 原地改（ADR-044）。
+    // 静态层推不出闭包的返回类型（形参没标注），所以元素类型是动态的 ——
+    // 读出来要 `as int`，这和 `for` 的元素是 `any` 是同一件事。
+    let (_, v) = run_graph_src(
+        "\
+fn twice(x: int) -> int { x * 2 }
+fn main() -> int {
+    let xs = [3, 1, 2];
+    let ys = xs.map(twice);            // 具名函数有标注，元素类型推得出
+    let big = ys.filter(|v| (v as int) > 2);
+    let zs = [5, 3, 9];
+    zs.sort();
+    let desc = [5, 3, 9];
+    desc.sort(|a, b| (b as int) - (a as int));
+    (ys[0] as int) + big.len() + (zs[0] as int) * 100 + (desc[0] as int) * 1000
+}
+",
+    );
+    match v {
+        Value::Int(i) => assert_eq!(i, 6 + 2 + 300 + 9000),
+        other => panic!("期望 int，实际 {other:?}"),
+    }
+}
+
+#[test]
+fn sort_rejects_mixed_elements_and_nan() {
+    for (src, want) in [
+        (
+            "fn main() { let a = [1, \"x\"]; a.sort(); }",
+            "既有数字又有字符串",
+        ),
+        ("fn main() { let a = [true]; a.sort(); }", "排不了 bool"),
+        (
+            "fn main() { let a = [0.0 / 0.0, 1.0]; a.sort(); }",
+            "遇到 NaN",
+        ),
+    ] {
+        let unit = graph_std_unit(src);
+        let mut vm = Vm::new();
+        rua::std::install(&mut vm);
+        let err = vm.call(&unit, "main::main").expect_err("应当运行时报错");
+        assert!(err.message.contains(want), "实际：{}", err.message);
+    }
+}
+
+#[test]
+fn sort_with_a_comparator_must_return_int() {
+    let inner = MemoryLoader::new(vec![(
+        "main".to_string(),
+        "fn main() { let a = [1, 2]; a.sort(|x, y| \"no\"); }".to_string(),
+    )]);
+    let loader = rua::StdLoader::new(Box::new(inner));
+    let mut ext = rua::ExternalSymbols::default();
+    rua::std::declare(&mut ext);
+    let graph = rua::load_module_graph_with("main", &loader, &ext);
+    let text = graph
+        .modules
+        .iter()
+        .flat_map(|m| m.diagnostics.iter().map(|d| d.message.clone()))
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(text.contains("比较函数要返回 int"), "实际：{text}");
+}
+
+#[test]
+fn split_lines_strips_crlf_and_the_trailing_newline() {
+    let (_, v) = run_graph_src(
+        "\
+fn main() -> int {
+    let a = \"x\\r\\ny\\n\";
+    let l = a.split_lines();
+    // 2 行（不是 3）：结尾的 \\n 不再多给一个空行，行尾的 \\r 已经去掉
+    l.len() * 100 + l[0].len() + l[1].len() * 10 + \"\".split_lines().len()
+}
+",
+    );
+    match v {
+        Value::Int(i) => assert_eq!(i, 200 + 1 + 10),
+        other => panic!("期望 int，实际 {other:?}"),
+    }
+}
+
+#[test]
 fn unknown_method_on_string_literal_says_so_at_check_time() {
     // 字符串字面量的接收者以前推不出类型，走了"方法名不在符号表里"的内部
     // 文案；现在 `static_ty_of` 认字面量，报的是人话。

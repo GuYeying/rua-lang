@@ -272,6 +272,12 @@ const BUILTIN_METHODS: &[&str] = &[
     "to_float",
     // `array.slice(1, 2)`（ADR-043）
     "slice",
+    // `xs.map(f)` / `xs.filter(f)` / `xs.sort()`（ADR-044）
+    "map",
+    "filter",
+    "sort",
+    // `"a\nb".split_lines()`（ADR-044）
+    "split_lines",
 ];
 
 /// `for` 每轮怎么调 `next`。

@@ -159,6 +159,9 @@ const STRING_HOSTS: &[HostDecl] = &[
     // 既慢又绕。`len` 按**字符**算（不是字节），和 `split("")` 的口径一致。
     HostDecl { name: "__std_string_len", params: &["string"], ret: Some("int") },
     HostDecl { name: "__std_string_substr", params: &["string", "int", "int"], ret: Some("string") },
+    // `s.split_lines()`（ADR-044）。`split("\n")` 会把 CRLF 的 `\r` 留在行尾、
+    // 还会在末尾多给一个空串 —— 这两件事每个读文件的人都要自己处理一遍。
+    HostDecl { name: "__std_string_split_lines", params: &["string"], ret: Some("array<string>") },
 ];
 
 #[cfg(feature = "std-time")]
@@ -199,6 +202,7 @@ fn string_method_of(host: &str) -> Option<(&'static str, &'static str)> {
         "__std_string_parse_float" => ("string", "parse_float"),
         "__std_string_len" => ("string", "len"),
         "__std_string_substr" => ("string", "substr"),
+        "__std_string_split_lines" => ("string", "split_lines"),
         _ => return None,
     })
 }
@@ -640,9 +644,35 @@ fn install_string(vm: &mut Vm) {
 
     both(
         vm,
-        "__std_string_trim",
-        "trim",
+        "__std_string_split_lines",
+        "split_lines",
         Rc::new(|vm: &mut Vm, args: &[Value]| {
+            let s = need_str(vm, "string.split_lines", &args[0])?;
+            // 口径（ADR-044）：
+            // - `\n` 分行，行尾的 `\r` 去掉（CRLF 读文件最常见）
+            // - 结尾的那个 `\n` 不再多产生一个空行（`"a\n"` 是 1 行）
+            // - 空串是 **0 行**，不是 `[""]`：`for line in "".split_lines()`
+            //   该什么都不做
+            // - 单独一个 `\r`（老 Mac）不当分隔符：现在没有这种文件
+            if s.is_empty() {
+                return Ok(vm.host_array(Vec::new()));
+            }
+            let mut parts: Vec<&str> = s.split('\n').collect();
+            if s.ends_with('\n') {
+                parts.pop();
+            }
+            let out: Vec<Value> = parts
+                .into_iter()
+                .map(|p| vm.host_string(p.strip_suffix('\r').unwrap_or(p)))
+                .collect();
+            Ok(vm.host_array(out))
+        }),
+    );
+
+    both(
+        vm,
+        "__std_string_trim",
+        "trim",        Rc::new(|vm: &mut Vm, args: &[Value]| {
             let s = need_str(vm, "string.trim", &args[0])?;
             let t = s.trim().to_string();
             Ok(vm.host_string(&t))

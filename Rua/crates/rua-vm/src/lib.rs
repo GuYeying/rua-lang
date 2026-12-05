@@ -2566,25 +2566,34 @@ fn null_access(&self, f: &Function, ip: usize) -> RuaError {
         let who = unit.symbol(name);
 
         // 先做参数个数检查，再动手 —— 半途改了一半才发现参数错是最难查的。
-        let want = match who {
-            "len" | "pop" => 0,
-            "push" | "contains" | "remove" => 1,
-            "insert" => 2,
-            other => return Err(self.err(
-                f,
-                ip,
-                ErrorKind::FieldNotFound,
-                format!(
-                    "array 没有方法 `{other}`（有：len / push / pop / contains / insert / remove）"
-                ),
-            )),
+        let want: (usize, usize) = match who {
+            "len" | "pop" => (0, 0),
+            // `sort()` 自然序，`sort(cmp)` 自定义比较器（ADR-044）
+            "sort" => (0, 1),
+            "push" | "contains" | "remove" | "map" | "filter" => (1, 1),
+            "insert" => (2, 2),
+            other => {
+                return Err(self.err(
+                    f,
+                    ip,
+                    ErrorKind::FieldNotFound,
+                    format!(
+                        "array 没有方法 `{other}`（有：len / push / pop / contains / insert / remove / map / filter / sort）"
+                    ),
+                ));
+            }
         };
-        if argc != want {
+        if argc < want.0 || argc > want.1 {
+            let asked = if want.0 == want.1 {
+                format!("{} 个参数", want.0)
+            } else {
+                format!("{}~{} 个参数", want.0, want.1)
+            };
             return Err(self.err(
                 f,
                 ip,
                 ErrorKind::Arity,
-                format!("`array.{who}` 需要 {want} 个参数，实际 {}", argc),
+                format!("`array.{who}` 需要 {asked}，实际 {argc}"),
             ));
         }
 
@@ -2667,7 +2676,212 @@ fn null_access(&self, f: &Function, ip: usize) -> RuaError {
                     None => Err(self.err(f, ip, ErrorKind::HostError, "array 引用已失效")),
                 }
             }
+            // `map` / `filter`（ADR-044）：元素一个个喂给脚本函数。
+            //
+            // 走 `run_nested`（VM 自己的重入路径，`print` 调 `fmt` 用的就是它），
+            // 不是宿主回调 —— 宿主函数那条路拿 `&mut Vm` 时没法再进解释器，
+            // 要做得先把 `Vm` 包进 `Rc<RefCell<_>>`，等于给每次方法调用加一层
+            // 运行期借用检查。
+            "map" | "filter" => {
+                let fv = self.stack[base + 1].clone();
+                let Value::Func(FuncRef(idx)) = fv else {
+                    return Err(self.err(
+                        f,
+                        ip,
+                        ErrorKind::TypeMismatch,
+                        format!(
+                            "`array.{who}(f)` 需要函数，这里是 {}",
+                            Self::value_type_name(&fv)
+                        ),
+                    ));
+                };
+                // 元素先整体拷出来：`run_nested` 要 `&mut self`，而 `arrays`
+                // 的不可变借用不能跨过它。`Value` 是 16 字节标签，拷贝很便宜。
+                let items: Vec<Value> = self.arrays.get(r).map(|v| v.to_vec()).unwrap_or_default();
+                let mut out: Vec<Value> = Vec::with_capacity(items.len());
+                for it in items {
+                    let got = self.run_nested(unit, idx as usize, vec![it.clone()])?;
+                    if who == "filter" {
+                        match got {
+                            Value::Bool(true) => out.push(it),
+                            Value::Bool(false) => {}
+                            other => {
+                                return Err(self.err(
+                                    f,
+                                    ip,
+                                    ErrorKind::TypeMismatch,
+                                    format!(
+                                        "`array.filter` 的函数要返回 bool，这里是 {}",
+                                        Self::value_type_name(&other)
+                                    ),
+                                ));
+                            }
+                        }
+                    } else {
+                        out.push(got);
+                    }
+                }
+                Ok(Value::Array(self.alloc_array(out)))
+            }
+            // `sort`（ADR-044）：**原地**改，返回 `None` —— 和 `push` 同一个约定。
+            // 先算出完整的新顺序再一次性写回：半途报错时原数组保持原样。
+            "sort" => {
+                let items: Vec<Value> = self.arrays.get(r).map(|v| v.to_vec()).unwrap_or_default();
+                let sorted = if argc == 0 {
+                    self.natural_sort(items, f, ip)?
+                } else {
+                    let fv = self.stack[base + 1].clone();
+                    let Value::Func(FuncRef(idx)) = fv else {
+                        return Err(self.err(
+                            f,
+                            ip,
+                            ErrorKind::TypeMismatch,
+                            format!(
+                                "`array.sort(cmp)` 需要函数，这里是 {}",
+                                Self::value_type_name(&fv)
+                            ),
+                        ));
+                    };
+                    // 二分**插入**排序：比较要进 VM 跑脚本，`sort_by` 的闭包
+                    // 里拿不到 `&mut self`。比较次数 O(n log n)，移动 O(n²)，
+                    // 但移动的是 16 字节的 `Value`，比一次解释器调用便宜得多。
+                    let mut sorted: Vec<Value> = Vec::with_capacity(items.len());
+                    for v in items {
+                        let (mut lo, mut hi) = (0usize, sorted.len());
+                        while lo < hi {
+                            let mid = (lo + hi) / 2;
+                            let c = self.call_cmp(unit, idx as usize, &v, &sorted[mid], f, ip)?;
+                            // 相等时插到后面 —— 这样是稳定排序
+                            if c < 0 {
+                                hi = mid;
+                            } else {
+                                lo = mid + 1;
+                            }
+                        }
+                        sorted.insert(lo, v);
+                    }
+                    sorted
+                };
+                match self.arrays.get_mut(r) {
+                    Some(vec) => {
+                        *vec = sorted;
+                        Ok(Value::None)
+                    }
+                    None => Err(self.err(f, ip, ErrorKind::HostError, "array 引用已失效")),
+                }
+            }
             _ => unreachable!("want 已经穷举过方法名"),
+        }
+    }
+
+    /// `array.sort()` 的自然序（ADR-044）。
+    ///
+    /// 数字一起排（`int` 与 `float` 按值比），字符串按字典序排；**不跨类混排**
+    /// —— `[1, "a"]` 报错，而不是给出一个"先数字后字符串"之类的任意顺序：
+    /// 那种顺序没有语义，只会把写错的数据藏起来。
+    ///
+    /// 用 `sort_by` 而不是手写：这里没有回调，不需要 `&mut self`。
+    fn natural_sort(
+        &self,
+        items: Vec<Value>,
+        f: &Function,
+        ip: usize,
+    ) -> Result<Vec<Value>, RuaError> {
+        /// 排序键。先把每个元素折算成键，键之间才是全序 —— 检查与排序
+        /// 分成两步，排序里就不需要再容错了。
+        enum Key {
+            I(i64),
+            F(f64),
+            S(String),
+        }
+
+        let mut keyed: Vec<(Key, Value)> = Vec::with_capacity(items.len());
+        let mut nums = 0usize;
+        let mut strs = 0usize;
+        for v in items {
+            let k = match &v {
+                Value::Int(i) => {
+                    nums += 1;
+                    Key::I(*i)
+                }
+                Value::Float(x) => {
+                    // NaN 和谁都不相等，排不出确定顺序 —— 报错比随便给一个顺序好
+                    if x.is_nan() {
+                        return Err(self.err(
+                            f,
+                            ip,
+                            ErrorKind::TypeMismatch,
+                            "`array.sort()` 遇到 NaN：它和任何数都不相等，没有确定的顺序",
+                        ));
+                    }
+                    nums += 1;
+                    Key::F(*x)
+                }
+                Value::Str(_) => {
+                    strs += 1;
+                    Key::S(self.host_text(&v).unwrap_or("").to_string())
+                }
+                other => {
+                    return Err(self.err(
+                        f,
+                        ip,
+                        ErrorKind::TypeMismatch,
+                        format!(
+                            "`array.sort()` 排不了 {}：元素要是数字或字符串，\
+                             要自定义顺序就写 `array.sort(cmp)`",
+                            Self::value_type_name(other)
+                        ),
+                    ));
+                }
+            };
+            keyed.push((k, v));
+        }
+        if nums > 0 && strs > 0 {
+            return Err(self.err(
+                f,
+                ip,
+                ErrorKind::TypeMismatch,
+                "`array.sort()` 里既有数字又有字符串：只能排同一类，\
+                 要自定义顺序就写 `array.sort(cmp)`",
+            ));
+        }
+
+        let by_num = |a: f64, b: f64| a.partial_cmp(&b).unwrap_or(std::cmp::Ordering::Equal);
+        keyed.sort_by(|(a, _), (b, _)| match (a, b) {
+            (Key::I(x), Key::I(y)) => x.cmp(y),
+            (Key::S(x), Key::S(y)) => x.cmp(y),
+            (Key::I(x), Key::F(y)) => by_num(*x as f64, *y),
+            (Key::F(x), Key::I(y)) => by_num(*x, *y as f64),
+            (Key::F(x), Key::F(y)) => by_num(*x, *y),
+            // 跨类在预检查里已经报掉了；真走到这里是逻辑错误，不是数据错误
+            _ => std::cmp::Ordering::Equal,
+        });
+        Ok(keyed.into_iter().map(|(_, v)| v).collect())
+    }
+
+    /// 跑一次比较器，只取符号：脚本写 `|a, b| a - b` 也行、按 `Ord::cmp`
+    /// 的约定给 `-1 / 0 / 1` 也行，VM 只关心"负 / 零 / 正"。
+    fn call_cmp(
+        &mut self,
+        unit: &Unit,
+        idx: usize,
+        a: &Value,
+        b: &Value,
+        f: &Function,
+        ip: usize,
+    ) -> Result<i64, RuaError> {
+        let got = self.run_nested(unit, idx, vec![a.clone(), b.clone()])?;
+        match got {
+            Value::Int(i) => Ok(i.signum()),
+            other => Err(self.err(
+                f,
+                ip,
+                ErrorKind::TypeMismatch,
+                format!(
+                    "`array.sort(cmp)` 的比较函数要返回 int，这里是 {}",
+                    Self::value_type_name(&other)
+                ),
+            )),
         }
     }
 

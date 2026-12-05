@@ -2507,25 +2507,29 @@ impl FnScope<'_, '_> {
                     _ => None,
                 };
                 let arity = match name {
-                    "len" | "pop" => 0,
-                    "push" | "contains" | "remove" => 1,
-                    "insert" => 2,
+                    "len" | "pop" => (0, 0),
+                    // `sort()` 自然序，`sort(cmp)` 自定义比较器（ADR-044）
+                    "sort" => (0, 1),
+                    "push" | "contains" | "remove" | "map" | "filter" => (1, 1),
+                    "insert" => (2, 2),
                     _ => {
                         self.owner.error(
                             format!(
-                                "array 没有方法 `{name}`（有：len / push / pop / contains / insert / remove）"
+                                "array 没有方法 `{name}`（有：len / push / pop / contains / insert / remove / map / filter / sort）"
                             ),
                             recv.span,
                         );
                         return TyRef::new(Ty::Dynamic);
                     }
                 };
-                if got.len() != arity {
+                if got.len() < arity.0 || got.len() > arity.1 {
+                    let want = if arity.0 == arity.1 {
+                        format!("{} 个参数", arity.0)
+                    } else {
+                        format!("{}~{} 个参数", arity.0, arity.1)
+                    };
                     self.owner.error(
-                        format!(
-                            "`array.{name}` 需要 {arity} 个参数，实际传了 {} 个",
-                            got.len()
-                        ),
+                        format!("`array.{name}` 需要 {want}，实际传了 {} 个", got.len()),
                         recv.span,
                     );
                     return TyRef::new(Ty::Dynamic);
@@ -2538,6 +2542,18 @@ impl FnScope<'_, '_> {
                         "insert" => self.check_value(&got[1], &want, at(1), "参数"),
                         _ => {}
                     }
+                }
+                // `map` / `filter` / `sort(cmp)` 要的是函数，别的一律报
+                if matches!(name, "map" | "filter" | "sort")
+                    && let Some(g) = got.first()
+                    && !matches!(g.ty, Ty::Func(_))
+                    && !g.ty.is_dynamic()
+                {
+                    self.owner.error(
+                        format!("`{name}` 需要函数，这里是 {}", g.ty.display()),
+                        at(0),
+                    );
+                    return TyRef::new(Ty::Dynamic);
                 }
                 let elem_ref = |e: &Option<Ty>| match e {
                     Some(e) => TyRef {
@@ -2556,6 +2572,68 @@ impl FnScope<'_, '_> {
                         Some(e) => TyRef::new(e.clone()),
                         None => TyRef::new(Ty::Dynamic),
                     },
+                    // `sort` 原地改，没有返回值（和 `push` 同一个约定）。
+                    // 比较器可选：给了就要求 `fn(T, T) -> int`（和 `Ord::cmp`
+                    // 同口径，负数 / 0 / 正数表示大小）。
+                    "sort" => {
+                        if let Some(g) = got.first()
+                            && let Ty::Func(Some(ft)) = &g.ty
+                        {
+                            if *ft.ret != Ty::Int && !ft.ret.is_dynamic() {
+                                self.owner.error(
+                                    format!(
+                                        "比较函数要返回 int（负数 / 0 / 正数），这里是 {}",
+                                        ft.ret.display()
+                                    ),
+                                    at(0),
+                                );
+                            }
+                            // 元素类型是实参，形参是期望
+                            if let Some(e) = &elem {
+                                for p in &ft.params {
+                                    self.check_value(
+                                        &TyRef::new(e.clone()),
+                                        &TyRef::new(p.clone()),
+                                        at(0),
+                                        "比较函数的参数",
+                                    );
+                                }
+                            }
+                        }
+                        TyRef::new(Ty::None)
+                    }
+                    // `map` 的元素类型取**函数返回值的推导结果**：`xs.map(|x|
+                    // x + 1)` 里闭包的返回类型推不出（形参没标注），所以这里
+                    // 通常退成 `array`；写成 `xs.map(f)`、`f` 有标注时就能推。
+                    "map" => match got.first().and_then(|g| match &g.ty {
+                        Ty::Func(Some(ft)) => Some(ft.ret.as_ref().clone()),
+                        _ => None,
+                    }) {
+                        Some(ret) if !ret.is_dynamic() => {
+                            TyRef::new(Ty::ArrayOf(Box::new(ret)))
+                        }
+                        _ => TyRef::new(Ty::Array),
+                    },
+                    // `filter` 元素类型不变，只要求函数返回 bool
+                    "filter" => {
+                        if let Some(g) = got.first()
+                            && let Ty::Func(Some(ft)) = &g.ty
+                            && *ft.ret != Ty::Bool
+                            && !ft.ret.is_dynamic()
+                        {
+                            self.owner.error(
+                                format!(
+                                    "`filter` 的函数要返回 bool，这里是 {}",
+                                    ft.ret.display()
+                                ),
+                                at(0),
+                            );
+                        }
+                        match &elem {
+                            Some(e) => TyRef::new(Ty::ArrayOf(Box::new(e.clone()))),
+                            None => TyRef::new(Ty::Array),
+                        }
+                    }
                     _ => TyRef::new(Ty::Dynamic),
                 }
             }
