@@ -963,17 +963,15 @@ impl<'a> FnCompiler<'a> {
                 let Some(idx) = self.index.resolve(p) else {
                     // enum 名写对了、变体名写错时，报"没有这个变体"比"未知的函数"
                     // 有用得多
-                    if p.segments.len() == 2 {
-                        if let Some(info) = self.symbols.enum_info(&p.segments[0]) {
-                            let have: Vec<&str> =
-                                info.variants.iter().map(|v| v.name.as_str()).collect();
-                            return Err(CompileError::new(format!(
-                                "enum `{}` 没有变体 `{}`（它有：{}）",
-                                p.segments[0],
-                                p.segments[1],
-                                have.join(", ")
-                            )));
-                        }
+                    if let Some((en, var)) = split_variant(&p.segments)
+                        && let Some(info) = self.symbols.enum_info(&en)
+                    {
+                        let have: Vec<&str> =
+                            info.variants.iter().map(|v| v.name.as_str()).collect();
+                        return Err(CompileError::new(format!(
+                            "enum `{en}` 没有变体 `{var}`（它有：{}）",
+                            have.join(", ")
+                        )));
                     }
                     return Err(CompileError::new(format!(
                         "未知的名字 `{}`（既不是局部变量，也不是可见的函数）",
@@ -1815,13 +1813,13 @@ impl<'a> FnCompiler<'a> {
             //
             // 必须在 `resolve` 之前拦 —— 走到 `resolve` 只会得到"未知函数"，
             // 而写对变体名的人最不需要这句话。
-            if path.segments.len() == 2 {
+            if let Some((en, v)) = split_variant(&path.segments) {
                 let hit = self
-                    .symbols
-                    .enum_variant(&path.segments[0], &path.segments[1])
-                    .map(|(f, v)| (f.to_string(), v.name.clone(), v.tag, v.shape.clone()));
-                if let Some((full, vname, tag, shape)) = hit {
-                    let q = format!("{}::{vname}", path.segments[0]);
+                    .types
+                    .enum_variant_info(&en, v)
+                    .map(|(ti, tag, info)| (ti, tag, info.name.clone(), info.shape.clone()));
+                if let Some((ti, tag, vname, shape)) = hit {
+                    let q = format!("{en}::{vname}");
                     match &shape {
                         rua_analysis::VariantShape::Unit => {
                             return Err(CompileError::new(format!(
@@ -1841,9 +1839,6 @@ impl<'a> FnCompiler<'a> {
                                     args.len()
                                 )));
                             }
-                            let ti = self.types.by_name(&full).ok_or_else(|| {
-                                CompileError::new(format!("enum `{full}` 没有 descriptor"))
-                            })?;
                             self.variant_tuple(dst, ti, tag, args, span)?;
                             return Ok(());
                         }
@@ -2068,21 +2063,18 @@ impl<'a> FnCompiler<'a> {
         //
         // 放在"把路径当类型名"之前：`qualify_type_name("Msg::Move")` 只会得到
         // 一个不存在的类型，报「未知类型 `Msg::Move`」—— 但用户写的是对的。
-        if path.segments.len() == 2 {
+        if let Some((en, v)) = split_variant(&path.segments) {
             let hit = self
-                .symbols
-                .enum_variant(&path.segments[0], &path.segments[1])
-                .map(|(f, v)| (f.to_string(), v.name.clone(), v.tag, v.shape.clone()));
-            if let Some((en_full, vname, tag, shape)) = hit {
-                let q = format!("{}::{vname}", path.segments[0]);
+                .types
+                .enum_variant_info(&en, v)
+                .map(|(ti, tag, info)| (ti, tag, info.name.clone(), info.shape.clone()));
+            if let Some((ti, tag, vname, shape)) = hit {
+                let q = format!("{en}::{vname}");
                 if !matches!(shape, rua_analysis::VariantShape::Struct(_)) {
                     return Err(CompileError::new(format!(
                         "变体 `{q}` 不是结构变体，要用 `({q} 的位置载荷)` 构造"
                     )));
                 }
-                let ti = self.types.by_name(&en_full).ok_or_else(|| {
-                    CompileError::new(format!("enum `{en_full}` 没有 descriptor"))
-                })?;
                 return self.variant_struct(dst, ti, tag, &vname, fields, span);
             }
         }
@@ -2137,14 +2129,14 @@ impl<'a> FnCompiler<'a> {
 
     /// `Suit::Hearts` → `(类型下标, tag)`。不是 enum 变体就 `None`。
     ///
-    /// 只认两段：`a::Suit::Hearts`（模块里的 enum）现在 parser 会把路径切成
-    /// 三段，`HERE` 先不处理 —— 那种写法要么在 `mod a` 里写 `Suit::Hearts`，
-    /// 要么 `use a::Suit;` 之后写短名，两条路都是两段。
+    /// 末段是变体，前面所有段是 enum 名：`a::Suit::Hearts`、`std::result::Result::Ok`
+    /// 都能落到这里。enum 名用 `.` 连接去查 `Types` 的表，拼不到再退末段。
     fn enum_variant_of_path(&self, p: &Path) -> Option<(usize, u32)> {
-        if p.segments.len() != 2 {
-            return None;
-        }
-        self.types.enum_variant_of(&p.segments[0], &p.segments[1])
+        let (en, v) = split_variant(&p.segments)?;
+        self.types.enum_variant_of(&en, v).or_else(|| {
+            let short = en.rsplit("::").next().unwrap_or(&en);
+            self.types.enum_variant_of(short, v)
+        })
     }
 
     /// enum 值构造的第一半：建对象。
@@ -2536,11 +2528,7 @@ impl<'a> FnCompiler<'a> {
             PatternKind::Path(path) => {
                 // `Msg::Quit`：判 tag，不判"是不是这个类型" —— 整个 enum 的
                 // 类型是 `IsType` 能判的，但这里要的是"哪个变体"。
-                if path.segments.len() == 2
-                    && let Some((ti, tag)) =
-                        self.types
-                            .enum_variant_of(&path.segments[0], &path.segments[1])
-                {
+                if let Some((ti, tag)) = self.enum_variant_of_path(path) {
                     return self.enum_tag_miss(s, ti, tag, sp, misses);
                 }
                 let name = path.segments.join("::");
@@ -2558,13 +2546,7 @@ impl<'a> FnCompiler<'a> {
             // 去重的并集，`$0` 在任何一个元组变体里都指第一个载荷。
             PatternKind::Variant { path, items } => {
                 let q = path.segments.join("::");
-                let hit = if path.segments.len() == 2 {
-                    self.types
-                        .enum_variant_of(&path.segments[0], &path.segments[1])
-                } else {
-                    None
-                };
-                let Some((ti, tag)) = hit else {
+                let Some((ti, tag)) = self.enum_variant_of_path(path) else {
                     return Err(CompileError::new(format!(
                         "`{q}` 不是 enum 变体（要写 `枚举::变体(...)`）"
                     )));
@@ -2638,13 +2620,10 @@ impl<'a> FnCompiler<'a> {
                 //
                 // 和下面 struct 解构的区别只有一处：先判 tag。字段读取完全
                 // 一样，因为 enum 的字段区就是按名字查的。
-                let hit = if path.segments.len() == 2 {
-                    self.types
-                        .enum_variant_of(&path.segments[0], &path.segments[1])
-                } else {
-                    None
-                };
+                let hit = self.enum_variant_of_path(path);
                 if let Some((ti, tag)) = hit {
+                    // 进来时 `segments.len() >= 2`（否则 `hit` 是 None）
+                    let en = path.segments[..path.segments.len() - 1].join("::");
                     let desc = self.types.descs[ti];
                     for f in fields {
                         if !desc
@@ -2653,8 +2632,8 @@ impl<'a> FnCompiler<'a> {
                             .any(|d| self.names.name_of(d.name) == Some(f.name.as_str()))
                         {
                             return Err(CompileError::new(format!(
-                                "enum `{}` 没有字段 `{}`",
-                                path.segments[0], f.name
+                                "enum `{en}` 没有字段 `{}`",
+                                f.name
                             )));
                         }
                     }
@@ -2854,6 +2833,17 @@ fn pat_has_binding(p: &Pattern) -> bool {
         }),
         _ => false,
     }
+}
+
+/// 把路径段拆成 `(enum 名, 变体名)`：末段是变体，前面拼成 enum 名（`::` 连接）。
+///
+/// 段数不足 2 返回 `None` —— 单段大写名是类型模式，不是变体。
+fn split_variant(segs: &[String]) -> Option<(String, &str)> {
+    let n = segs.len();
+    if n < 2 {
+        return None;
+    }
+    Some((segs[..n - 1].join("::"), segs[n - 1].as_str()))
 }
 
 fn ends_with_value(b: &Block) -> bool {

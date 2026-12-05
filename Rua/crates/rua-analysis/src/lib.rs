@@ -206,7 +206,7 @@ pub struct FieldInfo {
     pub span: Span,
 }
 
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct EnumInfo {
     pub variants: Vec<VariantInfo>,
     pub span: Span,
@@ -373,6 +373,12 @@ pub struct ExternalSymbols {
     /// `structs` 只存名字和位置；少了字段类型，`p.x` 在别的模块里推不出类型，
     /// 严格检查下就成了"类型未知"。
     pub fields: HashMap<String, Vec<FieldInfo>>,
+    /// 跨模块 enum 的**完整**变体表（限定名与裸名各一份键）。
+    ///
+    /// `structs` 里也登记了 enum 的名字（只为让 `is_struct` 认得它），
+    /// 但变体、载荷、tag 都在这里 —— 少了这张表，别的模块里
+    /// `Result::Ok(x)` 构造不了，`match` 也认不出变体。
+    pub enums: HashMap<String, EnumInfo>,
     /// 跨模块方法签名，键是 `类型::方法`（限定名与裸名各一份）。
     ///
     /// `p.tag()` 里 `p` 来自别的模块时，`symbols.impls` 是本模块的，查不到，

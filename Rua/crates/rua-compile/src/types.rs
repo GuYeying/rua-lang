@@ -77,6 +77,12 @@ pub struct Types {
     /// 那么 `as Suit::Hearts`、`let x: Suit::Hearts = ...` 都会被误放行。
     /// enum 名同时登记全名与末段（和 `index` 一致的规则）。
     enum_variant: HashMap<(String, String), (usize, u32)>,
+    /// enum 的完整表（全名与末段各一份），给 emit 判断变体形状与写报错文案。
+    ///
+    /// `enum_variant` 只够定位 `(类型, tag)`；"这个变体是单元 / 元组 / 结构、
+    /// 要几个载荷"必须回到声明本身。跨模块（`std.result` 的 `Result`）尤其
+    /// 必要 —— 那些变体不在本模块的 `Symbols` 里。
+    enum_infos: HashMap<String, rua_analysis::EnumInfo>,
 }
 
 impl Types {
@@ -106,6 +112,25 @@ impl Types {
                     .get(&(short.to_string(), variant.to_string()))
                     .copied()
             })
+    }
+
+    /// 变体的完整信息：`(类型下标, tag, 变体)`。
+    ///
+    /// `enum_variant_of` 只给 `(ti, tag)`，判断"单元 / 元组 / 结构、要几个载荷"
+    /// 得回到声明。跨模块（`std.result` 的 `Result`）时本模块 `Symbols` 里
+    /// 根本没有这个 enum，只能走这张全程序表。
+    pub fn enum_variant_info(
+        &self,
+        enum_name: &str,
+        variant: &str,
+    ) -> Option<(usize, u32, &rua_analysis::VariantInfo)> {
+        let (ti, tag) = self.enum_variant_of(enum_name, variant)?;
+        let short = enum_name.rsplit("::").next().unwrap_or(enum_name);
+        let info = self
+            .enum_infos
+            .get(enum_name)
+            .or_else(|| self.enum_infos.get(short))?;
+        info.variant(variant).map(|v| (ti, tag, v))
     }
 
     /// 这个类型下标是不是 enum。
@@ -268,6 +293,7 @@ pub fn build(
     // 用 `descs.len()` 会全是 0（descs 要到第二遍才填），那是很难查的错位。
     let mut pending: Vec<(usize, String, String, String, Pending<'_>)> = Vec::new();
     let mut enum_variant: HashMap<(String, String), (usize, u32)> = HashMap::new();
+    let mut enum_infos: HashMap<String, rua_analysis::EnumInfo> = HashMap::new();
     for (mi, (logical, symbols)) in modules.iter().enumerate() {
         for (name, info) in &symbols.structs {
             let (short, full) = split_name(logical, name);
@@ -289,6 +315,8 @@ pub fn build(
                 enum_variant.insert((full.clone(), v.name.clone()), (at, v.tag));
                 enum_variant.insert((short.clone(), v.name.clone()), (at, v.tag));
             }
+            enum_infos.insert(full.clone(), info.clone());
+            enum_infos.insert(short.clone(), info.clone());
             pending.push((mi, logical.to_string(), short, full, Pending::Enum(info)));
         }
     }
@@ -425,6 +453,7 @@ pub fn build(
             index,
             op_param,
             enum_variant,
+            enum_infos,
         },
         names,
     ))

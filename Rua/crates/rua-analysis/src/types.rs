@@ -27,7 +27,8 @@ use rua_syntax::ast::{
 use rua_syntax::{Diagnostic, Span};
 
 use crate::{
-    ExternalSymbols, FnSig, KnownTypes, MethodSig, Symbols, TypeAliasInfo, VariantShape, short_name,
+    EnumInfo, ExternalSymbols, FnSig, KnownTypes, MethodSig, Symbols, TypeAliasInfo, VariantInfo,
+    VariantShape, short_name,
 };
 
 // ---------------------------------------------------------------- 类型
@@ -732,6 +733,58 @@ impl<'a> Infer<'a> {
         });
     }
 
+    /// 查 enum 的完整变体表：本模块 → 外部表（依赖模块 / 标准库）。
+    ///
+    /// 和 `struct_fields` 同一套顺序：全名 → 裸名 → 外部全名 → 外部裸名 →
+    /// 末段唯一匹配。
+    fn enum_info(&self, name: &str) -> Option<&EnumInfo> {
+        if let Some(e) = self.symbols.enums.get(name) {
+            return Some(e);
+        }
+        let short = last_seg(name);
+        if let Some(e) = self.symbols.enums.get(short) {
+            return Some(e);
+        }
+        if let Some(e) = self.external.enums.get(name) {
+            return Some(e);
+        }
+        if let Some(e) = self.external.enums.get(short) {
+            return Some(e);
+        }
+        let mut hit: Option<&EnumInfo> = None;
+        for (k, v) in &self.symbols.enums {
+            if last_seg(k) == short {
+                if hit.is_some() {
+                    return None;
+                }
+                hit = Some(v);
+            }
+        }
+        hit
+    }
+
+    /// `Result::Ok` → `(enum 全名, 变体)`；不是 enum 变体就 `None`。
+    ///
+    /// 返回 owned：外部表的键和变体分属两张 `HashMap`，借出来要绕开
+    /// 生命周期，编译期克隆一次不值得省。
+    fn enum_variant(&self, enum_name: &str, variant: &str) -> Option<(String, VariantInfo)> {
+        if let Some((k, v)) = self.symbols.enum_variant(enum_name, variant) {
+            return Some((k.to_string(), v.clone()));
+        }
+        let short = last_seg(enum_name);
+        // 裸名优先：源码里写的就是短名，报错信息也用得到它
+        if let Some(info) = self.external.enums.get(short)
+            && let Some(v) = info.variant(variant)
+        {
+            return Some((short.to_string(), v.clone()));
+        }
+        self.external
+            .enums
+            .iter()
+            .find(|(k, _)| last_seg(k) == short)
+            .and_then(|(k, info)| info.variant(variant).map(|v| (k.clone(), v.clone())))
+    }
+
     /// 已知类型名时取 struct 字段类型。**字段不存在就报**（以前静默返回
     /// `Dynamic`，于是 `p.xx` 拼错也要等运行期才炸）。
     fn field_type(&mut self, ty: &Ty, field: &str, span: Span) -> Ty {
@@ -769,7 +822,7 @@ impl<'a> Infer<'a> {
             // "用户忘了判 tag"藏进运行期。半强类型的规矩是"标了才管"，
             // 这里推不出来就不标。
             None => {
-                let in_enum = self.symbols.enum_info(name).map(|info| {
+                let in_enum = self.enum_info(name).map(|info| {
                     info.variants.iter().any(|v| {
                         (0..v.shape.arity())
                             .any(|i| v.shape.field_name(i).as_deref() == Some(field))
@@ -922,6 +975,20 @@ fn is_catch_all(p: &rua_syntax::ast::Pattern) -> bool {
     }
 }
 
+/// 把 `Msg::Quit` / `geometry::Msg::Quit` 拆成 `("Msg"` / `"geometry::Msg"`, `"Quit"`)。
+///
+/// **最后一段是变体，前面所有段是 enum 名**（可能带模块前缀）。段数不足 2
+/// 返回 `None` —— 单段大写名是类型模式，不是变体。
+///
+/// 用 `::` 连接：`Symbols::enums` 的 key 与 `short_name` 都按 `::` 切分。
+fn variant_path(path: &rua_syntax::ast::Path) -> Option<(String, &str)> {
+    let n = path.segments.len();
+    if n < 2 {
+        return None;
+    }
+    Some((path.segments[..n - 1].join("::"), path.segments[n - 1].as_str()))
+}
+
 /// 一个模式在某个 enum 上覆盖到多少变体。
 enum Coverage {
     /// 全覆盖：`_`、`v`，或或模式里含一个全覆盖的。
@@ -932,10 +999,12 @@ enum Coverage {
 
 /// 路径是不是这个 enum 的变体，是就返回 tag。
 ///
-/// 只认两段（`Msg::Quit`）：单段小写 `q` 在语法层已是 `Binding`，
-/// 单段大写 `Point` 是 struct 名，都不能当变体算。
+/// 末段是变体名，前面的段是 enum 的名字：`Msg::Quit`、`m::E::A`、
+/// `result::Result::Ok` 都算 —— 段数不设上限，enum 可能定义在别的模块里。
+/// 单段小写 `q` 在语法层已是 `Binding`，单段大写 `Point` 是 struct 名，
+/// 都不能当变体算。
 fn variant_tag(path: &rua_syntax::ast::Path, variants: &[(String, u32)]) -> Option<u32> {
-    if path.segments.len() != 2 {
+    if path.segments.len() < 2 {
         return None;
     }
     let last = path.segments.last()?;
@@ -1189,9 +1258,8 @@ impl FnScope<'_, '_> {
                 // 由 emit 拼成 `Object { desc: Suit, $tag: k }`。
                 // 多段路径还可能是 `mod::fn`（函数值），那两种都不是，落到下面
                 // 退回 `Dynamic`，让 emit 按原来的"未知名字"报错。
-                if p.segments.len() == 2 {
-                    let (en, var) = (&p.segments[0], &p.segments[1]);
-                    if let Some((full, _)) = self.owner.symbols.enum_variant(en, var) {
+                if let Some((en, var)) = variant_path(p) {
+                    if let Some((full, _)) = self.owner.enum_variant(&en, var) {
                         return TyRef::new(Ty::Named(full.to_string()));
                     }
                 }
@@ -1413,14 +1481,13 @@ impl FnScope<'_, '_> {
                     //
                     // 放在函数之后：用户真写了个 `mod Msg { fn Move }` 时，
                     // 函数优先（和 `reflect::name` 的优先级规则一致）。
-                    if p.segments.len() == 2 {
+                    if let Some((en, v)) = variant_path(p) {
                         let hit = self
                             .owner
-                            .symbols
-                            .enum_variant(&p.segments[0], &p.segments[1])
-                            .map(|(f, v)| (f.to_string(), v.name.clone(), v.shape.clone()));
+                            .enum_variant(&en, v)
+                            .map(|(f, v)| (f, v.name, v.shape));
                         if let Some((en_full, vname, shape)) = hit {
-                            let q = format!("{}::{vname}", p.segments[0]);
+                            let q = format!("{en}::{vname}");
                             match &shape {
                                 VariantShape::Unit => self.owner.error(
                                     format!("`{q}` 是 enum 变体，不是函数：去掉括号直接写 `{q}`"),
@@ -1580,12 +1647,11 @@ impl FnScope<'_, '_> {
                 // 必须先于"把路径当类型名"那一步：`qualify("Msg::Move")` 会
                 // 得到一个不存在的类型名，`struct_field_tys` 查不到，于是静默
                 // 放行成 `Ty::Named("Msg::Move")` —— 那个类型的值永远造不出来。
-                if path.segments.len() == 2 {
+                if let Some((en, v)) = variant_path(path) {
                     let hit = self
                         .owner
-                        .symbols
-                        .enum_variant(&path.segments[0], &path.segments[1])
-                        .map(|(f, v)| (f.to_string(), v.name.clone(), v.shape.clone()));
+                        .enum_variant(&en, v)
+                        .map(|(f, v)| (f, v.name, v.shape));
                     if let Some((en_full, vname, shape)) = hit {
                         if let VariantShape::Struct(fs) = &shape {
                             for f in fields {
@@ -1596,10 +1662,7 @@ impl FnScope<'_, '_> {
                                         self.check_value(&v, &want, f.value.span, "字段");
                                     }
                                     None => self.owner.error(
-                                        format!(
-                                            "enum 变体 `{}::{vname}` 没有字段 `{}`",
-                                            path.segments[0], f.name
-                                        ),
+                                        format!("enum 变体 `{en}::{vname}` 没有字段 `{}`", f.name),
                                         f.span,
                                     ),
                                 }
@@ -1612,8 +1675,7 @@ impl FnScope<'_, '_> {
                             if !missing.is_empty() {
                                 self.owner.error(
                                     format!(
-                                        "enum 变体 `{}::{vname}` 缺少字段 {}",
-                                        path.segments[0],
+                                        "enum 变体 `{en}::{vname}` 缺少字段 {}",
                                         missing.join(", ")
                                     ),
                                     e.span,
@@ -1622,8 +1684,7 @@ impl FnScope<'_, '_> {
                         } else {
                             self.owner.error(
                                 format!(
-                                    "enum 变体 `{}::{vname}` 不是结构变体，要用 `(...)` 构造",
-                                    path.segments[0]
+                                    "enum 变体 `{en}::{vname}` 不是结构变体，要用 `(...)` 构造"
                                 ),
                                 e.span,
                             );
@@ -1719,7 +1780,7 @@ impl FnScope<'_, '_> {
                     // 但 `Msg?` 不行 —— 它可能是 `None`，那是变体表之外的另一个值；
                     // `any` 更不行，静态根本不知道里头是什么。
                     let target = match (&s.ty, s.nullable) {
-                        (Ty::Named(n), false) => self.owner.symbols.enum_info(n).map(|e| {
+                        (Ty::Named(n), false) => self.owner.enum_info(n).map(|e| {
                             let vs: Vec<(String, u32)> =
                                 e.variants.iter().map(|v| (v.name.clone(), v.tag)).collect();
                             (n.clone(), vs)
@@ -1969,12 +2030,11 @@ impl FnScope<'_, '_> {
                 let name = path.segments.join("::");
                 // `Msg::Quit`：enum 单元变体。它匹配的是**值**，不是类型，
                 // 所以不能走下面"类型模式"那条路（那条会用 `IsType` 比类型）。
-                if path.segments.len() == 2 {
+                if let Some((en, var)) = variant_path(path) {
                     let hit = self
                         .owner
-                        .symbols
-                        .enum_variant(&path.segments[0], &path.segments[1])
-                        .map(|(f, v)| (f.to_string(), v.shape.clone()));
+                        .enum_variant(&en, var)
+                        .map(|(f, v)| (f, v.shape));
                     if let Some((en_full, shape)) = hit {
                         if shape != VariantShape::Unit {
                             self.owner.error(
@@ -1999,23 +2059,22 @@ impl FnScope<'_, '_> {
                         .with_note("`dyn Shape` 匹配\"实现了 Shape 的\"；具体类型直接写 `Sq`"),
                     );
                 } else {
-                    // 首段是 enum、变体名拼错：报得具体一点
-                    let have = if path.segments.len() == 2 {
-                        self.owner.symbols.enum_info(&path.segments[0]).map(|info| {
+                    // enum 名对了、变体名拼错：报得具体一点
+                    let have = variant_path(path).and_then(|(en, _)| {
+                        self.owner.enum_info(&en).map(|info| {
                             info.variants
                                 .iter()
                                 .map(|v| v.name.clone())
                                 .collect::<Vec<String>>()
                         })
-                    } else {
-                        None
-                    };
+                    });
+                    let names = variant_path(path).unwrap_or_default();
                     match have {
                         Some(have) => self.owner.error(
                             format!(
                                 "enum `{}` 没有变体 `{}`（它有：{}）",
-                                path.segments[0],
-                                path.segments[1],
+                                names.0,
+                                names.1,
                                 have.join(", ")
                             ),
                             p.span,
@@ -2036,13 +2095,11 @@ impl FnScope<'_, '_> {
             // 少绑一个会让后面的载荷静默变成"读不到"。
             PatternKind::Variant { path, items } => {
                 let q = path.segments.join("::");
-                let hit = if path.segments.len() == 2 {
-                    self.owner.symbols
-                        .enum_variant(&path.segments[0], &path.segments[1])
-                        .map(|(f, v)| (f.to_string(), v.name.clone(), v.shape.clone()))
-                } else {
-                    None
-                };
+                let hit = variant_path(path).and_then(|(en, v)| {
+                    self.owner
+                        .enum_variant(&en, v)
+                        .map(|(f, v)| (f, v.name, v.shape))
+                });
                 let Some((en_full, vname, shape)) = hit else {
                     self.owner.error(
                         format!("`{q}` 不是 enum 变体（要写 `枚举::变体(...)`）"),
@@ -2097,12 +2154,11 @@ impl FnScope<'_, '_> {
             PatternKind::Struct { path, fields, .. } => {
                 // `Msg::Point { x, y }`：enum 的结构变体。
                 // 字段类型来自变体声明，不是 struct 表 —— 这两张表互不相干。
-                if path.segments.len() == 2 {
+                if let Some((en, v)) = variant_path(path) {
                     let hit = self
                         .owner
-                        .symbols
-                        .enum_variant(&path.segments[0], &path.segments[1])
-                        .map(|(f, v)| (f.to_string(), v.name.clone(), v.shape.clone()));
+                        .enum_variant(&en, v)
+                        .map(|(f, v)| (f, v.name, v.shape));
                     if let Some((en_full, vname, shape)) = hit {
                         let fs = match &shape {
                             VariantShape::Struct(fs) => fs.clone(),

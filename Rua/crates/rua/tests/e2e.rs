@@ -37,6 +37,30 @@ fn run_int(src: &str) -> i64 {
     }
 }
 
+/// 带标准库跑：单文件入口 `main` + `StdLoader`，走模块图。
+///
+/// 走 `compile_graph` 而不是 `compile`：`std.result` 是另一个模块，
+/// 它的 enum 要进全程序的类型表才构造得出来。
+fn run_graph_int(src: &str) -> i64 {
+    let inner = MemoryLoader::new(vec![("main".to_string(), src.to_string())]);
+    let loader = rua::StdLoader::new(Box::new(inner));
+    let graph = rua::load_module_graph_with("main", &loader, &rua::ExternalSymbols::default());
+    let errors: Vec<String> = graph
+        .modules
+        .iter()
+        .flat_map(|m| m.diagnostics.iter().map(|d| d.message.clone()))
+        .collect();
+    assert!(errors.is_empty(), "分析阶段不该有错：{errors:?}");
+    let unit = Compiler::new(Box::new(loader))
+        .compile_graph(&graph)
+        .unwrap_or_else(|e| panic!("编译失败：{}", e.message));
+    let mut vm = Vm::new();
+    match vm.call(&unit, "main::main").expect("运行时不该报错") {
+        Value::Int(i) => i,
+        other => panic!("期望 int，实际 {other:?}"),
+    }
+}
+
 /// 期望编译失败，把诊断拼成一段文本好断言子串。
 ///
 /// 分析阶段的诊断优先：那些是"源码就有错"，不该走到 emit。
@@ -2680,6 +2704,70 @@ fn enum_or_pattern_binding_is_rejected() {
          fn f(m: M) -> int {\n    match m {\n        M::A(x) | M::B(x) => x,\n        _ => 0,\n    }\n}\nfn main() { }\n",
     );
     assert!(e.contains("不能绑定"), "{e}");
+}
+
+/// `mod` 里的 enum 用全路径构造：`m::E::A` 是三段，末段才是变体。
+#[test]
+fn qualified_variant_path_works() {
+    let src = r#"
+mod m {
+    pub enum E { A, B(int) }
+}
+fn main() -> int {
+    let a = m::E::A;
+    let b = m::E::B(4);
+    let x = match a {
+        m::E::A => 1,
+        m::E::B(n) => 0,
+    };
+    let y = match b {
+        m::E::A => 0,
+        m::E::B(n) => n,
+    };
+    x * 10 + y
+}
+"#;
+    assert_eq!(run_int(src), 14);
+}
+
+/// 标准库是普通模块：`use std::result::Result;` 能加载、能构造、能 match。
+///
+/// 这一条同时证明了三件事：`std.*` 不再被短路、跨模块 enum 的变体表
+/// 能传到引用方、`compile_graph` 给另一个模块的 enum 也建了 descriptor。
+#[test]
+fn std_result_is_a_real_module() {
+    let src = r#"
+use std::result::Result;
+
+fn classify(r: Result) -> int {
+    match r {
+        Result::Ok(v) => 100,
+        Result::Err(e) => 200,
+    }
+}
+
+fn main() -> int {
+    classify(Result::Ok(1)) + classify(Result::Err("x"))
+}
+"#;
+    assert_eq!(run_graph_int(src), 300);
+}
+
+/// `use std::result;` 之后用模块名限定：`result::Result::Ok` 也是三段。
+#[test]
+fn std_module_alias_reaches_the_variant() {
+    let src = r#"
+use std::result;
+
+fn main() -> int {
+    let r = result::Result::Ok(7);
+    match r {
+        result::Result::Ok(v) => v as int,
+        result::Result::Err(e) => 0,
+    }
+}
+"#;
+    assert_eq!(run_graph_int(src), 7);
 }
 
 /// 单元变体后面多写括号：它不是一个函数。

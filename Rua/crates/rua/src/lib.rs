@@ -18,6 +18,9 @@ pub use rua_core::{ErrorKind, ModuleLoader, RuaError, Span, TypeId, Value};
 pub use rua_syntax::{parse_source, Diagnostic, Module, Severity};
 pub use rua_vm::Vm;
 
+mod std_lib;
+pub use std_lib::StdLoader;
+
 /// 常用项。
 pub mod prelude {
     pub use crate::core::{Kind, Value};

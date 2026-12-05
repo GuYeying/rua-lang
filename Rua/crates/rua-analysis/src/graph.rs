@@ -172,6 +172,21 @@ impl Loader<'_> {
         u.path[..u.path.len() - 1].join(".")
     }
 
+    /// 这个逻辑名是「内建命名空间，而且 loader 里没有对应源码」吗？
+    ///
+    /// `std` 系列分两种：
+    ///
+    /// * `std.result` 这类有 `.rua` 源码（编进二进制的标准库），走正常加载 ——
+    ///   它和用户的模块没有区别；
+    /// * `std.reflect` 这类只有宿主注册的函数、没有源码，仍然跳过加载，
+    ///   符号从 `ExternalSymbols` 来。
+    ///
+    /// 判据里的 `loader.exists` 让这条区分自动成立：有源码的会被 loader 认，
+    /// 没有的落到这里。
+    fn is_loaderless_builtin(&self, logical: &str) -> bool {
+        is_builtin_namespace(logical) && !self.loader.exists(logical)
+    }
+
     /// 直接依赖边（只含已成功加载的模块）。
     fn adjacency(&self) -> Vec<Vec<usize>> {
         self.modules
@@ -343,7 +358,7 @@ impl Loader<'_> {
             .filter_map(|item| match item {
                 Item::Use(u) => {
                     let logical = self.use_module(u);
-                    if is_builtin_namespace(&logical) {
+                    if self.is_loaderless_builtin(&logical) {
                         None
                     } else {
                         Some((logical, u.span))
@@ -382,7 +397,7 @@ impl Loader<'_> {
                     Item::Use(u) => Some(self.use_module(u)),
                     _ => None,
                 })
-                .filter(|p| !is_builtin_namespace(p))
+                .filter(|p| !self.is_loaderless_builtin(p))
                 .collect();
 
             let mut ext = ExternalSymbols::default();
@@ -561,11 +576,20 @@ fn merge(from: &ExternalSymbols, into: &mut ExternalSymbols) {
     for (name, sig) in &from.fns {
         into.fns.entry(name.clone()).or_insert_with(|| sig.clone());
     }
+    for (name, info) in &from.enums {
+        into.enums
+            .entry(name.clone())
+            .or_insert_with(|| info.clone());
+    }
 }
 
 /// `std` 是内建命名空间，不落盘（设计文档 §6.1）。
+///
+/// **只认两层**：`std` 与 `std.reflect` 这类「命名空间 + 一个模块名」。
+/// `std.result.Result` 是"模块里的一个项"，不是模块 —— 放开的话
+/// `use_module` 会把它当成最长前缀返回，`std.result` 就永远加载不上。
 fn is_builtin_namespace(logical: &str) -> bool {
-    logical == "std" || logical.starts_with("std.")
+    logical == "std" || (logical.starts_with("std.") && !logical[4..].contains('.'))
 }
 
 /// 把一个模块导出的东西并进外部表。**只导出带 `pub` 的**；其余记进
@@ -613,6 +637,12 @@ fn export_into(logical: &str, sym: &Symbols, into: &mut ExternalSymbols) {
     for (name, info) in &sym.enums {
         if is_pub(name) {
             into.structs.insert(name.clone(), info.span);
+            // 变体表要跟着走：只留名字的话，`Result::Ok(x)` 在引用方模块里
+            // 只是"未知的名字"，match 也认不出变体。限定名与裸名各一份，
+            // 和 fields / methods 的键规则一致。
+            into.enums.insert(name.clone(), info.clone());
+            into.enums
+                .insert(format!("{logical}::{name}"), info.clone());
         }
     }
     for (name, info) in &sym.traits {

@@ -11,6 +11,16 @@ use std::path::PathBuf;
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 pub struct Revision(pub u64);
 
+impl Revision {
+    /// 内容哈希：同样的文本永远同样的版本号。
+    ///
+    /// 文件系统与内存 loader 用它；标准库把源码编进二进制，也用它 ——
+    /// 换一版标准库就换一次 revision，缓存不会串。
+    pub fn of(text: &str) -> Revision {
+        Revision(fnv1a(text.as_bytes()))
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct ModuleSource {
     /// 规范化后的逻辑路径（如 `game.entity`），用于去重与诊断。

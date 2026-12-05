@@ -63,7 +63,7 @@ Suit::Spades  →  Object { desc: Suit, "$tag": 1 }
 | 2 | 载荷变体：Tuple / Struct 的构造与字段布局 | ✅ 完成 |
 | 3 | 变体模式：`match s { Suit::Hearts => }` | ✅ 完成 |
 | 4 | 穷尽检查：变体集合封闭，不需要 `_` | ✅ 完成 |
-| 5 | `Result` 迁移：`Ok` / `Err` 从 `Builtin` 降成标准库 enum | 未开始 |
+| 5 | `Result` 迁移：`Ok` / `Err` 从 `Builtin` 降成标准库 enum | 5a 完成 / 5b 未开始 |
 
 第 5 步依赖 `.rua` 标准库源码注入机制，那是独立工程。
 
@@ -117,10 +117,54 @@ Suit::Spades  →  Object { desc: Suit, "$tag": 1 }
 
 **emit 侧没改**：`match_expr` 本来就在「没有兜底分支」时补一条 `LoadNone`。穷尽检查保证这条不可达，所以不需要生成"最后分支兜底"的特化代码 —— 少一处优化，少一处不一致。
 
+## 3e. 第 5 步 5a：标准库注入链路
+
+**这不是新机制，是把已有的模块加载用起来。** `ModuleLoader::load(path) -> ModuleSource` 早就是唯一的 IO 抽象，`MemoryLoader` 就是「名字 → 源码」。标准库只是把源码从磁盘搬到 `.rodata` —— `Revision` 按内容哈希，缓存天然正确，不需要额外的失效逻辑。
+
+### 三个真的挡路的东西
+
+**1. `std.*` 被短路。** `graph.rs` 的 `is_builtin_namespace` 认所有 `std.*`，三处调用全跳过加载，所以 `use std::result;` 今天什么都不做。修法是把它拆成两个概念：
+
+- `is_builtin_namespace(logical)`：**只认两层**（`std`、`std.reflect`）。原因很具体 —— `use_module` 取最长前缀时，`use std::result::Result;` 的 `std.result.Result` 三段也会被 `starts_with("std.")` 命中，于是返回它、`std.result` 永远加载不上。这就是「未知函数 `Result::Ok`」的真正原因。
+- `Loader::is_loaderless_builtin(logical) = is_builtin_namespace(logical) && !self.loader.exists(logical)`：有源码的 `std.result` 正常加载，无源码的 `std.reflect` 仍跳过、符号从 `ExternalSymbols` 来。`visit` 的 deps 收集与 `analyze_all` 的 deps filter 都改用它。
+
+**2. 变体路径只认两段。** `m::E::A` 报「未知的名字」，标准库的 enum 跨模块引用会立刻撞上。分析层加 `variant_path(path) -> Option<(String, &str)>`（末段是变体，前面 `join("::")` 当 enum 名），emit 加同构的 `split_variant(&[String])`。
+
+这里踩过一个坑：一开始用 `.` 连接，而 `short_name` 只按 `::` 切，`m::E::B(2)` 报「未知函数」。改回 `::` 后正常 —— 所有 enum 名拼接必须用 `::`。
+
+穷尽检查的 `variant_tag` 也从「只认两段」放宽到「末段是变体名、段数不限」，否则 `m::E::A` 在 `match` 里不算覆盖，穷尽检查会误报「还有变体 A、B 没有分支」。
+
+**3. 跨模块的变体表不存在。** `ExternalSymbols` 只有 `traits/structs/fns/fields/methods`，跨模块的 `Result::Ok(x)` 只是「未知的名字」。改动：`ExternalSymbols` 加 `pub enums: HashMap<String, EnumInfo>`（限定名与裸名各一份键），`export_into` 与 `merge` 各加一行；`EnumInfo` 加 `Clone`；emit 侧的 `Types` 加 `enum_infos` + `enum_variant_info`。
+
+`Infer::enum_variant` 返回 **owned** 的 `(String, VariantInfo)`：外部表的键和变体分属两张 map，借出来绕不开生命周期。查名字的顺序是「本模块全名 → 本模块裸名 → 外部全名 → 外部裸名 → 末段唯一匹配」，最后那一档是为了让 `result::Result::Ok`（模块别名 + enum + 变体）也能命中。
+
+### 源码放哪、怎么进二进制
+
+`crates/rua/src/std_lib.rs`：
+
+```rust,ignore
+const MODULES: &[(&str, &str)] = &[
+    ("std.result", include_str!("../../../std/result.rua")),
+];
+```
+
+路径相对 `crates/rua/src/`，上三级才是 workspace 根。`std/result.rua` 必须放在 `Rua/std/`（workspace 内，与 `examples/` 并列），放到仓库根的 `std/` 会 `include_str!` 找不到 —— 踩过一次。
+
+`StdLoader { inner: Box<dyn ModuleLoader> }`：`load` 先查内嵌表再退 inner，`exists` 同理，`has_source` 静态方法供 graph 用。`rua-cli` 三处 `FsLoader::new(...)` 全部包成 `rua::StdLoader::new(Box::new(...))`。
+
+### 过渡期的 `std/result.rua`
+
+```rua
+pub enum Result { Ok(any), Err(string) }
+```
+
+**这只是表示，不是语义。** 内建的 `Ok` / `Err` 仍是 dict（`Ty::Dict`，`?` 在 `try_propagate` 里读 `ok` / `value` 键），`std::result::Result` 是真正的 enum（对象 + `$tag`）。两套并存、互不转换，合并是 5b。
+
 ## 4. 验证
 
-- `cargo test -q --workspace`：**357** 全过（第 1 步 341、第 2 步 345、第 3 步 350、第 4 步净增 7：e2e）。
+- `cargo test -q --workspace`：**363** 全过（第 1 步 341、第 2 步 345、第 3 步 350、第 4 步 357、5a 净增 6：`std_lib` 3 + e2e 3）。
 - `examples/*.rua` 12 个全过；`doc/examples/all.rua` 末行 `6`。
 - 手工：`Msg` 四个变体的 tag 是 `0/1/2/3`；`Move(3, 4)` 的 `$0=3`、`$1=4`；`Point { x: 7, y: 8 }` 的 `p.x=7`、`p.y=8`；字段区 `["$tag", "$0", "$1", "x", "y"]`。
 - 诊断逐条验过：个数、类型、缺字段、多字段、括号用错、单元变体加括号、变体名拼错、模式里写变体却漏载荷、载荷个数对不上、漏变体（点名）、`Msg?` 仍需 `_`、`any` 仍需 `_`、重复变体、或模式带绑定。
 - 变体模式实测：四种变体各自命中；`Move(a, b) => a + b` 得 7、`Point { x, y } => x * y` 得 30（不需要 `as`，证明载荷绑定的静态类型是对的）。
+- 5a 实测：`use std::result::Result;` → `Result::Ok(42)` / `Result::Err("boom")` 构造正常，`reflect::name(type_of(..))` 得 `Result`，两个不写 `_` 的 `match` 分别得 `42` / `boom`；`mod m { pub enum E { A, B(int) } }` 里 `m::E::A` / `m::E::B(2)` 得 `<E#0>` / `<E#1>`；真跨模块（`a.rua` 定义 `pub enum R`、`b.rua` 用 `R::Ok(1)`）得 `<R#0>`。

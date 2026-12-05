@@ -1,0 +1,12 @@
+// 标准库 `std::result`（ADR-028 第 5 步）。
+//
+// 这是**过渡版本**：只立表示。`Result::Ok(v)` / `Result::Err(e)` 是普通 enum
+// 变体 —— 有 `$tag`、有字段区、能 `match`。
+//
+// 还没接的：`?` 和内建的 `Ok` / `Err` 仍是 ADR-007 的 dict 形状
+// （`{"ok": true, "value": ...}`）。两者合并是第 5 步的后半段。
+
+pub enum Result {
+    Ok(any),
+    Err(string),
+}

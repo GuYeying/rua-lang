@@ -203,7 +203,7 @@ fn check(args: &[String]) -> ExitCode {
         return ExitCode::FAILURE;
     }
 
-    let loader = rua::core::FsLoader::new(root);
+    let loader = rua::StdLoader::new(Box::new(rua::core::FsLoader::new(root)));
     let graph = rua::load_module_graph_with(&entry, &loader, &external);
     let Some((warnings, modules, cycles)) = report(&graph, &entry, &inv.path) else {
         return ExitCode::FAILURE;
@@ -270,7 +270,11 @@ fn build(inv: &Invocation) -> Option<std::sync::Arc<rua::Unit>> {
         return None;
     }
 
-    let graph = rua::load_module_graph_with(&entry, &rua::core::FsLoader::new(root.clone()), &external);
+    let graph = rua::load_module_graph_with(
+        &entry,
+        &rua::StdLoader::new(Box::new(rua::core::FsLoader::new(root.clone()))),
+        &external,
+    );
     let mut errors = 0usize;
     for &idx in &graph.order {
         let m = &graph.modules[idx];
@@ -291,7 +295,9 @@ fn build(inv: &Invocation) -> Option<std::sync::Arc<rua::Unit>> {
         return None;
     }
 
-    let mut compiler = rua::Compiler::new(Box::new(rua::core::FsLoader::new(root.clone())));
+    let mut compiler = rua::Compiler::new(Box::new(rua::StdLoader::new(Box::new(
+        rua::core::FsLoader::new(root.clone()),
+    ))));
     if inv.cache {
         // `ruac/` 是这个包的缓存位置：定死它，缓存就永远是"这一份"，不会散
         let dir = root.join(RUAC_DIR);
