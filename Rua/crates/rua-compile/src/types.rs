@@ -161,9 +161,41 @@ impl Types {
 
     /// 运算符方法的第二个形参类型（不含 `self`）。没有标注时返回 `None`。
     pub fn op_param_of(&self, ty: &str, method: &str) -> Option<&str> {
+        if let Some(s) = self.op_param.get(&(ty.to_string(), method.to_string())) {
+            return Some(s.as_str());
+        }
+        // `ty` 可能是裸名（`Ty::Named("Vec2")`），而这张表的键是全名。
+        // 退回末段匹配：同一个类型两种写法都要能查到，否则 `p + q` 的
+        // 形参检查会静默跳过 —— 那正是它存在的理由。
+        let short = ty.rsplit("::").next().unwrap_or(ty);
         self.op_param
-            .get(&(ty.to_string(), method.to_string()))
-            .map(|s| s.as_str())
+            .iter()
+            .find(|((t, m), _)| m == method && t.rsplit("::").next() == Some(short))
+            .map(|(_, s)| s.as_str())
+    }
+
+    /// 两个类型名是否指同一个类型。
+    ///
+    /// 同一个类型在编译器里有两种写法：
+    ///
+    /// - 全名 `游戏::Vec2`：`qualify_name` 把签名里的标注拼成模块前缀；
+    /// - 裸名 `Vec2`：`Ty::Named` 里字面量表达式的类型就是写下的那个名字。
+    ///
+    /// `impl Add for Vec2 { fn add(self, o: Vec2) }` 的形参走前者，`p + q` 的
+    /// 右操作数走后者。直接比字符串会把两个完全相同的类型判成不匹配 ——
+    /// 这不是类型错误，纯粹是同一根手指的两种叫法。
+    ///
+    /// 先按 `index` 解析成下标比（表里全名与末段都登记了），解析不出来才退回
+    /// 末段比较：跨模块重名时末段可能撞车，但那时两边都不可解析，比字符串
+    /// 至少不会凭空报错。
+    pub fn same_type(&self, a: &str, b: &str) -> bool {
+        if a == b {
+            return true;
+        }
+        if let (Some(x), Some(y)) = (self.index.get(a), self.index.get(b)) {
+            return x == y;
+        }
+        a.rsplit("::").next() == b.rsplit("::").next()
     }
 }
 

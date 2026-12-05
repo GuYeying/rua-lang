@@ -106,6 +106,18 @@ impl Dict {
         self.iter().map(|(_, v)| v)
     }
 
+    /// 按插入顺序取第 `i` 个**存活**项（跳过删除留下的空洞）。
+    ///
+    /// 给 `as dict<K, V>` 的深验用（ADR-032）：那条路径要在字节码里做
+    /// `for i in 0..len` 的循环，需要的正是"第 i 个还活着的项"。
+    ///
+    /// 不暴露 `entries[i]`：那会绕过空洞与 `live` 标记，把内部布局变成
+    /// 调用方的约定。代价是 O(n) 一次 —— 整段遍历 O(n²)，但这是显式写下的
+    /// 断言、字典通常只有几十项，而且只在 `as dict<K, V>` 这一条冷路径上。
+    pub fn nth(&self, i: usize) -> Option<(&Value, &Value)> {
+        self.iter().nth(i)
+    }
+
     /// 读。缺键返回 `None` —— 和"存了一个 `Value::None`"不区分，
     /// 要区分用 [`Self::contains`]（设计文档 §5.4）。
     pub fn get<S: StrStore>(&self, strs: &S, key: &Value) -> Option<&Value> {

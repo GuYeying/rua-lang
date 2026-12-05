@@ -87,6 +87,10 @@ pub fn instr_text(ip: u32, i: &Instr) -> String {
             let _ = write!(s, "r{a}  r{b}");
         }
 
+        Op::DictEntry => {
+            let _ = write!(s, "r{a}  r{b}  r{c}  {}", if aux == 0 { "key" } else { "val" });
+        }
+
         Op::CheckType => {
             let _ = write!(s, "r{a}  #{aux}");
         }

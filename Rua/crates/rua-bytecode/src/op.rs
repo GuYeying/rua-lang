@@ -79,6 +79,12 @@ pub enum Op {
     DictGet = 0x76,
     DictSet = 0x77,
     DictLen = 0x78,
+    /// `a`=目标槽，`b`=dict，`c`=下标，`aux`：0 取键、1 取值。
+    ///
+    /// 按**插入顺序**的第 `c` 个存活项。字典没有按下标访问的语言级语法 ——
+    /// 这条只服务 `as dict<K, V>` 的深验（ADR-032）：键与值都要逐项过 `IsType`，
+    /// 而 `keys()` / `values()` 会先复制成数组、多两次分配。
+    DictEntry = 0x7B,
     /// 多段拼接：`a`=目标槽，`b`=起始槽，`c`=段数。逐段 `ToString` 后
     /// **一次分配**拼出结果（设计文档 §2.7 的"字符串插值单次分配"）。
     ConcatN = 0x79,
@@ -159,6 +165,7 @@ impl Op {
             Op::DictGet => "DictGet",
             Op::DictSet => "DictSet",
             Op::DictLen => "DictLen",
+            Op::DictEntry => "DictEntry",
             Op::ConcatN => "ConcatN",
             Op::TryPropagate => "TryPropagate",
             Op::LoadModule => "LoadModule",

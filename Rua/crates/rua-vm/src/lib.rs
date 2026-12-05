@@ -641,7 +641,19 @@ impl Vm {
                 }
                 Op::Neg => {
                     let v = match &self.stack[r!(b)] {
-                        Value::Int(i) => Value::Int(i.wrapping_neg()),
+                        // `-i64::MIN` 没有对应的正数：checked 后报溢出，不回绕成
+                        // 自己（那会让 `-x == x` 静默成立）。
+                        Value::Int(i) => match i.checked_neg() {
+                            Some(n) => Value::Int(n),
+                            None => {
+                                return Err(self.err(
+                                    &func,
+                                    ip,
+                                    ErrorKind::Overflow,
+                                    format!("`-({i})` 超出 64 位整数范围"),
+                                ))
+                            }
+                        },
                         Value::Float(f) => Value::Float(-f),
                         _ => {
                             return Err(self.err(
@@ -974,6 +986,54 @@ impl Vm {
                     // 缺键读返回 `None`，不报错（§5.4）；要区分"没有"和"存了 None"
                     // 用 `dict.has(k)`。
                     self.stack[r!(a)] = got.unwrap_or(Value::None);
+                }
+                Op::DictEntry => {
+                    let d = self.stack[r!(b)].clone();
+                    let Value::Dict(r) = d else {
+                        return Err(self.err(
+                            &func,
+                            ip,
+                            ErrorKind::TypeMismatch,
+                            "键值遍历需要 dict",
+                        ));
+                    };
+                    // `c` 是**槽号**，槽里放着循环变量（int）—— 和 `ArrayGet`
+                    // 一样从寄存器取值，不是把槽号当下标用。
+                    let idx = match self.stack[r!(c)] {
+                        Value::Int(n) if n >= 0 => n as usize,
+                        ref other => {
+                            return Err(self.err(
+                                &func,
+                                ip,
+                                ErrorKind::TypeMismatch,
+                                format!("键值遍历的下标需要非负 int，实际是 {:?}", other.kind()),
+                            ))
+                        }
+                    };
+                    // 下标是 emit 侧循环变量，越界只可能是编译器算错 ——
+                    // 静默给 `None` 会让 `as dict<K, V>` 假通过，所以报错。
+                    let picked = match self.dicts.get(r) {
+                        Some(dict) => match dict.nth(idx) {
+                            Some((k, v)) => Some(if aux == 0 { k.clone() } else { v.clone() }),
+                            None => {
+                                return Err(self.err(
+                                    &func,
+                                    ip,
+                                    ErrorKind::IndexOutOfBounds,
+                                    format!("dict 键值遍历下标 {idx} 越界（编译器内部错误）"),
+                                ))
+                            }
+                        },
+                        None => {
+                            return Err(self.err(
+                                &func,
+                                ip,
+                                ErrorKind::HostError,
+                                "dict 引用已失效",
+                            ))
+                        }
+                    };
+                    self.stack[r!(a)] = picked.expect("上面两个分支已覆盖");
                 }
                 Op::DictSet => {
                     let d = self.stack[r!(a)].clone();
@@ -1506,25 +1566,44 @@ impl Vm {
         match (lhs, rhs) {
             (Int(x), Int(y)) => {
                 let (x, y) = (*x, *y);
+                // 溢出**报错**，不回绕（ADR-032）。
+                //
+                // 回绕是 C 的遗传病：`余额 - 价格` 在余额不够时变成天文数字，
+                // 然后这个天文数字一路流到别的模块，报错点离现场几百行。
+                // `wrapping_*` 还有个更坏的性质 —— 它在 debug 与 release 下
+                // 行为一致，所以本地测不出来、上线才炸。
+                //
+                // 也**不 saturating**：夹紧把错误变成一个合法的数字，比回绕更难发现。
                 let v = match op {
-                    Op::Add => x.wrapping_add(y),
-                    Op::Sub => x.wrapping_sub(y),
-                    Op::Mul => x.wrapping_mul(y),
+                    Op::Add => x.checked_add(y),
+                    Op::Sub => x.checked_sub(y),
+                    Op::Mul => x.checked_mul(y),
                     Op::Div => {
                         if y == 0 {
                             return Err(self.err(f, ip, ErrorKind::DivideByZero, "整数除零"));
                         }
-                        x.wrapping_div(y)
+                        // 只剩 `i64::MIN / -1` 这一种溢出
+                        x.checked_div(y)
                     }
                     Op::Rem => {
                         if y == 0 {
                             return Err(self.err(f, ip, ErrorKind::DivideByZero, "整数取余的除数为 0"));
                         }
-                        x.wrapping_rem(y)
+                        x.checked_rem(y)
                     }
                     _ => unreachable!(),
                 };
-                Ok(Int(v))
+                // 消息带上两个操作数：`x + y` 溢出时人是想看"哪个数、加到多大"，
+                // 只说"溢出了"等于再跑一遍复现。
+                match v {
+                    Some(v) => Ok(Int(v)),
+                    None => Err(self.err(
+                        f,
+                        ip,
+                        ErrorKind::Overflow,
+                        format!("`{x} {} {y}` 超出 64 位整数范围", arith_symbol(op)),
+                    )),
+                }
             }
             (Int(_) | Float(_), Int(_) | Float(_)) => {
                 let x = match lhs {
@@ -2206,6 +2285,21 @@ fn fmt_float(f: f64) -> String {
         format!("{}", f as i64)
     } else {
         format!("{f}")
+    }
+}
+
+/// 算术运算符的中缀符号，只用于溢出报错文案。
+///
+/// 报错里写 `9223372036854775807 Add 1` 不如写 `+` 直观：用户写的是符号，
+/// 不是助记符。
+fn arith_symbol(op: Op) -> &'static str {
+    match op {
+        Op::Add => "+",
+        Op::Sub => "-",
+        Op::Mul => "*",
+        Op::Div => "/",
+        Op::Rem => "%",
+        _ => "?",
     }
 }
 

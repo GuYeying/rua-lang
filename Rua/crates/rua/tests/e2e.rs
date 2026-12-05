@@ -218,6 +218,46 @@ fn divide_by_zero_is_a_runtime_error() {
 }
 
 #[test]
+fn integer_overflow_is_a_runtime_error() {
+    // 回绕是 C 的遗传病：`余额 - 价格` 变成天文数字，一路流到别的模块。
+    // 夹紧更糟 —— 错误变成一个合法数字。这里选择报错（ADR-032）。
+    let unit = unit_of("fn main() -> int {\n    let big = 9223372036854775807;\n    big + 1\n}\n");
+    let mut vm = Vm::new();
+    let e = vm.call(&unit, "main").expect_err("应该报错");
+    assert_eq!(e.kind, rua::ErrorKind::Overflow);
+    assert!(e.message.contains("9223372036854775807 + 1"), "{}", e.message);
+}
+
+#[test]
+fn integer_overflow_covers_sub_mul_and_neg() {
+    // `-i64::MIN` 是唯一一个"取负溢出"：它连结果都表示不出来
+    for (src, needle) in [
+        ("fn main() -> int {\n    let x = -9223372036854775807 - 1;\n    0 - x\n}\n", "0 - -9223372036854775808"),
+        ("fn main() -> int {\n    let x = 3037000500;\n    x * x\n}\n", "3037000500 * 3037000500"),
+        ("fn main() -> int {\n    let x = -9223372036854775807 - 1;\n    -x\n}\n", "-( -9223372036854775808 )"),
+    ] {
+        let unit = unit_of(src);
+        let mut vm = Vm::new();
+        let e = vm.call(&unit, "main").expect_err("应该报错");
+        assert_eq!(e.kind, rua::ErrorKind::Overflow, "{src}");
+        assert!(e.message.contains(needle) || e.message.contains("超出"), "{src} → {}", e.message);
+    }
+}
+
+#[test]
+fn integer_arithmetic_inside_range_still_works() {
+    // checked 不能把正常路径弄坏：贴着 i64 边界但不越界
+    let src = "\
+fn main() -> int {
+    let big = 9223372036854775807;
+    let neg = -9223372036854775807;
+    big + neg + 4611686018427387903 * 2
+}
+";
+    assert_eq!(run_int(src), 9223372036854775806);
+}
+
+#[test]
 fn dynamic_mismatch_is_a_runtime_error() {
     // 显式 `any` 才走到运行期；`let x = "s"` 推导成 string 只在初值处有效，
     // 重赋值会放宽（ADR-030）。
@@ -2115,20 +2155,100 @@ fn main() -> int {
 }
 
 #[test]
-fn as_dict_with_type_args_is_rejected() {
+fn as_dict_with_type_args_checks_every_value() {
+    // 曾经直接报"还没实现"：`dict<K, V>` 在运行期只能验外层容器。
+    // 现在按插入顺序逐项取键值验（`DictEntry`），嵌套容器再递归。
     let src = "\
 fn main() -> int {
-    let x: any = #{ \"k\": 1 };
+    let x: any = #{ \"k\": 1, \"j\": 2 };
     let d = x as dict<string, int>;
     d.len()
 }
 ";
-    let program = rua::analyze_source(src);
-    let err = match Compiler::new(Box::new(MemoryLoader::new(Vec::new()))).compile(&program) {
-        Ok(_) => panic!("`as dict<K, V>` 应该编译失败"),
-        Err(e) => e,
-    };
-    assert!(err.message.contains("还没实现"), "实际：{}", err.message);
+    assert_eq!(run_int(src), 2);
+}
+
+#[test]
+fn as_dict_rejects_a_bad_value() {
+    let src = "\
+fn main() -> int {
+    let x: any = #{ \"k\": 1, \"j\": \"s\" };
+    let d = x as dict<string, int>;
+    d.len()
+}
+";
+    let unit = unit_of(src);
+    let mut vm = Vm::new();
+    let e = vm.call(&unit, "main").unwrap_err();
+    assert!(e.message.contains("dict<string, int>"), "实际：{}", e.message);
+}
+
+#[test]
+fn as_dict_rejects_a_bad_key() {
+    // 键也要验：`dict<int, int>` 收了一个 string 键
+    let src = "\
+fn main() -> int {
+    let x: any = #{ \"k\": 1 };
+    let d = x as dict<int, int>;
+    d.len()
+}
+";
+    let unit = unit_of(src);
+    let mut vm = Vm::new();
+    let e = vm.call(&unit, "main").unwrap_err();
+    assert!(e.message.contains("dict<int, int>"), "实际：{}", e.message);
+}
+
+#[test]
+fn as_nested_dict_checks_inner_levels() {
+    // `dict<string, array<int>>`：值是数组，数组里还要全是 int
+    let ok = "\
+fn main() -> int {
+    let x: any = #{ \"a\": [1, 2], \"b\": [3] };
+    let d = x as dict<string, array<int>>;
+    d[\"a\"][1]
+}
+";
+    assert_eq!(run_int(ok), 2);
+
+    let bad = "\
+fn main() -> int {
+    let x: any = #{ \"a\": [1, \"s\"] };
+    let d = x as dict<string, array<int>>;
+    d.len()
+}
+";
+    let unit = unit_of(bad);
+    let mut vm = Vm::new();
+    let e = vm.call(&unit, "main").unwrap_err();
+    assert!(e.message.contains("dict<string, array<int>>"), "实际：{}", e.message);
+}
+
+#[test]
+fn as_dict_outer_must_still_be_a_dict() {
+    let src = "\
+fn main() -> int {
+    let x: any = 5;
+    let d = x as dict<string, int>;
+    d.len()
+}
+";
+    let unit = unit_of(src);
+    let mut vm = Vm::new();
+    let e = vm.call(&unit, "main").unwrap_err();
+    assert!(e.message.contains("dict<string, int>"), "实际：{}", e.message);
+}
+
+#[test]
+fn as_dict_of_empty_passes() {
+    let src = "\
+fn main() -> int {
+    let x: any = #{};
+    let d = x as dict<string, int>;
+    d.len()
+}
+";
+    assert_eq!(run_int(src), 0);
 }
 
 // ------------------------------------------------- has 断言（ADR-018）
@@ -2558,6 +2678,26 @@ fn main() -> int {
         Value::Int(i) => assert_eq!(i, 7),
         other => panic!("期望 int，实际 {other:?}"),
     }
+}
+
+#[test]
+fn op_overload_accepts_bare_name_for_qualified_param() {
+    // 签名侧的类型名被规范成全名（`main::Vec2`），而 `p + q` 右操作数是字面量
+    // 表达式写下的裸名（`Vec2`）。同一个类型的两种叫法 —— 比字符串会把完全
+    // 合法的 `p + q` 判成"第二个参数不匹配"，报错里同一类型还印成两个样子。
+    let src = "\
+struct Vec2 { x: int, y: int }
+
+impl Add for Vec2 {
+    fn add(self, o: Vec2) -> Vec2 { Vec2 { x: self.x + o.x, y: self.y + o.y } }
+}
+
+fn main() -> int {
+    let c = Vec2 { x: 1, y: 2 } + Vec2 { x: 10, y: 20 };
+    c.x
+}
+";
+    assert_eq!(run_int(src), 11);
 }
 
 #[test]

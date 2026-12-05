@@ -14,6 +14,12 @@ pub enum ErrorKind {
     NullAccess,
     Arity,
     DivideByZero,
+    /// 整数算术结果超出 64 位范围（`+` / `-` / `*` / `/` / `%` / 一元 `-`）。
+    ///
+    /// 单独成一类而不是并进 `TypeMismatch`：两者的修法完全不同 ——
+    /// 类型错了要改代码写得类型对，溢出了要改成能容纳更大范围的算法
+    /// （`float`、拆项、或者业务上就该夹紧）。
+    Overflow,
     IndexOutOfBounds,
     TraitNotImplemented,
     /// 对象所属模块被热重载且布局已变，旧对象不能再访问。
@@ -34,6 +40,7 @@ impl ErrorKind {
             ErrorKind::NullAccess => "对 None 取值",
             ErrorKind::Arity => "参数个数不符",
             ErrorKind::DivideByZero => "除零",
+            ErrorKind::Overflow => "整数溢出",
             ErrorKind::IndexOutOfBounds => "下标越界",
             ErrorKind::TraitNotImplemented => "未实现所需 trait",
             ErrorKind::StaleObject => "对象所属模块已重载，布局失效",

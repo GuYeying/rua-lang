@@ -869,9 +869,10 @@ impl<'a> FnCompiler<'a> {
     ///
     /// `pass_jumps` 是提前成功的出口（`as T?` 的 `None` 分支：值合法，跳过类型检查
     /// 直接到末尾），和正常路径的 `Jump` 一起补到 panic 之后。
-    /// 逐层验证一个数组的每个元素，直到最内层的标量。
+    /// 逐层验证一个容器的每个元素，直到最内层的标量。
     ///
     /// `array<array<int>>` 要扫两层：外层每个元素是数组，里层每个元素是 int。
+    /// `dict<K, V>` 要扫两份：键一遍、值一遍，各自的类型还能再是容器。
     /// 失败跳转收进 `fails`，由调用方的 `assert_tail` 统一 patch 到同一个 panic 块。
     /// 只有容器需要递归；标量那一层的 `IsType` 在这里做，调用方不必再管。
     fn elem_checks(
@@ -881,38 +882,84 @@ impl<'a> FnCompiler<'a> {
         fails: &mut Vec<usize>,
         sp: Span,
     ) -> Result<(), CompileError> {
-        let rua_analysis::Ty::ArrayOf(inner) = ty else {
-            return Ok(());
-        };
-        let i = self.alloc()?;
-        self.load_const(i, Const::Int(0), sp);
-        let one = self.alloc()?;
-        self.load_const(one, Const::Int(1), sp);
-        let len = self.alloc()?;
-        self.emit(Instr::three(Op::ArrayLen, len, val, 0), sp);
-        let top = self.here();
-        let cond = self.alloc()?;
-        self.emit(Instr::three(Op::Lt, cond, i, len), sp);
-        let done = self.jump(Op::JumpIfNot, cond, sp);
-        let item = self.alloc()?;
-        self.emit(Instr::three(Op::ArrayGet, item, val, i), sp);
+        match ty {
+            rua_analysis::Ty::ArrayOf(inner) => {
+                let i = self.alloc()?;
+                self.load_const(i, Const::Int(0), sp);
+                let one = self.alloc()?;
+                self.load_const(one, Const::Int(1), sp);
+                let len = self.alloc()?;
+                self.emit(Instr::three(Op::ArrayLen, len, val, 0), sp);
+                let top = self.here();
+                let cond = self.alloc()?;
+                self.emit(Instr::three(Op::Lt, cond, i, len), sp);
+                let done = self.jump(Op::JumpIfNot, cond, sp);
+                let item = self.alloc()?;
+                self.emit(Instr::three(Op::ArrayGet, item, val, i), sp);
 
-        // 元素的外层类型：嵌套容器只断言"是数组"，具体内层由递归负责
-        let tid = match &**inner {
-            rua_analysis::Ty::ArrayOf(_) => rua_analysis::Ty::Array.type_id(),
+                self.check_one(item, inner, fails, sp)?;
+
+                self.emit(Instr::three(Op::Add, i, i, one), sp);
+                let back = self.jump(Op::Jump, 0, sp);
+                // 循环回边是向后跳，`patch` 只会补"跳到当前位置"
+                self.code[back].aux = (top as i32 - (back as i32 + 1)) as u32;
+                self.patch(done);
+            }
+            rua_analysis::Ty::DictOf(key, value) => {
+                let i = self.alloc()?;
+                self.load_const(i, Const::Int(0), sp);
+                let one = self.alloc()?;
+                self.load_const(one, Const::Int(1), sp);
+                let len = self.alloc()?;
+                self.emit(Instr::three(Op::DictLen, len, val, 0), sp);
+                let top = self.here();
+                let cond = self.alloc()?;
+                self.emit(Instr::three(Op::Lt, cond, i, len), sp);
+                let done = self.jump(Op::JumpIfNot, cond, sp);
+
+                // 键与值各占一个槽：先验键，再验值，两者类型可以完全不同
+                // （`dict<string, array<int>>` 的键是标量、值还要再扫一层）。
+                let k = self.alloc()?;
+                self.emit(Instr::new(Op::DictEntry, k, val, i, 0), sp);
+                self.check_one(k, key, fails, sp)?;
+                let v = self.alloc()?;
+                self.emit(Instr::new(Op::DictEntry, v, val, i, 1), sp);
+                self.check_one(v, value, fails, sp)?;
+
+                self.emit(Instr::three(Op::Add, i, i, one), sp);
+                let back = self.jump(Op::Jump, 0, sp);
+                self.code[back].aux = (top as i32 - (back as i32 + 1)) as u32;
+                self.patch(done);
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+
+    /// 一个元素/键/值：`IsType` 验外层身份，容器再递归进去。
+    ///
+    /// 外层用**扁平的**容器编号（`array` 与 `array<T>` 都是 `BUILTIN+7`）——
+    /// 嵌套深度不上编号，靠递归表达。
+    fn check_one(
+        &mut self,
+        item: u8,
+        ty: &rua_analysis::Ty,
+        fails: &mut Vec<usize>,
+        sp: Span,
+    ) -> Result<(), CompileError> {
+        use rua_analysis::Ty;
+        let tid = match ty {
+            Ty::ArrayOf(_) => Ty::Array.type_id(),
+            Ty::DictOf(..) => Ty::Dict.type_id(),
             t => t.type_id(),
         };
-        let ok = self.alloc()?;
-        self.emit(Instr::new(Op::IsType, ok, item, 0, tid), sp);
-        fails.push(self.jump(Op::JumpIfNot, ok, sp));
-        self.elem_checks(item, inner, fails, sp)?;
-
-        self.emit(Instr::three(Op::Add, i, i, one), sp);
-        let back = self.jump(Op::Jump, 0, sp);
-        // 循环回边是向后跳，`patch` 只会补"跳到当前位置"
-        self.code[back].aux = (top as i32 - (back as i32 + 1)) as u32;
-        self.patch(done);
-        Ok(())
+        // `any` 的元素：没有可验的身份，跳过（`array<any>` 只要求"是个数组"）。
+        if tid != 0 {
+            let ok = self.alloc()?;
+            self.emit(Instr::new(Op::IsType, ok, item, 0, tid), sp);
+            fails.push(self.jump(Op::JumpIfNot, ok, sp));
+        }
+        self.elem_checks(item, ty, fails, sp)
     }
 
     fn assert_tail(
@@ -1157,7 +1204,11 @@ impl<'a> FnCompiler<'a> {
                         {
                             if let Some(rua_analysis::Ty::Named(rname)) = self.static_ty_of(rhs) {
                                 if let Some(p) = self.types.op_param_of(lname, method) {
-                                    if rname != p {
+                                    // 形参那一侧是 `qualify_name` 拼出的全名
+                                    // （`模块::Vec2`），右操作数这一侧是字面量写下
+                                    // 的裸名（`Vec2`）。同一个类型，两种写法 ——
+                                    // 比字符串会让 `p + q` 声称自己类型不匹配。
+                                    if !self.types.same_type(&rname, p) {
                                         return Err(CompileError::new(format!(
                                             "`{method}` 的第二个参数是 `{p}`，这里是 `{rname}`"
                                         )));
@@ -1636,15 +1687,6 @@ impl<'a> FnCompiler<'a> {
                         t => t.type_id(),
                     };
 
-                    // `as dict<K, V>`：运行期能查的只有外层，元素类型没地方放。
-                    // 与其静默丢掉（那正是 `array<int>` 之前的问题），不如直接说不支持。
-                    if matches!(target.ty, rua_analysis::Ty::DictOf(..)) {
-                        return Err(CompileError::new(
-                            "`as dict<K, V>` 还没实现：运行期只能验外层容器，键值类型会被丢掉。\
-                             写 `as dict` 只断言是字典；要验键值，自己遍历（`keys()` + `as`）",
-                        ));
-                    }
-
                     let ok = self.alloc()?;
                     let mut end_jumps: Vec<usize> = Vec::new();
 
@@ -1677,7 +1719,14 @@ impl<'a> FnCompiler<'a> {
                     self.elem_checks(s, &target.ty, &mut fails, e.span)?;
 
                     // 收尾交给共用的 `assert_tail`：交原值、失败 panic。
-                    let msg = format!("`as` 断言失败：这个值不是 {}", target.ty.display());
+                    // 深验的失败和外层失败共用一个 panic 块：`a as array<int>` 里
+                    // 元素不对时，说"不是 array<int>"虽然在字面上不精确，但比
+                    // "某个元素不是 int" 更能定位到写错的那一处 —— 用户看的是
+                    // 自己写下的断言，前半句已经指明他在验什么。
+                    let msg = format!(
+                        "`as` 断言失败：这个值不是 {}（或者它里面的元素不是）",
+                        target.ty.display()
+                    );
                     self.assert_tail(s, dst, fails, end_jumps, &msg, e.span)?;
                 }
 
