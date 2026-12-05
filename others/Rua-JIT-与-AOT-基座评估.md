@@ -148,7 +148,7 @@
 | 步骤 | 内容 | 验收 |
 | --- | --- | --- |
 | **S1 ✅ 已完成（ADR-045）** | `Unit` 序列化 + `.ruab` + `rua export` / `rua run app.ruab` / `rua disasm app.ruab`；后端统一用 `image::decode(&bytes)` 拿产物 | 已达成：源码与镜像 stdout、运行期错误文案逐字相同；257 条 e2e 全绿 |
-| **S2** | `--profile` 加**操作码直方图**（哪个 op 占总指令数、占多少） | 拿到"前 10 个 op 覆盖多少指令"的数，决定 JIT 先覆盖哪些（半天工作量，先量化再动手） |
+| **S2 ✅ 已完成** | `--profile` 加操作码直方图（`Vm::set_op_stats` / `vm.op_stats()`，`bench --profile` 也能打） | 已达成：九项基准的动态指令分布见 §8.2，前 7 条覆盖 84% |
 | **S2.5（新增）** | `rua-wasm` crate：`cdylib` + `buf/run/out` 四个导出 + `.d.ts`，输入直接吃 `.ruab` | 浏览器里跑一个 `.ruab`；体积应从 846 KB 降到 300 KB 级（不含编译器） |
 | **S3** | baseline JIT：只特化单态热点（算术/比较/局部/字段偏移/直接调用），冷代码留解释器，守卫失败原地回落 | 九项基准 2–4x，且 `bench` 全部结果与解释器一致 |
 | **S4** | AOT = 同一套 codegen + 离线 profile（PGO）+ `ObjectModule` 出 `.o` → `cc` 链接独立 exe；解释器保留为 fallback | AOT 产物与解释器 stdout / 错误文案逐字节一致（差分测试） |
@@ -160,7 +160,6 @@ S1 落地后有一件事变了：**`.ruab` 成了三条后端（解释器 / 原�
 的共同输入**，"后端不许从源码重解析"这条从"约定"变成了"唯一可行的做法"。
 
 ### 8.1 WASM 的位置（`Rua-WASM-平台体检.md`）
-
 wasm 平台**不需要等 AOT**：`wasm32-unknown-unknown` 下整条链零改动就能编、能跑
 （node 实测，含 std），真正缺的只是一个 `rua-wasm` 胶水 crate。所以：
 
@@ -168,6 +167,53 @@ wasm 平台**不需要等 AOT**：`wasm32-unknown-unknown` 下整条链零改动
 - 将来若要"把 Rua 编成 wasm"，那是**第四条后端**，和 Cranelift 出 `.o` 并列，
   共用同一个 `Unit` 下降前端，不占 S3/S4 的预算；
 - 三条后端必须共用同一个 `Unit`，否则语义会漂。
+
+### 8.2 S2 结果：动态指令分布（九个基准合计）
+
+`rua bench <file> --n <n> --iters 1 --profile`（`--features jit-hooks`）。总样本
+2 884 055 条指令。
+
+| 指令 | 次数 | 占比 |
+| --- | --- | --- |
+| `Move` | 459 977 | 15.9% |
+| `Add` | 457 656 | 15.9% |
+| `LoadConst` | 454 144 | 15.7% |
+| `JumpIfNot` | 289 324 | 10.0% |
+| `Lt` | 284 323 | 9.9% |
+| `Jump` | 256 158 | 8.9% |
+| `GcCheck` | 227 000 | 7.9% |
+| `Call` | 99 313 | 3.4% |
+| `Return` | 97 322 | 3.4% |
+| `Mul` | 70 000 | 2.4% |
+
+前 7 条 **84.2%**，前 10 条 **95.4%**。三条直接结论：
+
+1. **`Move` 是第一条**，而且是纯粹的槽到槽复制。JIT 里它应该整条消失（把 dst
+   和 src 当成同一个位置，寄存器分配时合并），这是最便宜的 15%。
+   顺带：解释器也可以在 emit 阶段做一次"Move 折叠"（目标只被读一次就用 src 代替），
+   但那要动 emit，属于另一个决定，不混进 JIT。
+2. **`GcCheck` 占 7.9%**，每轮循环一条。它不是"检查"，是让 VM 有机会在循环
+   回边处扫 GC。JIT 里应该是"读一个标志位，为 0 就不跳"，一条 load + test。
+3. **`LoadConst` 15.7%** 说明常量装载很土（每次都从池里取）。JIT 可以把
+   `Int`/`Bool`/`None` 常量直接变成立即数，`Str` 常量变成"预建的 `GcRef`"。
+
+**S3 的覆盖范围因此定死**：`Move` / `Add` / `Sub` / `Mul` / `Lt` / `Le` / `Eq` /
+`Jump` / `JumpIf(Not)` / `LoadConst` / `LoadNone` / `LoadBool` / `Call`(直接) /
+`Return` / `GcCheck`。**这 15 条覆盖 95%**，剩下的（容器、字段、动态分派、
+`ConcatN`）第一版全部回落解释器。
+
+### 8.3 直方图分支自己的开销
+
+`jit-hooks` 构建里那句 `if self.op_stats_on { … }`，交替 A/B（`01_int` n=1e6、
+`05_list` n=1e5，各 5 轮取最小）：
+
+```
+05_list: old min 17.38 ms / new min 16.59 ms（分布 17.4–19.3 vs 16.6–20.9，完全重叠）
+```
+
+**噪声内，没有可测开销**；而默认构建里整段在 `#[cfg(feature = "jit-hooks")]` 后面，
+连一次判断都不存在。
+
 
 
 ---

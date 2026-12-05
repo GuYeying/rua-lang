@@ -4492,3 +4492,42 @@ fn image_refuses_a_byte_it_does_not_know() {
         err.message
     );
 }
+
+#[test]
+#[cfg(feature = "jit-hooks")]
+fn opcode_histogram_counts_what_actually_ran() {
+    // 直方图是"JIT 第一版覆盖哪几条指令"的依据，所以它必须数**动态**次数，
+    // 不是静态条数。这里用一个 10 轮循环把公式钉死。
+    let unit = unit_of(
+        "
+fn main() -> int {
+    let s = 0;
+    let i = 0;
+    while i < 10 {
+        s += i;
+        i += 1;
+    }
+    s
+}
+",
+    );
+    let mut vm = Vm::new();
+    vm.set_op_stats(true);
+    let v = vm.call(&unit, "main").expect("不该报错");
+    assert!(matches!(v, Value::Int(45)), "{v:?}");
+
+    let counts = vm.op_stats();
+    let total: u64 = counts.iter().sum();
+    assert!(total > 50, "10 轮循环不可能只跑 {total} 条");
+    assert!(
+        counts[rua::Op::Add as usize] >= 20,
+        "`s += i` 与 `i += 1` 各 10 次，实际 {}",
+        counts[rua::Op::Add as usize]
+    );
+    assert_eq!(
+        counts[rua::Op::Lt as usize], 11,
+        "`i < 10` 跑 10 次真 + 1 次假"
+    );
+    // 没跑过的指令必须是 0：直方图不能靠"静态扫一遍"凑数。
+    assert_eq!(counts[rua::Op::Div as usize], 0);
+}

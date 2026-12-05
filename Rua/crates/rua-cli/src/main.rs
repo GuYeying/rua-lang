@@ -511,6 +511,56 @@ fn print_profile(unit: &rua::Unit, vm: &rua::Vm) {
 }
 
 #[cfg(not(feature = "jit-hooks"))]
+fn print_op_stats(_vm: &rua::Vm) {}
+
+/// 操作码直方图：**动态**执行次数，按占比排序。
+///
+/// 这张表是"JIT 第一版该覆盖哪几条指令"的唯一依据：静态条数会说
+/// `Result::fmt` 很长、`Add` 很短，但跑起来的分布正好相反。
+#[cfg(feature = "jit-hooks")]
+fn print_op_stats(vm: &rua::Vm) {
+    let counts = vm.op_stats();
+    let total: u64 = counts.iter().sum();
+    if total == 0 {
+        return;
+    }
+    let mut rows: Vec<(u64, &'static str)> = Vec::new();
+    for (byte, &n) in counts.iter().enumerate() {
+        if n == 0 {
+            continue;
+        }
+        let name = rua::bytecode::op::from_u8(byte as u8)
+            .map(|op| op.mnemonic())
+            .unwrap_or("?");
+        rows.push((n, name));
+    }
+    rows.sort_by(|a, b| b.0.cmp(&a.0));
+
+    println!();
+    println!(
+        "操作码直方图（动态执行 {} 条，{} 种操作码）",
+        total,
+        rows.len()
+    );
+    println!("{:>12}  {:>7}  {}", "次数", "占比", "指令");
+    for (n, name) in rows.iter().take(15) {
+        println!(
+            "{n:>12}  {:>6.2}%  {name}",
+            *n as f64 * 100.0 / total as f64
+        );
+    }
+    if rows.len() > 15 {
+        let rest: u64 = rows[15..].iter().map(|(n, _)| *n).sum();
+        println!(
+            "{:>12}  {:>6.2}%  … 其余 {} 种",
+            rest,
+            rest as f64 * 100.0 / total as f64,
+            rows.len() - 15
+        );
+    }
+}
+
+#[cfg(not(feature = "jit-hooks"))]
 fn print_profile(_unit: &rua::Unit, _vm: &rua::Vm) {
     eprintln!("--profile 需要带类型反馈的构建：cargo build -p rua-cli --features jit-hooks");
 }
@@ -527,12 +577,17 @@ fn run(args: &[String]) -> ExitCode {
     // 标准库的实现挂在编译产物之后：`Unit` 里只有宿主函数的名字，
     // 同一个 `Unit` 换个 `Vm` 也能跑（ADR-037）。
     rua::std::install(&mut vm);
+    #[cfg(feature = "jit-hooks")]
+    if inv.profile {
+        vm.set_op_stats(true);
+    }
     // 函数名带模块前缀：`main.rua` 的入口是 `main::main`。
     // 镜像也走这一条：`Unit::name` 就是编译时的入口模块名，产物不额外记。
     let entry_fn = format!("{}::main", unit.name);
     match vm.call(&unit, &entry_fn) {
         Ok(_) => {
             if inv.profile {
+                print_op_stats(&vm);
                 print_profile(&unit, &vm);
             }
             ExitCode::SUCCESS
@@ -617,6 +672,7 @@ fn bench(args: &[String]) -> ExitCode {
     let mut time = false;
     let mut n: i64 = 1_000_000;
     let mut iters: u32 = 5;
+    let mut profile = false;
 
     let mut i = 0;
     while i < args.len() {
@@ -654,6 +710,7 @@ fn bench(args: &[String]) -> ExitCode {
             "--cache" => cache = true,
             "--no-check" => no_check = true,
             "--time" => time = true,
+            "--profile" => profile = true,
             other if path.is_none() => path = Some(other.to_string()),
             other => {
                 eprintln!("rua bench: 多余的参数 `{other}`");
@@ -678,15 +735,14 @@ fn bench(args: &[String]) -> ExitCode {
         cache,
         no_check,
         time,
-        profile: false,
+        profile,
         out: None,
     };
     let Some(unit) = build(&inv) else {
         return ExitCode::FAILURE;
     };
 
-    let (_, module) = package_root(&path);
-    let entry = format!("{module}::main");
+    let entry = format!("{}::main", unit.name);
     let Some(idx) = rua::Vm::find(&unit, &entry) else {
         eprintln!("rua bench: `{path}` 里没有 `fn main`");
         return ExitCode::FAILURE;
@@ -713,23 +769,37 @@ fn bench(args: &[String]) -> ExitCode {
     }
 
     let mut samples = Vec::with_capacity(iters as usize);
+    let mut last: Option<rua::Vm> = None;
     for _ in 0..iters {
         let mut vm = rua::Vm::new();
         // 基准里也装标准库：脚本可能用 `std.math`，而且 `Vm::new` 在计时外，
         // 不影响读数。
         rua::std::install(&mut vm);
+        #[cfg(feature = "jit-hooks")]
+        if profile {
+            vm.set_op_stats(true);
+        }
         let t0 = std::time::Instant::now();
         let out = vm.run(&unit, idx, vec![rua::Value::Int(n)]);
         let ns = t0.elapsed().as_nanos();
         match out {
-            Ok(_) => samples.push(Sample {
-                ns,
-                steps: vm.steps(),
-            }),
+            Ok(_) => {
+                samples.push(Sample {
+                    ns,
+                    steps: vm.steps(),
+                });
+                // 直方图只留最后一轮：每轮都是同一条路径，留一份够了。
+                last = Some(vm);
+            }
             Err(e) => {
                 eprintln!("运行时错误：{e}");
                 return ExitCode::FAILURE;
             }
+        }
+    }
+    if profile {
+        if let Some(vm) = &last {
+            print_op_stats(vm);
         }
     }
 

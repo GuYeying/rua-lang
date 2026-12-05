@@ -13,6 +13,8 @@ use std::sync::Arc;
 
 #[cfg(feature = "jit-hooks")]
 use rua_bytecode::ProfileSlot;
+#[cfg(feature = "jit-hooks")]
+use rua_bytecode::op::OP_COUNT;
 use rua_bytecode::builtin::decode_callee;
 use rua_bytecode::{Builtin, Const, Function, Op, Unit, host_index, is_host};
 use rua_core::arena::Arena;
@@ -108,6 +110,17 @@ pub struct Vm {
     #[cfg(feature = "jit-hooks")]
     profiles: Vec<Vec<ProfileSlot>>,
 
+    /// 操作码直方图（`feature = "jit-hooks"`）。**动态**次数，不是静态条数。
+    ///
+    /// 为什么放在 `Vm` 而不是按 `Unit` 数一遍：静态条数回答不了"哪条指令真的在跑"，
+    /// 而 JIT 的第一版该覆盖哪些指令，只能由动态占比决定。开关是
+    /// [`Vm::set_op_stats`]：关着的时候只多一次可预测的分支，且这个分支在
+    /// 默认构建里整段不存在（整个字段都在 feature 后面）。
+    #[cfg(feature = "jit-hooks")]
+    op_counts: [u64; OP_COUNT],
+    #[cfg(feature = "jit-hooks")]
+    op_stats_on: bool,
+
     /// 嵌套执行的"返回地板"：`frames.len()` 降到这个值就停。
     ///
     /// 只给 `run_nested` 用（动态 `Display` 要在 `print` 内部跑一段脚本）。
@@ -162,6 +175,10 @@ impl Vm {
             type_methods: HashMap::new(),
             #[cfg(feature = "jit-hooks")]
             profiles: Vec::new(),
+            #[cfg(feature = "jit-hooks")]
+            op_counts: [0; OP_COUNT],
+            #[cfg(feature = "jit-hooks")]
+            op_stats_on: false,
         }
     }
 
@@ -701,6 +718,10 @@ impl Vm {
 
             // 类型反馈：只写旁表，不参与任何判断（ADR-004 §10.1）。
             // feature 关掉时整段不编进来，连一次条件判断都不留。
+            #[cfg(feature = "jit-hooks")]
+            if self.op_stats_on {
+                self.op_counts[instr.op as usize] += 1;
+            }
             #[cfg(feature = "jit-hooks")]
             if instr.op.profiles() {
                 let fi = self.frames[self.frames.len() - 1].func;
@@ -1572,6 +1593,20 @@ impl Vm {
     #[cfg(feature = "jit-hooks")]
     pub fn profiles(&self) -> &[Vec<ProfileSlot>] {
         &self.profiles
+    }
+
+    /// 打开 / 关掉操作码直方图。关着的时候主循环里只多一次可预测分支。
+    #[cfg(feature = "jit-hooks")]
+    pub fn set_op_stats(&mut self, on: bool) {
+        self.op_stats_on = on;
+    }
+
+    /// 各操作码**执行过**的次数，按 `op as usize` 索引（`OP_COUNT` 格）。
+    ///
+    /// 只统计启动直方图之后跑过的那些：`set_op_stats(true)` 之前是 0。
+    #[cfg(feature = "jit-hooks")]
+    pub fn op_stats(&self) -> &[u64; OP_COUNT] {
+        &self.op_counts
     }
 
     fn unwind(
