@@ -1902,6 +1902,24 @@ impl FnScope<'_, '_> {
     }
 
     fn check_value(&mut self, got: &TyRef, want: &TyRef, span: Span, what: &str) {
+        // 容器：元素/键值逐层查。`compatible` 对 `Named` vs `Named` 一律放行
+        // （trait 分派要能收任何实现者），所以 `array<Shape>` 里塞未实现的类型
+        // 以前是静默通过的 —— 这里递归走 `check_value` 才能触发 `impl_bound`。
+        match (&got.ty, &want.ty) {
+            (Ty::ArrayOf(g), Ty::ArrayOf(w)) => {
+                let (g, w) = (TyRef::new((**g).clone()), TyRef::new((**w).clone()));
+                self.check_value(&g, &w, span, what);
+                return;
+            }
+            (Ty::DictOf(gk, gv), Ty::DictOf(wk, wv)) => {
+                let (gk, wk) = (TyRef::new((**gk).clone()), TyRef::new((**wk).clone()));
+                let (gv, wv) = (TyRef::new((**gv).clone()), TyRef::new((**wv).clone()));
+                self.check_value(&gk, &wk, span, what);
+                self.check_value(&gv, &wv, span, what);
+                return;
+            }
+            _ => {}
+        }
         // 具名类型先单独走：`Named` 在 `is_dynamic` 里算"动态"，会在这里被提前
         // 放行 —— 但它其实**有名字可比**。拼错的名字和传错的 struct 就在这一步拦下。
         if let (Ty::Named(g), Ty::Named(w)) = (&got.ty, &want.ty) {

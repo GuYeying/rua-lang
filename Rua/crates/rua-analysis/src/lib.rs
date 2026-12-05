@@ -1013,6 +1013,37 @@ impl Analyzer<'_> {
         // 那里用末段名比较，mod 展平后的 `a::P` 与 `P` 也算同一个。
         self.check_duplicate_methods(&methods, &target, span);
 
+        // 固有方法与 trait 方法同名：运行期 trait 版胜出，inherent 版静默失效。
+        // Rust 是 inherent 优先，Rua 干脆报错 —— 不猜（ADR-027）。
+        for m in &methods {
+            let clash = self.symbols.impls.iter().any(|other| {
+                other.trait_name.is_none()
+                    && short_name(&other.target) == short_name(&target)
+                    && other.methods.iter().any(|x| x.name == m.name)
+            });
+            if clash {
+                self.error_note(
+                    format!(
+                        "`{target}` 的固有方法 `{}` 与 trait `{tname}` 的方法同名",
+                        m.name
+                    ),
+                    span,
+                    "改名，或删掉固有那份 —— 两份同名时运行期只认 trait 版",
+                );
+            }
+        }
+
+        // 内建类型不能实现 trait：`impl X for int` 以前语法能写、编译能过，
+        // 但 `has` / `as` 一定在运行期失败 —— 静默无效比报错更难查（ADR-027）。
+        if is_builtin_type(short_name(&target)) {
+            self.error_note(
+                format!("内建类型 `{target}` 不能实现 trait"),
+                span,
+                "trait 只对 struct 生效；给内建类型扩能力请用普通函数",
+            );
+            return;
+        }
+
         // 外部 trait 拿不到声明 → 按外部表的完备程度决定报 warning 还是 error
         let Some(tinfo) = self.lookup_trait(&tname) else {
             if self.is_imported(short_name(&tname)) && !self.external.assume_complete {

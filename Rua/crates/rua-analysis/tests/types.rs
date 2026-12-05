@@ -413,7 +413,8 @@ fn main() {
 ";
     let e = errors(src);
     assert_eq!(e.len(), 1, "{e:?}");
-    assert!(e[0].contains("期望 array<int>，实际 array<P>"), "{e:?}");
+    // 现在逐层查元素，诊断落在元素上而不是整个容器
+    assert!(e[0].contains("期望 int，实际 P"), "{e:?}");
 }
 
 #[test]
@@ -642,4 +643,92 @@ fn f(p: P) -> string {
 ";
     assert!(errors(src).is_empty(), "{:?}", errors(src));
 }
+
+#[test]
+fn array_element_must_implement_trait() {
+    // `array<Shape>` 以前对元素不做 trait 检查：`compatible` 里
+    // `Named` vs `Named` 一律放行（trait 分派要收任何实现者），
+    // 所以 `Bad` 能静默混进去。现在逐层递归走 `check_value`。
+    let src = "\
+trait Shape {
+    fn area(self) -> int
+}
+
+struct Sq { s: int }
+struct Bad { s: int }
+
+impl Shape for Sq {
+    fn area(self) -> int { self.s * self.s }
+}
+
+fn main() -> int {
+    let a: array<Shape> = [Bad { s: 1 }];
+    a.len()
+}
+";
+    let e = errors(src);
+    assert!(e.iter().any(|m| m.contains("没有实现 trait")), "{e:?}");
+}
+
+#[test]
+fn array_element_implementing_trait_is_clean() {
+    let src = "\
+trait Shape {
+    fn area(self) -> int
+}
+
+struct Sq { s: int }
+
+impl Shape for Sq {
+    fn area(self) -> int { self.s * self.s }
+}
+
+fn main() -> int {
+    let a: array<Shape> = [Sq { s: 1 }];
+    a.len()
+}
+";
+    assert!(errors(src).is_empty(), "{:?}", errors(src));
+}
+
+#[test]
+fn builtin_type_cannot_implement_trait() {
+    // `impl X for int` 以前语法通过、编译通过，但 `has` 运行期一定失败。
+    let src = "\
+trait Showable {
+    fn show(self) -> string
+}
+
+impl Showable for int {
+    fn show(self) -> string { \"int\" }
+}
+";
+    let e = errors(src);
+    assert!(e.iter().any(|m| m.contains("不能实现 trait")), "{e:?}");
+}
+
+#[test]
+fn inherent_and_trait_method_with_same_name_is_reported() {
+    // 实测过：`a.area()` 走 trait 版，固有那份永远调不到且无警告。
+    let src = "\
+trait Shape {
+    fn area(self) -> int
+}
+
+struct Sq { s: int }
+
+impl Sq {
+    fn area(self) -> int { 99 }
+}
+
+impl Shape for Sq {
+    fn area(self) -> int { 1 }
+}
+";
+    let e = errors(src);
+    assert!(e.iter().any(|m| m.contains("同名")), "{e:?}");
+}
+
+
+
 
