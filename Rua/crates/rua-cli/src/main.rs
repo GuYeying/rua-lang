@@ -45,12 +45,13 @@ fn main() -> ExitCode {
             println!("rua {} — 前端 + 模块图 + 字节码", rua::VERSION);
             println!("用法:");
             println!("  rua check <file.rua> [--stub <file.ruai>] [--cache]");
-            println!("  rua run <file.rua> [--stub <file.ruai>] [--cache]");
+            println!("  rua run <file.rua> [--stub <file.ruai>] [--cache] [--no-check] [--time]");
             println!("  rua disasm <file.rua> [--stub <file.ruai>]");
-            println!("  rua bench <file.rua> [--n <次数>] [--iters <轮数>]");
+            println!("  rua bench <file.rua> [--n <次数>] [--iters <轮数>] [--no-check]");
             println!("  rua parse <file.rua>");
             println!();
             println!("`ruai/` 下的 `.ruai` 自动加载；`ruac/` 是缓存目录（`--cache`）");
+            println!("`--no-check` 让静态错误不阻断执行（推导照跑，代码不变）；`--time` 打阶段耗时");
             ExitCode::SUCCESS
         }
     }
@@ -63,12 +64,18 @@ struct Invocation {
     path: String,
     stubs: Vec<String>,
     cache: bool,
+    /// `--no-check`：静态错误不阻断执行（推导照跑，代码生成不变）。
+    no_check: bool,
+    /// `--time`：把解析 / 图 / 编译 / 执行各阶段耗时打到 stderr。
+    time: bool,
 }
 
 fn parse_args(cmd: &str, args: &[String]) -> Option<Invocation> {
     let mut path: Option<String> = None;
     let mut stubs = Vec::new();
     let mut cache = false;
+    let mut no_check = false;
+    let mut time = false;
     let mut i = 0;
     while i < args.len() {
         match args[i].as_str() {
@@ -83,6 +90,8 @@ fn parse_args(cmd: &str, args: &[String]) -> Option<Invocation> {
                 }
             }
             "--cache" => cache = true,
+            "--no-check" => no_check = true,
+            "--time" => time = true,
             other if path.is_none() => path = Some(other.to_string()),
             other => {
                 eprintln!("rua {cmd}: 多余的参数 `{other}`");
@@ -104,6 +113,8 @@ fn parse_args(cmd: &str, args: &[String]) -> Option<Invocation> {
         path,
         stubs,
         cache,
+        no_check,
+        time,
     })
 }
 
@@ -195,6 +206,11 @@ fn check(args: &[String]) -> ExitCode {
     let Some(inv) = parse_args("check", args) else {
         return ExitCode::from(2);
     };
+    // `check` 就是来查错的，关掉检查再声称"通过"是自欺
+    if inv.no_check {
+        eprintln!("rua check: `--no-check` 在这里没有意义（要跑程序请用 `rua run --no-check`）");
+        return ExitCode::from(2);
+    }
     let (root, entry) = package_root(&inv.path);
 
     let (external, stub_errors) = load_external(&root, &inv.stubs);
@@ -264,17 +280,25 @@ fn report(graph: &rua::ModuleGraph, entry: &str, path: &str) -> Option<(usize, u
 fn build(inv: &Invocation) -> Option<std::sync::Arc<rua::Unit>> {
     let (root, entry) = package_root(&inv.path);
 
+    let t0 = std::time::Instant::now();
     let (external, stub_errors) = load_external(&root, &inv.stubs);
     if stub_errors > 0 {
         eprintln!("编译失败：{stub_errors} 个 `.ruai` 错误");
         return None;
     }
+    let t_stub = t0.elapsed();
 
-    let graph = rua::load_module_graph_with(
+    let t1 = std::time::Instant::now();
+    let graph = rua::load_module_graph_opts(
         &entry,
         &rua::StdLoader::new(Box::new(rua::core::FsLoader::new(root.clone()))),
         &external,
+        rua::LoadOptions {
+            check: !inv.no_check,
+        },
     );
+    let t_graph = t1.elapsed();
+
     let mut errors = 0usize;
     for &idx in &graph.order {
         let m = &graph.modules[idx];
@@ -295,6 +319,7 @@ fn build(inv: &Invocation) -> Option<std::sync::Arc<rua::Unit>> {
         return None;
     }
 
+    let t2 = std::time::Instant::now();
     let mut compiler = rua::Compiler::new(Box::new(rua::StdLoader::new(Box::new(
         rua::core::FsLoader::new(root.clone()),
     ))));
@@ -307,7 +332,22 @@ fn build(inv: &Invocation) -> Option<std::sync::Arc<rua::Unit>> {
         compiler = compiler.with_cache(rua::CompileCache::new());
     }
 
-    match compiler.compile_graph(&graph) {
+    let out = compiler.compile_graph(&graph);
+    let t_emit = t2.elapsed();
+
+    if inv.time {
+        let ms = |d: std::time::Duration| d.as_secs_f64() * 1000.0;
+        eprintln!(
+            "time: stub {:.2}ms  graph+analyze {:.2}ms  emit {:.2}ms  modules {}  check {}",
+            ms(t_stub),
+            ms(t_graph),
+            ms(t_emit),
+            graph.modules.len(),
+            if inv.no_check { "off" } else { "on" },
+        );
+    }
+
+    match out {
         Ok(unit) => Some(unit),
         Err(e) => {
             eprintln!("编译失败：{}", e.message);
@@ -365,6 +405,8 @@ fn bench(args: &[String]) -> ExitCode {
     let mut path: Option<String> = None;
     let mut stubs = Vec::new();
     let mut cache = false;
+    let mut no_check = false;
+    let mut time = false;
     let mut n: i64 = 1_000_000;
     let mut iters: u32 = 5;
 
@@ -402,6 +444,8 @@ fn bench(args: &[String]) -> ExitCode {
                 }
             }
             "--cache" => cache = true,
+            "--no-check" => no_check = true,
+            "--time" => time = true,
             other if path.is_none() => path = Some(other.to_string()),
             other => {
                 eprintln!("rua bench: 多余的参数 `{other}`");
@@ -424,6 +468,8 @@ fn bench(args: &[String]) -> ExitCode {
         path: path.clone(),
         stubs,
         cache,
+        no_check,
+        time,
     };
     let Some(unit) = build(&inv) else {
         return ExitCode::FAILURE;

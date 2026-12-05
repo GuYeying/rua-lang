@@ -467,3 +467,74 @@ fn mod_rs_layout_gets_a_targeted_hint() {
         "{notes:?}"
     );
 }
+
+// ---------------------------------------------------------------- --no-check
+
+const BAD_ANNOTATION: &str = r#"
+fn main() {
+    let x: int = "not an int";
+}
+"#;
+
+/// `check = false`：error 级诊断全部丢掉，图照旧建好（模块、顺序、类型表都在）。
+#[test]
+fn no_check_drops_errors_but_keeps_the_graph() {
+    use rua_analysis::{LoadOptions, load_module_graph_opts};
+
+    let files = [("main", BAD_ANNOTATION)];
+    let on = load_module_graph("main", &loader(&files));
+    assert!(on.has_errors(), "默认应当报错：{:?}", diag_text(&on));
+
+    let off = load_module_graph_opts(
+        "main",
+        &loader(&files),
+        &ExternalSymbols::default(),
+        LoadOptions { check: false },
+    );
+    assert!(
+        !off.has_errors(),
+        "关检查后不该留下 error：{:?}",
+        diag_text(&off)
+    );
+    // 图本身必须和开着检查时一致：emit 依赖它
+    assert_eq!(off.modules.len(), on.modules.len());
+    assert_eq!(off.order, on.order);
+}
+
+/// 关检查不能连类型推导一起关 —— 类型表是字节码生成的输入，缺了行为就变了。
+#[test]
+fn no_check_still_fills_the_type_table() {
+    use rua_analysis::{LoadOptions, load_module_graph_opts};
+
+    let src = "fn add(a: int, b: float) -> float { a + b }\nfn main() { let x = add(1, 2.5); }\n";
+    let g = load_module_graph_opts(
+        "main",
+        &loader(&[("main", src)]),
+        &ExternalSymbols::default(),
+        LoadOptions { check: false },
+    );
+    let main = g.modules.iter().find(|m| m.logical == "main").unwrap();
+    assert!(
+        !main.types.is_empty(),
+        "类型表不能是空的（emit 需要它做 int→float 提升）"
+    );
+}
+/// 语法错误是加载期诊断，`--no-check` 不能把它一起丢掉：
+/// 半截 AST 送去 emit 只会得到更难看的失败。
+#[test]
+fn no_check_keeps_syntax_errors() {
+    use rua_analysis::{LoadOptions, load_module_graph_opts};
+
+    let src = "fn main() {\n    let x = ;\n}\n";
+    let g = load_module_graph_opts(
+        "main",
+        &loader(&[("main", src)]),
+        &ExternalSymbols::default(),
+        LoadOptions { check: false },
+    );
+    assert!(
+        g.has_errors(),
+        "语法错误必须留下：{:?}",
+        diag_text(&g)
+    );
+}

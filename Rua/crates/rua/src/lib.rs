@@ -9,8 +9,8 @@ pub use rua_vm as vm;
 
 pub use rua_analysis::{
     analyze, analyze_parts, analyze_source, analyze_source_with, load_module_graph,
-    load_module_graph_with, AnalyzedProgram, ExternalSymbols, LoadedModule, ModuleGraph, Symbols,
-    Ty, TypeTable,
+    load_module_graph_opts, load_module_graph_with, symbols_only, AnalyzedProgram, ExternalSymbols,
+    LoadOptions, LoadedModule, ModuleGraph, Symbols, Ty, TypeTable,
 };
 pub use rua_bytecode::{disasm, Instr, Op, Unit};
 pub use rua_compile::{CompileCache, Compiler};

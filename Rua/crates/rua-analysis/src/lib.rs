@@ -24,7 +24,8 @@ pub mod graph;
 pub mod types;
 
 pub use graph::{
-    LoadedModule, ModuleGraph, load as load_module_graph, load_with as load_module_graph_with,
+    LoadOptions, LoadedModule, ModuleGraph, load as load_module_graph,
+    load_opts as load_module_graph_opts, load_with as load_module_graph_with,
 };
 pub use types::{FnTypes, LocalTy, Ty, TyRef, TypeTable};
 
@@ -588,6 +589,27 @@ pub fn analyze_parts(
     );
     a.diags.extend(tdiags);
     (a.symbols, types, a.diags)
+}
+
+/// 只收集符号，不做任何检查与推导。
+///
+/// 图构建阶段只需要"这个模块导出了什么名字"（`analyze_all` 之后会重跑一遍
+/// 完整的 `analyze_parts` 覆盖它），所以那里没必要把整条推导链跑一遍再把结果丢掉。
+/// 这是纯性能入口：结果除了 `Symbols` 之外什么都没有。
+pub fn symbols_only(module: &Module, external: &ExternalSymbols) -> Symbols {
+    let mut a = Analyzer {
+        symbols: Symbols::default(),
+        external,
+        diags: Vec::new(),
+    };
+    a.collect(module);
+    // `Result` 的注入规则与 `analyze_parts` 保持一致：一个类型只能有一份 descriptor
+    if !a.symbols.enums.contains_key("Result") && !external.enums.contains_key("Result") {
+        a.symbols
+            .enums
+            .insert("Result".to_string(), EnumInfo::builtin_result(Span::empty()));
+    }
+    a.symbols
 }
 
 /// 一步到底：源码 → 分析结果（语法错误也会进诊断）。

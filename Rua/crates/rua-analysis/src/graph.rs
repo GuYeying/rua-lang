@@ -17,7 +17,7 @@ use rua_syntax::ast::{Item, Module};
 use rua_syntax::{Diagnostic, Span};
 
 use crate::{
-    ExternalSymbols, KnownTypes, ModuleExports, Symbols, TypeTable, analyze_parts,
+    ExternalSymbols, KnownTypes, ModuleExports, Symbols, TypeTable, analyze_parts, symbols_only,
     types::qualify_name,
 };
 
@@ -99,6 +99,13 @@ enum Dep {
 
 struct Loader<'a> {
     loader: &'a dyn ModuleLoader,
+    opts: LoadOptions,
+    /// 分项计时（纳秒）。只在 `RUA_TRACE_TIME` 有值时才打印，其余时候只是
+    /// 几个 `Instant` 的加减 —— 代价可以忽略，但它能回答"时间花在解析、
+    /// 符号收集还是推导上"，调性能时没有它只能猜。
+    parse_ns: u128,
+    collect_ns: u128,
+    analyze_ns: u128,
     state: HashMap<String, State>,
     index: HashMap<String, usize>,
     modules: Vec<LoadedModule>,
@@ -118,10 +125,43 @@ pub fn load(entry: &str, loader: &dyn ModuleLoader) -> ModuleGraph {
     load_with(entry, loader, &ExternalSymbols::default())
 }
 
+/// 加载选项。
+///
+/// `check = false` 是给脚本场景留的应急门：**推导照跑**（emit 需要类型表，
+/// 跳过它会改变代码生成），关掉的只是"静态错误阻断执行"。实现上分两步：
+/// 丢掉 error 级诊断，并跳过跨模块 impl 冲突扫描（那是图里唯一的 O(n²) 遍）。
+///
+/// 它不是"提速开关" —— 诊断字符串的生成在总耗时里占比极低，真正花时间的是
+/// 解析、类型推导和字节码生成，那三件关不掉。
+#[derive(Clone, Copy, Debug)]
+pub struct LoadOptions {
+    pub check: bool,
+}
+
+impl Default for LoadOptions {
+    fn default() -> Self {
+        Self { check: true }
+    }
+}
+
 /// 同上，额外带一份全局外部声明（`.ruai` / 宿主注册），对所有模块可见。
 pub fn load_with(entry: &str, loader: &dyn ModuleLoader, globals: &ExternalSymbols) -> ModuleGraph {
+    load_opts(entry, loader, globals, LoadOptions::default())
+}
+
+/// 带加载选项的入口：`check = false` 时静态错误不阻断（见 [`LoadOptions`]）。
+pub fn load_opts(
+    entry: &str,
+    loader: &dyn ModuleLoader,
+    globals: &ExternalSymbols,
+    opts: LoadOptions,
+) -> ModuleGraph {
     let mut l = Loader {
         loader,
+        opts,
+        parse_ns: 0,
+        collect_ns: 0,
+        analyze_ns: 0,
         state: HashMap::new(),
         index: HashMap::new(),
         modules: Vec::new(),
@@ -141,6 +181,22 @@ pub fn load_with(entry: &str, loader: &dyn ModuleLoader, globals: &ExternalSymbo
     let (_scc_of, cycles) = l.compute_sccs();
     l.check_init_cycles(&cycles);
     l.analyze_all(globals);
+
+    if std::env::var_os("RUA_TRACE_TIME").is_some() {
+        let ms = |ns: u128| ns as f64 / 1e6;
+        eprintln!(
+            "trace: parse {:.2}ms  symbols {:.2}ms  analyze {:.2}ms  ({} modules, check {})",
+            ms(l.parse_ns),
+            ms(l.collect_ns),
+            ms(l.analyze_ns),
+            l.modules.len(),
+            if opts.check { "on" } else { "off" },
+        );
+    }
+
+    // `check = false` 的过滤发生在 `analyze_all` 内部（只针对分析期诊断）：
+    // 语法错误、找不到模块、初始化环这些**加载期**错误必须留下 —— AST 不完整时
+    // 放行去 emit 只会得到更难看的崩溃。
 
     let cycles: Vec<Vec<String>> = cycles
         .iter()
@@ -342,9 +398,18 @@ impl Loader<'_> {
 
         self.state.insert(logical.to_string(), State::Visiting);
 
+        let t_parse = std::time::Instant::now();
         let (module, bag) = rua_syntax::parse_source(&src.text);
-        // 先只收集符号，语义检查等依赖到齐后统一做
-        let (symbols, types, _) = analyze_parts(&module, &ExternalSymbols::default(), "");
+        self.parse_ns += t_parse.elapsed().as_nanos();
+
+        // 先只收集符号，语义检查等依赖到齐后统一做。
+        //
+        // 这里**只**要 `Symbols`（`analyze_all` 之后会重跑完整分析把它和
+        // `types` 一起覆盖）。早先这里调的是 `analyze_parts` —— 等于把整条
+        // 推导链跑两遍，第一遍的结果原样丢掉，大文件上是实打实的双倍开销。
+        let t_sym = std::time::Instant::now();
+        let symbols = symbols_only(&module, &ExternalSymbols::default());
+        self.collect_ns += t_sym.elapsed().as_nanos();
 
         let idx = self.modules.len();
         self.modules.push(LoadedModule {
@@ -352,7 +417,7 @@ impl Loader<'_> {
             src: src.text,
             module,
             symbols,
-            types,
+            types: TypeTable::default(),
             diagnostics: bag.into_items(),
         });
         self.index.insert(logical.to_string(), idx);
@@ -386,6 +451,7 @@ impl Loader<'_> {
 
     /// 依赖齐了之后再逐模块做语义检查。
     fn analyze_all(&mut self, globals: &ExternalSymbols) {
+        let t_all = std::time::Instant::now();
         // 全程序的 impl 表先算出来：`impl A for T` 可以写在第三个模块里，
         // 只看直接依赖会漏，漏了就会对合法代码报错（§3.6.1）。
         let program_impls: Vec<(Option<String>, String)> = self
@@ -435,10 +501,23 @@ impl Loader<'_> {
                 analyze_parts(&self.modules[idx].module, &ext, &self.modules[idx].logical);
             self.modules[idx].symbols = symbols;
             self.modules[idx].types = types;
+
+            // 只过滤**这一段**（分析期）的 error。语法错误是模块加载时就进
+            // `diagnostics` 的，它们留着，`--no-check` 不会把半截 AST 放过去。
+            let start = self.modules[idx].diagnostics.len();
             self.modules[idx].diagnostics.extend(diags);
+            if !self.opts.check {
+                let mut added = self.modules[idx].diagnostics.split_off(start);
+                added.retain(|d| d.severity != crate::Severity::Error);
+                self.modules[idx].diagnostics.extend(added);
+            }
         }
 
-        self.check_cross_module_impls();
+        // 跨模块 impl 冲突是全图唯一的 O(n²) 扫描；关检查时它没有意义（报出来也没人看）
+        if self.opts.check {
+            self.check_cross_module_impls();
+        }
+        self.analyze_ns += t_all.elapsed().as_nanos();
     }
 
     /// 同一个 `(trait, 类型)` 只能有一个 `impl`，写在哪个模块都一样。
