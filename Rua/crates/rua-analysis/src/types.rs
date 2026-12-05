@@ -1508,6 +1508,28 @@ impl FnScope<'_, '_> {
                         self.expect_bool(&r, rhs.span, "`&&` / `||` 的操作数");
                         TyRef::new(Ty::Bool)
                     }
+                    // 位运算只认 int（ADR-042）：`& | ^ << >>` 对 float 没有
+                    // 意义，也不做隐式截断 —— 那会把一个明确的类型错误变成
+                    // 一个悄悄丢掉小数的结果。
+                    B::BitAnd | B::BitOr | B::BitXor | B::Shl | B::Shr => {
+                        if !l.ty.is_dynamic() && l.ty != Ty::Int {
+                            self.owner.error(
+                                format!("`{}` 的左操作数要是 int，这里是 {}", op.as_str(), l.ty.display()),
+                                lhs.span,
+                            );
+                        }
+                        if !r.ty.is_dynamic() && r.ty != Ty::Int {
+                            self.owner.error(
+                                format!("`{}` 的右操作数要是 int，这里是 {}", op.as_str(), r.ty.display()),
+                                rhs.span,
+                            );
+                        }
+                        if l.ty.is_dynamic() || r.ty.is_dynamic() {
+                            TyRef::new(Ty::Dynamic)
+                        } else {
+                            TyRef::new(Ty::Int)
+                        }
+                    }
                     _ => {
                         self.comparable(&l, &r, *op, lhs.span);
                         TyRef::new(Ty::Bool)

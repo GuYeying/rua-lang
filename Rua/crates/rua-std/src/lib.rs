@@ -155,6 +155,10 @@ const STRING_HOSTS: &[HostDecl] = &[
     HostDecl { name: "__std_string_to_lower", params: &["string"], ret: Some("string") },
     HostDecl { name: "__std_string_parse_int", params: &["string"], ret: Some("int?") },
     HostDecl { name: "__std_string_parse_float", params: &["string"], ret: Some("float?") },
+    // `s.len()` / `s.substr(1, 3)`：字符串过去只能 `split("")` 再取长度，
+    // 既慢又绕。`len` 按**字符**算（不是字节），和 `split("")` 的口径一致。
+    HostDecl { name: "__std_string_len", params: &["string"], ret: Some("int") },
+    HostDecl { name: "__std_string_substr", params: &["string", "int", "int"], ret: Some("string") },
 ];
 
 #[cfg(feature = "std-time")]
@@ -193,6 +197,8 @@ fn string_method_of(host: &str) -> Option<(&'static str, &'static str)> {
         "__std_string_to_lower" => ("string", "to_lower"),
         "__std_string_parse_int" => ("string", "parse_int"),
         "__std_string_parse_float" => ("string", "parse_float"),
+        "__std_string_len" => ("string", "len"),
+        "__std_string_substr" => ("string", "substr"),
         _ => return None,
     })
 }
@@ -419,6 +425,43 @@ fn install_string(vm: &mut Vm) {
                 out.push_str(t);
             }
             Ok(vm.host_string(&out))
+        }),
+    );
+
+    both(
+        vm,
+        "__std_string_len",
+        "len",
+        Rc::new(|vm: &mut Vm, args: &[Value]| {
+            let s = need_str(vm, "string.len", &args[0])?;
+            // 按字符数，不是字节数：`"中文".len()` 是 2
+            Ok(Value::Int(s.chars().count() as i64))
+        }),
+    );
+
+    both(
+        vm,
+        "__std_string_substr",
+        "substr",
+        Rc::new(|vm: &mut Vm, args: &[Value]| {
+            let s = need_str(vm, "string.substr", &args[0])?;
+            let start = need_int("string.substr", &args[1])?;
+            let count = need_int("string.substr", &args[2])?;
+            if start < 0 || count < 0 {
+                return Err(RuaError::new(
+                    ErrorKind::TypeMismatch,
+                    format!("`string.substr({start}, {count})` 的两个下标不能是负数"),
+                    Span::empty(),
+                ));
+            }
+            // 越界按 Python 的切片口径**截断**，不报错：`substr(2, 99)` 就是
+            // "从第 2 个字符到结尾"。报错会让调用方到处写边界判断。
+            let t: String = s
+                .chars()
+                .skip(start as usize)
+                .take(count as usize)
+                .collect();
+            Ok(vm.host_string(&t))
         }),
     );
 

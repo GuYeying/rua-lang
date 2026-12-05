@@ -4084,3 +4084,120 @@ fn main() {
         .expect("参数 0 有标注");
     assert_eq!(slot.checked_at, 0, "静态可证的参数不该插检查");
 }
+
+#[test]
+fn bitwise_ops_are_int_only_and_bind_like_rust() {
+    // 优先级按 Rust（ADR-042）：`&` 比 `==` 紧，`<<` 比 `+` 松。
+    // C 的 `a & b == 0` 读成 `a & (b == 0)`，这里不继承那个坑。
+    let n = run_int(
+        "\
+fn main() -> int {
+    let flags = 0;
+    flags = flags | 1;
+    flags = flags | 4;
+    let a = 3 + 4 << 1;
+    let b = 12 & 10 == 8;
+    if b { flags + a } else { 0 }
+}
+",
+    );
+    assert_eq!(n, 5 + 14);
+}
+
+#[test]
+fn shift_saturates_instead_of_panicking() {
+    // 移量 ≥ 64 当全移出：左移得 0，算术右移得符号位
+    assert_eq!(
+        run_int("fn main() -> int { 1 << 70 }"),
+        0,
+        "移位量超 63 要算 0，不能 panic"
+    );
+    assert_eq!(run_int("fn main() -> int { -8 >> 1 }"), -4);
+    assert_eq!(run_int("fn main() -> int { -1 >> 70 }"), -1);
+}
+
+#[test]
+fn nested_array_type_still_parses_next_to_shifts() {
+    // `>>` 在表达式层才认，类型层的 `array<array<int>>` 该照旧
+    let n = run_int(
+        "\
+fn main() -> int {
+    let g: array<array<int>> = [[1, 2], [3]];
+    g[0][1] + (16 >> 2)
+}
+",
+    );
+    assert_eq!(n, 2 + 4);
+}
+
+#[test]
+fn string_len_and_substr_use_char_index() {
+    // 口径是**字符**不是字节：中文一个字算 1，越界按 Python 切片截断。
+    // 走带 std 的图：`len` / `substr` 的签名是 `std::declare` 挂上去的。
+    let (_, v) = run_graph_src(
+        "\
+fn main() -> int {
+    let s = \"中文abc\";
+    let t = s.substr(2, 99);
+    s.len() + t.len()
+}
+",
+    );
+    match v {
+        Value::Int(i) => assert_eq!(i, 5 + 3),
+        other => panic!("期望 int，实际 {other:?}"),
+    }
+}
+
+#[test]
+fn none_field_access_is_a_runtime_error() {
+    // `p: P?` 上取字段要有明确的运行期报错，而不是撞到 `GetFieldDyn` 里
+    // 报一句内部文案（ADR-005 §3.1 的 `CheckNotNone`）
+    let unit = unit_of(
+        "\
+struct P { x: int }
+fn find(ok: bool) -> P? { if ok { P{x: 1} } else { None } }
+fn main() {
+    let p: P? = find(false);
+    print(p.x);
+}
+",
+    );
+    let mut vm = Vm::new();
+    let err = vm.call(&unit, "main").expect_err("对 None 取字段应当报错");
+    let text = format!("{err}");
+    assert!(text.contains("None"), "报错要点出这个值是 None：{text}");
+}
+
+#[test]
+fn unknown_method_on_string_literal_says_so_at_check_time() {
+    // 字符串字面量的接收者以前推不出类型，走了"方法名不在符号表里"的内部
+    // 文案；现在 `static_ty_of` 认字面量，报的是人话。
+    let inner = MemoryLoader::new(vec![(
+        "main".to_string(),
+        "\
+fn main() {
+    print(\"abc\".nope());
+}
+"
+        .to_string(),
+    )]);
+    let loader = rua::StdLoader::new(Box::new(inner));
+    let mut ext = rua::ExternalSymbols::default();
+    rua::std::declare(&mut ext);
+    let graph = rua::load_module_graph_with("main", &loader, &ext);
+    let mut cc = Compiler::new(Box::new(loader));
+    for h in rua::std::hosts() {
+        cc = cc.with_host(h.name, h.params.len());
+    }
+    let err = cc
+        .compile_graph(&graph)
+        .err()
+        .expect("未知方法要在编译期就报");
+    let text = err.message.clone();
+    assert!(
+        text.contains("没有方法") && text.contains("nope"),
+        "文案要说人话，不能说\"不在符号表里\"：{text}"
+    );
+    assert!(text.contains("string"), "文案要指出接收者类型：{text}");
+}

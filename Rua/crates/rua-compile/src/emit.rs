@@ -259,6 +259,8 @@ const BUILTIN_METHODS: &[&str] = &[
     "repeat",
     "to_upper",
     "to_lower",
+    // `s.substr(1, 3)`（ADR-042）
+    "substr",
     "parse_int",
     "parse_float",
 ];
@@ -892,6 +894,11 @@ impl<'a> FnCompiler<'a> {
             // 字面量：求值前后类型不会变，可以安全地当静态类型用
             ExprKind::Int(_) => Some(rua_analysis::Ty::Int),
             ExprKind::Float(_) => Some(rua_analysis::Ty::Float),
+            // 字符串/布尔/None 也要认出类型，否则 `"abc".nope()` 掉进"方法名
+            // 不在符号表里"这条内部文案，而不是"`string` 没有方法 `nope`"
+            ExprKind::Str(_) | ExprKind::Interp(_) => Some(rua_analysis::Ty::Str),
+            ExprKind::Lit(Lit::Bool(_)) => Some(rua_analysis::Ty::Bool),
+            ExprKind::Lit(Lit::None) => Some(rua_analysis::Ty::None),
             ExprKind::Path(p) if p.segments.len() == 1 => {
                 let slot = self.lookup(p.last())?;
                 self.slot_ty(slot)
@@ -965,6 +972,25 @@ impl<'a> FnCompiler<'a> {
             None
         } else {
             Some(t.clone())
+        }
+    }
+
+    /// `CheckNotNone`（ADR-005 §3.1）：一个**可空**的值被当成非空用
+    /// （取字段、调方法）时，先在这儿把 `None` 拦住。
+    ///
+    /// 为什么不能省：`let p: Player? = find(); p.name` 现在的报错来自
+    /// `GetFieldDyn` 内部（"字段不存在"），说的是实现细节，不是"你手上这个
+    /// 值可能是 None"。这条指令只在**静态类型带 `?`** 的接收者前面发，
+    /// 普通代码一条都不多发。
+    fn check_not_none(&mut self, slot: u8, recv: &Expr, sp: Span) {
+        let ExprKind::Path(p) = &recv.kind else {
+            return;
+        };
+        if p.segments.len() != 1 {
+            return;
+        }
+        if self.var_tyref(p.last()).is_some_and(|t| t.nullable) {
+            self.emit(Instr::unary(Op::CheckNotNone, slot, 0), sp);
         }
     }
 
@@ -1080,6 +1106,17 @@ impl<'a> FnCompiler<'a> {
                 let r = self.proven_ty(rhs)?;
                 if l.is_numeric() && r.is_numeric() {
                     Some(rua_analysis::Ty::Float)
+                } else {
+                    None
+                }
+            }
+            // 位运算两边都是 int 时结果一定是 int（分析层已拦住别的类型），
+            // 所以只有"都证明成 int"这一条能给静态结论。
+            BinOp::BitAnd | BinOp::BitOr | BinOp::BitXor | BinOp::Shl | BinOp::Shr => {
+                let l = self.proven_ty(lhs)?;
+                let r = self.proven_ty(rhs)?;
+                if l == rua_analysis::Ty::Int && r == rua_analysis::Ty::Int {
+                    Some(rua_analysis::Ty::Int)
                 } else {
                     None
                 }
@@ -2019,6 +2056,7 @@ impl<'a> FnCompiler<'a> {
             }
             ExprKind::Field { obj, name, .. } => {
                 let o = self.expr(obj)?;
+                self.check_not_none(o, obj, e.span);
                 let ty = self.expr_tys.get(&o).cloned();
                 let sid = self.field_sym(name, ty.as_ref())?;
                 self.emit(Instr::new(Op::GetFieldDyn, dst, o, 0, sid.0), e.span);
@@ -3019,7 +3057,10 @@ impl<'a> FnCompiler<'a> {
             debug_assert_eq!(v, self.next - 1);
         }
 
-        let ty = self.slot_ty(r);
+        // 接收者的类型先看槽，再看表达式本身：`"abc".nope()` 的接收者从来
+        // 没进过 `expr_tys`，只有 `static_ty_of` 认得出它是 `string`。
+        let ty = self.slot_ty(r).or_else(|| self.static_ty_of(recv));
+        self.check_not_none(r, recv, span);
         // 接收者静态类型是内建类型时，"方法名不在符号表"就是"这个类型没有
         // 这个方法"。不这么说的话，写错 `"abc".nopes()` 会看到一句讲
         // 符号表预登记的内部提示。
@@ -3657,6 +3698,11 @@ fn bin_op(op: BinOp) -> Op {
         BinOp::Le => Op::Le,
         BinOp::Gt => Op::Gt,
         BinOp::Ge => Op::Ge,
+        BinOp::BitAnd => Op::BitAnd,
+        BinOp::BitOr => Op::BitOr,
+        BinOp::BitXor => Op::BitXor,
+        BinOp::Shl => Op::Shl,
+        BinOp::Shr => Op::Shr,
         // 短路运算单独降糖，不会走到这里
         BinOp::And | BinOp::Or => Op::Nop,
     }

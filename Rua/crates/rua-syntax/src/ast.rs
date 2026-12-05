@@ -462,6 +462,12 @@ pub enum BinOp {
     Le,
     Gt,
     Ge,
+    /// `&` `|` `^` `<<` `>>` —— 只对 `int` 有意义（ADR-042）。
+    BitAnd,
+    BitOr,
+    BitXor,
+    Shl,
+    Shr,
     And,
     Or,
 }
@@ -480,6 +486,11 @@ impl BinOp {
             Self::Le => "<=",
             Self::Gt => ">",
             Self::Ge => ">=",
+            Self::BitAnd => "&",
+            Self::BitOr => "|",
+            Self::BitXor => "^",
+            Self::Shl => "<<",
+            Self::Shr => ">>",
             Self::And => "&&",
             Self::Or => "||",
         }

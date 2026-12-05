@@ -748,6 +748,14 @@ impl Vm {
                     let v = self.arith(instr.op, &lhs, &rhs, &func, ip)?;
                     self.stack[r!(a)] = v;
                 }
+                // 位运算走 `bitwise`（ADR-042）：和算术共用指令形状，但
+                // 形状一样不代表该挤进同一个函数 —— 算术那支每次 `+` 都进。
+                Op::BitAnd | Op::BitOr | Op::BitXor | Op::Shl | Op::Shr => {
+                    let lhs = self.stack[r!(b)].clone();
+                    let rhs = self.stack[r!(c)].clone();
+                    let v = self.bitwise(instr.op, &lhs, &rhs, &func, ip)?;
+                    self.stack[r!(a)] = v;
+                }
                 Op::Neg => {
                     let v = match &self.stack[r!(b)] {
                         // `-i64::MIN` 没有对应的正数：checked 后报溢出，不回绕成
@@ -813,6 +821,11 @@ impl Vm {
 
                 Op::IsType => {
                     self.op_is_type(r!(a), r!(b), aux);
+                }
+                Op::CheckNotNone => {
+                    if matches!(self.stack[r!(a)], Value::None) {
+                        return Err(self.null_access(&func, ip));
+                    }
                 }
                 Op::CheckType => {
                     self.op_check_type(r!(a), aux, unit, &func, ip)?;
@@ -1486,6 +1499,9 @@ impl Vm {
             Op::Add | Op::Sub | Op::Mul | Op::Div | Op::Rem => {
                 Obs::Pair(self.stack[b].kind(), self.stack[c].kind())
             }
+            Op::BitAnd | Op::BitOr | Op::BitXor | Op::Shl | Op::Shr => {
+                Obs::Pair(self.stack[b].kind(), self.stack[c].kind())
+            }
             Op::Eq | Op::Ne | Op::Lt | Op::Le | Op::Gt | Op::Ge => {
                 Obs::Pair(self.stack[b].kind(), self.stack[c].kind())
             }
@@ -1803,6 +1819,11 @@ impl Vm {
     }
 
     /// 内建类型编号 → 语言里的写法。编号契约见 `Ty::type_id()`：`0x101 + Kind`。
+    /// 运行期值的类型名，只给错误文案用。
+    fn value_type_name(v: &Value) -> &'static str {
+        Self::builtin_type_name(0x101 + v.kind() as u32).unwrap_or("?")
+    }
+
     fn builtin_type_name(type_id: u32) -> Option<&'static str> {
         Some(match type_id {
             0x101 => "None",
@@ -1821,7 +1842,22 @@ impl Vm {
         })
     }
 
-    /// `CheckType`：标注的运行时兜底（ADR-004 §6.4、ADR-005 §3.4）。
+    /// `CheckNotNone` 失败时的错误（ADR-005 §3.1）。
+///
+/// 判定在 arm 里（一次 tag 比较），这里只拼错误 —— span 查找要走 `lines`，
+/// 放进主循环没有理由。
+#[cold]
+#[inline(never)]
+fn null_access(&self, f: &Function, ip: usize) -> RuaError {
+    self.err(
+        f,
+        ip,
+        ErrorKind::NullAccess,
+        "这个值是 None：标注是可空的（`T?`），要先用 `as T` 断言或用 `?` 取出值",
+    )
+}
+
+/// `CheckType`：标注的运行时兜底（ADR-004 §6.4、ADR-005 §3.4）。
     ///
     /// 只有**浅层**判断：是不是那个类型，不逐元素查容器（那是 `as` 的活）。
     /// 静态可证的位置编译期就不发这条指令，所以它只在"编译器不知道"的地方
@@ -1914,6 +1950,57 @@ impl Vm {
 
     fn intern(&mut self, s: &str) -> GcRef {
         self.alloc_str(s)
+    }
+
+    /// 位运算（ADR-042）。单独一个函数、不并进 `arith`：`arith` 是每次
+    /// `+`/`-` 都要进的，往它开头塞一个 `matches!` 判断就是给热路径加
+    /// 一条分支 —— ADR-041 已经证明主循环对这点体积很敏感。
+    ///
+    /// 只认 int，不做隐式 float 截断：`3.9 & 1` 报错，比悄悄算成 `3 & 1`
+    /// 好懂。移位按 ADR-005 §3.2 的口径：移量 ≥ 64 当全移出（0 / 符号位），
+    /// 不 panic、不回绕；移量为负是用户写错了，报错。
+    fn bitwise(
+        &mut self,
+        op: Op,
+        lhs: &Value,
+        rhs: &Value,
+        f: &Function,
+        ip: usize,
+    ) -> Result<Value, RuaError> {
+        let (Value::Int(x), Value::Int(y)) = (lhs, rhs) else {
+            return Err(self.err(
+                f,
+                ip,
+                ErrorKind::TypeMismatch,
+                format!(
+                    "`{}` 只支持 int，这里是 {} 和 {}",
+                    arith_symbol(op),
+                    Self::value_type_name(lhs),
+                    Self::value_type_name(rhs)
+                ),
+            ));
+        };
+        let (x, y) = (*x, *y);
+        let v = match op {
+            Op::BitAnd => x & y,
+            Op::BitOr => x | y,
+            Op::BitXor => x ^ y,
+            Op::Shl | Op::Shr if y < 0 => {
+                return Err(self.err(
+                    f,
+                    ip,
+                    ErrorKind::TypeMismatch,
+                    format!("移位量不能是负数：{y}"),
+                ));
+            }
+            Op::Shl => x.checked_shl(y as u32).unwrap_or(0),
+            // 算术右移：负数补符号位（和 Rust `>>` 一致）
+            Op::Shr => x
+                .checked_shr(y as u32)
+                .unwrap_or(if x < 0 { -1 } else { 0 }),
+            _ => unreachable!("只有五个位运算走这里"),
+        };
+        Ok(Value::Int(v))
     }
 
     fn arith(
@@ -2790,6 +2877,11 @@ fn arith_symbol(op: Op) -> &'static str {
         Op::Mul => "*",
         Op::Div => "/",
         Op::Rem => "%",
+        Op::BitAnd => "&",
+        Op::BitOr => "|",
+        Op::BitXor => "^",
+        Op::Shl => "<<",
+        Op::Shr => ">>",
         _ => "?",
     }
 }

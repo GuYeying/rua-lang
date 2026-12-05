@@ -179,6 +179,10 @@ pub enum Punct {
     Bang,
     Question,
     Pipe,
+    /// `&` —— 位与（ADR-042）。
+    Amp,
+    /// `^` —— 位异或（ADR-042）。
+    Caret,
     /// `#` —— 只用于字典字面量 `#{ k: v }`。
     Hash,
     PlusEq,
@@ -223,6 +227,8 @@ impl Punct {
             Self::Bang => "!",
             Self::Question => "?",
             Self::Pipe => "|",
+            Self::Amp => "&",
+            Self::Caret => "^",
             Self::Hash => "#",
             Self::PlusEq => "+=",
             Self::MinusEq => "-=",
@@ -755,6 +761,8 @@ impl<'a> Lexer<'a> {
             '!' => Punct::Bang,
             '?' => Punct::Question,
             '|' => Punct::Pipe,
+            '&' => Punct::Amp,
+            '^' => Punct::Caret,
             '#' => Punct::Hash,
             _ => {
                 self.bump();

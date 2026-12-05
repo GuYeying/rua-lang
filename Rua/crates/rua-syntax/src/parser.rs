@@ -1200,7 +1200,7 @@ impl<'a> Parser<'a> {
 
     /// 比较不可链式（`a < b < c` 报错），与 Rust 一致。
     fn parse_cmp(&mut self) -> Option<Expr> {
-        let mut lhs = self.parse_add()?;
+        let mut lhs = self.parse_bitor()?;
 
         // `x has Trait`（ADR-018）。`has` 是**上下文关键字**：只在"表达式后面
         // 紧跟"这个位置生效，变量名照样能叫 `has`，`d.has("k")` 照旧 ——
@@ -1221,6 +1221,11 @@ impl<'a> Parser<'a> {
             );
         }
 
+        // 移位在表达式层自己认（`<<` / `>>` 没有词法 token），这里先让位：
+        // 看见 `a << b` 时 `<<` 属于下一层，不是"小于"
+        if self.shift_ahead().is_some() {
+            return Some(lhs);
+        }
         let op = match self.kind() {
             TokenKind::Punct(P::EqEq) => BinOp::Eq,
             TokenKind::Punct(P::Ne) => BinOp::Ne,
@@ -1231,7 +1236,7 @@ impl<'a> Parser<'a> {
             _ => return Some(lhs),
         };
         self.bump();
-        let rhs = self.parse_add()?;
+        let rhs = self.parse_bitor()?;
         let span = lhs.span.to(rhs.span);
         let out = Expr::new(
             ExprKind::Binary {
@@ -1244,11 +1249,126 @@ impl<'a> Parser<'a> {
         if matches!(
             self.kind(),
             TokenKind::Punct(P::EqEq | P::Ne | P::Lt | P::Le | P::Gt | P::Ge)
-        ) {
+        ) && self.shift_ahead().is_none()
+        {
             let sp = self.span();
             self.err("比较不能链式书写：`a < b < c`，请加括号", sp);
         }
         Some(out)
+    }
+
+    /// `|` —— 优先级按 Rust 而不是 C（ADR-042）：`a & b == 0` 读成
+    /// `(a & b) == 0`。C 的"位与比相等还松"是几十年的踩坑源，
+    /// 这里不继承。
+    fn parse_bitor(&mut self) -> Option<Expr> {
+        let mut lhs = self.parse_bitxor()?;
+        loop {
+            if !self.at_punct(P::Pipe) || self.at_new_line() {
+                return Some(lhs);
+            }
+            self.bump();
+            let rhs = self.parse_bitxor()?;
+            let span = lhs.span.to(rhs.span);
+            lhs = Expr::new(
+                ExprKind::Binary {
+                    op: BinOp::BitOr,
+                    lhs: Box::new(lhs),
+                    rhs: Box::new(rhs),
+                },
+                span,
+            );
+        }
+    }
+
+    fn parse_bitxor(&mut self) -> Option<Expr> {
+        let mut lhs = self.parse_bitand()?;
+        loop {
+            if !self.at_punct(P::Caret) || self.at_new_line() {
+                return Some(lhs);
+            }
+            self.bump();
+            let rhs = self.parse_bitand()?;
+            let span = lhs.span.to(rhs.span);
+            lhs = Expr::new(
+                ExprKind::Binary {
+                    op: BinOp::BitXor,
+                    lhs: Box::new(lhs),
+                    rhs: Box::new(rhs),
+                },
+                span,
+            );
+        }
+    }
+
+    fn parse_bitand(&mut self) -> Option<Expr> {
+        let mut lhs = self.parse_shift()?;
+        loop {
+            if !self.at_punct(P::Amp) || self.at_new_line() {
+                return Some(lhs);
+            }
+            self.bump();
+            let rhs = self.parse_shift()?;
+            let span = lhs.span.to(rhs.span);
+            lhs = Expr::new(
+                ExprKind::Binary {
+                    op: BinOp::BitAnd,
+                    lhs: Box::new(lhs),
+                    rhs: Box::new(rhs),
+                },
+                span,
+            );
+        }
+    }
+
+    /// `<<` / `>>` 是**两个相邻的 `<` / `>`**，不是独立 token。
+    ///
+    /// 理由：类型里的 `array<array<int>>` 会把 `>>` 读成两个 `>`。若让词法器
+    /// 贪心吐一个 `Shr`，类型解析就得在"少了一半"的状态里往下走（要么回填、
+    /// 要么拆 token），而类型解析是纯递归下降、没有回退点。放在表达式层认，
+    /// 类型层根本不会走到这里，`<` / `>` 的含义在两边各归各的（ADR-042）。
+    ///
+    /// 代价是 `a < < b` 不算移位（本来也没人这么写），必须在同一行且紧挨着。
+    fn shift_ahead(&self) -> Option<BinOp> {
+        let p = match self.kind() {
+            TokenKind::Punct(p @ (P::Lt | P::Gt)) => *p,
+            _ => return None,
+        };
+        if self.pos + 1 >= self.tokens.len() {
+            return None;
+        }
+        let (a, b) = (self.tokens[self.pos].span, self.tokens[self.pos + 1].span);
+        if b.start != a.end || b.line != a.line {
+            return None;
+        }
+        match self.tokens[self.pos + 1].kind {
+            TokenKind::Punct(q) if q == p => Some(if p == P::Lt { BinOp::Shl } else { BinOp::Shr }),
+            _ => None,
+        }
+    }
+
+    fn parse_shift(&mut self) -> Option<Expr> {
+        let mut lhs = self.parse_add()?;
+        loop {
+            if self.at_new_line() {
+                return Some(lhs);
+            }
+            let Some(op) = self.shift_ahead() else {
+                return Some(lhs);
+            };
+            // 两个 token 一起吞掉
+            self.bump();
+            self.bump();
+            let rhs = self.parse_add()?;
+            let span = lhs.span.to(rhs.span);
+            lhs = Expr::new(
+                ExprKind::Binary {
+                    op,
+                    lhs: Box::new(lhs),
+                    rhs: Box::new(rhs),
+                },
+                span,
+            );
+        }
     }
 
     fn parse_add(&mut self) -> Option<Expr> {
