@@ -298,7 +298,7 @@ pub fn build(
             .map(|f| (f.name.clone(), f.ty.name.clone()))
             .collect();
 
-        // `has` / `reflect::implements` 查的就是这张表。空 `impl` 也要记 ——
+        // `has` / `dyn` 模式查的就是这张表。空 `impl` 也要记 ——
         // 没有方法的 trait（标记 trait）一样是"实现了"。
         let trs: Vec<rua_core::descriptor::TraitImpl> = lookup(&traits_of, &short_to_full, &full)
             .map(|list| {

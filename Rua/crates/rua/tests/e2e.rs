@@ -1852,15 +1852,16 @@ fn has_trait_unknown_name_is_compile_error() {
 }
 
 #[test]
-fn reflect_implements_is_false_for_non_object() {
+fn reflect_implements_is_gone() {
+    // ADR-027 删了它：`any` 只能从 `match` 的类型模式开锁。报错要指路，不是"未知函数"。
     let src = "\
 fn main() -> int {
-    let a = reflect::implements(42, \"Shape\");
-    let b = reflect::implements([1, 2], \"Shape\");
-    if a || b { 1 } else { 0 }
+    if reflect::implements(42, \"Shape\") { 1 } else { 0 }
 }
 ";
-    assert_eq!(run_int(src), 0);
+    let msg = compile_message(src);
+    assert!(msg.contains("已删除"), "{msg}");
+    assert!(msg.contains("match"), "{msg}");
 }
 
 #[test]

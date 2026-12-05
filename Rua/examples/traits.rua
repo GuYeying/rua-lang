@@ -1,11 +1,11 @@
 // `has`：这个值能当某个 trait 用吗（ADR-018）。
 //
 // 和 `as` 是同一个动作，只是对象不同：
-//   `as T`                     断言类型身份，结果静态类型收窄成 T
-//   `x has Trait`              断言能力，结果**还是原值**，静态类型不变
-//   `reflect::implements(...)` 同一件事，但不 panic，返回 bool
+//   `as T`        断言类型身份，结果静态类型收窄成 T
+//   `x has Trait` 断言能力，结果**还是原值**，静态类型收窄成 Trait
 //
-// 两者都 panic，所以要分叉就写第三行。
+// 两者都 panic（就是 `match + panic` 的糖）。要分叉、不想 panic，用 `match`
+// 的类型模式 —— 那也是 `any` 变回具体类型的唯一通道（ADR-027）。
 
 trait Shape {
     fn area(self) -> int
@@ -27,12 +27,12 @@ impl Named for Sq {
 
 struct Plain { v: int }
 
+// 能力分派用类型模式：不用字符串、拼错编译期就报、分支里 x 就是 Named
 fn describe(x: any) -> string {
-    if reflect::implements(x, "Named") {
-        // `implements` 只回答 bool，不改静态类型；要调 `label` 得再断言一次
-        return (x has Named).label();
+    match x {
+        dyn Named => x.label(),
+        _ => "unknown"
     }
-    "unknown"
 }
 
 fn main() {
@@ -50,5 +50,4 @@ fn main() {
 
     let p: any = Plain { v: 1 };
     print(describe(p));
-    print(reflect::implements(p, "Named"));
 }

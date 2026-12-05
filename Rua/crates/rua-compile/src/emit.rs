@@ -1400,7 +1400,7 @@ impl<'a> FnCompiler<'a> {
                     self.emit(Instr::new(Op::TryPropagate, dst, t, 0, 0), e.span);
                 }
             }
-            // `x has Shape`：调一次 `reflect.implements`，false 就 `Panic`。
+            // `x has Shape`：调一次内建 `Implements`，false 就 `Panic`。
             //
             // 零新指令 —— 断言和查询共用同一份实现，主循环一行不增（M3.6：
             // 主循环体积是性能项，为冷路径加分支已被两次实测否决）。
@@ -1768,6 +1768,15 @@ impl<'a> FnCompiler<'a> {
                 }
                 self.emit(call_builtin(dst, args.len() as u8, b), span);
                 return Ok(());
+            }
+            // ADR-027：`reflect::implements` 已删除，它是 `any` 的第二条开锁通道。
+            // 单独给提示而不是笼统的"未知函数"—— 这个名字用过的人一定是从旧文档抄的。
+            if path.last() == "implements" {
+                return Err(CompileError::new(
+                    "`reflect::implements` 已删除（ADR-027）：能力判断改用 `match` 的类型模式 \
+                     `match v { dyn Shape => .., _ => .. }`；\
+                     确定一定成立就直接写 `v has Shape`",
+                ));
             }
             if self.lookup(path.last()).is_some() {
                 return self.call_dyn(dst, callee, args, span);

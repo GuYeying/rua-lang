@@ -838,12 +838,13 @@ fn builtin_call_ret(name: &str) -> Option<Ty> {
 }
 
 /// 带路径的内建（`reflect::name(x)`）：名字是 `a::b` 形状，但它是内建不是方法。
+///
+/// 没有 `reflect::implements`：ADR-027 删了它，能力判断改走 `match` 的类型模式。
 fn builtin_path_ret(full: &str) -> Option<Ty> {
     Some(match full {
         "reflect::type_of" => Ty::Type,
         "reflect::name" => Ty::Str,
         "reflect::fields" => Ty::ArrayOf(Box::new(Ty::Str)),
-        "reflect::implements" => Ty::Bool,
         "reflect::get" => Ty::Dynamic,
         _ => return None,
     })

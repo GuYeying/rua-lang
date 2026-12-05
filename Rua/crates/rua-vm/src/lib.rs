@@ -1499,7 +1499,7 @@ impl Vm {
                 Ok(Value::Type(obj.desc.type_id))
             }
 
-            // `reflect.implements(v, "Trait")`：查 descriptor 的 traits 表。
+            // 内建 `Implements(v, "Trait")`：查 descriptor 的 traits 表（只有 `has`/`dyn` 模式会发）。
             //
             // 非对象一律 false —— 这是**查询**，不是断言。断言由 `x has Shape`
             // 在 emit 层补一句 `Panic`，两者共用这一份判断，不会各说各话。

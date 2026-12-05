@@ -38,10 +38,11 @@ pub enum Builtin {
     ToIntVal = 8,
     /// `to_float(v)` —— 数值转浮点：`Int` 精确提升，`Float` 原样。
     ToFloatVal = 9,
-    /// `reflect.implements(v, "Trait") -> bool`。v 不是对象时返回 false。
+    /// `Implements(v, "Trait") -> bool`。v 不是对象时返回 false。
     ///
-    /// `x has Shape` 编译成它的调用 + 一句 `Panic` —— 断言和查询同一份实现，
-    /// 不会出现"断言说实现了、查询说没有"。
+    /// **只由编译器生成**，用户写不出来（ADR-027 删了 `reflect::implements`）：
+    /// `x has Shape` 与 `match v { dyn Shape => .. }` 都编成它的调用，
+    /// 判据只有一份实现 —— 不会出现"断言说实现了、模式说没有"。
     Implements = 10,
 }
 
@@ -75,7 +76,7 @@ impl Builtin {
             Self::ErrVal => "Err",
             Self::ToIntVal => "to_int",
             Self::ToFloatVal => "to_float",
-            Self::Implements => "reflect.implements",
+            Self::Implements => "implements（`has` 与 `dyn` 模式的判据，用户不可直接调用）",
         }
     }
 
@@ -96,6 +97,9 @@ impl Builtin {
     ///
     /// 只认这两段/三段，别的一律 `None` —— 用户自己写个叫 `reflect` 的模块
     /// 也不会被这里抢走（`std` 是保留命名空间，`reflect` 挂在它下面）。
+    ///
+    /// 没有 `implements`：ADR-027 把 `reflect::implements` 删了（它是 `any`
+    /// 的第二条开锁通道）。`Builtin::Implements` 只留给 `has` 和 `dyn` 模式。
     pub fn by_path(segments: &[String]) -> Option<Self> {
         let tail = match segments {
             [m, _] if m == "reflect" => segments,
@@ -107,7 +111,6 @@ impl Builtin {
             "name" => Some(Self::ReflectName),
             "fields" => Some(Self::ReflectFields),
             "get" => Some(Self::ReflectGet),
-            "implements" => Some(Self::Implements),
             _ => None,
         }
     }
