@@ -1009,6 +1009,35 @@ fn main() -> int {
 }
 
 #[test]
+fn for_uses_next_when_type_has_it() {
+    // 迭代器协议（ADR-027）：`fn next(self) -> T?`，`None` 就停。
+    // 循环变量是 `T` 而不是 `any` —— `let y: int = x` 能过就是证据。
+    let src = "\
+struct Countdown { n: int }
+
+impl Countdown {
+    fn next(self) -> int? {
+        if self.n <= 0 { return None; }
+        let v = self.n;
+        self.n = self.n - 1;
+        v
+    }
+}
+
+fn main() -> int {
+    let c = Countdown { n: 3 };
+    let sum = 0;
+    for x in c {
+        let y: int = x;
+        sum = sum + y;
+    }
+    sum
+}
+";
+    assert_eq!(run_int(src), 6);
+}
+
+#[test]
 fn match_destructure_with_literal_field_and_rest() {
     let src = "\
 struct P { x: int, y: int }

@@ -1570,6 +1570,34 @@ impl FnScope<'_, '_> {
                 // 报"`len` 需要 array"），这里不给类型，免得静态显得比实际更强。
                 let bind_ty = match &it.ty {
                     Ty::ArrayOf(e) => TyRef::new(e.as_ref().clone()),
+                    // 迭代器协议（ADR-027）：`fn next(self) -> T?`，`None` 表示结束。
+                    // 循环变量是 `T`（去掉可空）—— 进到循环体时一定不是 None。
+                    Ty::Named(n) => match self.owner.method_sig(n, "next") {
+                        Some(sig) => match &sig.ret {
+                            Some(r) if r.nullable => {
+                                let mut t = TyRef::resolve(r, self.owner.aliases);
+                                t.nullable = false;
+                                t
+                            }
+                            Some(r) => {
+                                self.owner.diags.push(
+                                    Diagnostic::error(
+                                        format!(
+                                            "`{n}::next` 返回 `{}`，`for` 没法判断何时结束",
+                                            TyRef::resolve(r, self.owner.aliases).ty.display()
+                                        ),
+                                        e.span,
+                                    )
+                                    .with_note(
+                                        "迭代器的 `next` 要返回 `T?`：用 `None` 表示没有下一个了",
+                                    ),
+                                );
+                                TyRef::new(Ty::Dynamic)
+                            }
+                            None => TyRef::new(Ty::Dynamic),
+                        },
+                        None => TyRef::new(Ty::Dynamic),
+                    },
                     _ => TyRef::new(Ty::Dynamic),
                 };
                 self.push();

@@ -850,6 +850,24 @@ impl Ord for P {
     assert!(errors(src).is_empty(), "{:?}", errors(src));
 }
 
+#[test]
+fn for_rejects_non_nullable_next() {
+    // `next` 返回不可空的类型，`for` 就永远等不到 None —— 必须编译期拦住
+    let src = "\
+struct S { n: int }
+impl S {
+    fn next(self) -> int { 0 }
+}
+fn main() -> int {
+    let s = S { n: 0 };
+    for x in s { }
+    0
+}
+";
+    let e = errors(src);
+    assert!(e.iter().any(|m| m.contains("没法判断何时结束")), "{e:?}");
+}
+
 
 
 

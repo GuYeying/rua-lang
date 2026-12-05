@@ -322,7 +322,7 @@ trait Ord { fn cmp(self, other: any) -> int }    // -1 / 0 / 1，永远有结果
 | 4 | `has` / `as` 合并 emit，文档改写成糖 | 3 | **已完成** |
 | 5 | 删 `reflect::implements`，文档改指 `match` | 3 | **已完成** |
 | 6 | 修洞：容器元素查 trait、`impl for int` 拒绝、inherent/trait 同名冲突 | 2 | **已完成**（`af4edd3`） |
-| 7 | `Eq` / `Ord` → 算术运算符 → `Iter` → `Display`/`Debug` | 2 | **进行中**（`Eq`/`Ord` 与比较运算符已完成） |
+| 7 | `Eq` / `Ord` → 算术运算符 → `Iter` → `Display`/`Debug` | 2 | **进行中**（`Eq`/`Ord`、`for` 迭代器协议已完成；剩 `Display`/`Debug`） |
 | 8 | 宏 → `derive` → `Clone`/`Default`/`Hash` | — | 待做 |
 
 第 1 步独立、无破坏性，先做。

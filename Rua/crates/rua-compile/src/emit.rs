@@ -1305,47 +1305,23 @@ impl<'a> FnCompiler<'a> {
             }
 
             ExprKind::For { bind, iter, body } => {
-                // 降糖成索引循环；`break` / `continue` 走同一套补丁表
-                let arr = self.expr(iter)?;
-                let idx = self.alloc()?;
-                self.load_const(idx, Const::Int(0), e.span);
-                let one = self.alloc()?;
-                self.load_const(one, Const::Int(1), e.span);
-                let start = self.here();
-                let len = self.alloc()?;
-                self.emit(Instr::three(Op::ArrayLen, len, arr, 0), e.span);
-                let cond = self.alloc()?;
-                self.emit(Instr::three(Op::Lt, cond, idx, len), e.span);
-                let to_end = self.jump(Op::JumpIfNot, cond, e.span);
-
-                self.loops.push(LoopCtx {
-                    breaks: Vec::new(),
-                    continues: Vec::new(),
-                });
-                self.scope();
-                let elem = self.alloc()?;
-                self.emit(Instr::three(Op::ArrayGet, elem, arr, idx), e.span);
-                let b = self.alloc()?;
-                self.emit(Instr::three(Op::Move, b, elem, 0), e.span);
-                self.bind(bind.clone(), b);
-                self.slot_types
-                    .push((b, bind.clone(), TyRef::new(rua_analysis::Ty::Dynamic)));
-                self.block_void(body)?;
-                self.drop_scope();
-                let ctx = self.loops.pop().expect("刚 push");
-                for at in ctx.continues {
-                    self.patch(at);
+                let it = self.expr(iter)?;
+                let it_ty = self
+                    .expr_tys
+                    .get(&it)
+                    .cloned()
+                    .or_else(|| self.static_ty_of(iter));
+                // 迭代器优先：具名类型有 `next` 就走协议，否则当数组
+                let next_idx = match &it_ty {
+                    Some(ty @ rua_analysis::Ty::Named(_)) => {
+                        self.named_method_index(ty, "next")
+                    }
+                    _ => None,
+                };
+                match next_idx {
+                    Some(idx) => self.for_iter(dst, it, idx, bind, body, e.span)?,
+                    None => self.for_array(dst, it, bind, body, e.span)?,
                 }
-
-                self.emit(Instr::unary(Op::GcCheck, 0, 0), e.span);
-                self.emit(Instr::three(Op::Add, idx, idx, one), e.span);
-                let back = self.jump(Op::Jump, 0, e.span);
-                self.code[back].aux = (start as i32 - (back as i32 + 1)) as u32;
-                self.patch(to_end);
-                for at in ctx.breaks {
-                    self.patch(at);
-                }
-                self.emit(Instr::unary(Op::LoadNone, dst, 0), e.span);
             }
 
             ExprKind::Return(v) => {
@@ -1623,8 +1599,116 @@ impl<'a> FnCompiler<'a> {
         Ok(dst)
     }
 
-    fn assign_target(&mut self, target: &Expr) -> Result<u8, CompileError> {
-        match &target.kind {
+    /// `for x in arr`：数组的索引循环。`break` / `continue` 走同一套补丁表。
+    fn for_array(
+        &mut self,
+        dst: u8,
+        arr: u8,
+        bind: &str,
+        body: &rua_syntax::ast::Block,
+        sp: Span,
+    ) -> Result<(), CompileError> {
+        let idx = self.alloc()?;
+        self.load_const(idx, Const::Int(0), sp);
+        let one = self.alloc()?;
+        self.load_const(one, Const::Int(1), sp);
+        let start = self.here();
+        let len = self.alloc()?;
+        self.emit(Instr::three(Op::ArrayLen, len, arr, 0), sp);
+        let cond = self.alloc()?;
+        self.emit(Instr::three(Op::Lt, cond, idx, len), sp);
+        let to_end = self.jump(Op::JumpIfNot, cond, sp);
+
+        self.loops.push(LoopCtx {
+            breaks: Vec::new(),
+            continues: Vec::new(),
+        });
+        self.scope();
+        let elem = self.alloc()?;
+        self.emit(Instr::three(Op::ArrayGet, elem, arr, idx), sp);
+        let b = self.alloc()?;
+        self.emit(Instr::three(Op::Move, b, elem, 0), sp);
+        self.bind(bind.to_string(), b);
+        self.slot_types
+            .push((b, bind.to_string(), TyRef::new(rua_analysis::Ty::Dynamic)));
+        self.block_void(body)?;
+        self.drop_scope();
+        let ctx = self.loops.pop().expect("刚 push");
+        for at in ctx.continues {
+            self.patch(at);
+        }
+
+        self.emit(Instr::unary(Op::GcCheck, 0, 0), sp);
+        self.emit(Instr::three(Op::Add, idx, idx, one), sp);
+        let back = self.jump(Op::Jump, 0, sp);
+        self.code[back].aux = (start as i32 - (back as i32 + 1)) as u32;
+        self.patch(to_end);
+        for at in ctx.breaks {
+            self.patch(at);
+        }
+        self.emit(Instr::unary(Op::LoadNone, dst, 0), sp);
+        Ok(())
+    }
+
+    /// `for x in it`：迭代器协议（ADR-027）。每轮调 `next()`，拿到 `None` 就停。
+    ///
+    /// 要求 `next` 返回 `T?`（分析层已查），所以"结束"就是"值是 `None`"——
+    /// 不需要计数，也不需要哨兵值。`0x101` 是 `None` 的 type_id，`IsType` 是
+    /// 现成指令，不新增操作码。
+    ///
+    /// 自定义集合只要写一个 `fn next(self) -> T?` 就能 `for`，不用 `impl` 任何
+    /// trait：`for` 是语法结构，不是泛型调用，没有 bound 需要满足（ADR-027）。
+    fn for_iter(
+        &mut self,
+        dst: u8,
+        it: u8,
+        next_idx: usize,
+        bind: &str,
+        body: &rua_syntax::ast::Block,
+        sp: Span,
+    ) -> Result<(), CompileError> {
+        // `Call` 的窗口是"返回值在 a、接收者在 a+1"，两个槽必须相邻
+        let v = self.alloc()?;
+        let recv = self.alloc()?;
+        debug_assert_eq!(recv, v + 1, "`next` 的接收者必须紧接返回值");
+
+        let start = self.here();
+        self.emit(Instr::new(Op::Move, recv, it, 0, 0), sp);
+        self.emit(Instr::new(Op::Call, v, 1, 0, next_idx as u32), sp);
+
+        let isn = self.alloc()?;
+        self.emit(Instr::new(Op::IsType, isn, v, 0, 0x101), sp);
+        let to_end = self.jump(Op::JumpIf, isn, sp);
+
+        self.loops.push(LoopCtx {
+            breaks: Vec::new(),
+            continues: Vec::new(),
+        });
+        self.scope();
+        let b = self.alloc()?;
+        self.emit(Instr::new(Op::Move, b, v, 0, 0), sp);
+        self.bind(bind.to_string(), b);
+        self.slot_types
+            .push((b, bind.to_string(), TyRef::new(rua_analysis::Ty::Dynamic)));
+        self.block_void(body)?;
+        self.drop_scope();
+        let ctx = self.loops.pop().expect("刚 push");
+        for at in ctx.continues {
+            self.patch(at);
+        }
+
+        self.emit(Instr::unary(Op::GcCheck, 0, 0), sp);
+        let back = self.jump(Op::Jump, 0, sp);
+        self.code[back].aux = (start as i32 - (back as i32 + 1)) as u32;
+        self.patch(to_end);
+        for at in ctx.breaks {
+            self.patch(at);
+        }
+        self.emit(Instr::unary(Op::LoadNone, dst, 0), sp);
+        Ok(())
+    }
+
+    fn assign_target(&mut self, target: &Expr) -> Result<u8, CompileError> {        match &target.kind {
             ExprKind::Path(p) => self
                 .lookup(p.last())
                 .ok_or_else(|| CompileError::new(format!("赋值目标 `{}` 未定义", p.last()))),
@@ -1653,7 +1737,16 @@ impl<'a> FnCompiler<'a> {
     /// 时按模块名取最小 —— 和 ADR-018 一样只比末段名，撞名是已知偏差。
     fn op_impl_index(&self, ty: Option<&rua_analysis::Ty>, op: BinOp) -> Option<usize> {
         let method = op_method(op)?;
-        let Some(rua_analysis::Ty::Named(n)) = ty else {
+        self.named_method_index(ty?, method)
+    }
+
+    /// 具名类型上的方法下标：`Named(n)` + 全图有 `n::方法`。
+    ///
+    /// 运算符重载和 `for` 的迭代器协议共用这一份 —— 两者都是"按左值/接收者的
+    /// 静态类型静态定下要调谁"，判据必须一致，否则同一对类型在 `+` 和 `for`
+    /// 里表现不同。
+    fn named_method_index(&self, ty: &rua_analysis::Ty, method: &str) -> Option<usize> {
+        let rua_analysis::Ty::Named(n) = ty else {
             return None;
         };
         // 本模块直查最快：键就是 `Vec2::add`（单模块时全名本就是短名）
