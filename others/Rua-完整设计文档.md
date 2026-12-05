@@ -1382,7 +1382,8 @@ pub trait JitBackend {
 | L1 | `std.math` | Rust 绑定 | 做 | 已做（feature `math`，默认开） |
 | L1 | `std.string` | Rust 绑定 | （后加） | 已做（feature `string`，默认开） |
 | L1 | `std.time` | Rust 绑定 | 做（最小） | 已做（feature `std-time`） |
-| L2 | `std.io` / `std.log` / `std.net` / `std.fs` | 宿主注入 | 不做 | 不做；`use` 报"模块未找到" |
+| L2 | `std.io` | 宿主注入（Rust，feature `io`） | 后加 | 已做：默认关，CLI 打开；无 `remove` / `rename` |
+| L2 | `std.log` / `std.net` / `std.fs` | 宿主注入 | 不做 | 不做；`use` 报"模块未找到" |
 | 可选 | `std.ffi`（ctypes） | Rust 绑定，默认关闭 | 只留接口 | 只留 feature `ffi` |
 
 **`std` 只是搜索根，不是模块**：`use std;` 能过（放行），但 `use std::io;` 在
@@ -1459,17 +1460,21 @@ lib.get(name, sig) -> fn        // sig: "int(int, float)"
 | 能力 | 落点 | 现状 |
 | --- | --- | --- |
 | `sqrt / pow / floor / ceil / round / abs / pi` | `std.math` | 已做 |
-| `min / max` | `std.math` | 未做 |
+| `min / max` | `std.math` | 已做（ADR-038） |
 | `split / join / trim / starts_with / ends_with / contains / index_of / replace / repeat / to_upper / to_lower` | `std.string` | 已做 |
 | `int.parse(s)` / `float.parse(s)` | 当初想做成方法 | 落在 `std.string` 的 `parse_int` / `parse_float`（返回 `int?` / `float?`） |
 | `to_string(v)` | 裸名内建 | 已做 |
 | `push / pop / len / get / insert / remove / keys / values` | array / dict 的 descriptor 方法 | 部分（array 6 个、dict 4 个） |
 | `time.now_ms()` / `time.monotonic_ms() -> int` | `std.time`（返回 int，不返回 struct，避免自举顺序问题） | 已做 |
+| `io.read_text / write_text / append_text / exists / list_dir` | `std.io`（feature `io`，默认关） | 已做（ADR-038） |
 
-字符串函数是**自由函数**（`string::split(s, ",")`），不是方法（`s.split(",")`）。§12.1 第 2 条
-说内建类型的方法挂在 descriptor 上，那条仍然成立 —— 但方法表在 VM 里是手写 `match`，
-每加一个都要动 `rua-vm`。第一批先用自由函数把能力补齐，方法形式留到后面统一做
-（ADR-037 的"遗留"）。
+字符串函数**两种形式都有**：自由函数（`string::split(s, ",")`）和方法（`s.split(",")`）。
+§12.1 第 2 条说内建类型的方法挂在 descriptor 上 —— 字符串没有 descriptor，方法走
+VM 的"内建类型方法注册表"，`rua-std` 把同一份实现挂两次（ADR-038）。array / dict 的
+方法仍在 VM 里硬编码 `match`（主循环热路径，不加查表）。
+
+`std.io` 是 `std` 里唯一默认关闭的模块：宿主开它等于明确授权脚本读写本机文件。
+没有 `remove` / `rename` / `mkdir`，没有路径沙箱。
 
 ### 12.8 明确不做
 
@@ -1478,7 +1483,8 @@ lib.get(name, sig) -> fn        // sig: "int(int, float)"
 | `asyncio` 式自带事件循环 | 宿主已有主循环，两套 loop 必冲突 |
 | `std.crypto` | 密钥与随机种子属于宿主（存档回放要可复现） |
 | 脚本侧线程 API | 线程归宿主 |
-| 文件 / 网络 / 日志 | 脚本核心不假设有文件系统 |
+| 文件 / 网络 / 日志 | 脚本核心不假设有文件系统。`std.io` 是唯一例外，且默认关（ADR-038）；网络、日志仍然不做 |
+| `io.remove` / `io.rename` / `io.mkdir` | 不可逆的破坏性操作，不该顺手进标准库 |
 
 ### 12.9 迭代器与异步
 

@@ -422,6 +422,12 @@ pub struct ExternalSymbols {
     /// `p.tag()` 里 `p` 来自别的模块时，`symbols.impls` 是本模块的，查不到，
     /// 返回类型就成了"未知"。
     pub methods: HashMap<String, MethodSig>,
+    /// 内建类型上的方法签名，键是 `(类型名, 方法名)`（`("string", "split")`）。
+    ///
+    /// `string` 没有 `impl` 也没有 descriptor，`"a,b".split(",")` 的类型推导
+    /// 只能靠这张表 —— 少了它返回类型是 `any`、参数也不检查（和 ADR-037 修的
+    /// 跨模块调用是同一类静默降级）。由 `rua-std` 的 `declare` 填。
+    pub builtin_methods: HashMap<(String, String), FnSig>,
     /// 外部表是否"完备"。
     ///
     /// - `false`（默认）：导入但查不到声明的 trait 只报 **warning** 并跳过方法检查
@@ -503,7 +509,6 @@ impl ExternalSymbols {
     }
 
     /// 完整的宿主函数声明：名字 + 每个参数的类型 + 返回类型（ADR-034）。
-    ///
     /// 类型写成源码里的样子：`"int"`、`"string?"`、`"array<int>"`、
     /// `"dict<string, int>"`。返回类型的 `None` = `any`（要断言才能当具体类型用）。
     ///
@@ -518,6 +523,36 @@ impl ExternalSymbols {
     pub fn declare_host_fn_full(&mut self, name: &str, params: &[&str], ret: Option<&str>) {
         self.fns.insert(
             name.to_string(),
+            FnSig {
+                params: params
+                    .iter()
+                    .enumerate()
+                    .map(|(i, p)| ParamSig {
+                        name: format!("a{i}"),
+                        ty: type_ref_from_str(p),
+                    })
+                    .collect(),
+                ret: ret.and_then(type_ref_from_str),
+                has_body: false,
+                span: Span::empty(),
+            },
+        );
+    }
+
+    /// 内建类型的方法声明（`string.split`）。
+    ///
+    /// `params` **不含接收者**：方法调用点 `s.split(",")` 只写 1 个实参，
+    /// 而自由函数 `string::split(s, ",")` 写 2 个。两条声明各自完整，
+    /// 实现共用一份（VM 调方法时把接收者塞进 `args[0]`，见 ADR-037）。
+    pub fn declare_builtin_method(
+        &mut self,
+        ty: &str,
+        name: &str,
+        params: &[&str],
+        ret: Option<&str>,
+    ) {
+        self.builtin_methods.insert(
+            (ty.to_string(), name.to_string()),
             FnSig {
                 params: params
                     .iter()

@@ -3364,12 +3364,51 @@ fn std_host_functions_are_type_checked() {
     assert!(msg.contains("参数类型不匹配"), "实际：{msg}");
 }
 
-/// 没编进来的 std 模块要**看起来不存在**：`use std::io` 报"未找到"，
+/// 没编进来的 std 模块要**看起来不存在**：`use std::net` 报"未找到"，
 /// 而不是编译通过、调用时各报一次"未知函数"（ADR-037 的 `no_std` 语义）。
+///
+/// 用 `net` 而不是 `io`：`io` 是 feature，workspace 里 `rua-cli` 会把它打开，
+/// 这条测试就得看构建配置吃饭了。`net` 永远不做（§12.8）。
 #[test]
 fn missing_std_module_is_reported_at_the_use_line() {
-    let msg = graph_err("use std::io;\nfn main() -> int { 0 }\n");
-    assert!(msg.contains("std.io") && msg.contains("未找到"), "实际：{msg}");
+    let msg = graph_err("use std::net;\nfn main() -> int { 0 }\n");
+    assert!(msg.contains("std.net") && msg.contains("未找到"), "实际：{msg}");
+}
+
+/// `min` / `max` 保留数值种类：两个 `int` 给 `int`，任一侧是 `float` 就给
+/// `float`。混类型那条尤其要测 —— 走的是 `f64` 提升分支。
+#[test]
+fn math_min_and_max_keep_the_number_kind() {
+    let src = "\
+use std::math;
+fn main() -> int {
+    let a: int = math::min(3, 7);
+    let b: float = math::max(1, 2.5);
+    let c: int = math::max(-1, -9);
+    if a == 3 && c == -1 && b == 2.5 { 1 } else { 0 }
+}
+";
+    assert_eq!(run_graph_int(src), 1);
+}
+
+/// 方法形式不需要 `use std::string`：方法挂在类型上，不在模块里。
+#[test]
+fn string_methods_work_without_the_use() {
+    let src = "\
+fn main() -> int {
+    let parts = \"a,b,c\".split(\",\");
+    let back = parts.join(\"-\");
+    if back == \"a-b-c\" && \"  汉字  \".trim() == \"汉字\" { parts.len() } else { -1 }
+}
+";
+    assert_eq!(run_graph_int(src), 3);
+}
+
+/// 方法形式的参数类型也是真在查的（`declare_builtin_method` 那张表的作用）。
+#[test]
+fn string_method_arguments_are_checked() {
+    let msg = graph_err("fn main() -> int { let x = \"abc\".repeat(\"x\"); 0 }\n");
+    assert!(msg.contains("参数类型不匹配"), "实际：{msg}");
 }
 
 /// 同一 enum 里变体重名：分析阶段就该挡。

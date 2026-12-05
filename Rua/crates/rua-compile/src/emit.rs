@@ -224,6 +224,12 @@ pub fn compile_program_with(
 /// 名字去查接收者的 descriptor，所以也得在表里留一个符号（ADR-036）。
 const BUILTIN_METHODS: &[&str] = &[
     "len", "push", "pop", "contains", "insert", "remove", "has", "keys", "values", "next",
+    // `std.string` 的方法形式（ADR-037）：`"a,b".split(",")`。
+    // 名字在这里登记一次，`rua-std` 的 `install` 负责挂实现 —— 两边缺一边
+    // 都是"编译能过、运行报没有这个方法"。没开 `string` feature 时这几个
+    // 名字照样 intern：多一个符号无害，而挂不上实现会在运行期说清楚。
+    "split", "join", "trim", "starts_with", "ends_with", "index_of", "replace", "repeat",
+    "to_upper", "to_lower", "parse_int", "parse_float",
 ];
 
 /// `for` 每轮怎么调 `next`。
@@ -2633,15 +2639,25 @@ impl<'a> FnCompiler<'a> {
         }
 
         let ty = self.slot_ty(r);
+        // 接收者静态类型是内建类型时，"方法名不在符号表"就是"这个类型没有
+        // 这个方法"。不这么说的话，写错 `"abc".nopes()` 会看到一句讲
+        // 符号表预登记的内部提示。
+        let builtin_ty = match &ty {
+            Some(rua_analysis::Ty::Str) => Some("string"),
+            Some(rua_analysis::Ty::Array | rua_analysis::Ty::ArrayOf(_)) => Some("array"),
+            Some(rua_analysis::Ty::Dict | rua_analysis::Ty::DictOf(_, _)) => Some("dict"),
+            _ => None,
+        };
         let Some(rua_analysis::Ty::Named(type_name)) = ty else {
             // 动态分派：方法名进 `aux`，接收者的 descriptor 在运行期决定。
             //
             // 方法名可能在符号表里（impl 里的方法），也可能是内建方法
-            // （`xs.push`）—— 后者已经在 `compile_graph` 里预登记过。
-            let sid = self.names.get(name).ok_or_else(|| {
-                CompileError::new(format!(
+            // （`xs.push`、`"a".split`）—— 后者已经在 `compile_graph` 里预登记过。
+            let sid = self.names.get(name).ok_or_else(|| match builtin_ty {
+                Some(t) => CompileError::new(format!("`{t}` 没有方法 `{name}`")),
+                None => CompileError::new(format!(
                     "方法名 `{name}` 不在符号表里（加内建方法时要同步 `compile_graph` 的预登记表）"
-                ))
+                )),
             })?;
             self.emit(
                 Instr::new(Op::CallMethodDyn, dst, args.len() as u8 + 1, 0, sid.0),

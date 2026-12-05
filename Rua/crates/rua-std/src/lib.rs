@@ -14,11 +14,24 @@
 //! 永久契约），而是走**宿主函数**通道：`rua-std` 声明签名（编译期能查类型）、
 //! 注册实现（运行期真正干活）。这样 `no_std` 宿主可以整层不要。
 
+// 四个 feature 全关（`no_std` 最小面）时，实现代码整片消失，只剩空壳：
+// 辅助函数没人用、`install` 的 `vm` 没人碰。那些"未使用"警告在这里没有意义。
+#![cfg_attr(
+    not(any(
+        feature = "math",
+        feature = "string",
+        feature = "std-time",
+        feature = "io"
+    )),
+    allow(unused_imports, unused_variables, unused_mut, dead_code)
+)]
+
 use rua_analysis::ExternalSymbols;
 use rua_core::{
     ErrorKind, LoaderError, ModuleLoader, ModuleSource, Revision, RuaError, Span, Value,
 };
-use rua_vm::Vm;
+use rua_vm::{HostFn, Vm};
+use std::rc::Rc;
 
 // ---------------------------------------------------------------- 脚本源码
 
@@ -51,6 +64,11 @@ pub const SOURCES: &[StdModule] = &[
     StdModule {
         path: "std.time",
         body: include_str!("../../../std/time.rua"),
+    },
+    #[cfg(feature = "io")]
+    StdModule {
+        path: "std.io",
+        body: include_str!("../../../std/io.rua"),
     },
 ];
 
@@ -117,6 +135,8 @@ const MATH_HOSTS: &[HostDecl] = &[
     HostDecl { name: "__std_math_ceil", params: &["float"], ret: Some("float") },
     HostDecl { name: "__std_math_round", params: &["float"], ret: Some("float") },
     HostDecl { name: "__std_math_abs", params: &["number"], ret: Some("number") },
+    HostDecl { name: "__std_math_min", params: &["number", "number"], ret: Some("number") },
+    HostDecl { name: "__std_math_max", params: &["number", "number"], ret: Some("number") },
     HostDecl { name: "__std_math_pi", params: &[], ret: Some("float") },
 ];
 
@@ -143,6 +163,40 @@ const TIME_HOSTS: &[HostDecl] = &[
     HostDecl { name: "__std_time_monotonic_ms", params: &[], ret: Some("int") },
 ];
 
+#[cfg(feature = "io")]
+const IO_HOSTS: &[HostDecl] = &[
+    HostDecl { name: "__std_io_read_text", params: &["string"], ret: Some("string?") },
+    HostDecl { name: "__std_io_write_text", params: &["string", "string"], ret: Some("None") },
+    HostDecl { name: "__std_io_append_text", params: &["string", "string"], ret: Some("None") },
+    HostDecl { name: "__std_io_exists", params: &["string"], ret: Some("bool") },
+    HostDecl { name: "__std_io_list_dir", params: &["string"], ret: Some("array<string>") },
+];
+
+/// 宿主函数名 → (接收者类型, 方法名)（`__std_string_split` → `("string", "split")`）。
+///
+/// 显式一张表，不靠名字末段猜：`__std_string_starts_with` 末段是 `with`，
+/// `__std_string_index_of` 是 `of`。`join` 的接收者是**数组**（`parts.join("-")`），
+/// 其余都在字符串上。`None` = 这个函数没有方法形式。
+#[cfg(feature = "string")]
+fn string_method_of(host: &str) -> Option<(&'static str, &'static str)> {
+    Some(match host {
+        "__std_string_split" => ("string", "split"),
+        "__std_string_join" => ("array", "join"),
+        "__std_string_trim" => ("string", "trim"),
+        "__std_string_starts_with" => ("string", "starts_with"),
+        "__std_string_ends_with" => ("string", "ends_with"),
+        "__std_string_contains" => ("string", "contains"),
+        "__std_string_index_of" => ("string", "index_of"),
+        "__std_string_replace" => ("string", "replace"),
+        "__std_string_repeat" => ("string", "repeat"),
+        "__std_string_to_upper" => ("string", "to_upper"),
+        "__std_string_to_lower" => ("string", "to_lower"),
+        "__std_string_parse_int" => ("string", "parse_int"),
+        "__std_string_parse_float" => ("string", "parse_float"),
+        _ => return None,
+    })
+}
+
 /// 这一版启用了哪些宿主函数。CLI 用它逐个 `Compiler::with_host`。
 pub fn hosts() -> Vec<&'static HostDecl> {
     let mut v: Vec<&'static HostDecl> = Vec::new();
@@ -152,6 +206,8 @@ pub fn hosts() -> Vec<&'static HostDecl> {
     v.extend(STRING_HOSTS.iter());
     #[cfg(feature = "std-time")]
     v.extend(TIME_HOSTS.iter());
+    #[cfg(feature = "io")]
+    v.extend(IO_HOSTS.iter());
     v
 }
 
@@ -159,6 +215,16 @@ pub fn hosts() -> Vec<&'static HostDecl> {
 pub fn declare(ext: &mut ExternalSymbols) {
     for h in hosts() {
         ext.declare_host_fn_full(h.name, h.params, h.ret);
+    }
+    // `string` 的方法形式（`s.split(",")`）。`params` 去掉接收者那一位 ——
+    // 方法调用点只写显式参数。宿主函数那条声明是完整签名（含接收者），
+    // 两条并列存在，互不覆盖。
+    #[cfg(feature = "string")]
+    for h in STRING_HOSTS {
+        if let Some((ty, m)) = string_method_of(h.name) {
+            let rest = &h.params[1..];
+            ext.declare_builtin_method(ty, m, rest, h.ret);
+        }
     }
 }
 
@@ -170,6 +236,8 @@ pub fn install(vm: &mut Vm) {
     install_string(vm);
     #[cfg(feature = "std-time")]
     install_time(vm);
+    #[cfg(feature = "io")]
+    install_io(vm);
 }
 
 // ---------------------------------------------------------------- 辅助
@@ -203,6 +271,16 @@ fn need_float(name: &str, v: &Value) -> Result<f64, RuaError> {
     match v {
         Value::Float(f) => Ok(*f),
         _ => Err(mismatch(name, "float", v)),
+    }
+}
+
+/// `number` 实参转成 `f64`，给 `min` / `max` 的混合分支用。
+#[cfg(feature = "math")]
+fn need_number(name: &str, v: &Value) -> Result<f64, RuaError> {
+    match v {
+        Value::Int(i) => Ok(*i as f64),
+        Value::Float(f) => Ok(*f),
+        _ => Err(mismatch(name, "number", v)),
     }
 }
 
@@ -250,6 +328,29 @@ fn install_math(vm: &mut Vm) {
             other => Err(mismatch("math.abs", "number", other)),
         }
     });
+    // `min` / `max`：两个都是 `int` 就留在整数域（超过 2^53 的整数转 `f64`
+    // 会丢精度，`min(9007199254740993, 9007199254740992)` 必须答对）；
+    // 任一侧是 `float` 才提升 —— 和 `abs` 同一个"保留数值种类"的原则。
+    vm.register("__std_math_min", |_vm: &mut Vm, args: &[Value]| {
+        match (&args[0], &args[1]) {
+            (Value::Int(a), Value::Int(b)) => Ok(Value::Int((*a).min(*b))),
+            _ => {
+                let a = need_number("math.min", &args[0])?;
+                let b = need_number("math.min", &args[1])?;
+                Ok(Value::Float(a.min(b)))
+            }
+        }
+    });
+    vm.register("__std_math_max", |_vm: &mut Vm, args: &[Value]| {
+        match (&args[0], &args[1]) {
+            (Value::Int(a), Value::Int(b)) => Ok(Value::Int((*a).max(*b))),
+            _ => {
+                let a = need_number("math.max", &args[0])?;
+                let b = need_number("math.max", &args[1])?;
+                Ok(Value::Float(a.max(b)))
+            }
+        }
+    });
     vm.register("__std_math_pi", |_vm: &mut Vm, _args: &[Value]| {
         Ok(Value::Float(std::f64::consts::PI))
     });
@@ -259,134 +360,216 @@ fn install_math(vm: &mut Vm) {
 
 #[cfg(feature = "string")]
 fn install_string(vm: &mut Vm) {
+    // 同一份实现挂两处：宿主函数（`string::split(s, ",")`）与类型方法
+    // （`s.split(",")`）。VM 调方法时把接收者塞进 `args[0]`，两者签名一样，
+    // 所以不写第二遍。arity 从 `STRING_HOSTS` 推，不手写（少一个就是越界 panic）。
+    // `method` 只用来断言表一致 —— 接收者类型由 `string_method_of` 决定
+    // （`join` 挂在 array 上）。
+    fn both(vm: &mut Vm, host: &'static str, method: &'static str, f: HostFn) {
+        let (ty, name) = string_method_of(host).expect("STRING_HOSTS 里每条都该有方法形式");
+        debug_assert_eq!(name, method, "`{host}` 的方法名两张表不一致");
+        let arity = STRING_HOSTS
+            .iter()
+            .find(|h| h.name == host)
+            .map(|h| h.params.len().saturating_sub(1))
+            .unwrap_or(0);
+        vm.register_rc(host, f.clone());
+        vm.register_type_method(ty, name, arity, f);
+    }
+
     // 空分隔符按**字符**切：`split("abc", "")` 是 `["a","b","c"]`，
     // 不是 Rust 那个带首尾空串的 `["","a","b","c",""]` —— 后者对脚本
     // 没有用处，还会让 `join` 拼回原串的前提失效。
-    vm.register("__std_string_split", |vm: &mut Vm, args: &[Value]| {
-        let s = need_str(vm, "string.split", &args[0])?;
-        let sep = need_str(vm, "string.split", &args[1])?;
-        let parts: Vec<Value> = if sep.is_empty() {
-            s.chars().map(|c| vm.host_string(&c.to_string())).collect()
-        } else {
-            s.split(sep.as_str()).map(|p| vm.host_string(p)).collect()
-        };
-        Ok(vm.host_array(parts))
-    });
+    both(
+        vm,
+        "__std_string_split",
+        "split",
+        Rc::new(|vm: &mut Vm, args: &[Value]| {
+            let s = need_str(vm, "string.split", &args[0])?;
+            let sep = need_str(vm, "string.split", &args[1])?;
+            let parts: Vec<Value> = if sep.is_empty() {
+                s.chars().map(|c| vm.host_string(&c.to_string())).collect()
+            } else {
+                s.split(sep.as_str()).map(|p| vm.host_string(p)).collect()
+            };
+            Ok(vm.host_array(parts))
+        }),
+    );
 
-    vm.register("__std_string_join", |vm: &mut Vm, args: &[Value]| {
-        // 先复制一份元素：`host_array_get` 借的是 `vm`，循环里还要 `&mut vm`
-        // 去 intern 结果。`Value` 只是 16 字节的标签，克隆很便宜。
-        let items = match vm.host_array_get(&args[0]) {
-            Some(items) => items.to_vec(),
-            None => return Err(mismatch("string.join", "array<string>", &args[0])),
-        };
-        let sep = need_str(vm, "string.join", &args[1])?;
-        let mut out = String::new();
-        for (i, it) in items.iter().enumerate() {
-            if i > 0 {
-                out.push_str(&sep);
+    both(
+        vm,
+        "__std_string_join",
+        "join",
+        Rc::new(|vm: &mut Vm, args: &[Value]| {
+            // 先复制一份元素：`host_array_get` 借的是 `vm`，循环里还要 `&mut vm`
+            // 去 intern 结果。`Value` 只是 16 字节的标签，克隆很便宜。
+            let items = match vm.host_array_get(&args[0]) {
+                Some(items) => items.to_vec(),
+                None => return Err(mismatch("string.join", "array<string>", &args[0])),
+            };
+            let sep = need_str(vm, "string.join", &args[1])?;
+            let mut out = String::new();
+            for (i, it) in items.iter().enumerate() {
+                if i > 0 {
+                    out.push_str(&sep);
+                }
+                let t = vm
+                    .host_text(it)
+                    .ok_or_else(|| mismatch("string.join", "array<string>", it))?;
+                out.push_str(t);
             }
-            let t = vm
-                .host_text(it)
-                .ok_or_else(|| mismatch("string.join", "array<string>", it))?;
-            out.push_str(t);
-        }
-        Ok(vm.host_string(&out))
-    });
+            Ok(vm.host_string(&out))
+        }),
+    );
 
-    vm.register("__std_string_trim", |vm: &mut Vm, args: &[Value]| {
-        let s = need_str(vm, "string.trim", &args[0])?;
-        let t = s.trim().to_string();
-        Ok(vm.host_string(&t))
-    });
+    both(
+        vm,
+        "__std_string_trim",
+        "trim",
+        Rc::new(|vm: &mut Vm, args: &[Value]| {
+            let s = need_str(vm, "string.trim", &args[0])?;
+            let t = s.trim().to_string();
+            Ok(vm.host_string(&t))
+        }),
+    );
 
-    vm.register("__std_string_starts_with", |vm: &mut Vm, args: &[Value]| {
-        let s = need_str(vm, "string.starts_with", &args[0])?;
-        let p = need_str(vm, "string.starts_with", &args[1])?;
-        Ok(Value::Bool(s.starts_with(p.as_str())))
-    });
+    both(
+        vm,
+        "__std_string_starts_with",
+        "starts_with",
+        Rc::new(|vm: &mut Vm, args: &[Value]| {
+            let s = need_str(vm, "string.starts_with", &args[0])?;
+            let p = need_str(vm, "string.starts_with", &args[1])?;
+            Ok(Value::Bool(s.starts_with(p.as_str())))
+        }),
+    );
 
-    vm.register("__std_string_ends_with", |vm: &mut Vm, args: &[Value]| {
-        let s = need_str(vm, "string.ends_with", &args[0])?;
-        let p = need_str(vm, "string.ends_with", &args[1])?;
-        Ok(Value::Bool(s.ends_with(p.as_str())))
-    });
+    both(
+        vm,
+        "__std_string_ends_with",
+        "ends_with",
+        Rc::new(|vm: &mut Vm, args: &[Value]| {
+            let s = need_str(vm, "string.ends_with", &args[0])?;
+            let p = need_str(vm, "string.ends_with", &args[1])?;
+            Ok(Value::Bool(s.ends_with(p.as_str())))
+        }),
+    );
 
-    vm.register("__std_string_contains", |vm: &mut Vm, args: &[Value]| {
-        let s = need_str(vm, "string.contains", &args[0])?;
-        let p = need_str(vm, "string.contains", &args[1])?;
-        Ok(Value::Bool(s.contains(p.as_str())))
-    });
+    both(
+        vm,
+        "__std_string_contains",
+        "contains",
+        Rc::new(|vm: &mut Vm, args: &[Value]| {
+            let s = need_str(vm, "string.contains", &args[0])?;
+            let p = need_str(vm, "string.contains", &args[1])?;
+            Ok(Value::Bool(s.contains(p.as_str())))
+        }),
+    );
 
     // **字符**下标，不是字节。`"汉字".index_of("字")` 是 1。
     // 泄漏 UTF-8 字节偏移只会写出"中文错位"的 bug。
-    vm.register("__std_string_index_of", |vm: &mut Vm, args: &[Value]| {
-        let s = need_str(vm, "string.index_of", &args[0])?;
-        let p = need_str(vm, "string.index_of", &args[1])?;
-        let idx = match s.find(p.as_str()) {
-            Some(byte) => s[..byte].chars().count() as i64,
-            None => -1,
-        };
-        Ok(Value::Int(idx))
-    });
+    both(
+        vm,
+        "__std_string_index_of",
+        "index_of",
+        Rc::new(|vm: &mut Vm, args: &[Value]| {
+            let s = need_str(vm, "string.index_of", &args[0])?;
+            let p = need_str(vm, "string.index_of", &args[1])?;
+            let idx = match s.find(p.as_str()) {
+                Some(byte) => s[..byte].chars().count() as i64,
+                None => -1,
+            };
+            Ok(Value::Int(idx))
+        }),
+    );
 
-    vm.register("__std_string_replace", |vm: &mut Vm, args: &[Value]| {
-        let s = need_str(vm, "string.replace", &args[0])?;
-        let from = need_str(vm, "string.replace", &args[1])?;
-        let to = need_str(vm, "string.replace", &args[2])?;
-        let out = s.replace(from.as_str(), to.as_str());
-        Ok(vm.host_string(&out))
-    });
+    both(
+        vm,
+        "__std_string_replace",
+        "replace",
+        Rc::new(|vm: &mut Vm, args: &[Value]| {
+            let s = need_str(vm, "string.replace", &args[0])?;
+            let from = need_str(vm, "string.replace", &args[1])?;
+            let to = need_str(vm, "string.replace", &args[2])?;
+            let out = s.replace(from.as_str(), to.as_str());
+            Ok(vm.host_string(&out))
+        }),
+    );
 
-    vm.register("__std_string_repeat", |vm: &mut Vm, args: &[Value]| {
-        let s = need_str(vm, "string.repeat", &args[0])?;
-        let n = need_int("string.repeat", &args[1])?;
-        if n <= 0 {
-            return Ok(vm.host_string(""));
-        }
-        if (s.len() as u64).saturating_mul(n as u64) > REPEAT_LIMIT {
-            return Err(RuaError::new(
-                ErrorKind::HostError,
-                format!(
-                    "`string.repeat` 的结果超过 {} MB",
-                    REPEAT_LIMIT / 1024 / 1024
-                ),
-                Span::empty(),
-            ));
-        }
-        let out = s.repeat(n as usize);
-        Ok(vm.host_string(&out))
-    });
+    both(
+        vm,
+        "__std_string_repeat",
+        "repeat",
+        Rc::new(|vm: &mut Vm, args: &[Value]| {
+            let s = need_str(vm, "string.repeat", &args[0])?;
+            let n = need_int("string.repeat", &args[1])?;
+            if n <= 0 {
+                return Ok(vm.host_string(""));
+            }
+            if (s.len() as u64).saturating_mul(n as u64) > REPEAT_LIMIT {
+                return Err(RuaError::new(
+                    ErrorKind::HostError,
+                    format!(
+                        "`string.repeat` 的结果超过 {} MB",
+                        REPEAT_LIMIT / 1024 / 1024
+                    ),
+                    Span::empty(),
+                ));
+            }
+            let out = s.repeat(n as usize);
+            Ok(vm.host_string(&out))
+        }),
+    );
 
-    vm.register("__std_string_to_upper", |vm: &mut Vm, args: &[Value]| {
-        let s = need_str(vm, "string.to_upper", &args[0])?;
-        let t = s.to_uppercase();
-        Ok(vm.host_string(&t))
-    });
+    both(
+        vm,
+        "__std_string_to_upper",
+        "to_upper",
+        Rc::new(|vm: &mut Vm, args: &[Value]| {
+            let s = need_str(vm, "string.to_upper", &args[0])?;
+            let t = s.to_uppercase();
+            Ok(vm.host_string(&t))
+        }),
+    );
 
-    vm.register("__std_string_to_lower", |vm: &mut Vm, args: &[Value]| {
-        let s = need_str(vm, "string.to_lower", &args[0])?;
-        let t = s.to_lowercase();
-        Ok(vm.host_string(&t))
-    });
+    both(
+        vm,
+        "__std_string_to_lower",
+        "to_lower",
+        Rc::new(|vm: &mut Vm, args: &[Value]| {
+            let s = need_str(vm, "string.to_lower", &args[0])?;
+            let t = s.to_lowercase();
+            Ok(vm.host_string(&t))
+        }),
+    );
 
     // 解析失败给 `None`：这是**输入**的问题（用户输入、文件内容），不是
     // 程序写错了。前后空白允许——读文件读出来的行几乎总带 `\n` / `\r`。
-    vm.register("__std_string_parse_int", |vm: &mut Vm, args: &[Value]| {
-        let s = need_str(vm, "string.parse_int", &args[0])?;
-        Ok(match s.trim().parse::<i64>() {
-            Ok(i) => Value::Int(i),
-            Err(_) => Value::None,
-        })
-    });
+    both(
+        vm,
+        "__std_string_parse_int",
+        "parse_int",
+        Rc::new(|vm: &mut Vm, args: &[Value]| {
+            let s = need_str(vm, "string.parse_int", &args[0])?;
+            Ok(match s.trim().parse::<i64>() {
+                Ok(i) => Value::Int(i),
+                Err(_) => Value::None,
+            })
+        }),
+    );
 
-    vm.register("__std_string_parse_float", |vm: &mut Vm, args: &[Value]| {
-        let s = need_str(vm, "string.parse_float", &args[0])?;
-        Ok(match s.trim().parse::<f64>() {
-            Ok(f) => Value::Float(f),
-            Err(_) => Value::None,
-        })
-    });
+    both(
+        vm,
+        "__std_string_parse_float",
+        "parse_float",
+        Rc::new(|vm: &mut Vm, args: &[Value]| {
+            let s = need_str(vm, "string.parse_float", &args[0])?;
+            Ok(match s.trim().parse::<f64>() {
+                Ok(f) => Value::Float(f),
+                Err(_) => Value::None,
+            })
+        }),
+    );
 }
 
 // ---------------------------------------------------------------- std.time
@@ -414,16 +597,130 @@ fn install_time(vm: &mut Vm) {
     });
 }
 
+#[cfg(feature = "io")]
+fn io_err(op: &str, path: &str, e: &std::io::Error) -> RuaError {
+    RuaError::new(
+        ErrorKind::HostError,
+        format!("`io.{op}` 失败：{path}：{e}"),
+        Span::empty(),
+    )
+}
+
+#[cfg(feature = "io")]
+fn install_io(vm: &mut Vm) {
+    use std::fs;
+    use std::io::Write;
+    use std::path::Path;
+
+    // 读失败给 `None`：文件不存在是正常分支（"先读配置，没有就用默认值"）。
+    vm.register("__std_io_read_text", |vm: &mut Vm, args: &[Value]| {
+        let path = need_str(vm, "io.read_text", &args[0])?;
+        Ok(match fs::read_to_string(&path) {
+            Ok(s) => vm.host_string(&s),
+            Err(_) => Value::None,
+        })
+    });
+
+    // 写失败抛错：脚本补救不了权限/磁盘问题，静默 `false` 只会让数据悄悄丢。
+    vm.register("__std_io_write_text", |vm: &mut Vm, args: &[Value]| {
+        let path = need_str(vm, "io.write_text", &args[0])?;
+        let text = need_str(vm, "io.write_text", &args[1])?;
+        fs::write(&path, text.as_bytes()).map_err(|e| io_err("write_text", &path, &e))?;
+        Ok(Value::None)
+    });
+
+    vm.register("__std_io_append_text", |vm: &mut Vm, args: &[Value]| {
+        let path = need_str(vm, "io.append_text", &args[0])?;
+        let text = need_str(vm, "io.append_text", &args[1])?;
+        let mut f = fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&path)
+            .map_err(|e| io_err("append_text", &path, &e))?;
+        f.write_all(text.as_bytes())
+            .map_err(|e| io_err("append_text", &path, &e))?;
+        Ok(Value::None)
+    });
+
+    vm.register("__std_io_exists", |vm: &mut Vm, args: &[Value]| {
+        let path = need_str(vm, "io.exists", &args[0])?;
+        Ok(Value::Bool(Path::new(&path).exists()))
+    });
+
+    // 列不出来就给空数组 —— "没有可列的东西"。要区分"不存在"和"空的"
+    // 先调 `exists`。
+    vm.register("__std_io_list_dir", |vm: &mut Vm, args: &[Value]| {
+        let path = need_str(vm, "io.list_dir", &args[0])?;
+        let mut names: Vec<String> = Vec::new();
+        if let Ok(rd) = fs::read_dir(&path) {
+            for entry in rd.flatten() {
+                if let Some(n) = entry.file_name().to_str() {
+                    names.push(n.to_string());
+                }
+            }
+        }
+        names.sort();
+        let items: Vec<Value> = names.iter().map(|n| vm.host_string(n)).collect();
+        Ok(vm.host_array(items))
+    });
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use rua_core::MemoryLoader;
+
+    /// 方法形式能编译，靠的是 `declare` 把签名填进 `builtin_methods`。
+    /// 这张表空了不会报错 —— 只会让 `"a,b".split(",")` 静默退成 `any`。
+    #[cfg(feature = "string")]
+    #[test]
+    fn declare_fills_builtin_methods() {
+        let mut ext = ExternalSymbols::default();
+        declare(&mut ext);
+        let sig = ext
+            .builtin_methods
+            .get(&("string".to_string(), "split".to_string()))
+            .expect("`string.split` 该有签名");
+        assert_eq!(sig.params.len(), 1, "方法调用只写显式参数，不含接收者");
+        assert!(sig.ret.is_some(), "返回类型必须声明，否则外面每层都是 any");
+        // `join` 的接收者是数组
+        assert!(
+            ext.builtin_methods
+                .contains_key(&("array".to_string(), "join".to_string())),
+            "`array.join` 要挂在数组上"
+        );
+    }
 
     fn loader() -> StdLoader {
         StdLoader::new(Box::new(MemoryLoader::new(vec![(
             "game.main".to_string(),
             "fn main() {}".to_string(),
         )])))
+    }
+
+    /// 没开 `io` 的构建里，`use std::io` 必须在**那一行**就报"未找到"，
+    /// 而不是编译通过、调到 `io::read_text` 才说没有这个函数。
+    /// 这条只在 `--no-default-features` 下跑（workspace 里 feature 会被合并）。
+    #[cfg(not(feature = "io"))]
+    #[test]
+    fn io_is_absent_without_the_feature() {
+        let inner = MemoryLoader::new(vec![(
+            "main".to_string(),
+            "use std::io;\nfn main() {}\n".to_string(),
+        )]);
+        let l = StdLoader::new(Box::new(inner));
+        let g =
+            rua_analysis::load_module_graph_with("main", &l, &ExternalSymbols::default());
+        let msgs: Vec<String> = g
+            .modules
+            .iter()
+            .flat_map(|m| m.diagnostics.iter().map(|d| d.message.clone()))
+            .collect();
+        assert!(
+            msgs.iter()
+                .any(|m| m.contains("std.io") && m.contains("未找到")),
+            "实际诊断：{msgs:?}"
+        );
     }
 
     #[test]

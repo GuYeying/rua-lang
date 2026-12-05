@@ -10,6 +10,8 @@ dynamic-module = []
 jit-hooks = ["rua-vm/jit-hooks"]
 ffi = ["rua-std/ffi"]
 std-time = ["rua-std/std-time"]
+# 文件读写默认**不开**（`doc/05` §1）。CLI 自己开，因为它就是一个完整宿主。
+io = ["rua-std/io"]
 
 [dependencies]
 rua-core.workspace = true

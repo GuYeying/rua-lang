@@ -934,6 +934,17 @@ fn builtin_call_ret(name: &str) -> Option<Ty> {
 /// 带路径的内建（`reflect::name(x)`）：名字是 `a::b` 形状，但它是内建不是方法。
 ///
 /// 没有 `reflect::implements`：ADR-027 删了它，能力判断改走 `match` 的类型模式。
+/// 内建类型名（声明 `builtin_methods` 用的键）。
+///
+/// `join` 挂在 `array` 上（`parts.join("-")`），其余字符串方法挂在 `string` 上。
+fn builtin_ty_name(ty: &Ty) -> Option<&'static str> {
+    match ty {
+        Ty::Str => Some("string"),
+        Ty::Array | Ty::ArrayOf(_) => Some("array"),
+        _ => None,
+    }
+}
+
 fn builtin_path_ret(full: &str) -> Option<Ty> {
     Some(match full {
         "reflect::type_of" => Ty::Type,
@@ -1736,6 +1747,22 @@ impl FnScope<'_, '_> {
             ExprKind::MethodCall { recv, name, args, .. } => {
                 let r = self.expr(recv);
                 let arg_tys: Vec<TyRef> = args.iter().map(|a| self.expr(a)).collect();
+                // 内建类型上由 std 挂的方法（`"a,b".split(",")`、`parts.join("-")`）。
+                //
+                // 查表要放在 `container_method` **之前**：数组的 `join` 也是 std
+                // 挂的，而 `container_method` 对表外的方法名会直接报"没有方法"。
+                // 签名只能来自 `ExternalSymbols::builtin_methods`（`rua-std` 的
+                // `declare` 填）；查不到就退回下面的老路径 —— 方法名写错由运行期
+                // 报"没有这个方法"，和 array / dict 的分工一致。
+                if let Some(ty_name) = builtin_ty_name(&r.ty)
+                    && let Some(sig) = self
+                        .owner
+                        .external
+                        .builtin_methods
+                        .get(&(ty_name.to_string(), name.to_string()))
+                {
+                    return self.call_sig(sig, name, args, &arg_tys, e.span);
+                }
                 // 内建容器没有 descriptor，方法契约写在 VM 里，这边按元素/键值
                 // 类型复述一份 —— `a.push("x")` 到 `array<int>` 要当场报。
                 if matches!(

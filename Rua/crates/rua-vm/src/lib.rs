@@ -115,6 +115,17 @@ pub struct Vm {
     /// 两边注册顺序不同也不会串位；某个名字缺席就是那一句报错，
     /// 不会因为错位调到别的函数上去。
     hosts: HashMap<String, HostFn>,
+    /// 内建类型的方法实现：`"string" -> { "split" -> fn }`。
+    ///
+    /// `array` / `dict` 的方法写在 VM 里（`array_method` / `dict_method`），
+    /// 因为那是语言运行时本体。`string` 的方法属于标准库（`std.string`），
+    /// 由 `rua-std` 在 `install` 时挂进来 —— 这样同一份实现既能当自由函数
+    /// （`string::split(s, ",")`）又能当方法（`s.split(",")`），不写两遍。
+    ///
+    /// 外层键用 `&'static str`：类型名就那么几个，运行时不用分配。
+    /// 内层值带**显式参数个数**：宿主函数实现按位置取 `args[1]`，个数不对会
+    /// 直接索引越界 panic，所以必须在调用前挡住。
+    type_methods: HashMap<&'static str, HashMap<String, (usize, HostFn)>>,
 }
 
 impl Vm {
@@ -136,6 +147,7 @@ impl Vm {
             fmt_depth: 0,
             out: None,
             hosts: HashMap::new(),
+            type_methods: HashMap::new(),
         }
     }
 
@@ -156,9 +168,39 @@ impl Vm {
         self.hosts.insert(name.into(), Rc::new(f));
     }
 
+    /// 已经是 `HostFn` 的实现直接挂上（`rua-std` 要一份实现挂两处）。
+    pub fn register_rc(&mut self, name: impl Into<String>, f: HostFn) {
+        self.hosts.insert(name.into(), f);
+    }
+
     /// 某个名字有没有挂实现。嵌入方自检用。
     pub fn has_host(&self, name: &str) -> bool {
         self.hosts.contains_key(name)
+    }
+
+    /// 给内建类型挂一个方法（`s.split(",")` 这种）。
+    ///
+    /// 实现签名和宿主函数完全一样，**第一个实参是接收者** ——
+    /// 于是 `string::split(s, sep)` 的实现可以直接当 `s.split(sep)` 用，
+    /// 一份代码两种调用形式（`rua-std` 就是这么挂的）。
+    ///
+    /// `arity` 是**显式参数个数**（不含接收者）。实现按位置取 `args[1]`，
+    /// 少传一个就是索引越界 panic，所以这个数必须和 `Args` 一致 ——
+    /// `rua-std` 从 `HostDecl` 的 `params.len() - 1` 推出来，不手写。
+    ///
+    /// 目前只认 `"string"`：`array` / `dict` 的方法在 VM 里硬编码，
+    /// 改成可注册会让主循环多一次查表，等有真实需求再动。
+    pub fn register_type_method(
+        &mut self,
+        ty: &'static str,
+        name: impl Into<String>,
+        arity: usize,
+        f: HostFn,
+    ) {
+        self.type_methods
+            .entry(ty)
+            .or_default()
+            .insert(name.into(), (arity, f));
     }
 
     /// 接管 `print` 的输出。
@@ -854,13 +896,49 @@ impl Vm {
                     // 数组没有 descriptor，方法按名字查 VM 里的内建表。
                     // 这条分支只认 array；其他类型接着走对象路径。
                     if matches!(self.stack[r!(a + 1)], Value::Array(_)) {
-                        // `argc` 含接收者，传给方法表的是"显式参数个数"
-                        let v = self.array_method(frame_base, a, argc - 1, name, unit, &func, ip)?;
+                        // std 挂在 array 上的方法（`parts.join("-")`）优先。
+                        // 没挂就走 VM 内建的数组方法 —— `len` / `push` 这些是
+                        // 语言运行时本体，不经过注册表。
+                        let hooked = self
+                            .type_methods
+                            .get("array")
+                            .is_some_and(|m| m.contains_key(unit.symbol(name)));
+                        let v = if hooked {
+                            self.builtin_type_method(
+                                "array",
+                                frame_base,
+                                a,
+                                argc - 1,
+                                name,
+                                unit,
+                                &func,
+                                ip,
+                            )?
+                        } else {
+                            // `argc` 含接收者，传给方法表的是"显式参数个数"
+                            self.array_method(frame_base, a, argc - 1, name, unit, &func, ip)?
+                        };
                         self.stack[r!(a)] = v;
                         continue;
                     }
                     if matches!(self.stack[r!(a + 1)], Value::Dict(_)) {
                         let v = self.dict_method(frame_base, a, argc - 1, name, unit, &func, ip)?;
+                        self.stack[r!(a)] = v;
+                        continue;
+                    }
+                    // 内建类型的可注册方法（目前只有 string，由 `rua-std` 挂）。
+                    // 放在对象路径之前：字符串没有 descriptor，走不到下面。
+                    if matches!(self.stack[r!(a + 1)], Value::Str(_)) {
+                        let v = self.builtin_type_method(
+                            "string",
+                            frame_base,
+                            a,
+                            argc - 1,
+                            name,
+                            unit,
+                            &func,
+                            ip,
+                        )?;
                         self.stack[r!(a)] = v;
                         continue;
                     }
@@ -2048,14 +2126,64 @@ impl Vm {
         })
     }
 
+    /// 内建类型上由宿主挂的方法（`"a,b".split(",")`）。
+    ///
+    /// 实现直接复用自由函数那一份：调用时把接收者塞进 `args[0]`，
+    /// 于是 `s.split(sep)` 与 `string::split(s, sep)` 跑的是同一段代码。
+    /// 参数个数先查再调 —— 实现按位置取 `args[1]`，少一个就是越界 panic。
+    #[allow(clippy::too_many_arguments)]
+    fn builtin_type_method(
+        &mut self,
+        ty: &'static str,
+        frame_base: usize,
+        a: usize,
+        argc: usize,
+        name: SymbolId,
+        unit: &Unit,
+        f: &Function,
+        ip: usize,
+    ) -> Result<Value, RuaError> {
+        let base = frame_base + a + 1;
+        let who = unit.symbol(name);
+        let Some((want, func)) = self
+            .type_methods
+            .get(ty)
+            .and_then(|m| m.get(who))
+            .map(|(n, f)| (*n, Rc::clone(f)))
+        else {
+            return Err(self.err(
+                f,
+                ip,
+                ErrorKind::FieldNotFound,
+                format!(
+                    "`{ty}` 没有方法 `{who}`（宿主没挂这个实现 —— \
+                     `rua-std` 的 `install` 要跑过）"
+                ),
+            ));
+        };
+        if argc != want {
+            return Err(self.err(
+                f,
+                ip,
+                ErrorKind::Arity,
+                format!("`{ty}.{who}` 需要 {want} 个参数，实际 {argc}"),
+            ));
+        }
+        let mut args: Vec<Value> = Vec::with_capacity(argc + 1);
+        args.push(self.stack[base].clone());
+        for i in 0..argc {
+            args.push(self.stack[base + 1 + i].clone());
+        }
+        func(self, &args)
+    }
+
     /// 数组方法。`base` 是接收者所在的槽（`a+1`），参数从 `base+1` 起。
     ///
     /// 为什么在 VM 里按名字查表而不是走 descriptor：`array` 是内建类型，
     /// 没有 `ClassDescriptor`，也不该为它造一个 —— 它的"方法"其实是语言运行时
     /// 的一部分，和 `print` 同级。
     #[allow(clippy::too_many_arguments)]
-    fn array_method(
-        &mut self,
+    fn array_method(        &mut self,
         frame_base: usize,
         a: usize,
         argc: usize,

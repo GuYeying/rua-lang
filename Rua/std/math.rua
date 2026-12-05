@@ -20,4 +20,10 @@ pub fn round(x: float) -> float { __std_math_round(x) }
 // （`int` 与 `float` 的并），要进具体类型得 `as`。
 pub fn abs(x: number) -> number { __std_math_abs(x) }
 
+// `min` / `max` 同 `abs`：两个都是 `int` 就给 `int`，任一侧是 `float` 就提升成
+// `float`。提升规则写在 `rua-std` 里，这里只声明签名 —— 混类型的比较结果如果
+// 写成 `int` 会截断（`min(1, 2.5)` 得 1 是错的，得 1.0 才对）。
+pub fn min(a: number, b: number) -> number { __std_math_min(a, b) }
+pub fn max(a: number, b: number) -> number { __std_math_max(a, b) }
+
 pub fn pi() -> float { __std_math_pi() }

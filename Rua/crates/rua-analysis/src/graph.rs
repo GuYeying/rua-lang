@@ -373,13 +373,28 @@ impl Loader<'_> {
                 if let Some(i) = importer {
                     let rel = logical.replace('.', "/");
                     let path = format!("{rel}.rua");
-                    let mut d = Diagnostic::error(
-                        format!("模块 `{logical}` 未找到（期望文件 {path}）"),
-                        span,
-                    )
-                    .with_note("检查 `use` 路径拼写，或确认文件在 loader 的根目录下");
+                    // `std.x` 是内置模块：它没有文件，"期望文件 std/io.rua" 只会
+                    // 把人领到错误的方向。真实原因是"这个构建没把它编进来"
+                    // （`rua-std` 的 feature，ADR-037），诊断要这么说。
+                    let builtin_ns = logical.starts_with("std.") && logical.split('.').count() == 2;
+                    let mut d = if builtin_ns {
+                        Diagnostic::error(
+                            format!("模块 `{logical}` 未找到：这个构建没有编入它"),
+                            span,
+                        )
+                        .with_note(
+                            "`std` 下的模块由 `rua-std` 的 Cargo feature 决定\
+                             （`math` / `string` / `std-time` / `io`）；名字拼错也会落到这里",
+                        )
+                    } else {
+                        Diagnostic::error(
+                            format!("模块 `{logical}` 未找到（期望文件 {path}）"),
+                            span,
+                        )
+                        .with_note("检查 `use` 路径拼写，或确认文件在 loader 的根目录下")
+                    };
                     // Rust 用户的肌肉记忆是 `mod.rs`，这里给一条能直接照做的提示
-                    if self.loader.exists(&format!("{logical}.mod")) {
+                    if !builtin_ns && self.loader.exists(&format!("{logical}.mod")) {
                         d = d.with_note(format!(
                             "发现 `{rel}/mod.rua`：Rua 没有 `mod.rs`，把它改名为 `{rel}.rua`，\
                              目录留给子模块"
@@ -688,6 +703,14 @@ fn merge(from: &ExternalSymbols, into: &mut ExternalSymbols) {
         into.enums
             .entry(name.clone())
             .or_insert_with(|| info.clone());
+    }
+    // 内建类型的方法签名（`string.split`）也是全局能力，和宿主函数一样
+    // 不需要 `use` —— 漏了这一句，`"a,b".split(",")` 的返回类型是 `any`、
+    // 参数也不检查（ADR-037）。
+    for (key, sig) in &from.builtin_methods {
+        into.builtin_methods
+            .entry(key.clone())
+            .or_insert_with(|| sig.clone());
     }
 }
 
