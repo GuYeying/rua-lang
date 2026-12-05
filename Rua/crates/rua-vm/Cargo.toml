@@ -8,16 +8,24 @@ license.workspace = true
 default = []
 jit-hooks = []
 jit = [
+    "dep:rua-codegen",
     "dep:cranelift-codegen",
     "dep:cranelift-jit",
     "dep:cranelift-module",
-    "dep:cranelift-frontend",
     "dep:cranelift-native",
+    "dep:cranelift-frontend",
 ]
+# AOT（ADR-047）：本 crate 只出"helper + 装表"这一半 —— 机器码由 `rua-aot`
+# 离线编好，链接时以外部符号进来。所以这里**不需要 cranelift**，只需要
+# `rua-codegen` 的错误类型都不出现：产物在，运行期就只剩"调"。
+aot = []
 
 [dependencies]
 rua-core.workspace = true
 rua-bytecode.workspace = true
+
+# 机器码生成（ADR-046 / ADR-047）：JIT 与 AOT 共用同一份 codegen。
+rua-codegen = { workspace = true, optional = true }
 
 # baseline JIT 的后端（ADR-046）。**只有 jit feature 打开时才进依赖图** ——
 # 默认构建仍然是零外部依赖，这是 wasm 与跨平台的前提。
@@ -26,4 +34,5 @@ cranelift-jit = { version = "0.116", optional = true }
 cranelift-module = { version = "0.116", optional = true }
 cranelift-frontend = { version = "0.116", optional = true }
 cranelift-native = { version = "0.116", optional = true }
+
 

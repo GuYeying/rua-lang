@@ -11,16 +11,18 @@ use std::collections::HashMap;
 use std::rc::Rc;
 use std::sync::Arc;
 
-#[cfg(feature = "jit")]
+// 机器码接回解释器的那一层：`jit` 是"边跑边编"，`aot` 是"提前编好、表装进来"。
+// 两者共用同一份 helper 与同一个 `jit_lookup`（ADR-046 / ADR-047）。
+#[cfg(any(feature = "jit", feature = "aot"))]
 mod jit;
 #[cfg(feature = "jit")]
 pub use jit::supported as jit_supported_op;
 
 #[cfg(feature = "jit-hooks")]
 use rua_bytecode::ProfileSlot;
+use rua_bytecode::builtin::decode_callee;
 #[cfg(feature = "jit-hooks")]
 use rua_bytecode::op::OP_COUNT;
-use rua_bytecode::builtin::decode_callee;
 use rua_bytecode::{Builtin, Const, Function, Op, Unit, host_index, is_host};
 use rua_core::arena::Arena;
 use rua_core::descriptor::ClassDescriptor;
@@ -164,12 +166,20 @@ pub struct Vm {
     /// JIT 里的 native 代码要 `&Unit` 才能抛带跨度的错、读常量池。
     /// 生命周期借不进来（`run(&Unit)` 是临时借），所以存裸指针，
     /// **每次 `run` / `run_nested` / 调用落地都重设一遍**。
-    #[cfg(feature = "jit")]
+    #[cfg(any(feature = "jit", feature = "aot"))]
     jit_unit: *const Unit,
-    #[cfg(feature = "jit")]
+    #[cfg(any(feature = "jit", feature = "aot"))]
     jit_ret: Value,
-    #[cfg(feature = "jit")]
+    #[cfg(any(feature = "jit", feature = "aot"))]
     jit_err: Option<RuaError>,
+    /// **提前编好的**函数表（AOT，ADR-047）：按函数下标寻址，`None` = 没编、
+    /// 走解释器。AOT 的 exe 在 `main` 里装一次就不再变 —— 它没有"热度"，
+    /// 也不需要 `Jit` 那套模块与计数。
+    #[cfg(any(feature = "jit", feature = "aot"))]
+    natives: Vec<Option<jit::Native>>,
+    /// 表里非零项的个数。0 的时候 `jit_lookup` 连表都不用看。
+    #[cfg(any(feature = "jit", feature = "aot"))]
+    n_natives: usize,
 }
 
 impl Vm {
@@ -200,12 +210,16 @@ impl Vm {
             op_stats_on: false,
             #[cfg(feature = "jit")]
             jit: None,
-            #[cfg(feature = "jit")]
+            #[cfg(any(feature = "jit", feature = "aot"))]
             jit_unit: std::ptr::null(),
-            #[cfg(feature = "jit")]
+            #[cfg(any(feature = "jit", feature = "aot"))]
             jit_ret: Value::None,
-            #[cfg(feature = "jit")]
+            #[cfg(any(feature = "jit", feature = "aot"))]
             jit_err: None,
+            #[cfg(any(feature = "jit", feature = "aot"))]
+            natives: Vec::new(),
+            #[cfg(any(feature = "jit", feature = "aot"))]
+            n_natives: 0,
         }
     }
 
@@ -545,10 +559,11 @@ impl Vm {
             self.stack[slot] = Value::None;
         }
 
-        #[cfg(feature = "jit")]
+        #[cfg(any(feature = "jit", feature = "aot"))]
         {
             self.jit_unit = unit as *const Unit;
             // 入口函数不等热度：CLI 往往只跑一次，等就白等。
+            #[cfg(feature = "jit")]
             if let Some(j) = self.jit.as_mut() {
                 j.try_compile(unit, func);
             }
@@ -624,7 +639,7 @@ impl Vm {
 
         let prev_floor = self.nest_floor;
         self.nest_floor = floor;
-        #[cfg(feature = "jit")]
+        #[cfg(any(feature = "jit", feature = "aot"))]
         {
             self.jit_unit = unit as *const Unit;
         }
@@ -977,7 +992,7 @@ impl Vm {
                     // 只查一次表：`jit_lookup` 拿到入口就直接调，不再让
                     // `jit_invoke` 回头查第二遍（调用密集的基准对这张表的
                     // 每一次多余查找都敏感）。
-                    #[cfg(feature = "jit")]
+                    #[cfg(any(feature = "jit", feature = "aot"))]
                     if let Some(native) = self.jit_lookup(idx as usize) {
                         let r = self.jit_call(unit, native, idx as usize, frame_base + a + 1, argc);
                         self.stack[r!(a)] = r?;
@@ -1983,21 +1998,21 @@ impl Vm {
     }
 
     /// `CheckNotNone` 失败时的错误（ADR-005 §3.1）。
-///
-/// 判定在 arm 里（一次 tag 比较），这里只拼错误 —— span 查找要走 `lines`，
-/// 放进主循环没有理由。
-#[cold]
-#[inline(never)]
-fn null_access(&self, f: &Function, ip: usize) -> RuaError {
-    self.err(
-        f,
-        ip,
-        ErrorKind::NullAccess,
-        "这个值是 None：标注是可空的（`T?`），要先用 `as T` 断言或用 `?` 取出值",
-    )
-}
+    ///
+    /// 判定在 arm 里（一次 tag 比较），这里只拼错误 —— span 查找要走 `lines`，
+    /// 放进主循环没有理由。
+    #[cold]
+    #[inline(never)]
+    fn null_access(&self, f: &Function, ip: usize) -> RuaError {
+        self.err(
+            f,
+            ip,
+            ErrorKind::NullAccess,
+            "这个值是 None：标注是可空的（`T?`），要先用 `as T` 断言或用 `?` 取出值",
+        )
+    }
 
-/// `CheckType`：标注的运行时兜底（ADR-004 §6.4、ADR-005 §3.4）。
+    /// `CheckType`：标注的运行时兜底（ADR-004 §6.4、ADR-005 §3.4）。
     ///
     /// 只有**浅层**判断：是不是那个类型，不逐元素查容器（那是 `as` 的活）。
     /// 静态可证的位置编译期就不发这条指令，所以它只在"编译器不知道"的地方
@@ -3252,5 +3267,3 @@ impl Default for Vm {
 fn _kind_is_used(k: Kind) -> u8 {
     k as u8
 }
-
-

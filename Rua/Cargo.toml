@@ -14,6 +14,7 @@ rua-syntax = { path = "crates/rua-syntax" }
 rua-analysis = { path = "crates/rua-analysis" }
 rua-compile = { path = "crates/rua-compile" }
 rua-vm = { path = "crates/rua-vm" }
+rua-codegen = { path = "crates/rua-codegen" }
 rua-std = { path = "crates/rua-std" }
 rua-macros = { path = "crates/rua-macros" }
 rua = { path = "crates/rua" }

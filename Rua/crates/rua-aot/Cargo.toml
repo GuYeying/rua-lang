@@ -1,0 +1,28 @@
+[package]
+name = "rua-aot"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+# AOT 编译器（ADR-047）：`.ruab` 进，独立 exe 出。
+#
+# 它**不是** `rua` 的子命令：AOT 需要 Cranelift 的 object 后端 + 一个链接器，
+# 而 `rua` 本体要保持"零外部依赖、能进 wasm"。工具链的东西单独一个 CLI，
+# 宿主与嵌入式用户不会被它拖进依赖图。
+[[bin]]
+name = "rua-aot"
+path = "src/main.rs"
+
+[dependencies]
+rua-core.workspace = true
+rua-bytecode.workspace = true
+rua-codegen.workspace = true
+
+cranelift-codegen = "0.116"
+cranelift-module = "0.116"
+cranelift-object = "0.116"
+cranelift-native = "0.116"
+
+# 端到端测试要自己把源码编成镜像（`rua::bytecode::image::encode`）。
+[dev-dependencies]
+rua.workspace = true

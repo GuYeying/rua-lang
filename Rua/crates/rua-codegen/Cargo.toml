@@ -1,0 +1,18 @@
+[package]
+name = "rua-codegen"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+# 机器码生成：一条字节码 → 一个 Cranelift 基本块。
+#
+# 这一层**不认识"JIT"也不认识"AOT"**，只认识 `cranelift_module::Module`。
+# 两个后端各喂一个实现进去：JIT 喂 `JITModule`（进程内拿入口地址直接调），
+# AOT 喂 `ObjectModule`（落一个 .o 交给链接器）。ADR-047 说这是双后端
+# 唯一该共用的那一层，所以它被单独抽出来，而不是在 rua-vm 里开个口子。
+[dependencies]
+rua-core.workspace = true
+rua-bytecode.workspace = true
+cranelift-codegen = "0.116"
+cranelift-frontend = "0.116"
+cranelift-module = "0.116"

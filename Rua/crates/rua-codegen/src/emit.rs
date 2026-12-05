@@ -12,33 +12,43 @@
 
 use std::collections::HashMap;
 
-use cranelift_codegen::ir::condcodes::IntCC;
+use cranelift_codegen::ir::condcodes::{FloatCC, IntCC};
 use cranelift_codegen::ir::{
-    types, AbiParam, FuncRef, InstBuilder, MemFlags, StackSlotData, StackSlotKind, Value as Clv,
+    AbiParam, FuncRef, InstBuilder, MemFlags, StackSlotData, StackSlotKind, Value as Clv, types,
 };
 use cranelift_frontend::{FunctionBuilder, FunctionBuilderContext};
-use cranelift_jit::JITModule;
-use cranelift_module::{Linkage, Module};
+use cranelift_module::{FuncId, Linkage, Module};
 
 use rua_bytecode::op::Op;
 use rua_bytecode::pool::Const;
 use rua_bytecode::unit::Unit;
 use rua_core::value::{Kind, Value};
 
-use super::HELPERS;
+use crate::HELPERS;
 
 /// 标签字节里放的就是 `Kind` 的编号 —— 与 `value.rs` 的判别编号是同一套。
 const TAG_BOOL: i64 = Kind::Bool as i64;
 const TAG_INT: i64 = Kind::Int as i64;
+const TAG_FLOAT: i64 = Kind::Float as i64;
 
 /// `Value` 的尺寸与两个偏移（`repr(C, u8)` 契约）。
 const SLOT: i64 = Value::SLOT_SIZE as i64;
 const OFF_TAG: i64 = Value::TAG_OFFSET as i64;
 const OFF_PAY: i64 = Value::PAYLOAD_OFFSET as i64;
 
-/// 编一个函数，返回入口地址。
+/// 编一个函数，把机器码写进 `module`，返回它的 `FuncId`。
+///
+/// **后端无关**：JIT 传 `JITModule` + `Linkage::Local`，AOT 传 `ObjectModule` +
+/// `Linkage::Export`（ADR-047）。`finalize` 与"取入口地址"是调用方的事 ——
+/// 那是两种后端唯一不能共用的两行。
 #[allow(unused_assignments)]
-pub(super) fn emit(module: &mut JITModule, unit: &Unit, idx: usize) -> Result<*const u8, String> {
+pub fn emit<M: Module>(
+    module: &mut M,
+    unit: &Unit,
+    idx: usize,
+    linkage: Linkage,
+    name: &str,
+) -> Result<FuncId, String> {
     let f = &unit.functions[idx];
     let n = f.code.len();
 
@@ -50,7 +60,7 @@ pub(super) fn emit(module: &mut JITModule, unit: &Unit, idx: usize) -> Result<*c
     sig.returns.push(AbiParam::new(types::I64));
 
     let fid = module
-        .declare_function(&format!("rua_jit_{idx}"), Linkage::Local, &sig)
+        .declare_function(name, linkage, &sig)
         .map_err(|e| e.to_string())?;
 
     let mut ctx = module.make_context();
@@ -68,7 +78,7 @@ pub(super) fn emit(module: &mut JITModule, unit: &Unit, idx: usize) -> Result<*c
         let mut b = FunctionBuilder::new(&mut ctx.func, &mut fb_ctx);
 
         let mut hrefs: HashMap<&'static str, FuncRef> = HashMap::new();
-        for (name, _) in HELPERS {
+        for name in HELPERS {
             let hid = module
                 .declare_function(name, Linkage::Import, &hsig)
                 .map_err(|e| e.to_string())?;
@@ -152,17 +162,32 @@ pub(super) fn emit(module: &mut JITModule, unit: &Unit, idx: usize) -> Result<*c
             }};
         }
 
-        // `stack` 会被 helper 里的 `ensure` 顶掉，所以每次调完 helper 就作废。
+        /// 浮点版本：标签写 `Float`，载荷按 `f64` 存。与 `put!` 同一套清零顺序，
+        /// 只是载荷不是 I64 而是 F64 —— 存宽度由值的类型决定。
+        macro_rules! put_f64 {
+            ($sp:expr, $slot:expr, $val:expr) => {{
+                let a0 = addr!($sp, $slot, 0);
+                let z = iconst!(0i64);
+                b.ins().store(flags, z, a0, 0);
+                b.ins().store(flags, z, a0, 8);
+                let at = addr!($sp, $slot, OFF_TAG);
+                let tf = iconst!(TAG_FLOAT);
+                let t8 = b.ins().ireduce(types::I8, tf);
+                b.ins().store(flags, t8, at, 0);
+                let ap = addr!($sp, $slot, OFF_PAY);
+                b.ins().store(flags, $val, ap, 0);
+            }};
+        }
         let mut sp: Option<Clv> = None;
         macro_rules! sp {
             () => {{
                 let s = match sp {
                     Some(v) => v,
                     None => {
-                        let fr = hrefs["h_stack_ptr"];
-                        let call =
-                            b.ins()
-                                .call(fr, &[p, base, base, funcarg, base, base, base, base]);
+                        let fr = hrefs["rua_h_stack_ptr"];
+                        let call = b
+                            .ins()
+                            .call(fr, &[p, base, base, funcarg, base, base, base, base]);
                         let v = b.inst_results(call)[0];
                         sp = Some(v);
                         v
@@ -197,7 +222,7 @@ pub(super) fn emit(module: &mut JITModule, unit: &Unit, idx: usize) -> Result<*c
         macro_rules! flush_steps {
             () => {{
                 let c = b.ins().stack_load(types::I64, cnt, 0);
-                let fr = hrefs["h_steps"];
+                let fr = hrefs["rua_h_steps"];
                 let call = b.ins().call(fr, &[p, c, c, c, c, c, c, c]);
                 let _ = b.inst_results(call);
             }};
@@ -238,7 +263,7 @@ pub(super) fn emit(module: &mut JITModule, unit: &Unit, idx: usize) -> Result<*c
                 }
                 // 安全点不能跳：跳过它等于让 `gc_pending` 永远没人处理。
                 Op::GcCheck => {
-                    let _ = hcall!("h_gccheck", ip_after, 0, 0, 0, 0);
+                    let _ = hcall!("rua_h_gccheck", ip_after, 0, 0, 0, 0);
                     b.ins().jump(next, &[]);
                 }
 
@@ -270,34 +295,36 @@ pub(super) fn emit(module: &mut JITModule, unit: &Unit, idx: usize) -> Result<*c
                     // `Str` / `Func` / `Type` 与 `None` 都交给 helper：
                     // 前三种要读池子与 intern，最后一种走同一扇门也不会慢。
                     _ => {
-                        let st = hcall!("h_const", ip_after, a, 0, 0, aux);
+                        let st = hcall!("rua_h_const", ip_after, a, 0, 0, aux);
                         check!(st, next);
                     }
                 },
 
                 Op::LoadNone => {
-                    let st = hcall!("h_load_none", ip_after, a, 0, 0, 0);
+                    let st = hcall!("rua_h_load_none", ip_after, a, 0, 0, 0);
                     check!(st, next);
                 }
                 Op::LoadBool => {
-                    let st = hcall!("h_load_bool", ip_after, a, bb, 0, 0);
+                    let st = hcall!("rua_h_load_bool", ip_after, a, bb, 0, 0);
                     check!(st, next);
                 }
 
                 Op::Add | Op::Sub | Op::Mul => {
-                    // 整数快路径：两个操作数都是 int 就在机器码里算。
-                    // 溢出或类型不对回 helper —— 那里抛的是与解释器一字不差的那条错。
+                    // 两条快路径：int 配 int、float 配 float 都在机器码里算。
+                    // 溢出或类型不配对回 helper —— 那里抛的是与解释器一字不差的那条错。
                     let s = sp!();
                     let tb = tag_of!(s, bb);
                     let tc = tag_of!(s, cslot);
                     let i1 = b.ins().icmp_imm(IntCC::Equal, tb, TAG_INT);
                     let i2 = b.ins().icmp_imm(IntCC::Equal, tc, TAG_INT);
-                    let both = b.ins().band(i1, i2);
-                    let fast = b.create_block();
+                    let both_int = b.ins().band(i1, i2);
+                    let int_blk = b.create_block();
+                    let probe = b.create_block();
                     let slow = b.create_block();
-                    b.ins().brif(both, fast, &[], slow, &[]);
+                    b.ins().brif(both_int, int_blk, &[], probe, &[]);
 
-                    b.switch_to_block(fast);
+                    // int：溢出就落 `slow`，由 helper 抛"超出 64 位整数范围"。
+                    b.switch_to_block(int_blk);
                     let x = pay_of!(s, bb);
                     let y = pay_of!(s, cslot);
                     let (res, of) = match instr.op {
@@ -311,9 +338,30 @@ pub(super) fn emit(module: &mut JITModule, unit: &Unit, idx: usize) -> Result<*c
                     put!(s, a, iconst!(TAG_INT), Some(res));
                     b.ins().jump(next, &[]);
 
+                    // float：载荷本来就是 f64，直接算。不做类型提升 —— `1 + 1.5`
+                    // 在解释器里是 Number 的混合运算，走 helper。
+                    b.switch_to_block(probe);
+                    let f1 = b.ins().icmp_imm(IntCC::Equal, tb, TAG_FLOAT);
+                    let f2 = b.ins().icmp_imm(IntCC::Equal, tc, TAG_FLOAT);
+                    let both_f = b.ins().band(f1, f2);
+                    let f_blk = b.create_block();
+                    b.ins().brif(both_f, f_blk, &[], slow, &[]);
+                    b.switch_to_block(f_blk);
+                    let ap1 = addr!(s, bb, OFF_PAY);
+                    let ap2 = addr!(s, cslot, OFF_PAY);
+                    let fx = b.ins().load(types::F64, flags, ap1, 0);
+                    let fy = b.ins().load(types::F64, flags, ap2, 0);
+                    let fz = match instr.op {
+                        Op::Add => b.ins().fadd(fx, fy),
+                        Op::Sub => b.ins().fsub(fx, fy),
+                        _ => b.ins().fmul(fx, fy),
+                    };
+                    put_f64!(s, a, fz);
+                    b.ins().jump(next, &[]);
+
                     b.switch_to_block(slow);
                     sp = None;
-                    let st = hcall!("h_arith", ip_after, a, bb, cslot, instr.op as i64);
+                    let st = hcall!("rua_h_arith", ip_after, a, bb, cslot, instr.op as i64);
                     check!(st, next);
                 }
 
@@ -323,12 +371,13 @@ pub(super) fn emit(module: &mut JITModule, unit: &Unit, idx: usize) -> Result<*c
                     let tc = tag_of!(s, cslot);
                     let i1 = b.ins().icmp_imm(IntCC::Equal, tb, TAG_INT);
                     let i2 = b.ins().icmp_imm(IntCC::Equal, tc, TAG_INT);
-                    let both = b.ins().band(i1, i2);
-                    let fast = b.create_block();
+                    let both_int = b.ins().band(i1, i2);
+                    let int_blk = b.create_block();
+                    let probe = b.create_block();
                     let slow = b.create_block();
-                    b.ins().brif(both, fast, &[], slow, &[]);
+                    b.ins().brif(both_int, int_blk, &[], probe, &[]);
 
-                    b.switch_to_block(fast);
+                    b.switch_to_block(int_blk);
                     let x = pay_of!(s, bb);
                     let y = pay_of!(s, cslot);
                     let cc = match instr.op {
@@ -344,24 +393,50 @@ pub(super) fn emit(module: &mut JITModule, unit: &Unit, idx: usize) -> Result<*c
                     put!(s, a, iconst!(TAG_BOOL), Some(pv));
                     b.ins().jump(next, &[]);
 
+                    // float 比：`fcmp` 的 IEEE 语义与解释器里那一次 `f64` 比较一致
+                    // （`NaN` 比什么都不等、`-0.0 == 0.0`）。
+                    b.switch_to_block(probe);
+                    let f1 = b.ins().icmp_imm(IntCC::Equal, tb, TAG_FLOAT);
+                    let f2 = b.ins().icmp_imm(IntCC::Equal, tc, TAG_FLOAT);
+                    let both_f = b.ins().band(f1, f2);
+                    let f_blk = b.create_block();
+                    b.ins().brif(both_f, f_blk, &[], slow, &[]);
+                    b.switch_to_block(f_blk);
+                    let ap1 = addr!(s, bb, OFF_PAY);
+                    let ap2 = addr!(s, cslot, OFF_PAY);
+                    let fx = b.ins().load(types::F64, flags, ap1, 0);
+                    let fy = b.ins().load(types::F64, flags, ap2, 0);
+                    let fcc = match instr.op {
+                        Op::Lt => FloatCC::LessThan,
+                        Op::Le => FloatCC::LessThanOrEqual,
+                        Op::Gt => FloatCC::GreaterThan,
+                        Op::Ge => FloatCC::GreaterThanOrEqual,
+                        Op::Eq => FloatCC::Equal,
+                        _ => FloatCC::NotEqual,
+                    };
+                    let bit = b.ins().fcmp(fcc, fx, fy);
+                    let pv = b.ins().uextend(types::I64, bit);
+                    put!(s, a, iconst!(TAG_BOOL), Some(pv));
+                    b.ins().jump(next, &[]);
+
                     b.switch_to_block(slow);
                     sp = None;
-                    let st = hcall!("h_compare", ip_after, a, bb, cslot, instr.op as i64);
+                    let st = hcall!("rua_h_compare", ip_after, a, bb, cslot, instr.op as i64);
                     check!(st, next);
                 }
 
                 // 除 / 取余 / 位运算 / 浮点：一律走 helper（除零与溢出的文案在那）。
                 Op::Div | Op::Rem | Op::BitAnd | Op::BitOr | Op::BitXor | Op::Shl | Op::Shr => {
-                    let st = hcall!("h_arith", ip_after, a, bb, cslot, instr.op as i64);
+                    let st = hcall!("rua_h_arith", ip_after, a, bb, cslot, instr.op as i64);
                     check!(st, next);
                 }
                 Op::Neg | Op::Not => {
-                    let st = hcall!("h_unary", ip_after, a, bb, 0, instr.op as i64);
+                    let st = hcall!("rua_h_unary", ip_after, a, bb, 0, instr.op as i64);
                     check!(st, next);
                 }
 
                 Op::CheckType => {
-                    let st = hcall!("h_check_type", ip_after, a, 0, 0, aux);
+                    let st = hcall!("rua_h_check_type", ip_after, a, 0, 0, aux);
                     check!(st, next);
                 }
 
@@ -369,7 +444,7 @@ pub(super) fn emit(module: &mut JITModule, unit: &Unit, idx: usize) -> Result<*c
                     // 回边是 GC 安全点：分配只会发生在调用里，而所有分配点
                     // 都夹在两条 `GcCheck`/回边之间。
                     if instr.rel() <= 0 {
-                        let _ = hcall!("h_gccheck", ip_after, 0, 0, 0, 0);
+                        let _ = hcall!("rua_h_gccheck", ip_after, 0, 0, 0, 0);
                     }
                     let t = target_block!(instr.rel());
                     b.ins().jump(t, &[]);
@@ -397,7 +472,7 @@ pub(super) fn emit(module: &mut JITModule, unit: &Unit, idx: usize) -> Result<*c
 
                     b.switch_to_block(slow);
                     sp = None;
-                    let st = hcall!("h_jumpif", ip_after, a, 0, 0, 0);
+                    let st = hcall!("rua_h_jumpif", ip_after, a, 0, 0, 0);
                     let bad = b.ins().icmp_imm(IntCC::Equal, st, 2);
                     let take = b.create_block();
                     b.ins().brif(bad, err, &[], take, &[]);
@@ -413,17 +488,17 @@ pub(super) fn emit(module: &mut JITModule, unit: &Unit, idx: usize) -> Result<*c
 
                 Op::Call | Op::CallDyn => {
                     // 调用会分配、也可能跑脚本 → 先摸一次安全点。
-                    let _ = hcall!("h_gccheck", ip_after, 0, 0, 0, 0);
+                    let _ = hcall!("rua_h_gccheck", ip_after, 0, 0, 0, 0);
                     let st = if instr.op == Op::Call {
-                        hcall!("h_call", ip_after, a, bb, 0, aux)
+                        hcall!("rua_h_call", ip_after, a, bb, 0, aux)
                     } else {
-                        hcall!("h_call_dyn", ip_after, a, bb, cslot, 0)
+                        hcall!("rua_h_call_dyn", ip_after, a, bb, cslot, 0)
                     };
                     check!(st, next);
                 }
 
                 Op::Return => {
-                    let st = hcall!("h_ret", ip_after, a, 0, 0, 0);
+                    let st = hcall!("rua_h_ret", ip_after, a, 0, 0, 0);
                     let bad = b.ins().icmp_imm(IntCC::NotEqual, st, 0);
                     let ok = b.create_block();
                     b.ins().brif(bad, err, &[], ok, &[]);
@@ -433,7 +508,7 @@ pub(super) fn emit(module: &mut JITModule, unit: &Unit, idx: usize) -> Result<*c
                     b.ins().return_(&[z]);
                 }
                 Op::ReturnNone => {
-                    let _ = hcall!("h_ret_none", ip_after, 0, 0, 0, 0);
+                    let _ = hcall!("rua_h_ret_none", ip_after, 0, 0, 0, 0);
                     flush_steps!();
                     let z = iconst!(0i64);
                     b.ins().return_(&[z]);
@@ -447,7 +522,7 @@ pub(super) fn emit(module: &mut JITModule, unit: &Unit, idx: usize) -> Result<*c
 
         // 走出函数体末尾：等价于解释器里"取指越界 → 按 None 返回"。
         b.switch_to_block(tail);
-        let _ = hcall!("h_ret_none", n as i64, 0, 0, 0, 0);
+        let _ = hcall!("rua_h_ret_none", n as i64, 0, 0, 0, 0);
         flush_steps!();
         let z = iconst!(0i64);
         b.ins().return_(&[z]);
@@ -465,6 +540,5 @@ pub(super) fn emit(module: &mut JITModule, unit: &Unit, idx: usize) -> Result<*c
         .define_function(fid, &mut ctx)
         .map_err(|e| e.to_string())?;
     module.clear_context(&mut ctx);
-    module.finalize_definitions().map_err(|e| e.to_string())?;
-    Ok(module.get_finalized_function(fid))
+    Ok(fid)
 }
