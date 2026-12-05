@@ -70,6 +70,13 @@ pub struct Types {
     /// `params[0]` 对得上。对不上时还会走进函数体，靠字段名撞上就静默算出
     /// 错的值 —— descriptor 里没有参数类型，只能在这里留一份。
     op_param: HashMap<(String, String), String>,
+    /// `(enum 名, 变体名)` → `(类型下标, tag)`。
+    ///
+    /// **单独一张表，不塞进 `index`**：`Suit::Hearts` 是值不是类型，进了
+    /// `index` 就等于让 `by_name("Suit::Hearts")` 命中一个"类型"，
+    /// 那么 `as Suit::Hearts`、`let x: Suit::Hearts = ...` 都会被误放行。
+    /// enum 名同时登记全名与末段（和 `index` 一致的规则）。
+    enum_variant: HashMap<(String, String), (usize, u32)>,
 }
 
 impl Types {
@@ -83,6 +90,29 @@ impl Types {
 
     pub fn by_name(&self, name: &str) -> Option<usize> {
         self.index.get(name).copied()
+    }
+
+    /// `Suit::Hearts` → `(类型下标, tag)`。`enum_name` 可写全名或末段。
+    ///
+    /// 先按 `(全名, 变体)` 查，再按 `(末段, 变体)` 查 —— 和 `index` 的双登记
+    /// 对应，`mod a { enum Suit }` 里写 `Suit::Hearts` 只有后者能命中。
+    pub fn enum_variant_of(&self, enum_name: &str, variant: &str) -> Option<(usize, u32)> {
+        self.enum_variant
+            .get(&(enum_name.to_string(), variant.to_string()))
+            .copied()
+            .or_else(|| {
+                let short = enum_name.rsplit("::").next().unwrap_or(enum_name);
+                self.enum_variant
+                    .get(&(short.to_string(), variant.to_string()))
+                    .copied()
+            })
+    }
+
+    /// 这个类型下标是不是 enum。
+    pub fn is_enum(&self, ti: usize) -> bool {
+        self.descs
+            .get(ti)
+            .is_some_and(|d| d.kind == TypeKind::Enum)
     }
 
     pub fn len(&self) -> usize {
@@ -236,22 +266,30 @@ pub fn build(
     //
     // 下标必须是"这个类型最终会在 descs 里的位置"，也就是 == pending 的当前长度；
     // 用 `descs.len()` 会全是 0（descs 要到第二遍才填），那是很难查的错位。
-    let mut pending = Vec::new();
+    let mut pending: Vec<(usize, String, String, String, Pending<'_>)> = Vec::new();
+    let mut enum_variant: HashMap<(String, String), (usize, u32)> = HashMap::new();
     for (mi, (logical, symbols)) in modules.iter().enumerate() {
         for (name, info) in &symbols.structs {
-            let full = if logical.is_empty() {
-                name.clone()
-            } else {
-                format!("{logical}::{name}")
-            };
+            let (short, full) = split_name(logical, name);
             let at = pending.len();
             index.insert(full.clone(), at);
             index.insert(name.clone(), at);
-            // 末段名也登记：`mod geo { struct Point }` 的 name 是 `geo::Point`，
-            // 而源码里写的是 `Point`。重名时后到覆盖（与既有裸名规则一致）。
-            let short = name.rsplit("::").next().unwrap_or(name).to_string();
             index.insert(short.clone(), at);
-            pending.push((mi, logical.to_string(), short, full, info));
+            pending.push((mi, logical.to_string(), short, full, Pending::Struct(info)));
+        }
+        for (name, info) in &symbols.enums {
+            let (short, full) = split_name(logical, name);
+            let at = pending.len();
+            index.insert(full.clone(), at);
+            index.insert(name.clone(), at);
+            index.insert(short.clone(), at);
+            // 变体不进 `index`（见 `Types::enum_variant` 的说明），单独一张表。
+            // 全名与末段各登一次，和类型的双登记对齐。
+            for v in &info.variants {
+                enum_variant.insert((full.clone(), v.name.clone()), (at, v.tag));
+                enum_variant.insert((short.clone(), v.name.clone()), (at, v.tag));
+            }
+            pending.push((mi, logical.to_string(), short, full, Pending::Enum(info)));
         }
     }
 
@@ -266,19 +304,58 @@ pub fn build(
     }
 
     // 第二遍：真正建 descriptor
-    for (mi, _logical, _short, full, info) in pending {
+    for (mi, _logical, _short, full, unit) in pending {
         let aliases = &modules[mi].1.aliases;
-        let fields: Vec<FieldDesc> = info
-            .fields
-            .iter()
-            .enumerate()
-            .map(|(i, f)| FieldDesc {
-                name: names.intern(&f.name),
-                offset: (i as u32) * 16,
-                // 别名先展开再分类：`type I = int; struct S { x: I }` 的 `x` 不是引用
-                kind: kind_of_ty(&rua_analysis::TyRef::resolve(&f.ty, aliases).ty),
-            })
-            .collect();
+        let (fields, raw, kind) = match unit {
+            Pending::Struct(info) => {
+                let fields: Vec<FieldDesc> = info
+                    .fields
+                    .iter()
+                    .enumerate()
+                    .map(|(i, f)| FieldDesc {
+                        name: names.intern(&f.name),
+                        offset: (i as u32) * 16,
+                        // 别名先展开再分类：`type I = int; struct S { x: I }` 的 `x` 不是引用
+                        kind: kind_of_ty(&rua_analysis::TyRef::resolve(&f.ty, aliases).ty),
+                    })
+                    .collect();
+                let raw: Vec<(String, String)> = info
+                    .fields
+                    .iter()
+                    .map(|f| (f.name.clone(), f.ty.name.clone()))
+                    .collect();
+                (fields, raw, TypeKind::Struct)
+            }
+            Pending::Enum(info) => {
+                // 这一层只接单元变体：字段区就是 `$tag` 一个 int。
+                // 载荷（Tuple / Struct 变体）还没接 —— 接的时候字段区扩成
+                // `$tag` + 最长变体的 `$0..$n`，`kind` 会随载荷类型变化，
+                // `ref_slots` 也要从 `NO_REF_SLOTS` 换成真实清单。
+                let mut fields = vec![FieldDesc {
+                    name: names.intern("$tag"),
+                    offset: 0,
+                    kind: Kind::Int,
+                }];
+                for (i, v) in info.variants.iter().enumerate() {
+                    if v.shape != rua_analysis::VariantShape::Unit {
+                        // 载荷还没接：在 descriptor 里留个占位字段，免得
+                        // `Suit::Drink(5)` 这种写法撞上"没有字段"的怪错。
+                        fields.push(FieldDesc {
+                            name: names.intern(&format!("${i}")),
+                            offset: (fields.len() as u32) * 16,
+                            kind: Kind::Object,
+                        });
+                    }
+                }
+                // 变体集合与顺序都进 hash：增删变体、重排变体都等于改 ABI，
+                // 旧缓存必须整体失效，否则旧值会按新 tag 被解读成另一个变体。
+                let mut raw: Vec<(String, String)> = vec![("$tag".to_string(), "int".to_string())];
+                for v in &info.variants {
+                    raw.push((format!("${}", v.name), "unit".to_string()));
+                }
+                (fields, raw, TypeKind::Enum)
+            }
+        };
 
         let ms: Vec<MethodDesc> = lookup(&methods, &short_to_full, &full)
             .map(|list| {
@@ -291,12 +368,6 @@ pub fn build(
                     .collect()
             })
             .unwrap_or_default();
-
-        let raw: Vec<(String, String)> = info
-            .fields
-            .iter()
-            .map(|f| (f.name.clone(), f.ty.name.clone()))
-            .collect();
 
         // `has` / `dyn` 模式查的就是这张表。空 `impl` 也要记 ——
         // 没有方法的 trait（标记 trait）一样是"实现了"。
@@ -312,7 +383,7 @@ pub fn build(
 
         let desc = ClassDescriptor {
             type_id: TypeId(next_type_id),
-            kind: TypeKind::Struct,
+            kind,
             name: names.intern(&full),
             size: (fields.len() as u32) * 16,
             layout_hash: layout_hash(&raw),
@@ -335,7 +406,28 @@ pub fn build(
             descs,
             index,
             op_param,
+            enum_variant,
         },
         names,
     ))
+}
+
+/// 待建 descriptor 的一个单位：struct 或 enum。
+///
+/// 两者在 descriptor 层面的差别只在字段怎么来，方法表 / trait 表 / 名字登记
+/// 走完全一样的路，所以用同一个 `pending` 队列，避免两份几乎相同的循环。
+enum Pending<'a> {
+    Struct(&'a rua_analysis::StructInfo),
+    Enum(&'a rua_analysis::EnumInfo),
+}
+
+/// `mod a` 里的 `Point` → `("Point", "a::Point")`。
+fn split_name(logical: &str, name: &str) -> (String, String) {
+    let full = if logical.is_empty() {
+        name.to_string()
+    } else {
+        format!("{logical}::{name}")
+    };
+    let short = name.rsplit("::").next().unwrap_or(name).to_string();
+    (short, full)
 }

@@ -1095,6 +1095,18 @@ impl FnScope<'_, '_> {
                         return TyRef::new(Ty::Func(Some(Box::new(ft))));
                     }
                 }
+                // `Suit::Hearts`：enum 变体的构造，静态类型就是那个 enum 本身。
+                //
+                // 这一段只改**静态类型**，不改运行期表示 —— 值仍然是对象，
+                // 由 emit 拼成 `Object { desc: Suit, $tag: k }`。
+                // 多段路径还可能是 `mod::fn`（函数值），那两种都不是，落到下面
+                // 退回 `Dynamic`，让 emit 按原来的"未知名字"报错。
+                if p.segments.len() == 2 {
+                    let (en, var) = (&p.segments[0], &p.segments[1]);
+                    if let Some((full, _)) = self.owner.symbols.enum_variant(en, var) {
+                        return TyRef::new(Ty::Named(full.to_string()));
+                    }
+                }
                 TyRef::new(Ty::Dynamic)
             }
             // `self` 在 AST 里是独立节点，不走 `Path`：从作用域取，

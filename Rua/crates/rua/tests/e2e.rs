@@ -37,6 +37,25 @@ fn run_int(src: &str) -> i64 {
     }
 }
 
+/// 期望编译失败，把诊断拼成一段文本好断言子串。
+///
+/// 分析阶段的诊断优先：那些是"源码就有错"，不该走到 emit。
+fn compile_err(src: &str) -> String {
+    let program = rua::analyze_source(src);
+    if !program.is_clean() {
+        return program
+            .diagnostics
+            .iter()
+            .map(|d| d.message.clone())
+            .collect::<Vec<_>>()
+            .join("\n");
+    }
+    match Compiler::new(Box::new(MemoryLoader::new(Vec::new()))).compile(&program) {
+        Ok(_) => panic!("期望报错，实际编译通过"),
+        Err(e) => e.message,
+    }
+}
+
 #[test]
 fn arithmetic_precedence() {
     assert_eq!(run_int("fn main() -> int {\n    1 + 2 * 3\n}\n"), 7);
@@ -2349,5 +2368,87 @@ fn main() -> int {
         Err(e) => assert!(e.message.contains("没有字段"), "{}", e.message),
         Ok(_) => panic!("`p.y` 应当编译失败"),
     }
+}
+
+// ---------------------------------------------------------------- enum
+
+/// 单元变体拼成 `Object { desc: T, $tag: k }`，tag 按声明顺序从 0 编。
+///
+/// 断言合成 `0*100 + 1*10 + 2 == 12`：三个值同时对上，才能一并覆盖
+/// "从 0 起编""递增""不按名字排序"这三件事。
+#[test]
+fn enum_unit_variant_carries_tag() {
+    let src = r#"
+enum Suit { Hearts, Spades, Clubs }
+fn tag(s: Suit) -> int {
+    reflect::get(s, "$tag") as int
+}
+fn main() -> int {
+    tag(Suit::Hearts) * 100 + tag(Suit::Spades) * 10 + tag(Suit::Clubs)
+}
+"#;
+    assert_eq!(run_int(src), 12);
+}
+
+/// 变体值就是那个 enum 类型的对象：`type_of` / `as` / 标注都认它。
+#[test]
+fn enum_variant_is_its_enum_type() {
+    let src = r#"
+enum Suit { Hearts, Spades }
+fn main() -> string {
+    let s: Suit = Suit::Spades;
+    let t = s as Suit;
+    reflect::name(reflect::type_of(t))
+}
+"#;
+    let (vm, v) = run_src(src);
+    assert_eq!(vm.display_value(&v), "Suit");
+}
+
+/// 字段区只有 `$tag` —— 载荷还没接，单元变体不该凭空多出字段。
+#[test]
+fn enum_unit_variant_has_only_tag_field() {
+    let src = r#"
+enum Suit { Hearts, Spades }
+fn main() -> int {
+    let f = reflect::fields(reflect::type_of(Suit::Hearts));
+    let n = 0;
+    for x in f {
+        n = n + 1;
+    }
+    n
+}
+"#;
+    assert_eq!(run_int(src), 1);
+}
+
+/// 变体名写错：报"没有变体"并列出全部，而不是笼统的"未知名字"。
+#[test]
+fn enum_unknown_variant_is_reported() {
+    let msg = compile_err("enum S { A, B }\nfn main() {\n    let x = S::C;\n}\n");
+    assert!(msg.contains("没有变体 `C`") && msg.contains("A, B"), "{msg}");
+}
+
+/// 载荷变体：构造还没接，必须明确说，不能静默拼出一个只有 `$tag` 的对象。
+#[test]
+fn enum_payload_variant_is_explicitly_unsupported() {
+    let msg = compile_err(
+        "enum M { Quit, Move(int, int) }\nfn main() {\n    let m = M::Move(1, 2);\n}\n",
+    );
+    assert!(msg.contains("带载荷"), "{msg}");
+}
+
+/// 单元变体后面多写括号：它不是一个函数。
+#[test]
+fn enum_unit_variant_with_parens_is_reported() {
+    let msg = compile_err("enum S { A }\nfn main() {\n    let x = S::A();\n}\n");
+    assert!(msg.contains("不是函数"), "{msg}");
+}
+
+/// 同一 enum 里变体重名：分析阶段就该挡。
+#[test]
+fn enum_duplicate_variant_is_reported() {
+    let msg = compile_err("enum S { A, A }\nfn main() { }\n");
+    assert!(msg.contains("重复定义"), "{msg}");
 }
 

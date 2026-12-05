@@ -208,8 +208,48 @@ pub struct FieldInfo {
 
 #[derive(Debug)]
 pub struct EnumInfo {
-    pub variants: Vec<String>,
+    pub variants: Vec<VariantInfo>,
     pub span: Span,
+}
+
+impl EnumInfo {
+    /// 按名字找变体。`Suit::Hearts` 的末段查的就是它。
+    pub fn variant(&self, name: &str) -> Option<&VariantInfo> {
+        self.variants.iter().find(|v| v.name == name)
+    }
+
+    /// 这个名字是不是本 enum 的变体。
+    pub fn has_variant(&self, name: &str) -> bool {
+        self.variant(name).is_some()
+    }
+}
+
+/// enum 的一个变体。
+///
+/// `tag` 就是运行期 `$tag` 字段的值 —— 按声明顺序从 0 编。**声明顺序即 ABI**：
+/// 调整变体顺序会改变已有值的语义，`layout_hash` 要把它算进去，否则旧缓存会
+/// 悄悄按新顺序解读旧值。
+#[derive(Debug, Clone)]
+pub struct VariantInfo {
+    pub name: String,
+    pub tag: u32,
+    pub shape: VariantShape,
+    pub span: Span,
+}
+
+/// 变体的载荷形状。
+///
+/// 载荷类型现在只留名字（`TypeRef` 的 `name`），没带 `?` / `dyn` 这些修饰：
+/// 单元变体已经足够跑通构造与存储；载荷的静态检查等这一层稳了再接，
+/// 那时候再换成带修饰的表示，改这一处就够。
+#[derive(Debug, Clone, PartialEq)]
+pub enum VariantShape {
+    /// `A`：没有载荷，拼起来只有一个对象头 + `$tag`。
+    Unit,
+    /// `B(int, string)`：`$0` / `$1` 按位置。
+    Tuple(Vec<String>),
+    /// `C { x: int }`：字段名就是源码里的名字。
+    Struct(Vec<(String, String)>),
 }
 
 #[derive(Debug, Clone)]
@@ -663,30 +703,48 @@ impl Analyzer<'_> {
                     if !self.declare_type_name(&e.name, e.span) {
                         continue;
                     }
-                    let mut variants = Vec::new();
+                    let mut variants: Vec<VariantInfo> = Vec::new();
                     for v in &e.variants {
-                        if variants.iter().any(|x| x == &v.name) {
+                        if variants.iter().any(|x| x.name == v.name) {
                             self.error(
                                 format!("enum `{}` 的变体 `{}` 重复定义", e.name, v.name),
                                 v.span,
                             );
                         }
-                        if let VariantKind::Struct(fields) = &v.kind {
-                            let mut seen: Vec<&str> = Vec::new();
-                            for f in fields {
-                                if seen.contains(&f.name.as_str()) {
-                                    self.error(
-                                        format!(
-                                            "enum `{}` 的变体 `{}` 里字段 `{}` 重复定义",
-                                            e.name, v.name, f.name
-                                        ),
-                                        f.span,
-                                    );
-                                }
-                                seen.push(&f.name);
+                        let shape = match &v.kind {
+                            VariantKind::Unit => VariantShape::Unit,
+                            VariantKind::Tuple(tys) => {
+                                VariantShape::Tuple(tys.iter().map(|t| t.name.clone()).collect())
                             }
-                        }
-                        variants.push(v.name.clone());
+                            VariantKind::Struct(fields) => {
+                                let mut seen: Vec<&str> = Vec::new();
+                                for f in fields {
+                                    if seen.contains(&f.name.as_str()) {
+                                        self.error(
+                                            format!(
+                                                "enum `{}` 的变体 `{}` 里字段 `{}` 重复定义",
+                                                e.name, v.name, f.name
+                                            ),
+                                            f.span,
+                                        );
+                                    }
+                                    seen.push(&f.name);
+                                }
+                                VariantShape::Struct(
+                                    fields
+                                        .iter()
+                                        .map(|f| (f.name.clone(), f.ty.name.clone()))
+                                        .collect(),
+                                )
+                            }
+                        };
+                        variants.push(VariantInfo {
+                            name: v.name.clone(),
+                            // 声明顺序即 `$tag`：重排变体等于改 ABI
+                            tag: variants.len() as u32,
+                            shape,
+                            span: v.span,
+                        });
                     }
                     self.symbols.enums.insert(
                         e.name.clone(),
@@ -1474,5 +1532,29 @@ impl Symbols {
         self.impls
             .iter()
             .find(|i| i.target == type_name && i.methods.iter().any(|m| m.name == method))
+    }
+
+    /// 按名字找 enum 声明。
+    ///
+    /// `mod a { enum Suit }` 展平后 key 是 `a::Suit`，而源码里可能只写 `Suit`，
+    /// 所以先精确匹配、再按末段匹配（与 `KnownTypes::has` 同一套规则）。
+    pub fn enum_info(&self, name: &str) -> Option<&EnumInfo> {
+        if let Some(e) = self.enums.get(name) {
+            return Some(e);
+        }
+        let s = short_name(name);
+        self.enums
+            .iter()
+            .find(|(k, _)| short_name(k) == s)
+            .map(|(_, v)| v)
+    }
+
+    /// `Suit::Hearts` → `(Suit 的全名, 变体)`。不是 enum 变体就 `None`。
+    pub fn enum_variant(&self, enum_name: &str, variant: &str) -> Option<(&str, &VariantInfo)> {
+        let s = short_name(enum_name);
+        self.enums
+            .iter()
+            .find(|(k, _)| short_name(k) == s)
+            .and_then(|(k, info)| info.variant(variant).map(|v| (k.as_str(), v)))
     }
 }

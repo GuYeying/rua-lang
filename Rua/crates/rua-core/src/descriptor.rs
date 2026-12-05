@@ -10,6 +10,13 @@ use crate::value::{FuncRef, Kind, TypeId};
 pub enum TypeKind {
     /// 用户 `struct`。
     Struct,
+    /// 用户 `enum`。
+    ///
+    /// 值的表示和外层与 struct 完全一样（对象头 + 字段区），区别只在**字段布局是
+    /// 由变体决定的**：`$tag` 恒在 `offset 0`，载荷字段排在它后面。
+    /// 单独一个种类，是为了让 `reflect`、穷尽检查、将来的 AOT 拆箱能一眼分辨
+    /// "这个类型的字段集合是开放的（struct）还是封闭的（enum 的变体表）"。
+    Enum,
     /// `trait` 声明本身也是一等类型值。
     Trait,
     /// 内建类型（int / string / array …）。
