@@ -202,9 +202,22 @@ pub fn compile_program_with(
 /// 所以必须在两个编译入口里各登记一次。
 ///
 /// **加内建方法时同步这里**，否则报"方法名不在符号表里"。
+///
+/// `next` 不是 `array` / `dict` 的方法，但动态 `for`（类型未知时）要用这个
+/// 名字去查接收者的 descriptor，所以也得在表里留一个符号（ADR-036）。
 const BUILTIN_METHODS: &[&str] = &[
-    "len", "push", "pop", "contains", "insert", "remove", "has", "keys", "values",
+    "len", "push", "pop", "contains", "insert", "remove", "has", "keys", "values", "next",
 ];
+
+/// `for` 每轮怎么调 `next`。
+///
+/// 静态类型是具名 struct 时方法下标编译期就定下来了（`Static`）；类型未知时
+/// 只能带着方法名去运行期查接收者的 descriptor（`Dynamic`，ADR-036）。
+#[derive(Clone, Copy)]
+enum NextCall {
+    Static(usize),
+    Dynamic(rua_core::span::SymbolId),
+}
 
 fn intern_builtin_methods(names: &mut crate::types::Names) {
     for m in BUILTIN_METHODS {
@@ -1500,16 +1513,38 @@ impl<'a> FnCompiler<'a> {
                     .get(&it)
                     .cloned()
                     .or_else(|| self.static_ty_of(iter));
-                // 迭代器优先：具名类型有 `next` 就走协议，否则当数组
-                let next_idx = match &it_ty {
+                // 三条路：具名类型有 `next` 走静态调用；数组走下标循环；
+                // 类型未知（`any`、无形状的函数返回值）**运行期再判断**。
+                //
+                // 以前第三条路直接当数组，于是 `for x in mk()`（`mk` 返回 `any`，
+                // 实际是自定义迭代器）会在运行期报"`len` 需要 array" —— 明明
+                // 类型上有 `next`，只是静态看不见（ADR-036）。
+                match &it_ty {
                     Some(ty @ rua_analysis::Ty::Named(_)) => {
-                        self.named_method_index(ty, "next")
+                        match self.named_method_index(ty, "next") {
+                            Some(idx) => {
+                                self.for_iter(dst, it, NextCall::Static(idx), bind, body, e.span)?
+                            }
+                            None => {
+                                return Err(CompileError::new(format!(
+                                    "`{}` 没有 `next` 方法，不能 `for`：要迭代它就得写 `fn next(self) -> T?`",
+                                    ty.display()
+                                )))
+                            }
+                        }
                     }
-                    _ => None,
-                };
-                match next_idx {
-                    Some(idx) => self.for_iter(dst, it, idx, bind, body, e.span)?,
-                    None => self.for_array(dst, it, bind, body, e.span)?,
+                    Some(rua_analysis::Ty::Array) | Some(rua_analysis::Ty::ArrayOf(_)) => {
+                        self.for_array(dst, it, bind, body, e.span)?
+                    }
+                    Some(rua_analysis::Ty::Dynamic)
+                    | Some(rua_analysis::Ty::Object)
+                    | None => self.for_dyn(dst, it, bind, body, e.span)?,
+                    Some(t) => {
+                        return Err(CompileError::new(format!(
+                            "`{}` 不能 `for`：只有数组和实现了 `next` 的类型可以迭代",
+                            t.display()
+                        )))
+                    }
                 }
             }
 
@@ -1824,6 +1859,51 @@ impl<'a> FnCompiler<'a> {
         Ok(())
     }
 
+    /// `for x in <类型未知的值>`：数组还是迭代器，运行期才知道。
+    ///
+    /// 生成一次 `IsType` 判定，两条分支各自是一份完整循环：
+    ///
+    /// ```text
+    /// IsType t, it, array      ; 是数组吗
+    /// JumpIfNot t -> dyn       ; 不是就试 `next`
+    /// <下标循环>
+    /// Jump -> end
+    /// dyn:
+    /// <调 `next` 的循环，找不到方法就报错>
+    /// end:
+    /// ```
+    ///
+    /// 代码体积翻倍，但只有"静态看不见类型"的 `for` 付这个代价；分支在循环外，
+    /// 每轮不多判一次（ADR-036）。
+    fn for_dyn(
+        &mut self,
+        dst: u8,
+        it: u8,
+        bind: &str,
+        body: &rua_syntax::ast::Block,
+        sp: Span,
+    ) -> Result<(), CompileError> {
+        let next = self.symbol("next")?;
+        let is_arr = self.alloc()?;
+        self.emit(
+            Instr::new(
+                Op::IsType,
+                is_arr,
+                it,
+                0,
+                rua_analysis::Ty::Array.type_id(),
+            ),
+            sp,
+        );
+        let to_dyn = self.jump(Op::JumpIfNot, is_arr, sp);
+        self.for_array(dst, it, bind, body, sp)?;
+        let to_end = self.jump(Op::Jump, 0, sp);
+        self.patch(to_dyn);
+        self.for_iter(dst, it, NextCall::Dynamic(next), bind, body, sp)?;
+        self.patch(to_end);
+        Ok(())
+    }
+
     /// `for x in it`：迭代器协议（ADR-027）。每轮调 `next()`，拿到 `None` 就停。
     ///
     /// 要求 `next` 返回 `T?`（分析层已查），所以"结束"就是"值是 `None`"——
@@ -1836,7 +1916,7 @@ impl<'a> FnCompiler<'a> {
         &mut self,
         dst: u8,
         it: u8,
-        next_idx: usize,
+        next: NextCall,
         bind: &str,
         body: &rua_syntax::ast::Block,
         sp: Span,
@@ -1848,7 +1928,16 @@ impl<'a> FnCompiler<'a> {
 
         let start = self.here();
         self.emit(Instr::new(Op::Move, recv, it, 0, 0), sp);
-        self.emit(Instr::new(Op::Call, v, 1, 0, next_idx as u32), sp);
+        match next {
+            NextCall::Static(idx) => {
+                self.emit(Instr::new(Op::Call, v, 1, 0, idx as u32), sp);
+            }
+            NextCall::Dynamic(sym) => {
+                // 按接收者的 descriptor 找 `next`：`b` 是 argc（含接收者），
+                // `aux` 是方法名。找不到就是"这个类型没有 `next`"，运行期报错。
+                self.emit(Instr::new(Op::CallMethodDyn, v, 1, 0, sym.0), sp);
+            }
+        }
 
         let isn = self.alloc()?;
         self.emit(Instr::new(Op::IsType, isn, v, 0, 0x101), sp);

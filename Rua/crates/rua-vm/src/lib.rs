@@ -825,8 +825,9 @@ impl Vm {
                             ip,
                             ErrorKind::TypeMismatch,
                             format!(
-                                "`{}` 的接收者不是对象（动态分派只认 struct 实例）",
-                                unit.symbol(name)
+                                "`{}` 不能在 `{}` 上调用：动态分派只认 struct 实例",
+                                unit.symbol(name),
+                                format!("{:?}", self.stack[r!(a + 1)].kind()).to_lowercase()
                             ),
                         ));
                     };

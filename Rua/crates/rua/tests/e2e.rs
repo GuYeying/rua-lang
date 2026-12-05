@@ -1321,6 +1321,89 @@ fn main() -> int {
 }
 
 #[test]
+fn for_over_an_any_iterator_still_uses_next() {
+    // 静态看不见类型（`any` 返回值）时不能直接当数组 —— 以前会在运行期
+    // 报"`len` 需要 array"，明明这个值有 `next`（ADR-036）。
+    let src = "\
+struct Countdown { n: int }
+
+impl Countdown {
+    fn next(self) -> int? {
+        if self.n <= 0 { return None; }
+        let v = self.n;
+        self.n = self.n - 1;
+        v
+    }
+}
+
+fn mk() -> any { Countdown { n: 3 } }
+
+fn main() -> int {
+    let sum = 0;
+    // 迭代器类型本身是 `any`，所以元素也只能是 `any`：进 `int` 要断言
+    for x in mk() {
+        sum = sum + (x as int);
+    }
+    sum
+}
+";
+    assert_eq!(run_int(src), 6);
+}
+
+#[test]
+fn for_over_an_any_array_still_indexes() {
+    // 动态 for 的数组分支：`IsType` 判中是数组就走下标循环
+    let src = "\
+fn mk() -> any { [10, 20, 12] }
+
+fn main() -> int {
+    let sum = 0;
+    for x in mk() {
+        sum = sum + (x as int);
+    }
+    sum
+}
+";
+    assert_eq!(run_int(src), 42);
+}
+
+#[test]
+fn for_over_a_struct_without_next_is_a_compile_error() {
+    let src = "\
+struct P { v: int }
+fn main() -> int {
+    let p = P { v: 1 };
+    for x in p { print(x); }
+    0
+}
+";
+    let err = compile_err(src);
+    assert!(err.contains("没有 `next` 方法"), "实际：{err}");
+    assert!(err.contains("fn next(self) -> T?"), "错误里要给出修法：{err}");
+}
+
+#[test]
+fn for_over_a_non_iterable_runtime_value_names_the_type() {
+    // 动态分支走到最后不是数组、没有 `next`：错误里要带实际类型，
+    // 否则用户不知道自己在 for 一个 int。
+    let src = "\
+fn mk() -> any { 3 }
+fn main() -> int {
+    for x in mk() { print(x); }
+    0
+}
+";
+    let unit = unit_of(src);
+    let mut vm = Vm::new();
+    let e = vm.call(&unit, "main").expect_err("应当运行时报错");
+    assert!(
+        e.message.contains("不能在 `int` 上调用"),
+        "实际：{}",
+        e.message
+    );
+}
+
+#[test]
 fn display_fmt_is_used_by_print_to_string_and_interp() {
     // 三条路必须同一份文本：`print` / `to_string` / 插值。
     // 以前只有 `print` 特化，另外两条会打出 `<P#0>`（ADR-027 第 7 步之三）。
