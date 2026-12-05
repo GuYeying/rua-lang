@@ -60,8 +60,10 @@ version = "0.1.0"
 name = "rua-std"
 version = "0.1.0"
 dependencies = [
+ "rua-analysis",
  "rua-bytecode",
  "rua-core",
+ "rua-vm",
 ]
 
 [[package]]

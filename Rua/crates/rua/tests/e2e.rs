@@ -44,17 +44,26 @@ fn run_int(src: &str) -> i64 {
 fn run_graph_src(src: &str) -> (Vm, Value) {
     let inner = MemoryLoader::new(vec![("main".to_string(), src.to_string())]);
     let loader = rua::StdLoader::new(Box::new(inner));
-    let graph = rua::load_module_graph_with("main", &loader, &rua::ExternalSymbols::default());
+    // 标准库两层：签名进外部表（检查），实现挂 VM（运行）。两个都得有，
+    // 少一个就是"check 通过、run 报没注册"（ADR-037）。
+    let mut ext = rua::ExternalSymbols::default();
+    rua::std::declare(&mut ext);
+    let graph = rua::load_module_graph_with("main", &loader, &ext);
     let errors: Vec<String> = graph
         .modules
         .iter()
         .flat_map(|m| m.diagnostics.iter().map(|d| d.message.clone()))
         .collect();
     assert!(errors.is_empty(), "分析阶段不该有错：{errors:?}");
-    let unit = Compiler::new(Box::new(loader))
+    let mut cc = Compiler::new(Box::new(loader));
+    for h in rua::std::hosts() {
+        cc = cc.with_host(h.name, h.params.len());
+    }
+    let unit = cc
         .compile_graph(&graph)
         .unwrap_or_else(|e| panic!("编译失败：{}", e.message));
     let mut vm = Vm::new();
+    rua::std::install(&mut vm);
     let v = vm.call(&unit, "main::main").expect("运行时不该报错");
     (vm, v)
 }
@@ -3254,6 +3263,113 @@ fn main() -> string {
 fn enum_unit_variant_with_parens_is_reported() {
     let msg = compile_err("enum S { A }\nfn main() {\n    let x = S::A();\n}\n");
     assert!(msg.contains("不是函数"), "{msg}");
+}
+
+// ------------------------------------------------ std.math / std.string / std.time（ADR-037）
+
+/// 走模块图编译一份带 std 的源码，返回错误文本（空串 = 通过）。
+fn graph_err(src: &str) -> String {
+    let inner = MemoryLoader::new(vec![("main".to_string(), src.to_string())]);
+    let loader = rua::StdLoader::new(Box::new(inner));
+    let mut ext = rua::ExternalSymbols::default();
+    rua::std::declare(&mut ext);
+    let graph = rua::load_module_graph_with("main", &loader, &ext);
+    let msgs: Vec<String> = graph
+        .modules
+        .iter()
+        .flat_map(|m| m.diagnostics.iter().map(|d| d.message.clone()))
+        .collect();
+    if !msgs.is_empty() {
+        return msgs.join("\n");
+    }
+    let mut cc = Compiler::new(Box::new(loader));
+    for h in rua::std::hosts() {
+        cc = cc.with_host(h.name, h.params.len());
+    }
+    match cc.compile_graph(&graph) {
+        Ok(_) => String::new(),
+        Err(e) => e.message,
+    }
+}
+
+#[test]
+fn std_math_is_usable_from_scripts() {
+    let src = "\
+use std::math;
+fn main() -> int {
+    let r = math::sqrt(144.0);
+    let p = math::pow(2.0, 5.0);
+    if r == 12.0 && p == 32.0 { 1 } else { 0 }
+}
+";
+    assert_eq!(run_graph_int(src), 1);
+}
+
+#[test]
+fn std_string_split_and_join_round_trip() {
+    let src = "\
+use std::string;
+fn main() -> int {
+    let parts = string::split(\"a,b,c\", \",\");
+    let back = string::join(parts, \"-\");
+    if back == \"a-b-c\" { parts.len() } else { -1 }
+}
+";
+    assert_eq!(run_graph_int(src), 3);
+}
+
+/// 下标是**字符**而不是字节：`"汉字"` 里 `字` 是第 1 个字符（字节偏移是 3）。
+#[test]
+fn std_string_index_of_counts_characters() {
+    let src = "\
+use std::string;
+fn main() -> int {
+    string::index_of(\"汉字\", \"字\")
+}
+";
+    assert_eq!(run_graph_int(src), 1);
+}
+
+#[test]
+fn std_string_parse_int_returns_none_on_bad_input() {
+    let src = "\
+use std::string;
+fn main() -> int {
+    let a = string::parse_int(\" 42 \");
+    let b = string::parse_int(\"x\");
+    let bad = match b { None => 1, _ => 0 };
+    match a { 42 => bad, _ => 0 }
+}
+";
+    assert_eq!(run_graph_int(src), 1);
+}
+
+#[test]
+fn std_time_monotonic_never_goes_back() {
+    let src = "\
+use std::time;
+fn main() -> int {
+    let a = time::monotonic_ms();
+    let b = time::monotonic_ms();
+    if b >= a { 1 } else { 0 }
+}
+";
+    assert_eq!(run_graph_int(src), 1);
+}
+
+/// 宿主函数的参数标注（ADR-035）在 std 上是真的在检查，不是写着好看。
+#[test]
+fn std_host_functions_are_type_checked() {
+    let msg = graph_err("use std::math;\nfn main() -> int { let x = math::sqrt(\"x\"); 0 }\n");
+    assert!(msg.contains("参数类型不匹配"), "实际：{msg}");
+}
+
+/// 没编进来的 std 模块要**看起来不存在**：`use std::io` 报"未找到"，
+/// 而不是编译通过、调用时各报一次"未知函数"（ADR-037 的 `no_std` 语义）。
+#[test]
+fn missing_std_module_is_reported_at_the_use_line() {
+    let msg = graph_err("use std::io;\nfn main() -> int { 0 }\n");
+    assert!(msg.contains("std.io") && msg.contains("未找到"), "实际：{msg}");
 }
 
 /// 同一 enum 里变体重名：分析阶段就该挡。

@@ -1128,14 +1128,31 @@ fn join_ty(a: &TyRef, b: &TyRef) -> TyRef {
 }
 
 impl FnScope<'_, '_> {
+    /// `use std::math;` 之后源码里写 `math::sqrt`，但外部表里存的是
+    /// `std.math::sqrt`（逻辑名点分隔）。不展开别名就查不到签名，
+    /// 返回类型一路 `any`、参数也不检查 —— 实测 `math::sqrt("x")` 编译通过。
+    fn expand_module_alias(&self, name: &str) -> Option<String> {
+        let (head, rest) = name.split_once("::")?;
+        let imp = self
+            .owner
+            .symbols
+            .imports
+            .iter()
+            .find(|i| i.binds_module && i.module.last().is_some_and(|s| s == head))?;
+        Some(format!("{}::{}", imp.module.join("."), rest))
+    }
+
     /// 单段函数名按当前作用域解析：`mod math { fn quad() { double() } }`
     /// 里 `double` 是 `math::double`（`mod` 内联后函数名带前缀）。
     fn resolve_fn(&self, name: &str) -> Option<FnSig> {
-        if let Some(s) = self.owner.symbols.function(name) {
-            return Some(s.clone());
-        }
-        if let Some(s) = self.owner.external.fns.get(name) {
-            return Some(s.clone());
+        let expanded = self.expand_module_alias(name);
+        for cand in [Some(name), expanded.as_deref()].into_iter().flatten() {
+            if let Some(s) = self.owner.symbols.function(cand) {
+                return Some(s.clone());
+            }
+            if let Some(s) = self.owner.external.fns.get(cand) {
+                return Some(s.clone());
+            }
         }
         let mut cur = self.owner.current.clone();
         while let Some(pos) = cur.rfind("::") {

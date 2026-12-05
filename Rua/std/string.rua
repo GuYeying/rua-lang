@@ -1,0 +1,33 @@
+// 标准库 `std::string`（ADR-037）。
+//
+// 为什么这些不在 `string` 的方法表里（`"a,b".split(",")`）：设计文档 §12.1
+// 第 2 条是"内建类型的方法挂在 descriptor 上"，但方法表是 VM 里手写的
+// `match`，每加一个都要动 `rua-vm`；而这些函数只依赖 `&str` 与 `Vec`，
+// 放在宿主里既不占指令编号，也能让 `no_std` 宿主自己换实现（换一套字符串
+// 编码就得换全部切片逻辑）。
+//
+// 下标统一是**字符**下标，不是字节。`"汉字".index_of("字")` 是 1，不是 3 ——
+// Rua 的字符串对脚本是文本，泄漏 UTF-8 的字节偏移只会写出"中文错位"的 bug。
+
+pub fn split(s: string, sep: string) -> array<string> { __std_string_split(s, sep) }
+pub fn join(items: array<string>, sep: string) -> string { __std_string_join(items, sep) }
+pub fn trim(s: string) -> string { __std_string_trim(s) }
+pub fn starts_with(s: string, prefix: string) -> bool { __std_string_starts_with(s, prefix) }
+pub fn ends_with(s: string, suffix: string) -> bool { __std_string_ends_with(s, suffix) }
+pub fn contains(s: string, part: string) -> bool { __std_string_contains(s, part) }
+
+// 没找到给 -1 而不是 `int?`：`index_of` 的常见用法是 `if i >= 0`，
+// 一把 `?` 反而要在每处展开。`int?` 留给"真的可能没有这个值"的接口。
+pub fn index_of(s: string, part: string) -> int { __std_string_index_of(s, part) }
+
+pub fn replace(s: string, from: string, to: string) -> string {
+    __std_string_replace(s, from, to)
+}
+pub fn repeat(s: string, n: int) -> string { __std_string_repeat(s, n) }
+pub fn to_upper(s: string) -> string { __std_string_to_upper(s) }
+pub fn to_lower(s: string) -> string { __std_string_to_lower(s) }
+
+// 解析失败给 `None`，不 panic：`"abc"` 转 int 是**输入**的问题（用户输入、
+// 文件内容），不是程序写错了。要区分"空串"和"格式不对"的地方自己先判。
+pub fn parse_int(s: string) -> int? { __std_string_parse_int(s) }
+pub fn parse_float(s: string) -> float? { __std_string_parse_float(s) }

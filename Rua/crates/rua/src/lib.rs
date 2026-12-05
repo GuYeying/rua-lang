@@ -20,6 +20,11 @@ pub use rua_vm::{HostFn, Vm};
 
 mod std_lib;
 pub use std_lib::StdLoader;
+/// 标准库的声明与实现（`std.math` / `std.string` / `std.time`，ADR-037）。
+///
+/// 装配顺序固定：`std::declare(&mut ext)` 在**分析之前**（让调用点过类型检查），
+/// `std::install(&mut vm)` 在**编译之后**（编译产物只记名字）。
+pub use rua_std as std;
 
 /// 常用项。
 pub mod prelude {

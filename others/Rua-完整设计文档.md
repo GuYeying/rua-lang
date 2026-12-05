@@ -1373,15 +1373,21 @@ pub trait JitBackend {
 
 ### 12.2 分层
 
-| 层 | 模块 | 归属 | v1 |
-| --- | --- | --- | --- |
-| L0 | `std.module` | VM 内建 | 做 |
-| L0 | `std.gc` | VM 内建 | 做 |
-| L0 | `std.reflect` | VM 内建 | 做 |
-| L1 | `std.math` | Rust 绑定 | 做 |
-| L1 | `std.time` | Rust 绑定 | 做（最小） |
-| L2 | `std.io` / `std.log` / `std.net` | 宿主注入 | 不做 |
-| 可选 | `std.ffi`（ctypes） | Rust 绑定，默认关闭 | 只留接口 |
+| 层 | 模块 | 归属 | v1 | 现状（ADR-037） |
+| --- | --- | --- | --- | --- |
+| L0 | `std.module` | VM 内建 | 做 | 未做（运行期动态加载已否决） |
+| L0 | `std.gc` | VM 内建 | 做 | `use` 放行，符号未落地 |
+| L0 | `std.reflect` | VM 内建 | 做 | 已做（4 个只读接口） |
+| L1 | `std.result` | `.rua` 源码 | （后加） | 已做，恒在 |
+| L1 | `std.math` | Rust 绑定 | 做 | 已做（feature `math`，默认开） |
+| L1 | `std.string` | Rust 绑定 | （后加） | 已做（feature `string`，默认开） |
+| L1 | `std.time` | Rust 绑定 | 做（最小） | 已做（feature `std-time`） |
+| L2 | `std.io` / `std.log` / `std.net` / `std.fs` | 宿主注入 | 不做 | 不做；`use` 报"模块未找到" |
+| 可选 | `std.ffi`（ctypes） | Rust 绑定，默认关闭 | 只留接口 | 只留 feature `ffi` |
+
+**`std` 只是搜索根，不是模块**：`use std;` 能过（放行），但 `use std::io;` 在
+`std.io` 没编进来时**在 `use` 那一行报错**，不等到调用点。这条是 `no_std` 语义的
+落地方式 —— "没有的能力"必须在编译期就看不见。
 
 ### 12.3 `std.module`
 
@@ -1450,12 +1456,20 @@ lib.get(name, sig) -> fn        // sig: "int(int, float)"
 
 ### 12.7 其余最小集
 
-| 能力 | 落点 |
-| --- | --- |
-| `sqrt / pow / floor / ceil / round / abs / min / max / pi` | `std.math` |
-| `int.parse(s)` / `float.parse(s)` / `to_string(v)` | 内建方法 |
-| `push / pop / len / get / insert / remove / keys / values` | array / dict 的 descriptor 方法 |
-| `time.now_ms()` / `time.monotonic_ms() -> int` | `std.time`（返回 int，不返回 struct，避免自举顺序问题） |
+| 能力 | 落点 | 现状 |
+| --- | --- | --- |
+| `sqrt / pow / floor / ceil / round / abs / pi` | `std.math` | 已做 |
+| `min / max` | `std.math` | 未做 |
+| `split / join / trim / starts_with / ends_with / contains / index_of / replace / repeat / to_upper / to_lower` | `std.string` | 已做 |
+| `int.parse(s)` / `float.parse(s)` | 当初想做成方法 | 落在 `std.string` 的 `parse_int` / `parse_float`（返回 `int?` / `float?`） |
+| `to_string(v)` | 裸名内建 | 已做 |
+| `push / pop / len / get / insert / remove / keys / values` | array / dict 的 descriptor 方法 | 部分（array 6 个、dict 4 个） |
+| `time.now_ms()` / `time.monotonic_ms() -> int` | `std.time`（返回 int，不返回 struct，避免自举顺序问题） | 已做 |
+
+字符串函数是**自由函数**（`string::split(s, ",")`），不是方法（`s.split(",")`）。§12.1 第 2 条
+说内建类型的方法挂在 descriptor 上，那条仍然成立 —— 但方法表在 VM 里是手写 `match`，
+每加一个都要动 `rua-vm`。第一批先用自由函数把能力补齐，方法形式留到后面统一做
+（ADR-037 的"遗留"）。
 
 ### 12.8 明确不做
 

@@ -223,6 +223,12 @@ impl Loader<'_> {
         }
         for k in (1..=u.path.len()).rev() {
             let m = u.path[..k].join(".");
+            // `std` 只是搜索根，不是可加载的模块：一路退到它就只能说明
+            // 用户写的子模块不存在。放它命中会让 `use std::io` 静默成功，
+            // 后面的每一处调用再各报一次"未知函数"（ADR-037）。
+            if m == "std" {
+                continue;
+            }
             if is_builtin_namespace(&m) || self.loader.exists(&m) {
                 return m;
             }
@@ -232,7 +238,14 @@ impl Loader<'_> {
         if u.path.len() <= 1 {
             return u.path.join(".");
         }
-        u.path[..u.path.len() - 1].join(".")
+        let parent = u.path[..u.path.len() - 1].join(".");
+        // 父路径是 `std` 时退回它没有意义：`std` 不是模块，退到那里只会被
+        // `is_loaderless_builtin` 跳过，用户看到的是一片安静。报全路径，
+        // 让诊断说"`std.io` 未找到"（ADR-037 的 `no_std` 语义）。
+        if parent == "std" {
+            return u.path.join(".");
+        }
+        parent
     }
 
     /// 这个逻辑名是「内建命名空间，而且 loader 里没有对应源码」吗？
@@ -680,11 +693,16 @@ fn merge(from: &ExternalSymbols, into: &mut ExternalSymbols) {
 
 /// `std` 是内建命名空间，不落盘（设计文档 §6.1）。
 ///
-/// **只认两层**：`std` 与 `std.reflect` 这类「命名空间 + 一个模块名」。
 /// `std.result.Result` 是"模块里的一个项"，不是模块 —— 放开的话
 /// `use_module` 会把它当成最长前缀返回，`std.result` 就永远加载不上。
+/// `std` 下有源码的模块（`std.math` 等）由 loader 认领；这张表只列**没有源码**
+/// 的内建命名空间（符号来自 `ExternalSymbols` / VM 的内建）。
+///
+/// 以前这里是"任何两层 `std.x` 都算"，后果是没编进来的模块也"存在"：`use std::io`
+/// 静默通过，等调用时才发现"未知函数"。默认面越缩越小（ADR-037 的 `no_std`），
+/// 这个差别就越要紧 —— 没有的模块应该看起来就不存在，报"模块未找到"。
 fn is_builtin_namespace(logical: &str) -> bool {
-    logical == "std" || (logical.starts_with("std.") && !logical[4..].contains('.'))
+    matches!(logical, "std" | "std.module" | "std.gc" | "std.reflect")
 }
 
 /// 把一个模块导出的东西并进外部表。**只导出带 `pub` 的**；其余记进

@@ -35,6 +35,12 @@ const DEFAULT_GC_THRESHOLD: usize = 4096;
 /// 从 `self.hosts` 里借出 `&dyn Fn` 的同时再把 `&mut self` 传进去。
 pub type HostFn = Rc<dyn Fn(&mut Vm, &[Value]) -> Result<Value, RuaError>>;
 
+/// `print` 的输出目的地。
+///
+/// 默认（`Vm::out` 为 `None`）是进程 stdout。宿主换成这个类型的一个闭包，
+/// 就能把脚本输出收进日志、串口、测试缓冲区（`Vm::set_output`）。
+pub type OutputSink = Box<dyn FnMut(&str)>;
+
 /// 一个脚本对象。
 ///
 /// 字段按 descriptor 的顺序排，名字不存：取字段就是"在 `desc.fields` 里找一个
@@ -97,6 +103,12 @@ pub struct Vm {
     nest_floor: usize,
     /// `display_fmt` 的递归深度。`fmt` 里 `print(self)`、自引用容器都会绕回来。
     fmt_depth: u32,
+    /// `print` 往哪儿写。
+    ///
+    /// `None` = 直接写进程 stdout（CLI 的默认）。宿主可以换掉它 —— 游戏里写
+    /// 控制台、嵌入式写串口、测试里收进一个 `String`。VM 本身不假设"有标准输出"
+    /// 这一件事，是 `#![no_std]` 移植的第一道坎（ADR-037）。
+    out: Option<OutputSink>,
     /// 宿主函数实现表，键是 `Unit::hosts` 里的名字。
     ///
     /// 按**名字**对齐而不是按下标：同一份 `Unit` 可以拿到别的 `Vm` 上跑，
@@ -122,6 +134,7 @@ impl Vm {
             steps: 0,
             nest_floor: 0,
             fmt_depth: 0,
+            out: None,
             hosts: HashMap::new(),
         }
     }
@@ -148,6 +161,26 @@ impl Vm {
         self.hosts.contains_key(name)
     }
 
+    /// 接管 `print` 的输出。
+    ///
+    /// 不给回调时写进程 stdout。宿主换了它之后 VM 里**不再有任何写 stdout 的
+    /// 代码**（`print`、`Display` 的重入都走同一条路）—— 无控制台的宿主
+    /// （游戏、嵌入式、测试）必须能换掉它，否则一调 `print` 就崩。
+    ///
+    /// 回调里拿不到 `&mut Vm`（那会和正在执行的帧撞借用）。要"边打印边读
+    /// 状态"的场景不存在；真需要就先把文本收集起来，函数跑完再看。
+    pub fn set_output<F>(&mut self, f: F)
+    where
+        F: FnMut(&str) + 'static,
+    {
+        self.out = Some(Box::new(f));
+    }
+
+    /// 恢复成直接写 stdout。
+    pub fn use_stdout(&mut self) {
+        self.out = None;
+    }
+
     /// 宿主函数往里塞字符串：intern 一份，返回 `Value::Str`。
     pub fn host_string(&mut self, s: &str) -> Value {
         Value::Str(self.intern(s))
@@ -164,6 +197,18 @@ impl Vm {
     /// 宿主函数造数组。
     pub fn host_array(&mut self, items: Vec<Value>) -> Value {
         Value::Array(self.alloc_array(items))
+    }
+
+    /// 读数组元素。非数组返回 `None`。
+    ///
+    /// 和 [`Self::host_array`] 一对：宿主函数要处理"传进来一个数组"的实参
+    /// （`std.string.join(items, sep)`）就得能读；没有这个口子，宿主只能
+    /// 让脚本先把数组拆成元组传参，那等于把语言的能力搬进宿主。
+    pub fn host_array_get(&self, v: &Value) -> Option<&[Value]> {
+        match v {
+            Value::Array(r) => self.arrays.get(*r).map(|a| a.as_slice()),
+            _ => None,
+        }
     }
 
     /// 已执行的指令数（诊断 / 基准用）。
@@ -1823,7 +1868,10 @@ impl Vm {
             Builtin::Print => {
                 let v = self.stack[base].clone();
                 let text = self.display_fmt(unit, &v);
-                println!("{text}");
+                match &mut self.out {
+                    Some(f) => f(&text),
+                    None => println!("{text}"),
+                }
                 Ok(Value::None)
             }
 

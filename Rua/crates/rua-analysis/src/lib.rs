@@ -739,7 +739,11 @@ impl Analyzer<'_> {
             return (u.path.clone(), names, false);
         }
 
-        let full = u.path.join("::");
+        // `external.modules` 里的键是**逻辑名**（`std.math`，点分隔），不是
+        // 源码里那段 `::`。以前拿 `std::math` 去比，永远不中 —— 于是
+        // `use std::math;` 被当成"从 `std` 里引入一个叫 `math` 的项"，
+        // 绑出来的 `math` 既不是模块也不是函数，`math::sqrt` 就成了未知函数。
+        let full = u.path.join(".");
         if self.external.modules.contains(&full) {
             return (u.path.clone(), Vec::new(), true);
         }

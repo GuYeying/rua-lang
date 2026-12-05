@@ -40,6 +40,13 @@ pub struct FnIndex {
     /// 本模块的 `类型::方法 → 下标`。让 `Player::take(p, 30)` 这种写法可用 ——
     /// 方法就是普通函数，只是第一个参数恰好是接收者。
     methods: HashMap<String, usize>,
+    /// `use` 绑定的模块别名 → 逻辑名（`math` → `std.math`）。
+    ///
+    /// `by_module` 的键是**逻辑名**（`std.math`），而源码里写的是 `use std::math;`
+    /// 之后的 `math::sqrt`。少了这张表，跨模块的限定调用一律落到"未知函数" ——
+    /// 老注释里那句"`use b::odd` 编出来就是未知函数，这是 M2 的阶段缺口"说的
+    /// 就是这件事。补上别名之后，缺口只剩"没 `use` 就写全路径"这种用户错误。
+    aliases: HashMap<String, String>,
 }
 
 impl FnIndex {
@@ -53,6 +60,7 @@ impl FnIndex {
             visible,
             by_module: HashMap::new(),
             methods: HashMap::new(),
+            aliases: HashMap::new(),
         }
     }
 
@@ -88,7 +96,16 @@ impl FnIndex {
         for k in (1..n).rev() {
             let module = path.segments[..k].join("::");
             let local = path.segments[k..].join("::");
-            if let Some(&idx) = self.by_module.get(&(module, local)) {
+            // 逻辑名的段分隔是 `.`（`std.math`），源码里写的是 `::`。
+            // 别名只有 `use std::math;` 这种"绑模块名"的形态才存在；
+            // 没绑过就按逻辑名自己试试（`use a::b::f;` 之后仍可写 `a::b::f` 吗？
+            // 不行 —— 那种写法要求 `a::b` 被绑过，所以这里查不到就真没有）。
+            let logical = self
+                .aliases
+                .get(&module)
+                .cloned()
+                .unwrap_or_else(|| module.replace("::", "."));
+            if let Some(&idx) = self.by_module.get(&(logical, local)) {
                 return Some(idx);
             }
         }
@@ -307,11 +324,23 @@ pub fn compile_graph_with(
             if imp.binds_module {
                 continue; // `use a;` 只绑模块名，裸名不可用
             }
-            let from = imp.module.join("::");
+            // 逻辑名的段分隔是 `.`，`Import.module` 是按 `::` 切出来的段
+            let from = imp.module.join(".");
             for (local, orig) in &imp.names {
                 if let Some(&idx) = by_module.get(&(from.clone(), orig.clone())) {
                     visible.insert(local.clone(), idx);
                 }
+            }
+        }
+
+        // `use std::math;` 绑定的是最后一段，调用点写 `math::sqrt`；
+        // 而 by_module 的键是逻辑名 `std.math`。这张表把两者接上。
+        let mut aliases: HashMap<String, String> = HashMap::new();
+        for imp in &job.module.symbols.imports {
+            if imp.binds_module
+                && let Some(last) = imp.module.last()
+            {
+                aliases.insert(last.clone(), imp.module.join("."));
             }
         }
 
@@ -328,6 +357,7 @@ pub fn compile_graph_with(
             visible,
             by_module: by_module.clone(),
             methods,
+            aliases,
         };
         let (mut f, lambdas, fixups) = compile_fn(
             &job.qualified,

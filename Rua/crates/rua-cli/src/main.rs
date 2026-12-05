@@ -213,11 +213,14 @@ fn check(args: &[String]) -> ExitCode {
     }
     let (root, entry) = package_root(&inv.path);
 
-    let (external, stub_errors) = load_external(&root, &inv.stubs);
+    let (mut external, stub_errors) = load_external(&root, &inv.stubs);
     if stub_errors > 0 {
         eprintln!("\n检查失败：{stub_errors} 个 `.ruai` 错误");
         return ExitCode::FAILURE;
     }
+    // 标准库的宿主函数签名必须在分析之前进表：`use std::math` 之后
+    // `math::sqrt(x)` 的类型检查靠它们（ADR-037）。
+    rua::std::declare(&mut external);
 
     let loader = rua::StdLoader::new(Box::new(rua::core::FsLoader::new(root)));
     let graph = rua::load_module_graph_with(&entry, &loader, &external);
@@ -281,11 +284,12 @@ fn build(inv: &Invocation) -> Option<std::sync::Arc<rua::Unit>> {
     let (root, entry) = package_root(&inv.path);
 
     let t0 = std::time::Instant::now();
-    let (external, stub_errors) = load_external(&root, &inv.stubs);
+    let (mut external, stub_errors) = load_external(&root, &inv.stubs);
     if stub_errors > 0 {
         eprintln!("编译失败：{stub_errors} 个 `.ruai` 错误");
         return None;
     }
+    rua::std::declare(&mut external);
     let t_stub = t0.elapsed();
 
     let t1 = std::time::Instant::now();
@@ -323,6 +327,10 @@ fn build(inv: &Invocation) -> Option<std::sync::Arc<rua::Unit>> {
     let mut compiler = rua::Compiler::new(Box::new(rua::StdLoader::new(Box::new(
         rua::core::FsLoader::new(root.clone()),
     ))));
+    // 标准库的宿主函数：编译期只需要"名字 + 参数个数"来发 `call_host`。
+    for h in rua::std::hosts() {
+        compiler = compiler.with_host(h.name, h.params.len());
+    }
     if inv.cache {
         // `ruac/` 是这个包的缓存位置：定死它，缓存就永远是"这一份"，不会散
         let dir = root.join(RUAC_DIR);
@@ -365,6 +373,9 @@ fn run(args: &[String]) -> ExitCode {
     };
 
     let mut vm = rua::Vm::new();
+    // 标准库的实现挂在编译产物之后：`Unit` 里只有宿主函数的名字，
+    // 同一个 `Unit` 换个 `Vm` 也能跑（ADR-037）。
+    rua::std::install(&mut vm);
     // 函数名带模块前缀：`main.rua` 的入口是 `main::main`
     let entry_fn = format!("{}::main", package_root(&inv.path).1);
     match vm.call(&unit, &entry_fn) {
@@ -505,6 +516,9 @@ fn bench(args: &[String]) -> ExitCode {
     let mut samples = Vec::with_capacity(iters as usize);
     for _ in 0..iters {
         let mut vm = rua::Vm::new();
+        // 基准里也装标准库：脚本可能用 `std.math`，而且 `Vm::new` 在计时外，
+        // 不影响读数。
+        rua::std::install(&mut vm);
         let t0 = std::time::Instant::now();
         let out = vm.run(&unit, idx, vec![rua::Value::Int(n)]);
         let ns = t0.elapsed().as_nanos();

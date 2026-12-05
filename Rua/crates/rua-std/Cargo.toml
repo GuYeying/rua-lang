@@ -5,10 +5,18 @@ edition.workspace = true
 license.workspace = true
 
 [features]
-default = []
-ffi = []
+# 默认面 = 纯计算，不碰操作系统（ADR-037）。
+# `no_std` 宿主写 `default-features = false`，自己挑要哪几个。
+default = ["math", "string"]
+math = []
+string = []
+# 需要操作系统时钟。关掉之后 `use std::time` 是"模块未找到"，
+# 而不是编译通过、运行期才说"没注册"。
 std-time = []
+ffi = []
 
 [dependencies]
 rua-core.workspace = true
 rua-bytecode.workspace = true
+rua-analysis.workspace = true
+rua-vm.workspace = true

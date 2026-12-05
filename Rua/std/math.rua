@@ -1,0 +1,23 @@
+// 标准库 `std::math`（ADR-037）。
+//
+// 这里只有签名，实现全在宿主（`rua-std`）。之所以不把数学函数做成
+// "编译期内建"（像 `reflect.name` 那样），是因为它们不需要知道 VM 内部
+// 状态——`f64` 的 `sqrt` 就是一次 FFI 调用，走现成的宿主函数通道即可，
+// 不必占 `Builtin` 的编号。
+//
+// 双下划线开头的是宿主函数：`rua-std` 声明 `__std_math_sqrt` 的签名并注册
+// 实现。它们**全局可见**（宿主函数没有模块归属），但名字用 `__std_` 前缀
+// 隔开，脚本里直接调它不是 API，是绕过类型契约。
+
+pub fn sqrt(x: float) -> float { __std_math_sqrt(x) }
+pub fn pow(x: float, y: float) -> float { __std_math_pow(x, y) }
+pub fn floor(x: float) -> float { __std_math_floor(x) }
+pub fn ceil(x: float) -> float { __std_math_ceil(x) }
+pub fn round(x: float) -> float { __std_math_round(x) }
+
+// 取绝对值保留数值种类：`abs(-3)` 是 `int`，`abs(-3.5)` 是 `float`。
+// `.rua` 里写不出"看运行时种类分派"，所以交给宿主；返回类型写 `number`
+// （`int` 与 `float` 的并），要进具体类型得 `as`。
+pub fn abs(x: number) -> number { __std_math_abs(x) }
+
+pub fn pi() -> float { __std_math_pi() }

@@ -1,9 +1,481 @@
-//! 标准库绑定：math / time / reflect / ffi。
+//! 标准库：`std.*` 的脚本源码与宿主实现（ADR-037）。
 //!
-//! 与宿主绑定模块走**同一条注册通道**，没有特权。`std.module` 与 `std.gc` 不在这里
-//! （要改 VM 内部状态，内建在 `rua-vm`）。
+//! 三层，边界是"谁的假设"：
 //!
-//! 原则：内建类型的方法挂在 descriptor 上（`"abc".len()`），模块只放自由函数。
+//! 1. **语言核心**（`rua-core` / `rua-vm`）：不知道 std 存在。VM 里唯一的
+//!    外部假设是 `print` 写哪儿——那个已经改成可替换的 sink（`Vm::set_output`）。
+//! 2. **这一层**：`std.result`（纯脚本）、`std.math` / `std.string`（纯计算，
+//!    经宿主函数）、`std.time`（要操作系统时钟，feature 控制）。全部关掉之后
+//!    语言照样能跑，只是没有预先写好的函数可用。
+//! 3. **宿主**：文件、控制台、网络。设计文档 §12.8 明确说这些不进标准库
+//!    ——"脚本核心不假设有文件系统"。宿主想要就自己注册。
+//!
+//! 这一层不做成"编译期内建"（`Builtin` 的编号是语言的，加一个就多一条
+//! 永久契约），而是走**宿主函数**通道：`rua-std` 声明签名（编译期能查类型）、
+//! 注册实现（运行期真正干活）。这样 `no_std` 宿主可以整层不要。
 
-/// 把标准库注册进宿主提供的注册表。M4 落地。
-pub fn register() {}
+use rua_analysis::ExternalSymbols;
+use rua_core::{
+    ErrorKind, LoaderError, ModuleLoader, ModuleSource, Revision, RuaError, Span, Value,
+};
+use rua_vm::Vm;
+
+// ---------------------------------------------------------------- 脚本源码
+
+/// 一个内嵌的 std 模块。
+pub struct StdModule {
+    /// 逻辑路径，`use` 里写的那个（`std.math`）。
+    pub path: &'static str,
+    /// 源码。编进 `.rodata`，不读磁盘。
+    pub body: &'static str,
+}
+
+/// 编进二进制的模块表。按 feature 过滤 —— 没开 `std-time` 时
+/// `use std::time` 就是"模块未找到"，不是编译通过、运行期才炸。
+pub const SOURCES: &[StdModule] = &[
+    StdModule {
+        path: "std.result",
+        body: include_str!("../../../std/result.rua"),
+    },
+    #[cfg(feature = "math")]
+    StdModule {
+        path: "std.math",
+        body: include_str!("../../../std/math.rua"),
+    },
+    #[cfg(feature = "string")]
+    StdModule {
+        path: "std.string",
+        body: include_str!("../../../std/string.rua"),
+    },
+    #[cfg(feature = "std-time")]
+    StdModule {
+        path: "std.time",
+        body: include_str!("../../../std/time.rua"),
+    },
+];
+
+/// 标准库加载器：先查内嵌表，查不到再交给下层（通常是文件系统）。
+///
+/// 优先级写死：**`std.*` 先查内嵌表**。磁盘上放一个 `std/math.rua` 也盖不掉
+/// 它——线上行为不会因为运行目录里多了个文件而变。
+pub struct StdLoader {
+    inner: Box<dyn ModuleLoader>,
+}
+
+impl StdLoader {
+    pub fn new(inner: Box<dyn ModuleLoader>) -> Self {
+        Self { inner }
+    }
+
+    /// 这个路径有没有内嵌源码。`graph` 用它区分"有源码的标准库模块"与
+    /// "只剩声明的宿主模块"——后者仍然跳过加载。
+    pub fn has_source(path: &str) -> bool {
+        SOURCES.iter().any(|m| m.path == path)
+    }
+
+    /// 这一版编进来了哪些模块。诊断与文档生成用。
+    pub fn modules() -> impl Iterator<Item = &'static str> {
+        SOURCES.iter().map(|m| m.path)
+    }
+}
+
+impl ModuleLoader for StdLoader {
+    fn load(&self, path: &str) -> Result<ModuleSource, LoaderError> {
+        if let Some(m) = SOURCES.iter().find(|m| m.path == path) {
+            return Ok(ModuleSource {
+                path: m.path.to_string(),
+                text: m.body.to_string(),
+                revision: Revision::of(m.body),
+            });
+        }
+        self.inner.load(path)
+    }
+
+    fn exists(&self, path: &str) -> bool {
+        Self::has_source(path) || self.inner.exists(path)
+    }
+}
+
+// ---------------------------------------------------------------- 宿主函数
+
+/// 一个宿主函数的声明：名字、每个参数的类型、返回类型。
+///
+/// 类型串按源码的样子写，编进 `ExternalSymbols` 之后调用点会真的检查
+/// （ADR-035）——`math::sqrt("x")` 编译期就报错，不用等宿主里 `host_*` 发现。
+pub struct HostDecl {
+    pub name: &'static str,
+    pub params: &'static [&'static str],
+    /// `None` = `any`（要 `as` 才能当具体类型用）。
+    pub ret: Option<&'static str>,
+}
+
+#[cfg(feature = "math")]
+const MATH_HOSTS: &[HostDecl] = &[
+    HostDecl { name: "__std_math_sqrt", params: &["float"], ret: Some("float") },
+    HostDecl { name: "__std_math_pow", params: &["float", "float"], ret: Some("float") },
+    HostDecl { name: "__std_math_floor", params: &["float"], ret: Some("float") },
+    HostDecl { name: "__std_math_ceil", params: &["float"], ret: Some("float") },
+    HostDecl { name: "__std_math_round", params: &["float"], ret: Some("float") },
+    HostDecl { name: "__std_math_abs", params: &["number"], ret: Some("number") },
+    HostDecl { name: "__std_math_pi", params: &[], ret: Some("float") },
+];
+
+#[cfg(feature = "string")]
+const STRING_HOSTS: &[HostDecl] = &[
+    HostDecl { name: "__std_string_split", params: &["string", "string"], ret: Some("array<string>") },
+    HostDecl { name: "__std_string_join", params: &["array<string>", "string"], ret: Some("string") },
+    HostDecl { name: "__std_string_trim", params: &["string"], ret: Some("string") },
+    HostDecl { name: "__std_string_starts_with", params: &["string", "string"], ret: Some("bool") },
+    HostDecl { name: "__std_string_ends_with", params: &["string", "string"], ret: Some("bool") },
+    HostDecl { name: "__std_string_contains", params: &["string", "string"], ret: Some("bool") },
+    HostDecl { name: "__std_string_index_of", params: &["string", "string"], ret: Some("int") },
+    HostDecl { name: "__std_string_replace", params: &["string", "string", "string"], ret: Some("string") },
+    HostDecl { name: "__std_string_repeat", params: &["string", "int"], ret: Some("string") },
+    HostDecl { name: "__std_string_to_upper", params: &["string"], ret: Some("string") },
+    HostDecl { name: "__std_string_to_lower", params: &["string"], ret: Some("string") },
+    HostDecl { name: "__std_string_parse_int", params: &["string"], ret: Some("int?") },
+    HostDecl { name: "__std_string_parse_float", params: &["string"], ret: Some("float?") },
+];
+
+#[cfg(feature = "std-time")]
+const TIME_HOSTS: &[HostDecl] = &[
+    HostDecl { name: "__std_time_now_ms", params: &[], ret: Some("int") },
+    HostDecl { name: "__std_time_monotonic_ms", params: &[], ret: Some("int") },
+];
+
+/// 这一版启用了哪些宿主函数。CLI 用它逐个 `Compiler::with_host`。
+pub fn hosts() -> Vec<&'static HostDecl> {
+    let mut v: Vec<&'static HostDecl> = Vec::new();
+    #[cfg(feature = "math")]
+    v.extend(MATH_HOSTS.iter());
+    #[cfg(feature = "string")]
+    v.extend(STRING_HOSTS.iter());
+    #[cfg(feature = "std-time")]
+    v.extend(TIME_HOSTS.iter());
+    v
+}
+
+/// 把签名写进外部符号表：编译期认得这些名字，并能检查实参类型。
+pub fn declare(ext: &mut ExternalSymbols) {
+    for h in hosts() {
+        ext.declare_host_fn_full(h.name, h.params, h.ret);
+    }
+}
+
+/// 把实现挂到 VM 上。**必须在编译之后**——编译产物只记名字，实现随时可换。
+pub fn install(vm: &mut Vm) {
+    #[cfg(feature = "math")]
+    install_math(vm);
+    #[cfg(feature = "string")]
+    install_string(vm);
+    #[cfg(feature = "std-time")]
+    install_time(vm);
+}
+
+// ---------------------------------------------------------------- 辅助
+
+/// 实参类型不对。编译期应该已经拦住，走到这里是 `any` 值在偷偷越界。
+fn mismatch(name: &str, want: &str, v: &Value) -> RuaError {
+    let got = format!("{:?}", v.kind()).to_lowercase();
+    RuaError::new(
+        ErrorKind::TypeMismatch,
+        format!("`{name}` 需要 {want}，拿到 {got}"),
+        Span::empty(),
+    )
+}
+
+fn need_str(vm: &Vm, name: &str, v: &Value) -> Result<String, RuaError> {
+    vm.host_text(v)
+        .map(|s| s.to_string())
+        .ok_or_else(|| mismatch(name, "string", v))
+}
+
+#[cfg(feature = "string")]
+fn need_int(name: &str, v: &Value) -> Result<i64, RuaError> {
+    match v {
+        Value::Int(i) => Ok(*i),
+        _ => Err(mismatch(name, "int", v)),
+    }
+}
+
+#[cfg(feature = "math")]
+fn need_float(name: &str, v: &Value) -> Result<f64, RuaError> {
+    match v {
+        Value::Float(f) => Ok(*f),
+        _ => Err(mismatch(name, "float", v)),
+    }
+}
+
+/// `string.repeat` 的结果上限。不是性能选项，是防 OOM：
+/// `"x".repeat(1 << 40)` 会先把进程吃掉再报错。
+#[cfg(feature = "string")]
+const REPEAT_LIMIT: u64 = 64 * 1024 * 1024;
+
+// ---------------------------------------------------------------- std.math
+
+#[cfg(feature = "math")]
+fn install_math(vm: &mut Vm) {
+    // `sqrt(-1)` 给 `NaN` 而不是报错：IEEE 的语义就是 NaN，脚本侧用
+    // `x != x` 判它。要"非法输入就中断"的语义是业务判断，该写在脚本里。
+    vm.register("__std_math_sqrt", |_vm: &mut Vm, args: &[Value]| {
+        Ok(Value::Float(need_float("math.sqrt", &args[0])?.sqrt()))
+    });
+    vm.register("__std_math_pow", |_vm: &mut Vm, args: &[Value]| {
+        let x = need_float("math.pow", &args[0])?;
+        let y = need_float("math.pow", &args[1])?;
+        Ok(Value::Float(x.powf(y)))
+    });
+    vm.register("__std_math_floor", |_vm: &mut Vm, args: &[Value]| {
+        Ok(Value::Float(need_float("math.floor", &args[0])?.floor()))
+    });
+    vm.register("__std_math_ceil", |_vm: &mut Vm, args: &[Value]| {
+        Ok(Value::Float(need_float("math.ceil", &args[0])?.ceil()))
+    });
+    vm.register("__std_math_round", |_vm: &mut Vm, args: &[Value]| {
+        Ok(Value::Float(need_float("math.round", &args[0])?.round()))
+    });
+    // 绝对值保留数值种类。`i64::MIN` 没有对应的正数——checked，和算术溢出
+    // 一个口径（ADR-033）。
+    vm.register("__std_math_abs", |_vm: &mut Vm, args: &[Value]| {
+        match &args[0] {
+            Value::Int(i) => match i.checked_abs() {
+                Some(n) => Ok(Value::Int(n)),
+                None => Err(RuaError::new(
+                    ErrorKind::Overflow,
+                    format!("`math.abs({i})` 超出 64 位整数范围"),
+                    Span::empty(),
+                )),
+            },
+            Value::Float(f) => Ok(Value::Float(f.abs())),
+            other => Err(mismatch("math.abs", "number", other)),
+        }
+    });
+    vm.register("__std_math_pi", |_vm: &mut Vm, _args: &[Value]| {
+        Ok(Value::Float(std::f64::consts::PI))
+    });
+}
+
+// ---------------------------------------------------------------- std.string
+
+#[cfg(feature = "string")]
+fn install_string(vm: &mut Vm) {
+    // 空分隔符按**字符**切：`split("abc", "")` 是 `["a","b","c"]`，
+    // 不是 Rust 那个带首尾空串的 `["","a","b","c",""]` —— 后者对脚本
+    // 没有用处，还会让 `join` 拼回原串的前提失效。
+    vm.register("__std_string_split", |vm: &mut Vm, args: &[Value]| {
+        let s = need_str(vm, "string.split", &args[0])?;
+        let sep = need_str(vm, "string.split", &args[1])?;
+        let parts: Vec<Value> = if sep.is_empty() {
+            s.chars().map(|c| vm.host_string(&c.to_string())).collect()
+        } else {
+            s.split(sep.as_str()).map(|p| vm.host_string(p)).collect()
+        };
+        Ok(vm.host_array(parts))
+    });
+
+    vm.register("__std_string_join", |vm: &mut Vm, args: &[Value]| {
+        // 先复制一份元素：`host_array_get` 借的是 `vm`，循环里还要 `&mut vm`
+        // 去 intern 结果。`Value` 只是 16 字节的标签，克隆很便宜。
+        let items = match vm.host_array_get(&args[0]) {
+            Some(items) => items.to_vec(),
+            None => return Err(mismatch("string.join", "array<string>", &args[0])),
+        };
+        let sep = need_str(vm, "string.join", &args[1])?;
+        let mut out = String::new();
+        for (i, it) in items.iter().enumerate() {
+            if i > 0 {
+                out.push_str(&sep);
+            }
+            let t = vm
+                .host_text(it)
+                .ok_or_else(|| mismatch("string.join", "array<string>", it))?;
+            out.push_str(t);
+        }
+        Ok(vm.host_string(&out))
+    });
+
+    vm.register("__std_string_trim", |vm: &mut Vm, args: &[Value]| {
+        let s = need_str(vm, "string.trim", &args[0])?;
+        let t = s.trim().to_string();
+        Ok(vm.host_string(&t))
+    });
+
+    vm.register("__std_string_starts_with", |vm: &mut Vm, args: &[Value]| {
+        let s = need_str(vm, "string.starts_with", &args[0])?;
+        let p = need_str(vm, "string.starts_with", &args[1])?;
+        Ok(Value::Bool(s.starts_with(p.as_str())))
+    });
+
+    vm.register("__std_string_ends_with", |vm: &mut Vm, args: &[Value]| {
+        let s = need_str(vm, "string.ends_with", &args[0])?;
+        let p = need_str(vm, "string.ends_with", &args[1])?;
+        Ok(Value::Bool(s.ends_with(p.as_str())))
+    });
+
+    vm.register("__std_string_contains", |vm: &mut Vm, args: &[Value]| {
+        let s = need_str(vm, "string.contains", &args[0])?;
+        let p = need_str(vm, "string.contains", &args[1])?;
+        Ok(Value::Bool(s.contains(p.as_str())))
+    });
+
+    // **字符**下标，不是字节。`"汉字".index_of("字")` 是 1。
+    // 泄漏 UTF-8 字节偏移只会写出"中文错位"的 bug。
+    vm.register("__std_string_index_of", |vm: &mut Vm, args: &[Value]| {
+        let s = need_str(vm, "string.index_of", &args[0])?;
+        let p = need_str(vm, "string.index_of", &args[1])?;
+        let idx = match s.find(p.as_str()) {
+            Some(byte) => s[..byte].chars().count() as i64,
+            None => -1,
+        };
+        Ok(Value::Int(idx))
+    });
+
+    vm.register("__std_string_replace", |vm: &mut Vm, args: &[Value]| {
+        let s = need_str(vm, "string.replace", &args[0])?;
+        let from = need_str(vm, "string.replace", &args[1])?;
+        let to = need_str(vm, "string.replace", &args[2])?;
+        let out = s.replace(from.as_str(), to.as_str());
+        Ok(vm.host_string(&out))
+    });
+
+    vm.register("__std_string_repeat", |vm: &mut Vm, args: &[Value]| {
+        let s = need_str(vm, "string.repeat", &args[0])?;
+        let n = need_int("string.repeat", &args[1])?;
+        if n <= 0 {
+            return Ok(vm.host_string(""));
+        }
+        if (s.len() as u64).saturating_mul(n as u64) > REPEAT_LIMIT {
+            return Err(RuaError::new(
+                ErrorKind::HostError,
+                format!(
+                    "`string.repeat` 的结果超过 {} MB",
+                    REPEAT_LIMIT / 1024 / 1024
+                ),
+                Span::empty(),
+            ));
+        }
+        let out = s.repeat(n as usize);
+        Ok(vm.host_string(&out))
+    });
+
+    vm.register("__std_string_to_upper", |vm: &mut Vm, args: &[Value]| {
+        let s = need_str(vm, "string.to_upper", &args[0])?;
+        let t = s.to_uppercase();
+        Ok(vm.host_string(&t))
+    });
+
+    vm.register("__std_string_to_lower", |vm: &mut Vm, args: &[Value]| {
+        let s = need_str(vm, "string.to_lower", &args[0])?;
+        let t = s.to_lowercase();
+        Ok(vm.host_string(&t))
+    });
+
+    // 解析失败给 `None`：这是**输入**的问题（用户输入、文件内容），不是
+    // 程序写错了。前后空白允许——读文件读出来的行几乎总带 `\n` / `\r`。
+    vm.register("__std_string_parse_int", |vm: &mut Vm, args: &[Value]| {
+        let s = need_str(vm, "string.parse_int", &args[0])?;
+        Ok(match s.trim().parse::<i64>() {
+            Ok(i) => Value::Int(i),
+            Err(_) => Value::None,
+        })
+    });
+
+    vm.register("__std_string_parse_float", |vm: &mut Vm, args: &[Value]| {
+        let s = need_str(vm, "string.parse_float", &args[0])?;
+        Ok(match s.trim().parse::<f64>() {
+            Ok(f) => Value::Float(f),
+            Err(_) => Value::None,
+        })
+    });
+}
+
+// ---------------------------------------------------------------- std.time
+
+#[cfg(feature = "std-time")]
+fn install_time(vm: &mut Vm) {
+    use std::sync::OnceLock;
+    use std::time::{Instant, SystemTime, UNIX_EPOCH};
+
+    // 单调时钟的起点。必须固定在一个时刻，否则每次调用都从"现在"起算，
+    // 差值恒为 0。
+    static START: OnceLock<Instant> = OnceLock::new();
+
+    vm.register("__std_time_now_ms", |_vm: &mut Vm, _args: &[Value]| {
+        let ms = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_millis() as i64)
+            .unwrap_or(0);
+        Ok(Value::Int(ms))
+    });
+
+    vm.register("__std_time_monotonic_ms", |_vm: &mut Vm, _args: &[Value]| {
+        let start = START.get_or_init(Instant::now);
+        Ok(Value::Int(start.elapsed().as_millis() as i64))
+    });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rua_core::MemoryLoader;
+
+    fn loader() -> StdLoader {
+        StdLoader::new(Box::new(MemoryLoader::new(vec![(
+            "game.main".to_string(),
+            "fn main() {}".to_string(),
+        )])))
+    }
+
+    #[test]
+    fn std_modules_come_from_the_binary() {
+        let l = loader();
+        let m = l.load("std.result").expect("标准库有内嵌源码");
+        assert_eq!(m.path, "std.result");
+        assert!(m.text.contains("enum Result"));
+        assert!(l.exists("std.result"));
+    }
+
+    #[test]
+    fn everything_else_falls_through() {
+        let l = loader();
+        assert!(l.exists("game.main"));
+        assert!(matches!(l.load("nope"), Err(LoaderError::NotFound)));
+    }
+
+    #[test]
+    fn enabled_modules_are_listed() {
+        let names: Vec<_> = StdLoader::modules().collect();
+        assert!(names.contains(&"std.result"));
+        #[cfg(feature = "math")]
+        assert!(names.contains(&"std.math"));
+        #[cfg(not(feature = "std-time"))]
+        assert!(!names.contains(&"std.time"), "没开 std-time 就不该有 std.time");
+    }
+
+    #[test]
+    fn every_host_decl_has_a_matching_module() {
+        // 声明了宿主函数却没编进对应的 `.rua`，等于白注册一份没人调的实现。
+        for h in hosts() {
+            let owner = if h.name.contains("math") {
+                "std.math"
+            } else if h.name.contains("string") {
+                "std.string"
+            } else {
+                "std.time"
+            };
+            assert!(
+                StdLoader::has_source(owner),
+                "`{}` 属于 `{owner}`，但那个模块没编进来",
+                h.name
+            );
+        }
+    }
+
+    #[test]
+    fn revision_tracks_content() {
+        let a = Revision::of("1");
+        let b = Revision::of("2");
+        assert_ne!(a, b);
+        assert_eq!(a, Revision::of("1"));
+    }
+}

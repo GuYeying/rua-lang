@@ -1,0 +1,15 @@
+// 标准库 `std::time`（ADR-037）。
+//
+// 返回 `int` 而不是 struct：`struct Timestamp { secs, nanos }` 会让"两个时间
+// 相减"变成一串字段访问，而脚本里 99% 的用法是"过了多少毫秒"。真要格式化
+// 日期是宿主的活（时区、日历规则都在宿主那边）。
+//
+// 整个模块受 `std-time` feature 控制：它需要操作系统的时钟，`no_std` 宿主
+// 没有这个前提。不注入这个模块时 `use std::time` 就是"模块未找到"，而不是
+// 编译通过、运行期才说"没注册"。
+
+// 从 Unix 纪元起的毫秒数。**墙钟**，会被系统时间调整影响，不适合测耗时。
+pub fn now_ms() -> int { __std_time_now_ms() }
+
+// 单调时钟，单位毫秒，起点任意（只保证不回退）。测耗时用它。
+pub fn monotonic_ms() -> int { __std_time_monotonic_ms() }
