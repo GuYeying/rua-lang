@@ -3826,3 +3826,47 @@ fn user_type_ids_stay_out_of_the_builtin_range() {
     let id = type_id_of(&unit, "P");
     assert!(id >= 0x1000, "实际 {id}");
 }
+
+// --------------------------------- 空容器字面量按期望类型实例化（ADR-024 补充）
+//
+// `[]` / `#{}` 不是"元素类型未知的值"，是"元素类型留待上下文给定"的字面量：
+// `let a: array<int> = []` 应该通过，之后的 `push` 仍按 `int` 查。
+
+#[test]
+fn empty_array_literal_instantiates_from_annotation() {
+    let src = "\
+fn main() -> int {
+    let a: array<int> = [];
+    a.push(1);
+    a.push(2);
+    a.len()
+}
+";
+    assert_eq!(run_int(src), 2);
+}
+
+#[test]
+fn empty_dict_literal_instantiates_from_annotation() {
+    let src = "\
+fn main() -> int {
+    let d: dict<string, int> = #{};
+    d[\"x\"] = 1;
+    d.len()
+}
+";
+    assert_eq!(run_int(src), 1);
+}
+
+#[test]
+fn instantiated_empty_literal_still_checks_elements() {
+    let e = compile_err("fn main() {\n    let a: array<int> = [];\n    a.push(\"x\");\n}\n");
+    assert!(e.contains("类型不匹配"), "{e}");
+}
+
+#[test]
+fn unknown_value_still_requires_as() {
+    let e = compile_err(
+        "fn f(x: any) -> any {\n    return x;\n}\n\nfn main() {\n    let a: array<int> = f([]);\n}\n",
+    );
+    assert!(e.contains("推不出类型") || e.contains("类型"), "{e}");
+}

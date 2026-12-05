@@ -1216,7 +1216,8 @@ impl FnScope<'_, '_> {
                 let q = self.owner.qualify_ref(pt);
                 let al = self.owner.aliases;
                 let want = TyRef::resolve(&q, al);
-                self.check_value(&arg_tys[i], &want, a.span, "参数");
+                let got = self.adopt_empty_literal(&arg_tys[i], a, &want);
+                self.check_value(&got, &want, a.span, "参数");
             }
         }
         let ret = match &sig.ret {
@@ -1310,6 +1311,7 @@ impl FnScope<'_, '_> {
                     let declared = self.resolve_opt(&l.ty);
                     let value = self.expr(&l.value);
                     if l.ty.is_some() {
+                        let value = self.adopt_empty_literal(&value, &l.value, &declared);
                         self.check_value(&value, &declared, l.value.span, "局部变量");
                         self.record_local(l.name.clone(), declared.clone(), true, l.span);
                         self.define(l.name.clone(), declared, true, l.span);
@@ -1522,6 +1524,7 @@ impl FnScope<'_, '_> {
                     let name = p.last();
                     if self.is_annotated(name) {
                         let declared = self.lookup(name);
+                        let v = self.adopt_empty_literal(&v, value, &declared);
                         self.check_value(&v, &declared, value.span, "赋值");
                     } else {
                         self.widen_local(name, &v);
@@ -1698,7 +1701,8 @@ impl FnScope<'_, '_> {
                         VariantShape::Tuple(tys) if tys.len() == args.len() => {
                             for (i, t) in tys.iter().enumerate() {
                                 let want = TyRef::resolve(t, self.owner.aliases);
-                                self.check_value(&arg_tys[i], &want, args[i].span, "载荷");
+                                let got = self.adopt_empty_literal(&arg_tys[i], &args[i], &want);
+                                self.check_value(&got, &want, args[i].span, "载荷");
                             }
                         }
                         VariantShape::Tuple(tys) => self.owner.error(
@@ -1795,7 +1799,8 @@ impl FnScope<'_, '_> {
                                 } else {
                                     let al = self.owner.aliases;
                                     let want = TyRef::resolve(pt, al);
-                                    self.check_value(got, &want, args[i].span, "参数");
+                                    let got = self.adopt_empty_literal(got, &args[i], &want);
+                                    self.check_value(&got, &want, args[i].span, "参数");
                                 }
                             }
                         }
@@ -1823,6 +1828,7 @@ impl FnScope<'_, '_> {
                                 match fs.iter().find(|(n, _)| n == &f.name) {
                                     Some((_, want)) => {
                                         let want = TyRef::resolve(want, self.owner.aliases);
+                                        let v = self.adopt_empty_literal(&v, &f.value, &want);
                                         self.check_value(&v, &want, f.value.span, "字段");
                                     }
                                     None => self.owner.error(
@@ -1864,6 +1870,7 @@ impl FnScope<'_, '_> {
                         let v = self.expr(&f.value);
                         match decl.iter().find(|(n, _)| n == &f.name) {
                             Some((_, want)) => {
+                                let v = self.adopt_empty_literal(&v, &f.value, want);
                                 self.check_value(&v, want, f.value.span, "字段");
                             }
                             None => self.owner.error(
@@ -2058,6 +2065,10 @@ impl FnScope<'_, '_> {
                     None => TyRef::new(Ty::None),
                 };
                 let want = self.ret.clone();
+                let ty = match v {
+                    Some(v) => self.adopt_empty_literal(&ty, v, &want),
+                    None => ty,
+                };
                 self.check_value(&ty, &want, e.span, "返回值");
                 TyRef::new(Ty::None)
             }
@@ -2624,6 +2635,26 @@ impl FnScope<'_, '_> {
             ),
             span,
         );
+    }
+
+    /// 空容器字面量按期望类型实例化（ADR-024 的补充规则）。
+    ///
+    /// `[]` / `#{}` 不是"元素类型未知的值"，而是"元素类型留待上下文给定的
+    /// 字面量"。所以 `let a: array<int> = []` 合法：标注把字面量定成
+    /// `array<int>`，之后 `a.push("x")` 照样报。
+    ///
+    /// 只在**值本身是空字面量**时生效。`any`、无形状调用返回值这些真未知
+    /// 仍然必须 `as`；嵌在非空字面量里的 `[]`（`[[], []]`）也不走这条。
+    fn adopt_empty_literal(&self, got: &TyRef, e: &Expr, want: &TyRef) -> TyRef {
+        match (&e.kind, &want.ty) {
+            (ExprKind::Array(items), Ty::ArrayOf(t)) if items.is_empty() => {
+                TyRef::new(Ty::ArrayOf(t.clone()))
+            }
+            (ExprKind::Dict(pairs), Ty::DictOf(k, v)) if pairs.is_empty() => {
+                TyRef::new(Ty::DictOf(k.clone(), v.clone()))
+            }
+            _ => got.clone(),
+        }
     }
 
     fn check_value(&mut self, got: &TyRef, want: &TyRef, span: Span, what: &str) {

@@ -3098,6 +3098,50 @@ impl<'a> FnCompiler<'a> {
         Ok(())
     }
 
+    /// 插值段（`ConcatN` 版本）：标量与字符串**留在原槽里**交给 `ConcatN`
+    /// 直接写进结果缓冲，不再先 `ToString` 造一份中间串。
+    ///
+    /// 每个中间串都要在 arena 占一格并参与 GC，而 `"{i}:{s}"` 这种在循环里
+    /// 每轮就会多出一次分配。只有静态类型确定为 `string` / 标量时才省这一步；
+    /// 其余（`any`、对象、trait 对象）仍走 `ToString`，语义完全不变。
+    fn interp_piece_raw(
+        &mut self,
+        e: &Expr,
+        dst: u8,
+        sp: Span,
+    ) -> Result<(), CompileError> {
+        let fmt = self.fmt_of_expr(e);
+        let s = match fmt {
+            Some(_) => self.expr(e)?,
+            None if pure_operand(e) => self.operand(e)?,
+            None => self.expr(e)?,
+        };
+        if let Some(fmt) = fmt {
+            let recv = self.alloc()?;
+            debug_assert_eq!(recv, s + 1, "`fmt` 的接收者必须紧接返回值");
+            self.emit(Instr::new(Op::Move, recv, s, 0, 0), sp);
+            self.emit(Instr::new(Op::Call, s, 1, 0, fmt), sp);
+            self.emit(Instr::three(Op::ToString, dst, s, 0), sp);
+            return Ok(());
+        }
+        let scalar = matches!(
+            self.slot_ty(s).or_else(|| self.static_ty_of(e)),
+            Some(
+                rua_analysis::Ty::Str
+                    | rua_analysis::Ty::Int
+                    | rua_analysis::Ty::Float
+                    | rua_analysis::Ty::Bool
+                    | rua_analysis::Ty::None
+            )
+        );
+        if !scalar {
+            self.emit(Instr::three(Op::ToString, dst, s, 0), sp);
+        } else if s != dst {
+            self.emit(Instr::new(Op::Move, dst, s, 0, 0), sp);
+        }
+        Ok(())
+    }
+
     /// `"r={v}"` → 各段求值到连续槽，一条 `ConcatN` 拼出结果。
     ///
     /// 这是设计文档 §2.7 承诺的"编译期分段 + 单次分配"：`Add` 链要分配
@@ -3133,7 +3177,7 @@ impl<'a> FnCompiler<'a> {
                     self.load_const(slot, Const::Str(idx), span);
                 }
                 rua_syntax::ast::StrPiece::Expr(e) => {
-                    self.interp_piece_str(e, slot, e.span)?;
+                    self.interp_piece_raw(e, slot, e.span)?;
                 }
             }
             // 归还本段里 `expr` 用过的临时槽，保证下一段紧接在后面。
