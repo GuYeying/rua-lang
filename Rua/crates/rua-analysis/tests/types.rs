@@ -611,3 +611,35 @@ fn main() -> int {
 ";
     assert!(errors(src).is_empty(), "{:?}", errors(src));
 }
+
+#[test]
+fn panic_branch_does_not_pollute_match_type() {
+    // `_ => panic(...)` 是 `never`：不参与合流，`match` 的类型由 `int` 分支决定。
+    // 没有 `never` 时 panic 返回 `any`，整体合流成 `any`，
+    // 返回 `int` 的位置会报"返回值类型未知"（ADR-027）。
+    let src = "\
+fn f(n: int) -> int {
+    match n {
+        1 => 2,
+        _ => panic(\"只支持 1\")
+    }
+}
+";
+    assert!(errors(src).is_empty(), "{:?}", errors(src));
+}
+
+#[test]
+fn never_branch_lets_other_branch_pick_type() {
+    let src = "\
+struct P { x: int }
+
+fn f(p: P) -> string {
+    match p {
+        P { x } => \"有字段\",
+        _ => panic(\"不可能\")
+    }
+}
+";
+    assert!(errors(src).is_empty(), "{:?}", errors(src));
+}
+

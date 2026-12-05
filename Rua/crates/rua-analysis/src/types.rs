@@ -60,6 +60,11 @@ pub enum Ty {
     /// 用户定义的 struct / enum / 外部类型名。
     Named(String),
     Dynamic,
+    /// 永不返回的值：`panic(...)`、`return`、`break` 之后的表达式（ADR-027）。
+    ///
+    /// 与任何类型兼容，且在与 `T` 合流时**让出**结果（`match` 的
+    /// `_ => panic(...)` 分支不会把整体拖成 `any`）。
+    Never,
 }
 
 /// 函数类型的形状，已经解析成静态类型。
@@ -164,6 +169,7 @@ impl Ty {
             Ty::Type => "type".into(),
             Ty::Named(n) => last_seg(n).to_string(),
             Ty::Dynamic => "动态".into(),
+            Ty::Never => "never".into(),
         }
     }
 
@@ -190,6 +196,8 @@ impl Ty {
             Ty::DictOf(_, _) => BUILTIN + 8,
             Ty::Object => BUILTIN + 9,
             Ty::Func(_) => BUILTIN + 10,
+            // `never` 没有运行期值，不存在"它是什么类型"的问题。
+            Ty::Never => 0,
             _ => 0,
         }
     }
@@ -201,6 +209,10 @@ impl Ty {
     /// 收紧成"两个 struct 名不同即不兼容"会误伤 trait 分派，
     /// 这类检查必须放在有 `Symbols` 的地方，见 ADR-012。
     fn compatible(&self, other: &Ty) -> bool {
+        // `never` 永不返回（`panic`、`return` 之后），可以出现在任何位置。
+        if *self == Ty::Never || *other == Ty::Never {
+            return true;
+        }
         // 只有 `any` 是真的"什么都不知道"。`Named` 以前也算在这里，导致
         // `P` 和 `int` 被判成兼容 —— 具名类型与内建类型之间的检查全是空的。
         if *self == Ty::Dynamic || *other == Ty::Dynamic {
@@ -819,6 +831,8 @@ fn builtin_call_ret(name: &str) -> Option<Ty> {
         "to_string" => Ty::Str,
         // `Result` 就是 `#{ ok, value }`：给 `dict`，不再一路 `any`
         "Ok" | "Err" => Ty::Dict,
+        // `panic` 永不返回：`match` 的兜底分支不该把整体拖成 `any`（ADR-027）
+        "panic" => Ty::Never,
         _ => return None,
     })
 }
@@ -844,6 +858,11 @@ fn common_ty(acc: Option<Ty>, t: Ty) -> Option<Ty> {
         None => Some(t),
         Some(prev) => {
             if prev == t {
+                Some(prev)
+            } else if prev == Ty::Never {
+                // `never` 让位：`match` 的 `_ => panic(...)` 不污染整体类型
+                Some(t)
+            } else if t == Ty::Never {
                 Some(prev)
             } else if prev.compatible(&t)
                 && !matches!(prev, Ty::Dynamic)
