@@ -13,6 +13,11 @@ pub use rua_analysis::{
     LoadOptions, LoadedModule, ModuleGraph, Symbols, Ty, TypeTable,
 };
 pub use rua_bytecode::{disasm, Instr, Op, Unit};
+/// 编译产物镜像：`.ruab` 的编解码（设计文档 §14.8）。
+///
+/// 单独暴露一层而不是只导出 `encode` / `decode`：宿主（含 WASM 宿主）要能
+/// `rua::bytecode::image::decode(&bytes)` 直接把产物读进来。
+pub use rua_bytecode as bytecode;
 pub use rua_compile::{CompileCache, Compiler, HostSig};
 pub use rua_core::{ErrorKind, ModuleLoader, RuaError, Span, TypeId, Value};
 pub use rua_syntax::{parse_source, Diagnostic, Module, Severity};

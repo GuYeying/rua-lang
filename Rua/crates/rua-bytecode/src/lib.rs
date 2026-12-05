@@ -6,6 +6,7 @@
 
 pub mod builtin;
 pub mod disasm;
+pub mod image;
 pub mod instr;
 pub mod op;
 pub mod pool;
@@ -16,6 +17,7 @@ pub use builtin::{
     BUILTIN_BIT, Builtin, HOST_BIT, call_builtin, call_host, decode_callee, host_index, is_host,
 };
 pub use instr::Instr;
+pub use image::{ImageError, decode, encode};
 pub use op::Op;
 pub use pool::{Const, ConstantPool};
 pub use profile::ProfileSlot;

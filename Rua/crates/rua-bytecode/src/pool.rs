@@ -37,6 +37,24 @@ impl ConstantPool {
         Self::default()
     }
 
+    /// 从镜像重建：`strings` / `consts` 已完整，去重索引按内容重排。
+    ///
+    /// `.ruab` 只写内容不写 `index`（索引表是纯加速结构）。重复的字符串
+    /// 保留第一次出现的位置，与 `intern_str` 的语义一致。
+    pub fn from_parts(strings: Vec<Box<str>>, consts: Vec<Const>) -> Self {
+        let mut index = HashMap::with_capacity(strings.len());
+        for (i, s) in strings.iter().enumerate() {
+            index
+                .entry(StrKey::Text(s.to_string()))
+                .or_insert(i as u32);
+        }
+        Self {
+            strings,
+            consts,
+            index,
+        }
+    }
+
     /// 字符串 intern：同内容只存一份。`"hp"` 这类字段名在字节码里会出现很多次。
     pub fn intern_str(&mut self, s: &str) -> u32 {
         if let Some(&idx) = self.index.get(&StrKey::Text(s.to_string())) {

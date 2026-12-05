@@ -4385,3 +4385,110 @@ fn main() {
     );
     assert!(text.contains("string"), "文案要指出接收者类型：{text}");
 }
+
+// ---------------------------------------------------------------- .ruab 镜像
+//
+// S1 的验收口径只有一条：**同一个程序，走源码和走产物，行为逐字节一样**。
+// 所以这几个用例全部拿"原 Unit"和"解开的 Unit"对比，而不是断言镜像内部布局。
+
+fn image_roundtrip(unit: &std::sync::Arc<rua::Unit>) -> std::sync::Arc<rua::Unit> {
+    let bytes = rua::bytecode::image::encode(unit);
+    let back = rua::bytecode::image::decode(&bytes).expect("自己写出来的镜像应当解得开");
+    std::sync::Arc::new(back)
+}
+
+/// 跑一遍并把 `print` 的输出收下来（`Vm::set_output` 是宿主的口子）。
+fn run_capture(
+    unit: &std::sync::Arc<rua::Unit>,
+    entry: &str,
+) -> (String, Result<rua::Value, String>) {
+    let mut vm = Vm::new();
+    rua::std::install(&mut vm);
+    let buf = std::sync::Arc::new(std::sync::Mutex::new(String::new()));
+    let sink = buf.clone();
+    vm.set_output(move |s| {
+        let mut g = sink.lock().unwrap();
+        g.push_str(s);
+        g.push('\n');
+    });
+    let r = vm.call(unit, entry).map_err(|e| e.to_string());
+    let text = buf.lock().unwrap().clone();
+    (text, r)
+}
+
+#[test]
+fn image_roundtrip_runs_the_same_program() {
+    let src = "
+struct P { x: int, y: int }
+impl P {
+    fn norm2(self) -> int { self.x * self.x + self.y * self.y }
+}
+enum Shape { Dot, Line(int) }
+fn classify(n: int) -> string {
+    match n { 0 => \"zero\", 1 => \"one\", _ => \"many\" }
+}
+fn main() {
+    let p = P { x: 3, y: 4 };
+    let xs = [5, 3, 9, 1];
+    xs.sort();
+    let d = #{ \"a\": 1, \"b\": 2 };
+    print(p.norm2());
+    print(classify(7));
+    print(xs);
+    print(d.has(\"a\"));
+    print(\"hello\".len());
+    let sh = Shape::Line(3);
+    print(match sh { Shape::Dot => 0, Shape::Line(n) => n });
+}
+";
+    let unit = graph_std_unit(src);
+    let back = image_roundtrip(&unit);
+
+    let (out_a, r_a) = run_capture(&unit, "main::main");
+    let (out_b, r_b) = run_capture(&back, "main::main");
+
+    assert!(r_a.is_ok() && r_b.is_ok(), "{r_a:?} / {r_b:?}");
+    assert_eq!(out_a, out_b, "镜像跑出来的输出必须和源码一致");
+    assert_eq!(
+        out_a.lines().collect::<Vec<_>>(),
+        vec!["25", "many", "[1, 3, 5, 9]", "true", "5", "3"],
+        "顺带钉住这些值，免得两边一起错"
+    );
+}
+
+#[test]
+fn image_keeps_line_numbers_for_runtime_errors() {
+    // 报错文案里带 `main:行:列`，所以行号表必须原样过一遍镜像。
+    let unit = graph_std_unit(
+        "
+fn boom(d: int) -> int { 10 / d }
+fn main() -> int { boom(0) }
+",
+    );
+    let back = image_roundtrip(&unit);
+
+    let (_, a) = run_capture(&unit, "main::main");
+    let (_, b) = run_capture(&back, "main::main");
+    let ea = a.expect_err("除零要在运行期炸");
+    let eb = b.expect_err("除零要在运行期炸");
+    assert_eq!(ea, eb, "同一份产物，报错文案必须逐字相同");
+    assert!(ea.contains("2:") || ea.contains(":2"), "文案里要有行号：{ea}");
+}
+
+#[test]
+fn image_refuses_a_byte_it_does_not_know() {
+    let unit = graph_std_unit("fn main() -> int { 1 + 2 }");
+    let mut bytes = rua::bytecode::image::encode(&unit);
+    // 动一个字节：校验和先发现，报的是"文件坏了"而不是"未知指令"。
+    let mid = bytes.len() / 2;
+    bytes[mid] ^= 0x5a;
+    let err = match rua::bytecode::image::decode(&bytes) {
+        Ok(_) => panic!("改坏的镜像不该解得开"),
+        Err(e) => e,
+    };
+    assert!(
+        err.message.contains("校验和") || err.message.contains("不认识") || err.message.contains("断了"),
+        "报错要说清是文件的问题：{}",
+        err.message
+    );
+}

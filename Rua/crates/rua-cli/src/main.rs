@@ -20,6 +20,9 @@ use std::process::ExitCode;
 
 use rua::{ExternalSymbols, Severity};
 
+/// 编译产物的扩展名。带它进来就**不编译**，直接按镜像读（设计文档 §14.8）。
+const IMAGE_EXT: &str = "ruab";
+
 /// 接口声明目录。
 const RUAI_DIR: &str = "ruai";
 /// 编译缓存目录。`--cache` 时确认它存在（v1 只在内存，落盘待 M3）。
@@ -35,10 +38,13 @@ fn main() -> ExitCode {
         Some("check") => check(&args[1..]),
         Some("parse") => parse(args.get(1).map(String::as_str)),
         Some("run") => run(&args[1..]),
+        Some("export") => export(&args[1..]),
         Some("disasm") => disasm(&args[1..]),
         Some("bench") => bench(&args[1..]),
         Some(cmd) => {
-            eprintln!("rua: 未知子命令 `{cmd}`（可用：check / parse / run / disasm）");
+            eprintln!(
+                "rua: 未知子命令 `{cmd}`（可用：check / parse / run / export / disasm / bench）"
+            );
             ExitCode::from(2)
         }
         None => {
@@ -46,9 +52,10 @@ fn main() -> ExitCode {
             println!("用法:");
             println!("  rua check <file.rua> [--stub <file.ruai>] [--cache]");
             println!(
-                "  rua run <file.rua> [--stub <file.ruai>] [--cache] [--no-check] [--time] [--profile]"
+                "  rua run <file.rua|file.ruab> [--stub <file.ruai>] [--cache] [--no-check] [--time] [--profile]"
             );
-            println!("  rua disasm <file.rua> [--stub <file.ruai>]");
+            println!("  rua export <file.rua> [-o out.ruab] [--cache]");
+            println!("  rua disasm <file.rua|file.ruab> [--stub <file.ruai>]");
             println!("  rua bench <file.rua> [--n <次数>] [--iters <轮数>] [--no-check]");
             println!("  rua parse <file.rua>");
             println!();
@@ -56,6 +63,7 @@ fn main() -> ExitCode {
             println!(
                 "`--no-check` 让静态错误不阻断执行（推导照跑，代码不变）；`--time` 打阶段耗时"
             );
+            println!("`.ruab` 是编译产物镜像：跑它不需要源码，也不需要编译器");
             ExitCode::SUCCESS
         }
     }
@@ -74,6 +82,8 @@ struct Invocation {
     time: bool,
     /// `--profile`：执行完打印类型反馈旁表（需要 `--features jit-hooks`）。
     profile: bool,
+    /// `--out`：`export` 的落盘路径。缺省是输入同名的 `.ruab`。
+    out: Option<String>,
 }
 
 fn parse_args(cmd: &str, args: &[String]) -> Option<Invocation> {
@@ -83,6 +93,7 @@ fn parse_args(cmd: &str, args: &[String]) -> Option<Invocation> {
     let mut no_check = false;
     let mut time = false;
     let mut profile = false;
+    let mut out: Option<String> = None;
     let mut i = 0;
     while i < args.len() {
         match args[i].as_str() {
@@ -100,6 +111,16 @@ fn parse_args(cmd: &str, args: &[String]) -> Option<Invocation> {
             "--no-check" => no_check = true,
             "--time" => time = true,
             "--profile" => profile = true,
+            "-o" | "--out" => {
+                i += 1;
+                match args.get(i) {
+                    Some(s) => out = Some(s.clone()),
+                    None => {
+                        eprintln!("rua {cmd}: --out 后面要跟落盘路径");
+                        return None;
+                    }
+                }
+            }
             other if path.is_none() => path = Some(other.to_string()),
             other => {
                 eprintln!("rua {cmd}: 多余的参数 `{other}`");
@@ -124,7 +145,17 @@ fn parse_args(cmd: &str, args: &[String]) -> Option<Invocation> {
         no_check,
         time,
         profile,
+        out,
     })
+}
+
+/// 这个路径是不是编译产物镜像。
+fn is_image(path: &str) -> bool {
+    Path::new(path)
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|e| e.eq_ignore_ascii_case(IMAGE_EXT))
+        .unwrap_or(false)
 }
 
 /// 入口文件所在目录就是**包根**，也是模块根。
@@ -294,6 +325,12 @@ fn report(graph: &rua::ModuleGraph, entry: &str, path: &str) -> Option<(usize, u
 /// `check` 和 `run` 走**同一张**外部表、同一张模块图：否则会出现"check 通过、
 /// run 报未知函数"这种两边语义不一致的裂缝。
 fn build(inv: &Invocation) -> Option<std::sync::Arc<rua::Unit>> {
+    // `.ruab` 走另一条路：不解析、不分析、不 emit。这条分支存在的意义就是
+    // "跑产物不需要编译器"——`run` / `disasm` 因此都自动认得镜像。
+    if is_image(&inv.path) {
+        return load_image(&inv.path, inv.time);
+    }
+
     let (root, entry) = package_root(&inv.path);
 
     let t0 = std::time::Instant::now();
@@ -372,6 +409,36 @@ fn build(inv: &Invocation) -> Option<std::sync::Arc<rua::Unit>> {
         Ok(unit) => Some(unit),
         Err(e) => {
             eprintln!("编译失败：{}", e.message);
+            None
+        }
+    }
+}
+
+/// 读一份 `.ruab`。坏镜像的话把原因原样打出来 —— 校验和 / 版本 / 未知指令
+/// 都是"文件不对"，不该伪装成编译错误。
+fn load_image(path: &str, time: bool) -> Option<std::sync::Arc<rua::Unit>> {
+    let bytes = match std::fs::read(path) {
+        Ok(b) => b,
+        Err(e) => {
+            eprintln!("rua: 读不了镜像 `{path}`：{e}");
+            return None;
+        }
+    };
+    let t0 = std::time::Instant::now();
+    match rua::bytecode::image::decode(&bytes) {
+        Ok(unit) => {
+            if time {
+                eprintln!(
+                    "time: image {:.2}ms  {} 字节  {} 个函数",
+                    t0.elapsed().as_secs_f64() * 1000.0,
+                    bytes.len(),
+                    unit.functions.len()
+                );
+            }
+            Some(std::sync::Arc::new(unit))
+        }
+        Err(e) => {
+            eprintln!("rua: 镜像 `{path}` 不可用：{e}");
             None
         }
     }
@@ -460,8 +527,9 @@ fn run(args: &[String]) -> ExitCode {
     // 标准库的实现挂在编译产物之后：`Unit` 里只有宿主函数的名字，
     // 同一个 `Unit` 换个 `Vm` 也能跑（ADR-037）。
     rua::std::install(&mut vm);
-    // 函数名带模块前缀：`main.rua` 的入口是 `main::main`
-    let entry_fn = format!("{}::main", package_root(&inv.path).1);
+    // 函数名带模块前缀：`main.rua` 的入口是 `main::main`。
+    // 镜像也走这一条：`Unit::name` 就是编译时的入口模块名，产物不额外记。
+    let entry_fn = format!("{}::main", unit.name);
     match vm.call(&unit, &entry_fn) {
         Ok(_) => {
             if inv.profile {
@@ -474,6 +542,46 @@ fn run(args: &[String]) -> ExitCode {
             ExitCode::FAILURE
         }
     }
+}
+
+/// `export`：把编译产物写成 `.ruab`。
+///
+/// 只做一件事——`build()` 拿到 `Unit`，`image::encode` 落盘。**不生成机器码**：
+/// 这一档兑现的是"跑产物不需要源码"，不是 AOT（见 `Rua-JIT-与-AOT-基座评估.md` S1）。
+fn export(args: &[String]) -> ExitCode {
+    let Some(inv) = parse_args("export", args) else {
+        return ExitCode::from(2);
+    };
+    if is_image(&inv.path) {
+        eprintln!("rua export: 输入已经是 `.ruab`，没有可导出的东西");
+        return ExitCode::from(2);
+    }
+    let Some(unit) = build(&inv) else {
+        return ExitCode::FAILURE;
+    };
+
+    let t0 = std::time::Instant::now();
+    let bytes = rua::bytecode::image::encode(&unit);
+    let ms = t0.elapsed().as_secs_f64() * 1000.0;
+
+    let out = inv.out.clone().unwrap_or_else(|| {
+        Path::new(&inv.path)
+            .with_extension(IMAGE_EXT)
+            .to_string_lossy()
+            .into_owned()
+    });
+    if let Err(e) = std::fs::write(&out, &bytes) {
+        eprintln!("rua export: 写不了 `{out}`：{e}");
+        return ExitCode::FAILURE;
+    }
+    println!(
+        "导出 {out}：{} 字节，{} 个函数，{} 个符号，{} 个类型（编码 {ms:.2}ms）",
+        bytes.len(),
+        unit.functions.len(),
+        unit.symbols.len(),
+        unit.types.len()
+    );
+    ExitCode::SUCCESS
 }
 
 fn disasm(args: &[String]) -> ExitCode {
@@ -571,6 +679,7 @@ fn bench(args: &[String]) -> ExitCode {
         no_check,
         time,
         profile: false,
+        out: None,
     };
     let Some(unit) = build(&inv) else {
         return ExitCode::FAILURE;

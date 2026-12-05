@@ -202,6 +202,78 @@ impl Op {
     }
 }
 
+/// 从字节还原操作码：`.ruab` 反序列化用。编号空间见 ADR-005。
+///
+/// 只认声明过的编号，其余一律 `None` —— 镜像来自别的版本时宁可报"未知指令"，
+/// 也不要把一个陌生字节 `transmute` 成某个碰巧有效的操作码。
+pub fn from_u8(b: u8) -> Option<Op> {
+    match b {
+        0x00 => Some(Op::Nop),
+        0x01 => Some(Op::LoadConst),
+        0x02 => Some(Op::Move),
+        0x03 => Some(Op::LoadNone),
+        0x04 => Some(Op::LoadBool),
+        0x10 => Some(Op::Add),
+        0x11 => Some(Op::Sub),
+        0x12 => Some(Op::Mul),
+        0x13 => Some(Op::Div),
+        0x14 => Some(Op::Rem),
+        0x15 => Some(Op::Neg),
+        0x16 => Some(Op::BitAnd),
+        0x17 => Some(Op::BitOr),
+        0x18 => Some(Op::BitXor),
+        0x19 => Some(Op::Shl),
+        0x1A => Some(Op::Shr),
+        0x20 => Some(Op::Eq),
+        0x21 => Some(Op::Ne),
+        0x22 => Some(Op::Lt),
+        0x23 => Some(Op::Le),
+        0x24 => Some(Op::Gt),
+        0x25 => Some(Op::Ge),
+        0x26 => Some(Op::Not),
+        0x30 => Some(Op::CheckType),
+        0x31 => Some(Op::CheckNotNone),
+        0x32 => Some(Op::ToInt),
+        0x33 => Some(Op::ToFloat),
+        0x34 => Some(Op::ToString),
+        0x35 => Some(Op::TypeOf),
+        0x36 => Some(Op::IsType),
+        0x40 => Some(Op::Jump),
+        0x41 => Some(Op::JumpIf),
+        0x42 => Some(Op::JumpIfNot),
+        0x43 => Some(Op::Return),
+        0x44 => Some(Op::ReturnNone),
+        0x50 => Some(Op::Call),
+        0x51 => Some(Op::CallDyn),
+        0x52 => Some(Op::Closure),
+        0x60 => Some(Op::NewObject),
+        0x61 => Some(Op::InitField),
+        0x62 => Some(Op::GetFieldDyn),
+        0x63 => Some(Op::SetFieldDyn),
+        0x64 => Some(Op::CheckLayout),
+        0x65 => Some(Op::CallMethodDyn),
+        0x70 => Some(Op::NewArray),
+        0x71 => Some(Op::ArrayGet),
+        0x72 => Some(Op::ArraySet),
+        0x73 => Some(Op::ArrayPush),
+        0x74 => Some(Op::ArrayLen),
+        0x75 => Some(Op::NewDict),
+        0x76 => Some(Op::DictGet),
+        0x77 => Some(Op::DictSet),
+        0x78 => Some(Op::DictLen),
+        0x7B => Some(Op::DictEntry),
+        0x79 => Some(Op::ConcatN),
+        0x7A => Some(Op::TryPropagate),
+        0x80 => Some(Op::LoadModule),
+        0x81 => Some(Op::LoadGlobal),
+        0x82 => Some(Op::StoreGlobal),
+        0x83 => Some(Op::LoadMember),
+        0x90 => Some(Op::Panic),
+        0x91 => Some(Op::GcCheck),
+        _ => None,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -216,5 +288,17 @@ mod tests {
         assert_eq!(Op::Closure as u8, 0x52);
         assert_eq!(Op::DictLen as u8, 0x78);
         assert_eq!(Op::GcCheck as u8, 0x91);
+    }
+
+    #[test]
+    fn every_declared_opcode_roundtrips_through_its_byte() {
+        let mut seen = 0;
+        for b in 0u16..=255 {
+            if let Some(op) = crate::op::from_u8(b as u8) {
+                seen += 1;
+                assert_eq!(op as u8, b as u8, "编号必须回到原处");
+            }
+        }
+        assert_eq!(seen, 62, "操作码总数变了就要一起改这个数");
     }
 }
