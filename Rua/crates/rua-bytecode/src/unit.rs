@@ -88,6 +88,13 @@ pub struct Unit {
     ///
     /// descriptor 进程级、不随模块卸载释放（设计文档 §6.5 热重载的前提）。
     pub types: Vec<&'static ClassDescriptor>,
+    /// 宿主函数名表。`call_host` 的 `aux` 低 28 位是这张表的下标。
+    ///
+    /// 存**名字**而不是闭包：`Unit` 是一份可序列化、可共享的编译产物，
+    /// 嵌入方自己那份实现挂在 `Vm` 上。同一份 `Unit` 换个 `Vm`、换一套宿主实现
+    /// 都能跑；某个名字在 `Vm` 上缺席，就是运行期一句"宿主函数没注册"，
+    /// 而不是编译期失败 —— 编译产物和宿主实现可以分开演进。
+    pub hosts: Vec<&'static str>,
 }
 
 impl Unit {
@@ -95,8 +102,21 @@ impl Unit {
         self.symbols.get(id.0 as usize).copied().unwrap_or("<未知符号>")
     }
 
+    /// 按**本次编译的下标**取 descriptor。`NewObject` 的 `aux` 就是这个下标。
     pub fn type_at(&self, index: u32) -> Option<&'static ClassDescriptor> {
         self.types.get(index as usize).copied()
+    }
+
+    /// 按 `type_id` 取 descriptor（`reflect.*` 与 `Value::Type` 用）。
+    ///
+    /// 和 [`Unit::type_at`] 不是同一件事：`type_id` 是**进程级编号**，
+    /// 跨编译稳定；下标只保证这一次编译内自洽。类型数量是个位数到几十，
+    /// 线性查找比维护一张反向索引表便宜，也不会因为表不同步出错。
+    pub fn type_by_id(&self, type_id: u32) -> Option<&'static ClassDescriptor> {
+        self.types
+            .iter()
+            .copied()
+            .find(|d| d.type_id.0 == type_id)
     }
 }
 

@@ -79,6 +79,7 @@ mod tests {
             functions: Vec::new(),
             symbols: Vec::new(),
             types: Vec::new(),
+            hosts: Vec::new(),
         })
     }
 

@@ -25,6 +25,27 @@ use rua_analysis::{AnalyzedProgram, ModuleGraph};
 use rua_bytecode::{CompileError, Unit};
 use rua_core::ModuleLoader;
 
+/// 一个宿主函数的编译期声明：名字 + 参数个数。
+///
+/// 只有这两样是**后端需要**的：名字决定调用点能不能解析，参数个数决定
+/// `Call` 的 `argc` 对不对。返回值和参数类型都不在这里 —— 类型契约归
+/// `rua_analysis::ExternalSymbols`（嵌入方给 `.ruai` 或直接 `declare_host_fn`），
+/// 后端只负责发指令。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct HostSig {
+    pub name: String,
+    pub arity: usize,
+}
+
+impl HostSig {
+    pub fn new(name: impl Into<String>, arity: usize) -> Self {
+        Self {
+            name: name.into(),
+            arity,
+        }
+    }
+}
+
 /// 编译器门面。
 ///
 /// 两个接缝都是**注入**的，没有全局状态：
@@ -33,6 +54,8 @@ use rua_core::ModuleLoader;
 pub struct Compiler {
     loader: Box<dyn ModuleLoader>,
     cache: Option<CompileCache>,
+    /// 宿主函数声明。空表 = 纯脚本，调用点解析不到就走"未知函数"。
+    hosts: Vec<HostSig>,
 }
 
 impl Compiler {
@@ -41,7 +64,22 @@ impl Compiler {
         Self {
             loader,
             cache: None,
+            hosts: Vec::new(),
         }
+    }
+
+    /// 声明一个宿主函数。嵌入方必须在这之后编译，否则调用点解析不到。
+    ///
+    /// 声明只是"让编译器认得这个名字和参数个数"；**真正能跑**还要在
+    /// `Vm` 上 `register` 一份同名的实现 —— 两边分开是故意的：编译产物
+    /// 可以序列化、离线预编译，宿主实现到时候再挂。
+    pub fn with_host(mut self, name: impl Into<String>, arity: usize) -> Self {
+        self.hosts.push(HostSig::new(name, arity));
+        self
+    }
+
+    pub fn hosts(&self) -> &[HostSig] {
+        &self.hosts
     }
 
     pub fn with_cache(mut self, cache: CompileCache) -> Self {
@@ -68,7 +106,7 @@ impl Compiler {
     /// 把已分析的产物编译成字节码。诊断已在前一阶段产出，这里只报后端错误
     /// （槽数超 255、跳转越界、尚未支持的结构）。
     pub fn compile(&self, program: &AnalyzedProgram) -> Result<Arc<Unit>, CompileError> {
-        emit::compile_program(program).map(Arc::new)
+        emit::compile_program_with(program, &self.hosts).map(Arc::new)
     }
 
     /// 编译整个模块图：跨模块调用、`use` 解析后的联合编译。
@@ -77,7 +115,7 @@ impl Compiler {
     /// `compile_graph` 编全程序。两者产出的 `Unit` 都是扁平的函数数组，
     /// 差别只在函数名带不带模块前缀。
     pub fn compile_graph(&self, graph: &ModuleGraph) -> Result<Arc<Unit>, CompileError> {
-        emit::compile_graph(graph).map(Arc::new)
+        emit::compile_graph_with(graph, &self.hosts).map(Arc::new)
     }
 }
 

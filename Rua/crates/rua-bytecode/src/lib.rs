@@ -11,7 +11,9 @@ pub mod op;
 pub mod pool;
 pub mod unit;
 
-pub use builtin::{call_builtin, decode_callee, Builtin, BUILTIN_BIT};
+pub use builtin::{
+    call_builtin, call_host, decode_callee, host_index, is_host, Builtin, BUILTIN_BIT, HOST_BIT,
+};
 pub use instr::Instr;
 pub use op::Op;
 pub use pool::{Const, ConstantPool};

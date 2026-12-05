@@ -2601,6 +2601,28 @@ impl FnScope<'_, '_> {
             }
             _ => {}
         }
+        // 容器：`array<int>` 是 `array` 的子类型，反向不是。
+        //
+        // `array` 的含义是"元素类型未知"，把它塞进要 `array<int>` 的位置，等于让
+        // 接收方相信一个**没人验过**的承诺 —— 之后 `a[i]` 静默取到 `int`，实际可能
+        // 是 string，错误一路推到运行期。所以这个方向必须显式 `as array<int>`，
+        // 由 `as` 去逐个元素验（emit 侧会生成扫描循环）。
+        match (&got.ty, &want.ty) {
+            (Ty::Array, Ty::ArrayOf(_)) | (Ty::Dict, Ty::DictOf(..)) => {
+                self.owner.error(
+                    format!(
+                        "{what}类型不匹配：期望 {}，实际 {}（元素类型未知）。\
+                         要传进这里得写 `as {}` 断言，让它逐个元素验",
+                        want.ty.display(),
+                        got.ty.display(),
+                        want.ty.display()
+                    ),
+                    span,
+                );
+                return;
+            }
+            _ => {}
+        }
         // 空性（ADR-030）：`None` / 可能为 `None` 的值只能进可空位置。
         //
         // 这一条对 `any` 同样成立 —— `any` 是"任意**非空**值"，写它就是承诺

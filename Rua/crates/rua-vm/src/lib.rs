@@ -8,10 +8,11 @@
 //! 还没有的：GC（对象只增不减）、描述符与方法分派、错误栈回填、热重载。
 
 use std::collections::HashMap;
+use std::rc::Rc;
 use std::sync::Arc;
 
 use rua_bytecode::builtin::decode_callee;
-use rua_bytecode::{Builtin, Const, Function, Op, Unit};
+use rua_bytecode::{host_index, is_host, Builtin, Const, Function, Op, Unit};
 use rua_core::arena::Arena;
 use rua_core::descriptor::ClassDescriptor;
 use rua_core::dict::Dict;
@@ -19,7 +20,20 @@ use rua_core::span::SymbolId;
 use rua_core::{ErrorKind, FuncRef, GcRef, Kind, RuaError, Span, Value};
 
 /// 初始 GC 阈值。小脚本一次都触发不了，长跑脚本大约每 4096 次分配扫一次。
+/// `Display` 重入的最深嵌套。撞到就退回结构渲染（`render`），不再跑脚本。
+const FMT_MAX_DEPTH: u32 = 16;
+
+/// 容器渲染的最深嵌套。超了就写 `[…]` —— 只可能出现在自引用结构里。
+const CONTAINER_MAX_DEPTH: u32 = 32;
+
+/// 初始 GC 阈值。小脚本一次都触发不了，长跑脚本大约每 4096 次分配扫一次。
 const DEFAULT_GC_THRESHOLD: usize = 4096;
+
+/// 宿主函数：拿到 VM（可以分配字符串 / 数组）和实参，返回一个值。
+///
+/// `Rc` 是为了在调用时把实现"克隆一份再借 `&mut self`"——借用检查器不允许
+/// 从 `self.hosts` 里借出 `&dyn Fn` 的同时再把 `&mut self` 传进去。
+pub type HostFn = Rc<dyn Fn(&mut Vm, &[Value]) -> Result<Value, RuaError>>;
 
 /// 一个脚本对象。
 ///
@@ -76,6 +90,19 @@ pub struct Vm {
     /// 到了阈值、等下一个指令边界再扫。
     gc_pending: bool,
     steps: u64,
+    /// 嵌套执行的"返回地板"：`frames.len()` 降到这个值就停。
+    ///
+    /// 只给 `run_nested` 用（动态 `Display` 要在 `print` 内部跑一段脚本）。
+    /// 0 表示正常执行 —— 那时"最后一帧返回"才是结束，与 `unwind` 的旧行为一致。
+    nest_floor: usize,
+    /// `display_fmt` 的递归深度。`fmt` 里 `print(self)`、自引用容器都会绕回来。
+    fmt_depth: u32,
+    /// 宿主函数实现表，键是 `Unit::hosts` 里的名字。
+    ///
+    /// 按**名字**对齐而不是按下标：同一份 `Unit` 可以拿到别的 `Vm` 上跑，
+    /// 两边注册顺序不同也不会串位；某个名字缺席就是那一句报错，
+    /// 不会因为错位调到别的函数上去。
+    hosts: HashMap<String, HostFn>,
 }
 
 impl Vm {
@@ -93,6 +120,9 @@ impl Vm {
             gc_runs: 0,
             gc_pending: false,
             steps: 0,
+            nest_floor: 0,
+            fmt_depth: 0,
+            hosts: HashMap::new(),
         }
     }
 
@@ -100,6 +130,40 @@ impl Vm {
         let mut vm = Self::new();
         vm.stack.reserve_exact(stack);
         vm
+    }
+
+    /// 挂一个宿主函数实现。名字要和编译期 `Compiler::with_host` 声明的完全一致。
+    ///
+    /// 重复注册同名函数是**替换**，不是报错：热重载 / 测试里换实现是正常操作，
+    /// 而"注册两次"本身不会让任何东西变得不可解释。
+    pub fn register<F>(&mut self, name: impl Into<String>, f: F)
+    where
+        F: Fn(&mut Vm, &[Value]) -> Result<Value, RuaError> + 'static,
+    {
+        self.hosts.insert(name.into(), Rc::new(f));
+    }
+
+    /// 某个名字有没有挂实现。嵌入方自检用。
+    pub fn has_host(&self, name: &str) -> bool {
+        self.hosts.contains_key(name)
+    }
+
+    /// 宿主函数往里塞字符串：intern 一份，返回 `Value::Str`。
+    pub fn host_string(&mut self, s: &str) -> Value {
+        Value::Str(self.intern(s))
+    }
+
+    /// 取 `Value::Str` 的文本。非字符串返回 `None`。
+    pub fn host_text(&self, v: &Value) -> Option<&str> {
+        match v {
+            Value::Str(r) => self.strings.get(*r).map(String::as_str),
+            _ => None,
+        }
+    }
+
+    /// 宿主函数造数组。
+    pub fn host_array(&mut self, items: Vec<Value>) -> Value {
+        Value::Array(self.alloc_array(items))
     }
 
     /// 已执行的指令数（诊断 / 基准用）。
@@ -364,10 +428,154 @@ impl Vm {
         }
     }
 
+    /// 在当前执行流**之上**跑一个函数，返回它的返回值。
+    ///
+    /// 和 [`Vm::run`] 的区别：**不清栈、不清帧**。当前帧的局部变量仍在 `stack`
+    /// 上，所以 GC 扫描不会把它们当成垃圾 —— 这是"重入"能安全的最关键一条
+    /// （先 `mem::take` 走整个栈再跑，等于把这些值从根集合里摘掉）。
+    ///
+    /// 用途只有一个：`print(obj)` 要调对象的 `fmt`。静态类型已知时 emit 直接生成
+    /// `Call`；静态类型是 `any` 时只能在运行期补这一跳。
+    fn run_nested(
+        &mut self,
+        unit: &Unit,
+        func: usize,
+        args: Vec<Value>,
+    ) -> Result<Value, RuaError> {
+        let Some(entry) = unit.functions.get(func) else {
+            return Err(RuaError::new(
+                ErrorKind::Arity,
+                format!("函数下标 {func} 不存在"),
+                Span::empty(),
+            ));
+        };
+        if args.len() != entry.params as usize {
+            return Err(RuaError::new(
+                ErrorKind::Arity,
+                format!(
+                    "`{}` 需要 {} 个参数，实际传了 {}",
+                    entry.name,
+                    entry.params,
+                    args.len()
+                ),
+                Span::empty(),
+            ));
+        }
+
+        let base = self.stack.len();
+        let floor = self.frames.len();
+        self.ensure(base + entry.frame_slots as usize);
+        for slot in base..(base + entry.frame_slots as usize) {
+            self.stack[slot] = Value::None;
+        }
+        for (i, v) in args.into_iter().enumerate() {
+            self.stack[base + i] = v;
+        }
+
+        let prev_floor = self.nest_floor;
+        self.nest_floor = floor;
+        self.frames.push(Frame {
+            func,
+            base: base as u32,
+            ret_ip: 0,
+            ret_slot: base as u32,
+        });
+        let out = self.execute(unit);
+        // 出错时帧可能没弹干净：清到调用前的深度，再收回栈
+        while self.frames.len() > floor {
+            self.frames.pop();
+        }
+        self.nest_floor = prev_floor;
+        self.stack.truncate(base);
+        out
+    }
+
+    /// `print` / `to_string` 用的渲染：对象带 `fmt` 就调它，否则退回结构渲染。
+    ///
+    /// 静态类型已知时 emit 已经把 `Display` 编成显式调用；这里补的是**动态**那一半
+    /// —— `let o: any = p; print(o)` 以前打 `<P#0>`，一次指针对不上就把"实现了
+    /// `Display`"这件事说成没有。
+    fn display_fmt(&mut self, unit: &Unit, v: &Value) -> String {
+        self.display_fmt_inner(unit, v, false)
+    }
+
+    /// 一层 `fmt` 入口：深度在这里计，所以容器逐元素递归也受同一道护栏管。
+    /// `fmt` 里 `print(self)`、自引用容器都会绕回来 —— 撞到上限就退回结构渲染，
+    /// 打印最多不好看，不能把进程打崩。
+    fn display_fmt_inner(&mut self, unit: &Unit, v: &Value, quoted: bool) -> String {
+        if self.fmt_depth >= FMT_MAX_DEPTH {
+            return self.render(v, quoted);
+        }
+        self.fmt_depth += 1;
+        let out = self.display_fmt_body(unit, v, quoted);
+        self.fmt_depth -= 1;
+        out
+    }
+
+    /// `display_fmt_inner` 的本体。`quoted` 只在容器内部为真（和 `render` 同口径：
+    /// `["a"]` 里的字符串带引号，`print("a")` 不带）。
+    fn display_fmt_body(&mut self, unit: &Unit, v: &Value, quoted: bool) -> String {
+        match v {
+            // 容器逐元素走同一条路：`print([p])` 不该因为 p 被装进数组就退回 `<P#0>`
+            Value::Array(r) => {
+                let Some(items) = self.arrays.get(*r).cloned() else {
+                    return "<array?>".into();
+                };
+                let inner: Vec<String> = items
+                    .iter()
+                    .map(|i| self.display_fmt_inner(unit, i, true))
+                    .collect();
+                format!("[{}]", inner.join(", "))
+            }
+            Value::Dict(r) => {
+                let Some(d) = self.dicts.get(*r) else {
+                    return "<dict?>".into();
+                };
+                let pairs: Vec<(Value, Value)> = d.iter().map(|(k, v)| (k.clone(), v.clone())).collect();
+                let inner: Vec<String> = pairs
+                    .iter()
+                    .map(|(k, v)| {
+                        format!(
+                            "{}: {}",
+                            self.display_fmt_inner(unit, k, true),
+                            self.display_fmt_inner(unit, v, true)
+                        )
+                    })
+                    .collect();
+                format!("{{{}}}", inner.join(", "))
+            }
+            Value::Object(r) => {
+                // 借用要在这里结束，`run_nested` 需要 `&mut self`
+                let idx = self
+                    .objects
+                    .get(*r)
+                    .and_then(|o| {
+                        o.desc
+                            .methods
+                            .iter()
+                            .find(|m| m.has_self && unit.symbol(m.name) == "fmt")
+                    })
+                    .map(|m| m.func.0 as usize);
+                match idx {
+                    Some(idx) if let Ok(Value::Str(s)) = self.run_nested(unit, idx, vec![v.clone()]) => {
+                        match self.strings.get(s) {
+                            Some(text) => text.to_string(),
+                            None => "<object?>".into(),
+                        }
+                    }
+                    _ => self.render(v, quoted),
+                }
+            }
+            _ => self.render(v, quoted),
+        }
+    }
+
     // ------------------------------------------------------------ 主循环
 
     fn execute(&mut self, unit: &Unit) -> Result<Value, RuaError> {
-        let mut func: Arc<Function> = Arc::clone(&unit.functions[self.frames[0].func]);
+        // 从**最后一帧**起跑：顶层时它就是唯一一帧；`run_nested` 在已有帧之上
+        // 压一帧再进来，那时必须从新帧开始，不能回头重跑外层的入口函数。
+        let mut func: Arc<Function> = Arc::clone(&unit.functions[self.frames[self.frames.len() - 1].func]);
         let mut ip: usize = 0;
 
         loop {
@@ -473,7 +681,8 @@ impl Vm {
                 }
 
                 Op::ToString => {
-                    let text = self.display(&self.stack[r!(b)]);
+                    let v = self.stack[r!(b)].clone();
+                    let text = self.display_fmt(unit, &v);
                     let r = self.alloc_owned(text);
                     self.stack[r!(a)] = Value::Str(r);
                 }
@@ -530,6 +739,12 @@ impl Vm {
                 Op::Call => {
                     let (is_builtin, idx) = decode_callee(aux);
                     let argc = b;
+                    if is_host(aux) {
+                        let v =
+                            self.call_host(unit, host_index(aux), frame_base + a + 1, argc, &func, ip)?;
+                        self.stack[r!(a)] = v;
+                        continue;
+                    }
                     if is_builtin {
                         let Some(bi) = Builtin::from_index(idx) else {
                             return Err(self.err(
@@ -1042,7 +1257,7 @@ impl Vm {
         ip: &mut usize,
     ) -> Result<Option<Value>, RuaError> {
         let frame = self.frames.pop().expect("至少一帧");
-        if self.frames.is_empty() {
+        if self.frames.is_empty() || self.frames.len() == self.nest_floor {
             return Ok(Some(value));
         }
         self.stack[frame.ret_slot as usize] = value;
@@ -1382,19 +1597,7 @@ impl Vm {
 
         match op {
             Op::Eq | Op::Ne => {
-                let eq = match (lhs, rhs) {
-                    (Value::Int(a), Value::Int(b)) => a == b,
-                    (Value::Int(a), Value::Float(b)) => (*a as f64) == *b,
-                    (Value::Float(a), Value::Int(b)) => *a == (*b as f64),
-                    (Value::Float(a), Value::Float(b)) => a == b,
-                    (Value::Bool(a), Value::Bool(b)) => a == b,
-                    (Value::None, Value::None) => true,
-                    (Value::Str(a), Value::Str(b)) => {
-                        self.strings.get(*a) == self.strings.get(*b)
-                    }
-                    // 引用比较：对象 / 数组 / 字典不比结构（§8.5）
-                    (x, y) => x.gc_ref().is_some() && x.gc_ref() == y.gc_ref(),
-                };
+                let eq = self.values_equal(lhs, rhs, 0);
                 Ok(if op == Op::Eq { eq } else { !eq })
             }
             _ => {
@@ -1417,6 +1620,108 @@ impl Vm {
         }
     }
 
+    /// `==` / `!=` 的语义（§8.5 修订）。
+    ///
+    /// **标量按值，结构体与数组按内容，字典暂按引用。**
+    ///
+    /// 早前这里对对象一律比 `GcRef`，于是 `P { x: 1 } == P { x: 1 }` 得 `false` ——
+    /// 这是"静默给出错误答案"，比编译报错难查得多：用户会以为语言坏了，而不是
+    /// 以为少写了一个 `impl`。它们本来就是值语义的结构，按字段比才是直觉。
+    ///
+    /// 字典不在此列：它的键比较要借 `strings`（`Str` 是 `GcRef`，两个内容相同的
+    /// 字符串是不同引用），而且"相等"要先定是按键集合还是按插入顺序。语义没定死
+    /// 之前按引用比，行为至少是自洽的。
+    ///
+    /// `depth` 防自引用：`struct Node { next: Node? }` 连成一个环时，比到 32 层就
+    /// 退回引用比较。有限结构一定在几十层内比完，环一定撞上限。
+    fn values_equal(&self, a: &Value, b: &Value, depth: u32) -> bool {
+        match (a, b) {
+            (Value::Int(x), Value::Int(y)) => x == y,
+            (Value::Int(x), Value::Float(y)) => (*x as f64) == *y,
+            (Value::Float(x), Value::Int(y)) => *x == (*y as f64),
+            (Value::Float(x), Value::Float(y)) => x == y,
+            (Value::Bool(x), Value::Bool(y)) => x == y,
+            (Value::None, Value::None) => true,
+            (Value::Str(x), Value::Str(y)) => self.strings.get(*x) == self.strings.get(*y),
+            (Value::Array(x), Value::Array(y)) => {
+                if x == y {
+                    return true;
+                }
+                if depth >= 32 {
+                    return false;
+                }
+                match (self.arrays.get(*x), self.arrays.get(*y)) {
+                    (Some(p), Some(q)) => {
+                        p.len() == q.len()
+                            && p.iter()
+                                .zip(q.iter())
+                                .all(|(i, j)| self.values_equal(i, j, depth + 1))
+                    }
+                    _ => false,
+                }
+            }
+            (Value::Object(x), Value::Object(y)) => {
+                if x == y {
+                    return true;
+                }
+                if depth >= 32 {
+                    return false;
+                }
+                match (self.objects.get(*x), self.objects.get(*y)) {
+                    (Some(p), Some(q)) => {
+                        // 类型不同直接不等：两个不同 struct 的字段可能同形
+                        p.desc.type_id == q.desc.type_id
+                            && p.fields.len() == q.fields.len()
+                            && p.fields
+                                .iter()
+                                .zip(q.fields.iter())
+                                .all(|(i, j)| self.values_equal(i, j, depth + 1))
+                    }
+                    _ => false,
+                }
+            }
+            // 其余一律按引用：函数、类型、字典、Future
+            (x, y) => x.gc_ref().is_some() && x.gc_ref() == y.gc_ref(),
+        }
+    }
+
+    /// 调一个宿主函数。实参在 `base..base+argc`。
+    ///
+    /// 三条约定：
+    /// 1. **实现按名字查**，`aux` 的高低只是下标；名字在 `Vm` 上缺席就是
+    ///    "没注册"，报错里带名字，不猜。
+    /// 2. 实参**按值传一份副本**：宿主拿到的是 `&[Value]`，它改不了脚本的栈。
+    ///    要交回东西就走返回值（或 `host_*` 系列分配一个新值）。
+    /// 3. 返回值写回由调用方（`Op::Call`）做，这里只管算。
+    fn call_host(
+        &mut self,
+        unit: &Unit,
+        idx: u32,
+        base: usize,
+        argc: usize,
+        f: &Function,
+        ip: usize,
+    ) -> Result<Value, RuaError> {
+        let Some(name) = unit.hosts.get(idx as usize) else {
+            return Err(self.err(
+                f,
+                ip,
+                ErrorKind::HostError,
+                "宿主函数下标越出 `Unit::hosts`",
+            ));
+        };
+        let Some(host) = self.hosts.get(*name).cloned() else {
+            return Err(self.err(
+                f,
+                ip,
+                ErrorKind::HostError,
+                format!("宿主函数 `{name}` 没有注册（`Vm::register`）"),
+            ));
+        };
+        let args: Vec<Value> = self.stack[base..base + argc].to_vec();
+        host(self, &args)
+    }
+
     fn call_builtin(
         &mut self,
         unit: &Unit,
@@ -1437,7 +1742,7 @@ impl Vm {
         match b {
             Builtin::Print => {
                 let v = self.stack[base].clone();
-                let text = self.display(&v);
+                let text = self.display_fmt(unit, &v);
                 println!("{text}");
                 Ok(Value::None)
             }
@@ -1445,7 +1750,7 @@ impl Vm {
             // `to_string(v)`：和 `print` 共用一套渲染，省得两边不一致。
             Builtin::ToStr => {
                 let v = self.stack[base].clone();
-                let text = self.display(&v);
+                let text = self.display_fmt(unit, &v);
                 let r = self.intern(&text);
                 Ok(Value::Str(r))
             }
@@ -1585,7 +1890,7 @@ impl Vm {
                 format!("`{who}` 需要 type 参数，实际是 {:?}", self.stack[base].kind()),
             ));
         };
-        unit.type_at(t.0).ok_or_else(|| {
+        unit.type_by_id(t.0).ok_or_else(|| {
             self.err(
                 f,
                 ip,
@@ -1818,6 +2123,11 @@ impl Vm {
     }
 
     fn render(&self, v: &Value, quoted: bool) -> String {
+        self.render_at(v, quoted, 0)
+    }
+
+    /// `render` 带深度：自引用容器（`a.push(a)`）否则会一路递归到栈溢出。
+    fn render_at(&self, v: &Value, quoted: bool, depth: u32) -> String {
         match v {
             Value::None => "None".into(),
             Value::Bool(b) => b.to_string(),
@@ -1832,8 +2142,11 @@ impl Vm {
                 }
             }
             Value::Array(r) => match self.arrays.get(*r) {
+                Some(items) if depth >= CONTAINER_MAX_DEPTH => {
+                    format!("[…{} 项]", items.len())
+                }
                 Some(items) => {
-                    let inner: Vec<String> = items.iter().map(|i| self.render(i, true)).collect();
+                    let inner: Vec<String> = items.iter().map(|i| self.render_at(i, true, depth + 1)).collect();
                     format!("[{}]", inner.join(", "))
                 }
                 None => "<array?>".into(),
@@ -1850,10 +2163,19 @@ impl Vm {
             },
             // 打印按插入顺序：`{"a": 1, "b": 2}`。删过的空洞自然被跳过。
             Value::Dict(r) => match self.dicts.get(*r) {
+                Some(d) if depth >= CONTAINER_MAX_DEPTH => {
+                    format!("{{…{} 项}}", d.len())
+                }
                 Some(d) => {
                     let inner: Vec<String> = d
                         .iter()
-                        .map(|(k, v)| format!("{}: {}", self.render(k, true), self.render(v, true)))
+                        .map(|(k, v)| {
+                            format!(
+                                "{}: {}",
+                                self.render_at(k, true, depth + 1),
+                                self.render_at(v, true, depth + 1)
+                            )
+                        })
                         .collect();
                     format!("{{{}}}", inner.join(", "))
                 }

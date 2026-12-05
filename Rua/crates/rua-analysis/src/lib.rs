@@ -465,6 +465,49 @@ pub struct ModuleExports {
 }
 
 impl ExternalSymbols {
+    /// 声明一个宿主函数：名字 + 参数个数，其余一律"未标注"。
+    ///
+    /// `ty = None` / `ret = None` 在这里是**故意的**：宿主函数的签名由嵌入方
+    /// 自己保证，语言侧不该替它编一份类型出来 —— 编了就会在调用点做静态检查，
+    /// 而那种检查的依据（C 侧的函数指针）语言根本看不到。
+    ///
+    /// 和 `Compiler::with_host` 的分工：这里管**检查**（别报"未知函数"），
+    /// 那边管**发指令**（名字解析成 `call_host`）。两边注册同一个名字。
+    pub fn declare_host_fn(&mut self, name: &str, arity: usize) {
+        self.declare_host_fn_typed(name, arity, None);
+    }
+
+    /// 带返回类型的宿主函数声明。
+    ///
+    /// 不写返回类型 = `any`，那时脚本里要拿它当 `int` 用必须 `as int`
+    /// （ADR-030 的"`any` 进 `T` 要断言"）。宿主函数几乎都有确定的返回类型，
+    /// 写清楚才不用每处都补 `as` —— 这不是放松检查，是把契约从调用点挪到声明点。
+    ///
+    /// 参数类型仍是"未标注"：C 侧怎么校验是嵌入方的事，语言侧不替它编。
+    pub fn declare_host_fn_typed(&mut self, name: &str, arity: usize, ret: Option<&str>) {
+        self.fns.insert(
+            name.to_string(),
+            FnSig {
+                params: (0..arity)
+                    .map(|i| ParamSig {
+                        name: format!("a{i}"),
+                        ty: None,
+                    })
+                    .collect(),
+                ret: ret.map(|name| rua_syntax::ast::TypeRef {
+                    name: name.into(),
+                    nullable: false,
+                    is_dyn: false,
+                    args: Vec::new(),
+                    fn_sig: None,
+                    span: Span::empty(),
+                }),
+                has_body: false,
+                span: Span::empty(),
+            },
+        );
+    }
+
     /// 从 `.ruai` 源码建表。语法是 `.rua` 的子集：只有声明，没有函数体。
     pub fn from_stub_source(src: &str) -> (Self, Vec<Diagnostic>) {
         let (tokens, mut bag) = rua_syntax::Lexer::tokenize(src);

@@ -13,10 +13,10 @@ pub use rua_analysis::{
     LoadOptions, LoadedModule, ModuleGraph, Symbols, Ty, TypeTable,
 };
 pub use rua_bytecode::{disasm, Instr, Op, Unit};
-pub use rua_compile::{CompileCache, Compiler};
+pub use rua_compile::{CompileCache, Compiler, HostSig};
 pub use rua_core::{ErrorKind, ModuleLoader, RuaError, Span, TypeId, Value};
 pub use rua_syntax::{parse_source, Diagnostic, Module, Severity};
-pub use rua_vm::Vm;
+pub use rua_vm::{HostFn, Vm};
 
 mod std_lib;
 pub use std_lib::StdLoader;

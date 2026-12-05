@@ -179,7 +179,7 @@ rua run doc\examples\all.rua
 这份清单是**故意的**，不是待办：
 
 - **标准库只有 `print` / `reflect` / `to_string`**。没有字符串方法、文件、数学、时间。写不了有真实 IO 的程序。
-- **宿主函数注册未实现**。`Vm` 目前只能跑纯脚本，`ruai/` 只能让 `rua check` 看见宿主 trait。
+- **宿主函数要靠嵌入方显式挂**：`Compiler::with_host` 声明名字与参数个数，`Vm::register` 挂实现。语言侧不提供默认实现，也不做类型校验（参数类型归嵌入方）。
 - **没有 JIT**，纯解释执行。
 - 没有泛型、继承、`enum`、`async`、宏、变参。
 - wasm 目标能编译，但运行期有三处会崩（`HashMap::new()`、`std::fs`、`Box::leak`）。

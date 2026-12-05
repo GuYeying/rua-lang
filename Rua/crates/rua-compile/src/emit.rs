@@ -15,9 +15,11 @@ use std::sync::Arc;
 
 use rua_analysis::{AnalyzedProgram, LoadedModule, ModuleGraph, TyRef, TypeTable};
 use rua_bytecode::{
-    call_builtin, unit::LineEntry, CompileError, Const, ConstantPool, Function, Instr, Op,
-    SlotType, Unit,
+    call_builtin, call_host, unit::LineEntry, CompileError, Const, ConstantPool, Function, Instr,
+    Op, SlotType, Unit,
 };
+
+use crate::HostSig;
 use rua_syntax::ast::{
     BinOp, Block, Expr, ExprKind, FnDecl, MatchArm, Path, Pattern, PatternKind, Stmt, UnOp,
 };
@@ -96,6 +98,22 @@ impl FnIndex {
 
 /// 编译整个模块（单模块入口，保持既有行为）。
 pub fn compile_program(program: &AnalyzedProgram) -> Result<Unit, CompileError> {
+    compile_program_with(program, &[])
+}
+
+/// 带宿主函数表的单模块编译。
+///
+/// `hosts` 里的名字在调用点会被解析成 `call_host`（`aux` 带 [`HOST_BIT`]），
+/// 运行期由 `Vm::register` 挂上的实现接住。名字表**顺序即编号**，所以它同时
+/// 决定 `Unit::hosts`。
+pub fn compile_program_with(
+    program: &AnalyzedProgram,
+    host_sigs: &[HostSig],
+) -> Result<Unit, CompileError> {
+    let hosts: Vec<&'static str> = host_sigs
+        .iter()
+        .map(|h| &*Box::leak(h.name.clone().into_boxed_str()))
+        .collect();
     // 1. 收集有函数体的函数；impl 方法按 `Type::method` 命名（与类型标注表一致）
     let mut decls: Vec<(String, &FnDecl, bool)> = Vec::new();
     for item in &program.module.items {
@@ -150,6 +168,7 @@ pub fn compile_program(program: &AnalyzedProgram) -> Result<Unit, CompileError> 
             &names,
             &program.symbols,
             &program.symbols.aliases,
+            host_sigs,
         )?;
         let base = decls.len() + lambda_buffer.len();
         for (cidx, k) in fixups {
@@ -167,6 +186,7 @@ pub fn compile_program(program: &AnalyzedProgram) -> Result<Unit, CompileError> 
         functions,
         symbols: names.into_vec(),
         types: types.descs,
+        hosts,
     })
 }
 
@@ -193,6 +213,18 @@ fn intern_builtin_methods(names: &mut crate::types::Names) {
 }
 
 pub fn compile_graph(graph: &ModuleGraph) -> Result<Unit, CompileError> {
+    compile_graph_with(graph, &[])
+}
+
+/// 带宿主函数表的全程序编译（见 [`compile_program_with`]）。
+pub fn compile_graph_with(
+    graph: &ModuleGraph,
+    host_sigs: &[HostSig],
+) -> Result<Unit, CompileError> {
+    let hosts: Vec<&'static str> = host_sigs
+        .iter()
+        .map(|h| &*Box::leak(h.name.clone().into_boxed_str()))
+        .collect();
     struct Job<'a> {
         qualified: String,
         decl: &'a FnDecl,
@@ -294,6 +326,7 @@ pub fn compile_graph(graph: &ModuleGraph) -> Result<Unit, CompileError> {
             &names,
             &job.module.symbols,
             &job.module.symbols.aliases,
+            host_sigs,
         )?;
         // 回填匿名函数的真实下标：具名函数占 `0..jobs.len()`，其余按出现顺序排在后面
         let base = jobs.len() + lambda_buffer.len();
@@ -313,9 +346,11 @@ pub fn compile_graph(graph: &ModuleGraph) -> Result<Unit, CompileError> {
         functions,
         symbols: names.into_vec(),
         types: types.descs,
+        hosts,
     })
 }
 
+#[allow(clippy::too_many_arguments)] // 编译上下文本来就是一组只读引用，打包成结构体只是搬家
 fn compile_fn<'a>(
     name: &str,
     decl: &FnDecl,
@@ -326,8 +361,9 @@ fn compile_fn<'a>(
     names: &'a crate::types::Names,
     symbols: &'a rua_analysis::Symbols,
     aliases: &'a HashMap<String, rua_analysis::TypeAliasInfo>,
+    host_sigs: &'a [HostSig],
 ) -> Result<(Function, Vec<Function>, Vec<(u32, usize)>), CompileError> {
-    let mut c = FnCompiler::new(index, types, names, symbols, aliases);
+    let mut c = FnCompiler::new(index, types, names, symbols, aliases, host_sigs);
     c.fn_name = name.to_string();
     c.types_table = Some(types_table);
     // `?` 只管可空（`T?` / `any?`）：它是"没有值就提前退出"，`Result` 是普通
@@ -446,6 +482,9 @@ struct FnCompiler<'a> {
     ret_try_ok: bool,
     /// 本函数的返回类型（已展开别名）。`Return` 靠它做隐式 `int → float`。
     ret_ty: TyRef,
+    /// 宿主函数表（名字 + 参数个数）。编译期只做名字解析和参数个数检查，
+    /// 实现挂在 `Vm` 上 —— 后端不需要知道宿主那边长什么样。
+    hosts: &'a [HostSig],
     /// 本函数里出现的匿名函数编译结果（ADR-008）。由 `compile_fn` 收集，
     /// 统一 append 到函数表尾部。
     lambdas: Vec<Function>,
@@ -460,6 +499,7 @@ impl<'a> FnCompiler<'a> {
         names: &'a crate::types::Names,
         symbols: &'a rua_analysis::Symbols,
         aliases: &'a HashMap<String, rua_analysis::TypeAliasInfo>,
+        hosts: &'a [HostSig],
     ) -> Self {
         Self {
             index,
@@ -467,6 +507,7 @@ impl<'a> FnCompiler<'a> {
             names,
             symbols,
             aliases,
+            hosts,
             fn_name: String::new(),
             types_table: None,
             code: Vec::new(),
@@ -828,6 +869,52 @@ impl<'a> FnCompiler<'a> {
     ///
     /// `pass_jumps` 是提前成功的出口（`as T?` 的 `None` 分支：值合法，跳过类型检查
     /// 直接到末尾），和正常路径的 `Jump` 一起补到 panic 之后。
+    /// 逐层验证一个数组的每个元素，直到最内层的标量。
+    ///
+    /// `array<array<int>>` 要扫两层：外层每个元素是数组，里层每个元素是 int。
+    /// 失败跳转收进 `fails`，由调用方的 `assert_tail` 统一 patch 到同一个 panic 块。
+    /// 只有容器需要递归；标量那一层的 `IsType` 在这里做，调用方不必再管。
+    fn elem_checks(
+        &mut self,
+        val: u8,
+        ty: &rua_analysis::Ty,
+        fails: &mut Vec<usize>,
+        sp: Span,
+    ) -> Result<(), CompileError> {
+        let rua_analysis::Ty::ArrayOf(inner) = ty else {
+            return Ok(());
+        };
+        let i = self.alloc()?;
+        self.load_const(i, Const::Int(0), sp);
+        let one = self.alloc()?;
+        self.load_const(one, Const::Int(1), sp);
+        let len = self.alloc()?;
+        self.emit(Instr::three(Op::ArrayLen, len, val, 0), sp);
+        let top = self.here();
+        let cond = self.alloc()?;
+        self.emit(Instr::three(Op::Lt, cond, i, len), sp);
+        let done = self.jump(Op::JumpIfNot, cond, sp);
+        let item = self.alloc()?;
+        self.emit(Instr::three(Op::ArrayGet, item, val, i), sp);
+
+        // 元素的外层类型：嵌套容器只断言"是数组"，具体内层由递归负责
+        let tid = match &**inner {
+            rua_analysis::Ty::ArrayOf(_) => rua_analysis::Ty::Array.type_id(),
+            t => t.type_id(),
+        };
+        let ok = self.alloc()?;
+        self.emit(Instr::new(Op::IsType, ok, item, 0, tid), sp);
+        fails.push(self.jump(Op::JumpIfNot, ok, sp));
+        self.elem_checks(item, inner, fails, sp)?;
+
+        self.emit(Instr::three(Op::Add, i, i, one), sp);
+        let back = self.jump(Op::Jump, 0, sp);
+        // 循环回边是向后跳，`patch` 只会补"跳到当前位置"
+        self.code[back].aux = (top as i32 - (back as i32 + 1)) as u32;
+        self.patch(done);
+        Ok(())
+    }
+
     fn assert_tail(
         &mut self,
         src: u8,
@@ -1580,34 +1667,14 @@ impl<'a> FnCompiler<'a> {
 
                     // `as array<T>`：外层过了还要逐个验元素，否则 `array<int>` 和
                     // `array<string>` 编出来一模一样（元素类型被静默丢掉）。
+                    // 嵌套容器要**逐层**验 —— `array<array<int>>` 只验"元素是数组"
+                    // 等于没验内层，静态类型给出的 `g[1][0]: int` 就是假承诺。
                     //
-                    // 用**现有指令**拼一个内联循环，不加新操作码 —— 主循环体积是
+                    // 用**现有指令**拼内联循环，不加新操作码 —— 主循环体积是
                     // 性能项（M3.6 两次实证），为一条冷路径加分支不值。
                     // 代价是 O(n)：`as array` 是 O(1)，`as array<int>` 是整段扫描，
-                    // 和 `.iter().all()` 一个量级。写哪个由调用方选。
-                    if let rua_analysis::Ty::ArrayOf(elem) = &target.ty {
-                        let etid = elem.type_id();
-                        let i = self.alloc()?;
-                        self.load_const(i, Const::Int(0), e.span);
-                        let one = self.alloc()?;
-                        self.load_const(one, Const::Int(1), e.span);
-                        let len = self.alloc()?;
-                        self.emit(Instr::three(Op::ArrayLen, len, s, 0), e.span);
-                        let top = self.here();
-                        let cond = self.alloc()?;
-                        self.emit(Instr::three(Op::Lt, cond, i, len), e.span);
-                        let done = self.jump(Op::JumpIfNot, cond, e.span);
-                        let item = self.alloc()?;
-                        self.emit(Instr::three(Op::ArrayGet, item, s, i), e.span);
-                        let ok_item = self.alloc()?;
-                        self.emit(Instr::new(Op::IsType, ok_item, item, 0, etid), e.span);
-                        fails.push(self.jump(Op::JumpIfNot, ok_item, e.span));
-                        self.emit(Instr::three(Op::Add, i, i, one), e.span);
-                        let back = self.jump(Op::Jump, 0, e.span);
-                        // 循环回边是向后跳，`patch` 只会补"跳到当前位置"
-                        self.code[back].aux = (top as i32 - (back as i32 + 1)) as u32;
-                        self.patch(done);
-                    }
+                    // 嵌套再乘一层。写哪个由调用方选。
+                    self.elem_checks(s, &target.ty, &mut fails, e.span)?;
 
                     // 收尾交给共用的 `assert_tail`：交原值、失败 panic。
                     let msg = format!("`as` 断言失败：这个值不是 {}", target.ty.display());
@@ -1624,7 +1691,14 @@ impl<'a> FnCompiler<'a> {
                 let k = self.lambdas.len();
                 let lname = format!("{}::__lambda_{k}", self.fn_name);
                 let mut sub =
-                    FnCompiler::new(self.index, self.types, self.names, self.symbols, self.aliases);
+                    FnCompiler::new(
+                        self.index,
+                        self.types,
+                        self.names,
+                        self.symbols,
+                        self.aliases,
+                        self.hosts,
+                    );
                 sub.fn_name = lname.clone();
                 sub.scope();
                 for p in params {
@@ -1921,6 +1995,28 @@ impl<'a> FnCompiler<'a> {
                     Instr::new(Op::Call, dst, args.len() as u8, 0, idx as u32),
                     span,
                 );
+                return Ok(());
+            }
+            // 宿主函数：编译期只知道名字和参数个数，实现挂在 `Vm` 上。
+            // 排在 `resolve` 之后 —— 脚本自己定义了同名函数就以脚本为准，
+            // 否则"注册一个宿主函数"会悄悄改掉已有程序的行为。
+            if path.segments.len() == 1
+                && let Some(hi) = self.hosts.iter().position(|h| h.name == path.last())
+            {
+                let sig = &self.hosts[hi];
+                if sig.arity != args.len() {
+                    return Err(CompileError::new(format!(
+                        "宿主函数 `{}` 需要 {} 个参数，实际传了 {}",
+                        sig.name,
+                        sig.arity,
+                        args.len()
+                    )));
+                }
+                for a in args {
+                    let v = self.expr(a)?;
+                    debug_assert_eq!(v, self.next - 1);
+                }
+                self.emit(call_host(dst, args.len() as u8, hi as u32), span);
                 return Ok(());
             }
             // 内建只认裸名：`a::print` 这种写法没有意义

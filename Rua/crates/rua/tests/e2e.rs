@@ -1452,7 +1452,7 @@ fn mod_groups_functions_and_allows_inner_calls() {
     let src = "\
 mod math {
     fn double(x: int) -> int { x * 2 }
-    pub fn quad(x: int) -> int { double(double(x)) }
+    fn quad(x: int) -> int { double(double(x)) }
 }
 
 fn main() -> int {
@@ -1466,7 +1466,7 @@ fn main() -> int {
 fn mod_holds_struct_and_impl() {
     let src = "\
 mod geo {
-    pub struct Point { x: int, y: int }
+    struct Point { x: int, y: int }
     impl Point {
         fn sum(self) -> int { self.x + self.y }
     }
@@ -1484,8 +1484,8 @@ fn main() -> int {
 fn mod_nests() {
     let src = "\
 mod a {
-    pub mod b {
-        pub fn deep() -> int { 42 }
+    mod b {
+        fn deep() -> int { 42 }
     }
 }
 
@@ -2439,8 +2439,8 @@ fn mod_inner_type_shadows_outer() {
 struct Point { y: int }
 
 mod a {
-    pub struct Point { x: int }
-    pub fn mk() -> Point { Point { x: 7 } }
+    struct Point { x: int }
+    fn mk() -> Point { Point { x: 7 } }
 }
 
 fn main() -> int {
@@ -2911,7 +2911,7 @@ fn enum_or_pattern_binding_is_rejected() {
 fn qualified_variant_path_works() {
     let src = r#"
 mod m {
-    pub enum E { A, B(int) }
+    enum E { A, B(int) }
 }
 fn main() -> int {
     let a = m::E::A;
@@ -3040,3 +3040,324 @@ fn enum_duplicate_variant_is_reported() {
     assert!(msg.contains("重复定义"), "{msg}");
 }
 
+// ---------------------------------------------------------------- 宿主函数（Vm::register）
+
+/// 带宿主函数声明编译：检查与发指令两边都要知道这个名字。
+fn unit_with_hosts(src: &str, hosts: &[(&str, usize, &str)]) -> std::sync::Arc<rua::Unit> {
+    let mut ext = rua::ExternalSymbols::default();
+    for (name, arity, ret) in hosts {
+        ext.declare_host_fn_typed(name, *arity, Some(ret));
+    }
+    let program = rua::analyze_source_with(src, &ext);
+    assert!(
+        program.is_clean(),
+        "分析阶段不该有错：{:?}",
+        program
+            .diagnostics
+            .iter()
+            .map(|d| d.message.clone())
+            .collect::<Vec<_>>()
+    );
+    let mut cc = Compiler::new(Box::new(MemoryLoader::new(Vec::new())));
+    for (name, arity, _) in hosts {
+        cc = cc.with_host(*name, *arity);
+    }
+    cc.compile(&program)
+        .unwrap_or_else(|e| panic!("编译失败：{}", e.message))
+}
+
+#[test]
+fn host_function_runs_and_returns() {
+    let src = r#"
+fn main() -> int {
+    let a = host_add(2, 3);
+    print(host_echo("hi"));
+    a
+}
+"#;
+    let unit = unit_with_hosts(src, &[("host_add", 2, "int"), ("host_echo", 1, "string")]);
+    let mut vm = Vm::new();
+    assert!(!vm.has_host("host_add"));
+    vm.register("host_add", |_vm, args: &[Value]| match args {
+        [Value::Int(a), Value::Int(b)] => Ok(Value::Int(a + b)),
+        _ => Err(rua::RuaError::new(
+            rua::ErrorKind::TypeMismatch,
+            "host_add 需要两个 int",
+            rua::Span::empty(),
+        )),
+    });
+    vm.register("host_echo", |vm: &mut Vm, args: &[Value]| {
+        let text = vm.host_text(&args[0]).unwrap_or("?").to_string();
+        Ok(vm.host_string(&format!("<{text}>")))
+    });
+    assert!(vm.has_host("host_add"));
+    let v = vm.call(&unit, "main").expect("宿主函数调用不该报错");
+    assert!(matches!(v, Value::Int(5)), "期望 5，实际 {v:?}");
+}
+
+#[test]
+fn unregistered_host_function_is_a_runtime_error() {
+    let src = r#"
+fn main() -> int {
+    host_add(1, 2)
+}
+"#;
+    let unit = unit_with_hosts(src, &[("host_add", 2, "int")]);
+    let mut vm = Vm::new();
+    let e = vm.call(&unit, "main").expect_err("没注册就该报错");
+    assert!(e.message.contains("host_add"), "错误里要带名字：{}", e.message);
+}
+
+#[test]
+fn host_function_arity_is_checked_at_compile_time() {
+    let mut ext = rua::ExternalSymbols::default();
+    ext.declare_host_fn("host_add", 2);
+    let program = rua::analyze_source_with("fn main() -> int { host_add(1, 2, 3) }", &ext);
+    assert!(!program.is_clean(), "三个实参不该通过");
+}
+
+// ------------------------------------------------ 本轮四类收紧（ADR-032）的回归
+
+/// `array` → `array<T>` 隐式传参要报错：`array` 的元素类型未知，放进去等于
+/// 让 `take` 里的每个 `xs[i] + 1` 都可能撞运行期类型错。
+#[test]
+fn bare_array_cannot_slip_into_array_of_t() {
+    let src = "\
+fn take(a: array<int>) -> int { a.len() }
+fn main() -> int {
+    let b: array = [1, 2];
+    take(b)
+}
+";
+    let err = compile_err(src);
+    assert!(err.contains("元素类型未知"), "实际：{err}");
+    assert!(err.contains("as array<int>"), "错误里要给出修法：{err}");
+}
+
+/// 反向仍然通：`array<int>` 进 `array` 是安全的（只丢标注，不丢元素类型）。
+#[test]
+fn array_of_t_still_widens_to_bare_array() {
+    let src = "\
+fn show(a: array) -> int { a.len() }
+fn main() -> int {
+    let xs: array<int> = [1, 2];
+    show(xs)
+}
+";
+    assert_eq!(run_int(src), 2);
+}
+
+/// `as array<array<int>>` 要验到最里层 —— 以前只验外层 `array`，
+/// `[[1], ["s"]]` 能一路过到 `g[1][0] + 1` 才炸，报错位置离现场很远。
+#[test]
+fn as_nested_array_checks_inner_level() {
+    let src = "\
+fn main() -> int {
+    let x: any = [[1], [\"s\"]];
+    let g = x as array<array<int>>;
+    g.len()
+}
+";
+    let unit = unit_of(src);
+    let mut vm = Vm::new();
+    let e = vm.call(&unit, "main").unwrap_err();
+    assert!(
+        e.message.contains("不是 array<array<int>>"),
+        "实际：{}",
+        e.message
+    );
+}
+
+#[test]
+fn as_nested_array_passes_on_clean_data() {
+    let src = "\
+fn main() -> int {
+    let x: any = [[1], [2]];
+    let g = x as array<array<int>>;
+    g[1][0]
+}
+";
+    assert_eq!(run_int(src), 2);
+}
+
+/// struct 的 `==` 是逐字段，不是比引用。同一份字面量写两次就该相等 ——
+/// 否则 `p == P { x: 1 }` 永远是 false，而语法上看不出哪里错。
+#[test]
+fn struct_equality_is_field_wise() {
+    let src = "\
+struct P { x: int, s: string }
+fn main() -> bool {
+    let a = P { x: 1, s: \"a\" };
+    let b = P { x: 1, s: \"a\" };
+    let c = P { x: 2, s: \"a\" };
+    print(a == b);
+    print(a == c);
+    print(a != c);
+    print(a == a);
+    a == b
+}
+";
+    let (_, v) = run_src(src);
+    assert!(matches!(v, Value::Bool(true)), "实际 {v:?}");
+}
+
+#[test]
+fn array_equality_compares_elements() {
+    let src = "\
+fn main() -> bool {
+    print([1, 2] == [1, 2]);
+    print([1, 2] == [1, 3]);
+    [1, 2] == [1, 2]
+}
+";
+    let (_, v) = run_src(src);
+    assert!(matches!(v, Value::Bool(true)), "实际 {v:?}");
+}
+
+/// 自引用结构不能让 `==` 或 `print` 无限递归：深度到顶就退回引用比较。
+#[test]
+fn self_referential_values_do_not_hang() {
+    let src = "\
+struct Node { next: any? }
+fn main() -> int {
+    let a = Node { next: None };
+    let b = Node { next: None };
+    a.next = b;
+    b.next = a;
+    print(a == b);
+    print(a == a);
+    print(a);
+    0
+}
+";
+    let (_, v) = run_src(src);
+    assert!(matches!(v, Value::Int(0)), "实际 {v:?}");
+}
+
+/// 内联 `mod` 里的 `pub` 不起作用（展平后没有独立的可见性边界），
+/// 现在直接报错而不是静默无效果。
+#[test]
+fn inline_mod_pub_fn_is_rejected() {
+    let err = compile_err("\
+mod m { pub fn f() -> int { 1 } }
+fn main() -> int { m::f() }
+");
+    assert!(err.contains("内联 `mod` 不支持 `pub`"), "实际：{err}");
+}
+
+#[test]
+fn inline_mod_pub_mod_is_rejected() {
+    let err = compile_err("\
+mod a { pub mod b { fn deep() -> int { 1 } } }
+fn main() -> int { 0 }
+");
+    assert!(err.contains("内联 `mod` 不支持 `pub`"), "实际：{err}");
+}
+
+/// 动态类型下 `print` / `to_string` / 插值都要走 `Display`：
+/// `let o: any = p; print(o)` 以前打 `<P#0>`。
+#[test]
+fn display_works_through_any() {
+    let src = "\
+struct P { x: int }
+impl Display for P {
+    fn fmt(self) -> string { \"P({self.x})\" }
+}
+fn main() -> string {
+    let p = P { x: 1 };
+    let o: any = p;
+    print(o);
+    print(to_string(o));
+    print(\"v={o}\");
+    print([p]);
+    to_string(o)
+}
+";
+    let (_, v) = run_src(src);
+    match v {
+        Value::Str(_) => {}
+        other => panic!("期望 string，实际 {other:?}"),
+    }
+}
+
+/// `fmt` 里 `print(self)` 是无限递归：撞到深度上限要停，不能把进程打崩。
+#[test]
+fn display_recursion_is_capped() {
+    let src = "\
+struct P { x: int }
+impl Display for P {
+    fn fmt(self) -> string { \"P{self}\" }
+}
+fn main() -> int {
+    let p = P { x: 1 };
+    print(p);
+    0
+}
+";
+    let (_, v) = run_src(src);
+    assert!(matches!(v, Value::Int(0)), "实际 {v:?}");
+}
+
+// ---------------------------------------------------------------- descriptor interner（ADR-032）
+
+/// 类型表里按名字取 `type_id`（`Result` 也在表里，不能按下标）。
+fn type_id_of(unit: &rua::Unit, short: &str) -> u32 {
+    unit.types
+        .iter()
+        .find(|d| {
+            let name = unit.symbol(d.name);
+            name == short || name.ends_with(&format!("::{short}"))
+        })
+        .unwrap_or_else(|| panic!("类型表里没有 `{short}`"))
+        .type_id
+        .0
+}
+
+/// 同一个类型在两次编译之间必须拿到同一个 `type_id` —— 热重载的全部前提。
+#[test]
+fn type_id_is_stable_across_recompiles() {
+    let src = "\
+struct Player { hp: int, mp: int }
+fn main() -> int { Player { hp: 1, mp: 2 }.hp }
+";
+    let a = unit_of(src);
+    let b = unit_of(src);
+    assert_eq!(
+        type_id_of(&a, "Player"),
+        type_id_of(&b, "Player"),
+        "同一个类型两次编译拿到不同 type_id，热重载后 match 会全部落空"
+    );
+}
+
+/// 布局变了就是另一个类型：新编号，旧的还留在登记簿里给老对象用。
+#[test]
+fn different_layout_gets_a_new_type_id() {
+    let a = unit_of("struct Player { hp: int }\nfn main() -> int { 0 }");
+    let b = unit_of("struct Player { hp: int, mp: int }\nfn main() -> int { 0 }");
+    assert_ne!(type_id_of(&a, "Player"), type_id_of(&b, "Player"));
+}
+
+/// 方法表顺序不同也不复用：`MethodDesc.func` 是 Unit 内下标，
+/// 当成同一个类型会让 `p.method()` 静默调到别的函数上。
+#[test]
+fn different_method_table_gets_a_new_type_id() {
+    let one = unit_of("\
+struct P { x: int }
+impl P { fn a(self) -> int { self.x } }
+fn main() -> int { 0 }
+");
+    let two = unit_of("\
+struct P { x: int }
+impl P { fn b(self) -> int { self.x } }
+fn main() -> int { 0 }
+");
+    assert_ne!(type_id_of(&one, "P"), type_id_of(&two, "P"));
+}
+
+/// 编号不能落进内建段（`0x100..0x110`）：`IsType` 会把用户类型当成内置类型。
+#[test]
+fn user_type_ids_stay_out_of_the_builtin_range() {
+    let unit = unit_of("struct P { x: int }\nfn main() -> int { 0 }");
+    let id = type_id_of(&unit, "P");
+    assert!(id >= 0x1000, "实际 {id}");
+}

@@ -128,6 +128,28 @@ pub fn call_builtin(dst: u8, argc: u8, b: Builtin) -> Instr {
     Instr::new(Op::Call, dst, argc, 0, BUILTIN_BIT | b as u32)
 }
 
+/// 宿主函数位：和 `BUILTIN_BIT` 同时置位，低 28 位是宿主函数下标。
+///
+/// 为什么不复用内建编号：内建是**语言**的一部分，编号写死在
+/// [`Builtin::from_index`] 里；宿主函数是**嵌入方**注入的，数量和顺序都不由
+/// 语言决定。分两个 bit，两边各自演进，谁加东西都不会撞上对方的编号。
+pub const HOST_BIT: u32 = 0x4000_0000;
+
+/// 构造一条"调用宿主函数"的 `Call`。`idx` 是 `Unit::hosts` 的下标。
+pub fn call_host(dst: u8, argc: u8, idx: u32) -> Instr {
+    Instr::new(Op::Call, dst, argc, 0, BUILTIN_BIT | HOST_BIT | idx)
+}
+
+/// 这条 `Call` 是不是宿主函数。
+pub const fn is_host(aux: u32) -> bool {
+    aux & BUILTIN_BIT != 0 && aux & HOST_BIT != 0
+}
+
+/// 宿主函数在 `Unit::hosts` 里的下标。非宿主函数时返回值无意义。
+pub const fn host_index(aux: u32) -> u32 {
+    aux & !BUILTIN_BIT & !HOST_BIT
+}
+
 /// 判定 + 拆解 `Call` 的 `aux`。
 pub fn decode_callee(aux: u32) -> (bool, u32) {
     (aux & BUILTIN_BIT != 0, aux & !BUILTIN_BIT)
@@ -151,5 +173,16 @@ mod tests {
         let (is_builtin, idx) = decode_callee(7);
         assert!(!is_builtin);
         assert_eq!(idx, 7);
+    }
+
+    #[test]
+    fn host_call_does_not_collide_with_builtins() {
+        let i = call_host(3, 2, 5);
+        assert!(is_host(i.aux));
+        assert_eq!(host_index(i.aux), 5);
+        // 编号位互不污染：同一个 aux 不能被当成内建
+        assert!(!is_host(call_builtin(3, 2, Builtin::Print).aux));
+        // 编号位填满也不能把 HOST_BIT 顶掉（HOST_BIT 落在 BUILTIN_BIT 之外）
+        assert!(is_host(call_host(1, 0, 0x0fff_ffff).aux));
     }
 }

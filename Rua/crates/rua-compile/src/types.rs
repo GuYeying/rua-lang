@@ -8,6 +8,8 @@
 //! 换来的是"热重载时旧对象不会读错字段"。
 
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::{LazyLock, Mutex};
 
 use rua_bytecode::CompileError;
 use rua_core::descriptor::{
@@ -165,6 +167,67 @@ impl Types {
     }
 }
 
+/// 用户类型的 `type_id` 起点。`0x100` 段是内建（见 [`rua_analysis::Ty::type_id`]），
+/// 从 `0x1000` 起留出足够距离 —— 进程里累加上千个类型也不会撞上内建。
+const FIRST_USER_TYPE_ID: u32 = 0x1000;
+
+/// 进程级类型号登记簿（ADR-032）。
+///
+/// **为什么必须有它**：热重载时新版 `Unit` 重新编译，如果 `type_id` 从 0 重发，
+/// `Player` 会拿到一个新编号；而老对象还说自己"是 3"，新代码说 `Player` 是 4
+/// —— `match`、`has`、`as` 全部落空。症状是"重载后血条消失了"，但报错位置离
+/// 真正的原因很远。
+///
+/// **登记的是编号，不是 descriptor 本身**：descriptor 里的 `name` / `FieldDesc.name`
+/// / `MethodDesc.name` 都是 `SymbolId` —— **本次编译符号表的下标**。把旧
+/// descriptor 整个复用过来，`unit.symbol(..)` 在新 `Unit` 上就会读出别的名字，
+/// 字段查找全乱。所以命中也重新建一份（用自己的符号表），只继承 `type_id`：
+/// 地址变了没人依赖地址，编号稳定就够。
+///
+/// **键为什么带方法表指纹**：`MethodDesc.func` 是 `Unit` 内函数下标。两个程序里
+/// 同名同布局的类型如果方法顺序不同，把它们当成同一个类型会让 `p.method()`
+/// 调到别的函数上 —— 那比重新发号更糟（静默调错）。
+/// 登记簿的键：`(全限定名, 布局哈希, 方法表指纹) → type_id`。
+type TypeIdKey = (String, u64, u64);
+
+static TYPE_IDS: LazyLock<Mutex<HashMap<TypeIdKey, u32>>> =
+    LazyLock::new(Default::default);
+
+/// 进程级类型号。单次编译时行为与"从 0 递增"完全等价：每个类型首次出现即
+/// 分配，命中登记簿的复用旧号。
+static NEXT_TYPE_ID: AtomicU32 = AtomicU32::new(FIRST_USER_TYPE_ID);
+
+/// 取这个类型的 `type_id`：登记过就用旧的，没登记才发新号。
+///
+/// "查 + 发号 + 登记"整段在锁内：否则两个线程可能各发一个号给同一个类型，
+/// 正是这套机制要消灭的那种不一致。
+fn intern_type_id(key: TypeIdKey) -> u32 {
+    let mut table = TYPE_IDS.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(&id) = table.get(&key) {
+        return id;
+    }
+    let id = NEXT_TYPE_ID.fetch_add(1, Ordering::Relaxed);
+    table.insert(key, id);
+    id
+}
+
+/// 方法表指纹：按顺序算"名字 + has_self"。函数下标**不进**指纹 ——
+/// 那正是可能错位的东西，而顺序一致时下标自然一致。
+fn methods_fingerprint(ms: &[MethodDesc], names: &Names) -> u64 {
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    for m in ms {
+        if let Some(n) = names.name_of(m.name) {
+            for b in n.as_bytes().iter().chain(b"\0") {
+                h ^= *b as u64;
+                h = h.wrapping_mul(0x1000_0000_01b3);
+            }
+        }
+        h ^= m.has_self as u64;
+        h = h.wrapping_mul(0x1000_0000_01b3);
+    }
+    h
+}
+
 /// 布局哈希：字段名 + 顺序 + 标注。
 ///
 /// v1 只算不校验（热重载还没做），但字段一旦进表就再也改不了算法，
@@ -234,9 +297,9 @@ pub fn build(
     let mut names = Names::default();
     let mut descs: Vec<&'static ClassDescriptor> = Vec::new();
     let mut index: HashMap<String, usize> = HashMap::new();
-    // 用户类型的 type_id = 在 `descs` 里的下标（反射靠这个下标直接取
-    // descriptor）。内建类型住在 `0x100` 段，见 `Ty::type_id()`。
-    let mut next_type_id = 0u32;
+    // 用户类型的 `type_id` 由进程级计数器发（ADR-032），**不再等于 `descs` 下标**。
+    // 两者的分工：`NewObject` 的 `aux` 是本次编译的下标，`IsType` / `reflect.*`
+    // 的 `type_id` 是全局编号；`Unit::type_at` 按下标取，`Unit::type_by_id` 按编号取。
 
     // 全程序 impl 表：类型全名 → [(方法名, 全局下标, 是否带 self)]
     //
@@ -436,12 +499,15 @@ pub fn build(
             })
             .unwrap_or_default();
 
+        let layout = layout_hash(&raw);
+        let shapes = methods_fingerprint(&ms, &names);
+        let type_id = intern_type_id((full.clone(), layout, shapes));
         let desc = ClassDescriptor {
-            type_id: TypeId(next_type_id),
+            type_id: TypeId(type_id),
             kind,
             name: names.intern(&full),
             size: (fields.len() as u32) * 16,
-            layout_hash: layout_hash(&raw),
+            layout_hash: layout,
             module: ModuleId(mi as u32),
             fields: Box::leak(fields.into_boxed_slice()),
             methods: Box::leak(ms.into_boxed_slice()),
@@ -452,7 +518,6 @@ pub fn build(
             },
             finalizer: NO_FINALIZER,
         };
-        next_type_id += 1;
         descs.push(Box::leak(Box::new(desc)));
     }
 

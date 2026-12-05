@@ -360,6 +360,37 @@ impl<'a> Parser<'a> {
             self.err("`mod` 缺少 `}`", sp);
         }
 
+        // `pub` 在内联 mod 里**没有落点**：展平后项名是 `a::f`，同文件内任何名字
+        // 都能直接调（私有也调得到），跨文件 `use a::f` 又进不来（`a` 里没有 `f`，
+        // 只有 `a::f`）。写它只会让人以为有可见性边界。与其留个空转的关键字，
+        // 不如当场说清楚。
+        if mod_pub {
+            let sp = self.prev_span();
+            self.err(
+                "内联 `mod` 不支持 `pub`：它在编译期被展平成 `a::名字`，没有独立的\
+                 可见性边界。去掉 `pub`；要跨文件复用，把它拆成单独的 `a.rua`",
+                sp,
+            );
+        }
+        for it in &items {
+            let pub_span = match it {
+                Item::Fn(f) if f.is_pub => Some(f.span),
+                Item::Struct(s) if s.is_pub => Some(s.span),
+                Item::Enum(e) if e.is_pub => Some(e.span),
+                Item::Trait(t) if t.is_pub => Some(t.span),
+                Item::TypeAlias(t) if t.is_pub => Some(t.span),
+                _ => None,
+            };
+            if let Some(sp) = pub_span {
+                self.err(
+                    "内联 `mod` 不支持 `pub`：展平后同文件里私有项也能直接调、\
+                     跨文件又 `use` 不进来，`pub` 在这里不起作用。去掉它；\
+                     要跨文件复用，把这个模块拆成单独的文件",
+                    sp,
+                );
+            }
+        }
+
         Some(prefix_items(items, &name, mod_pub))
     }
 
