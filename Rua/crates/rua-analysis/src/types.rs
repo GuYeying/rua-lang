@@ -1522,7 +1522,7 @@ impl FnScope<'_, '_> {
                 let mut out: Option<Ty> = None;
                 for arm in arms {
                     self.push();
-                    self.pattern(&arm.pattern, &s);
+                    self.pattern(&arm.pattern, &s, Some(scrutinee));
                     let t = self.expr(&arm.body);
                     self.pop();
                     out = Some(match out {
@@ -1634,7 +1634,12 @@ impl FnScope<'_, '_> {
         }
     }
 
-    fn pattern(&mut self, p: &rua_syntax::ast::Pattern, scrutinee: &TyRef) {
+    fn pattern(
+        &mut self,
+        p: &rua_syntax::ast::Pattern,
+        scrutinee: &TyRef,
+        src: Option<&Expr>,
+    ) {
         match &p.kind {
             PatternKind::Binding(name) => {
                 self.define(name.clone(), scrutinee.clone(), false, p.span);
@@ -1643,7 +1648,34 @@ impl FnScope<'_, '_> {
             PatternKind::Float(_) => {}
             PatternKind::Str(_) => {}
             PatternKind::Lit(_) => {}
-            PatternKind::Wild | PatternKind::Path(_) => {}
+            PatternKind::Wild => {}
+            // 大写名字在 parser 里是 `Path`：分析层才知道它是 struct 还是"没有枚举"
+            PatternKind::Path(path) => {
+                let name = path.segments.join("::");
+                if self.owner.known.is_struct(&name) {
+                    self.narrow(&TyRef::new(Ty::Named(name)), src, p.span);
+                } else if self.owner.is_known_trait(&name) {
+                    self.owner.diags.push(
+                        Diagnostic::error(
+                            format!("trait `{name}` 当模式要写 `dyn {name}`"),
+                            p.span,
+                        )
+                        .with_note("`dyn Shape` 匹配\"实现了 Shape 的\"；具体类型直接写 `Sq`"),
+                    );
+                } else {
+                    self.owner
+                        .error(format!("`{name}` 不能作为模式：Rua 没有枚举"), p.span);
+                }
+            }
+            // 类型模式（ADR-027）：`int` / `Sq` / `dyn Shape`
+            PatternKind::Type(r) => {
+                let narrowed = TyRef::resolve(r, self.owner.aliases);
+                if r.is_dyn {
+                    // 静态能给具名类型下结论：`match p { dyn Shape => ... }`
+                    self.impl_bound(&r.name, scrutinee, p.span);
+                }
+                self.narrow(&narrowed, src, p.span);
+            }
             // 解构出来的字段按 struct 声明取类型：`match p { P { x, y } => x * 10 + y }`
             // 里 `x` / `y` 就是字段类型。取不到（trait 对象 / 未知类型）才 Dynamic。
             PatternKind::Struct { fields, .. } => {
@@ -1659,15 +1691,30 @@ impl FnScope<'_, '_> {
                         .unwrap_or_else(|| TyRef::new(Ty::Dynamic));
                     match &f.pat {
                         None => self.define(f.name.clone(), ty, false, f.span),
-                        Some(sub) => self.pattern(sub, &ty),
+                        Some(sub) => self.pattern(sub, &ty, None),
                     }
                 }
             }
             PatternKind::Or(alts) => {
+                // 或模式里的类型分支不收窄：`int | string` 收窄成哪个都不对
                 for a in alts {
-                    self.pattern(a, scrutinee);
+                    self.pattern(a, scrutinee, None);
                 }
             }
+        }
+    }
+
+    /// 分支内把简单变量收窄成目标类型（`match v { int => v + 1 }`）。
+    ///
+    /// 只有 scrutinee 是单段变量时才有意义：`match f() { ... }` 里没有可收窄的名字。
+    fn narrow(&mut self, ty: &TyRef, src: Option<&Expr>, span: Span) {
+        if let Some(Expr {
+            kind: ExprKind::Path(path),
+            ..
+        }) = src
+            && path.segments.len() == 1
+        {
+            self.define(path.segments[0].clone(), ty.clone(), false, span);
         }
     }
 

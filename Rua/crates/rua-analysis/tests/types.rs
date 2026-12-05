@@ -771,6 +771,57 @@ fn main() -> int {
     assert!(errors(src).is_empty(), "{:?}", errors(src));
 }
 
+#[test]
+fn type_pattern_narrows_scrutinee() {
+    // `int` 分支里 `v` 就是 int：`let x: int = v` 不该报"类型未知"
+    let src = "\
+fn f(v: any) -> int {
+    match v {
+        int => {
+            let x: int = v;
+            x + 1
+        },
+        _ => 0
+    }
+}
+";
+    assert!(errors(src).is_empty(), "{:?}", errors(src));
+}
+
+#[test]
+fn type_pattern_needs_wildcard() {
+    // 类型空间是开放的（随时能加 struct），类型模式不可能穷尽
+    let src = "\
+fn f(v: any) -> int {
+    match v {
+        int => 1,
+        string => 2
+    }
+}
+";
+    let e = errors(src);
+    assert!(e.iter().any(|m| m.contains("不穷尽")), "{e:?}");
+}
+
+#[test]
+fn trait_pattern_needs_dyn_prefix() {
+    let src = "\
+trait Shape {
+    fn area(self) -> int
+}
+
+fn f(v: any) -> int {
+    match v {
+        Shape => 1,
+        _ => 0
+    }
+}
+";
+    let e = errors(src);
+    assert!(e.iter().any(|m| m.contains("要写 `dyn Shape`")), "{e:?}");
+}
+
+
 
 
 

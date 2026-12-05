@@ -419,6 +419,11 @@ pub enum PatternKind {
     },
     /// `1 | 2 | 3`：任一分支匹配即命中。
     Or(Vec<Pattern>),
+    /// 类型模式：`int` / `Sq` / `dyn Shape`（ADR-027）。
+    ///
+    /// 分支内 scrutinee 收窄成该类型。`dyn Shape` 用 `Implements` 判，
+    /// 其余用 `IsType` 判。
+    Type(TypeRef),
 }
 
 /// struct 解构里的一个字段。

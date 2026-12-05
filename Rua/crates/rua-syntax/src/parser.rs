@@ -1892,6 +1892,13 @@ impl<'a> Parser<'a> {
     }
 
     /// 一个模式，可能是 `A | B | C`（ADR-010）。
+    /// 模式位置上直接当类型用的内建标量名（ADR-027）。
+    ///
+    /// `array`/`dict`/`object`/`function` 不做模式：元素类型未知，匹配了也没法收窄。
+    fn is_scalar_type_name(name: &str) -> bool {
+        matches!(name, "int" | "float" | "string" | "bool" | "number")
+    }
+
     fn parse_pattern(&mut self) -> Option<Pattern> {
         let first = self.parse_pattern_one()?;
         if !self.at_punct(P::Pipe) {
@@ -1914,6 +1921,23 @@ impl<'a> Parser<'a> {
     fn parse_pattern_one(&mut self) -> Option<Pattern> {
         let span = self.span();
         match self.kind().clone() {
+            // `dyn Shape => ...`：能力模式（ADR-027）
+            TokenKind::Keyword(Kw::Dyn) => {
+                self.bump();
+                let (segs, ns) = self.parse_path_segs("trait 名")?;
+                let end = span.to(ns);
+                Some(Pattern {
+                    kind: PatternKind::Type(TypeRef {
+                        name: segs.join("::"),
+                        nullable: false,
+                        is_dyn: true,
+                        args: Vec::new(),
+                        fn_sig: None,
+                        span: end,
+                    }),
+                    span: end,
+                })
+            }
             TokenKind::Ident(name) if name == "_" => {
                 self.bump();
                 Some(Pattern {
@@ -1982,9 +2006,25 @@ impl<'a> Parser<'a> {
                     .is_some_and(|c| c.is_uppercase());
                 let single = path.segments.len() == 1;
                 let kind = if !single || is_variant {
+                    // 大写 / 多段：交给分析层判定是"类型模式"还是"没有枚举"。
+                    // parser 没有符号表，不知道 `Sq` 是 struct 还是 enum 常量。
                     PatternKind::Path(path)
                 } else {
-                    PatternKind::Binding(path.segments.into_iter().next().unwrap_or_default())
+                    let name = path.segments.into_iter().next().unwrap_or_default();
+                    if Self::is_scalar_type_name(&name) {
+                        // `int` / `string` 在模式位置是类型，不是绑定 ——
+                        // 没人会拿这些名字当变量（ADR-027）
+                        PatternKind::Type(TypeRef {
+                            name,
+                            nullable: false,
+                            is_dyn: false,
+                            args: Vec::new(),
+                            fn_sig: None,
+                            span: span.to(end),
+                        })
+                    } else {
+                        PatternKind::Binding(name)
+                    }
                 };
                 Some(Pattern { kind, span: span.to(end) })
             }

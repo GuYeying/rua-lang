@@ -318,7 +318,7 @@ trait Ord { fn cmp(self, other: any) -> int }    // -1 / 0 / 1，永远有结果
 | --- | --- | --- | --- |
 | 1 | `Ty::Never` + `panic` 返回它 + 合流/兼容规则 | — | **已完成**（`20f986e`） |
 | 2 | `dyn` 标注（类型位置）：`impl` → `dyn`，裸 trait 名报错 | — | **已完成** |
-| 3 | 类型模式 → `IsType` / `Implements` | 2 | 待做 |
+| 3 | 类型模式 → `IsType` / `Implements` | 2 | **已完成** |
 | 4 | `has` / `as` 合并 emit，文档改写成糖 | 3 | 待做 |
 | 5 | 删 `reflect::implements`，文档改指 `match` | 3 | 待做 |
 | 6 | 修洞：容器元素查 trait、`impl for int` 拒绝、inherent/trait 同名冲突 | 2 | **已完成**（`af4edd3`） |

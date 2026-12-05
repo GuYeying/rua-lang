@@ -2079,6 +2079,32 @@ impl<'a> FnCompiler<'a> {
         Ok(())
     }
 
+    /// 类型模式的目标 id（ADR-027）：`Named` 查 descriptor，其余用内建编号。
+    fn pattern_type_id(
+        &mut self,
+        ty: &rua_analysis::Ty,
+        _span: Span,
+    ) -> Result<u32, CompileError> {
+        Ok(match ty {
+            rua_analysis::Ty::Named(n) => {
+                let short = n.rsplit("::").next().unwrap_or(n);
+                match self
+                    .types
+                    .by_name(n)
+                    .or_else(|| self.types.by_name(short))
+                {
+                    Some(i) => self.types.descs[i].type_id.0,
+                    None => {
+                        return Err(CompileError::new(format!(
+                            "模式里的类型 `{n}` 未定义（是 struct 吗？拼写对吗？）"
+                        )));
+                    }
+                }
+            }
+            t => t.type_id(),
+        })
+    }
+
     /// 一个模式的"测试 + 绑定"。**不命中时把跳转追加到 `misses`**，命中则顺序往下走。
     ///
     /// 之所以不在这里 patch：`A | B` 需要"某个分支命中就跳过其余分支"，
@@ -2129,10 +2155,45 @@ impl<'a> FnCompiler<'a> {
                 self.emit_eq_miss(s, c, sp, misses)
             }
 
-            PatternKind::Path(path) => Err(CompileError::new(format!(
-                "`{}` 不能作为模式：Rua 没有枚举。模式只支持字面量、绑定、`圆形 {{ x, y }}` 解构和 `A | B`",
-                path.display()
-            ))),
+            // 大写名字：分析层已经判定它是 struct（否则会报"没有枚举"）
+            PatternKind::Path(path) => {
+                let name = path.segments.join("::");
+                let tid =
+                    self.pattern_type_id(&rua_analysis::Ty::Named(name), sp)?;
+                let ok = self.alloc()?;
+                self.emit(Instr::new(Op::IsType, ok, s, 0, tid), sp);
+                misses.push(self.jump(Op::JumpIfNot, ok, sp));
+                Ok(())
+            }
+
+            // 类型模式（ADR-027）：`int` / `Sq` / `dyn Shape`
+            PatternKind::Type(r) => {
+                if r.is_dyn {
+                    // 和 `has` 同一条路：`call_builtin Implements(值, trait 名)`，
+                    // 不加新操作码（主循环体积是性能项）
+                    let short = r.name.rsplit("::").next().unwrap_or(&r.name);
+                    let sid = self.consts.intern_str(short);
+                    let base = self.alloc()?;
+                    let a0 = self.alloc()?;
+                    let a1 = self.alloc()?;
+                    if s != a0 {
+                        self.emit(Instr::new(Op::Move, a0, s, 0, 0), sp);
+                    }
+                    self.load_const(a1, Const::Str(sid), sp);
+                    self.emit(
+                        call_builtin(base, 2, rua_bytecode::Builtin::Implements),
+                        sp,
+                    );
+                    misses.push(self.jump(Op::JumpIfNot, base, sp));
+                } else {
+                    let ty = rua_analysis::Ty::from_name(&r.name);
+                    let tid = self.pattern_type_id(&ty, sp)?;
+                    let ok = self.alloc()?;
+                    self.emit(Instr::new(Op::IsType, ok, s, 0, tid), sp);
+                    misses.push(self.jump(Op::JumpIfNot, ok, sp));
+                }
+                Ok(())
+            }
 
             PatternKind::Or(alts) => {
                 if alts.iter().any(pat_has_binding) {

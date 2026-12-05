@@ -940,6 +940,40 @@ fn main() -> int {
 }
 
 #[test]
+fn match_type_pattern_dispatches() {
+    // `int` 分支里 `v` 收窄成 int，`v + 1` 走整数加法（ADR-027）
+    let src = "\
+struct Sq { s: int }
+fn pick(v: any) -> int {
+    match v {
+        int => v + 1,
+        Sq => 7,
+        _ => 0
+    }
+}
+fn main() -> int { pick(41) }
+";
+    assert_eq!(run_int(src), 42);
+}
+
+#[test]
+fn match_dyn_pattern_uses_implements() {
+    let src = "\
+trait Shape { fn area(self) -> int }
+struct Sq { s: int }
+impl Shape for Sq { fn area(self) -> int { self.s * self.s } }
+fn area_of(v: any) -> int {
+    match v {
+        dyn Shape => v.area(),
+        _ => 0
+    }
+}
+fn main() -> int { area_of(Sq { s: 6 }) }
+";
+    assert_eq!(run_int(src), 36);
+}
+
+#[test]
 fn match_destructure_with_literal_field_and_rest() {
     let src = "\
 struct P { x: int, y: int }
@@ -1070,14 +1104,15 @@ fn main() -> int {
 
 #[test]
 fn bare_type_path_is_not_a_pattern() {
+    // 大写名字：是 struct 就是类型模式（ADR-027）；未知名字仍报"没有枚举"
     let src = "\
 struct P { x: int }
 fn main() -> int {
     let p = P { x: 1 };
-    match p { P => 0, _ => 1 }
+    match p { Q => 0, _ => 1 }
 }
 ";
-    assert!(compile_message(src).contains("没有枚举"));
+    assert!(analyze_errors(src).contains("没有枚举"));
 }
 
 
