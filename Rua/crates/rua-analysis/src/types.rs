@@ -84,6 +84,9 @@ pub enum Ty {
 pub struct FnTy {
     pub params: Vec<Ty>,
     pub ret: Box<Ty>,
+    /// `async fn`（ADR-067）：调用点给的是 `Future<ret>`，不是 `ret`。
+    /// 函数体里 `return` 仍按 `ret` 查 —— 这一位只作用于调用点。
+    pub is_async: bool,
 }
 
 impl FnTy {
@@ -92,7 +95,7 @@ impl FnTy {
         sig: &crate::FnSig,
         aliases: &HashMap<String, crate::TypeAliasInfo>,
     ) -> FnTy {
-        FnTy {
+        FnTy { is_async: false,
             params: sig
                 .params
                 .iter()
@@ -325,7 +328,7 @@ impl TyRef {
     pub fn from_ref(r: &TypeRef) -> Self {
         let ty = if let Some(sig) = &r.fn_sig {
             // `function(int) -> int` 的形状是真契约（ADR-020）
-            Ty::Func(Some(Box::new(FnTy {
+            Ty::Func(Some(Box::new(FnTy { is_async: false,
                 params: sig.params.iter().map(|p| TyRef::from_ref(p).ty).collect(),
                 ret: Box::new(match &sig.ret {
                     Some(t) => TyRef::from_ref(t).ty,
@@ -384,7 +387,7 @@ impl TyRef {
             }
         }
         let ty = if let Some(sig) = &r.fn_sig {
-            Ty::Func(Some(Box::new(FnTy {
+            Ty::Func(Some(Box::new(FnTy { is_async: false,
                 params: sig
                     .params
                     .iter()
@@ -2166,7 +2169,7 @@ impl FnScope<'_, '_> {
                 let ret = self.expr(body);
                 self.pop();
                 // 形状能给出参数，返回类型取函数体的推导结果
-                let ft = FnTy {
+                let ft = FnTy { is_async: false,
                     params: params
                         .iter()
                         .map(|p| self.resolve_opt(&p.ty).ty)
