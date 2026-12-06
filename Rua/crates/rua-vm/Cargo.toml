@@ -35,4 +35,9 @@ cranelift-module = { version = "0.116", optional = true }
 cranelift-frontend = { version = "0.116", optional = true }
 cranelift-native = { version = "0.116", optional = true }
 
+# 跨线程值边界的测试要真的编译脚本（`rua` 是门面，反向依赖只出现在 dev）。
+# dev 依赖的环是 Cargo 允许的：测试二进制里 `rua` 与 `rua-vm` 各编一份。
+[dev-dependencies]
+rua = { workspace = true }
+
 

@@ -12,9 +12,11 @@ pub mod loader;
 pub mod object;
 pub mod span;
 pub mod value;
+pub mod wire;
 
 pub use descriptor::{ClassDescriptor, FieldDesc, GcLayout, MethodDesc, TraitImpl, TypeKind};
 pub use error::{ErrorKind, Frame, RuaError};
 pub use loader::{FsLoader, LoaderError, MemoryLoader, ModuleLoader, ModuleSource, Revision};
 pub use span::{ModuleId, Span, SymbolId};
 pub use value::{FuncRef, GcRef, Kind, TypeId, Value};
+pub use wire::Wire;
