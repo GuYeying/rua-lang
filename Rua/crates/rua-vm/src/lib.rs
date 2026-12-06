@@ -200,11 +200,7 @@ pub struct Vm {
     parked_frames: Vec<Vec<Frame>>,
     /// 线程池任务完成后的投递口。worker 拿的是同一份 `Arc`。
     completions: Completions,
-    /// 每个函数一个键的活跃槽描述符（`Await` 点 → 哪几格活着）。
-    ///
-    /// 键用**函数名**而不是下标：同一份 `Unit` 可能挂到别的 `Vm` 上跑，
-    /// 下标会串。算一次就够，之后每次挂起只是查表。
-    desc: HashMap<String, Rc<Vec<SuspendPoint>>>,
+
     /// 挂起过多少次。**只给测试和诊断用** —— 它是"这真是协程而不是同步调用"
     /// 唯一能从外面看见的证据。
     pub suspends: u64,
@@ -283,7 +279,6 @@ impl Vm {
             parked: Vec::new(),
             parked_frames: Vec::new(),
             completions: Default::default(),
-            desc: HashMap::new(),
             suspends: 0,
             fmt_depth: 0,
             out: None,
@@ -993,7 +988,16 @@ impl Vm {
                     RuaError::new(ErrorKind::HostError, "挂起了但没记下等什么", Span::empty())
                 })?;
                 let ip = self.resume_ip;
-                let desc = self.suspend_desc(&unit, func);
+                // 编译期就算好了（ADR-067 §11）：直接用。
+                // 空的只有两种可能 —— 这个函数没有 `await`（那它不可能挂起），
+                // 或者是老镜像（镜像还没序列化这段）：现算一次兜底。
+                let computed;
+                let desc: &[SuspendPoint] = if unit.functions[func].suspend.is_empty() {
+                    computed = rua_bytecode::liveness::suspend_points(&unit.functions[func]);
+                    &computed
+                } else {
+                    &unit.functions[func].suspend
+                };
                 let pt = desc
                     .iter()
                     .find(|p| p.ip as usize == ip)
@@ -1031,16 +1035,6 @@ impl Vm {
                 Payload::Args(_) => None,
             })
             .collect()
-    }
-    /// 取一个函数的挂起点描述符（算一次，之后查表）。
-    fn suspend_desc(&mut self, unit: &Unit, func: usize) -> Rc<Vec<SuspendPoint>> {
-        let name = unit.functions[func].name.clone();
-        if let Some(d) = self.desc.get(&name) {
-            return Rc::clone(d);
-        }
-        let d = Rc::new(rua_bytecode::liveness::suspend_points(&unit.functions[func]));
-        self.desc.insert(name, Rc::clone(&d));
-        d
     }
 
     /// 单线程协作式执行器：推到有值为止。

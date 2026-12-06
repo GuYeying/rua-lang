@@ -765,15 +765,22 @@ fn compile_fn<'a>(
     }
 
     Ok((
-        Function {
-            name: name.to_string(),
-            params: decl.params.len() as u8,
-            frame_slots: c.high_water,
-            code: c.code,
-            consts: c.consts,
-            lines: c.lines,
-            type_meta,
-            profile: Vec::new(),
+        {
+            // 挂起点描述符在**这里**就算好（ADR-067 §11）：`await` 位置静态、
+            // 槽号静态，活跃集合是反向数据流的定值。算完就是编译产物的一部分。
+            let mut f = Function {
+                name: name.to_string(),
+                params: decl.params.len() as u8,
+                frame_slots: c.high_water,
+                code: c.code,
+                consts: c.consts,
+                lines: c.lines,
+                type_meta,
+                profile: Vec::new(),
+                suspend: Vec::new(),
+            };
+            f.suspend = rua_bytecode::liveness::suspend_points(&f);
+            f
         },
         c.lambdas,
         c.lambda_fixups,
@@ -927,7 +934,7 @@ impl<'a> FnCompiler<'a> {
     /// 收尾：把编译结果打包成 `Function`。匿名函数用它；主函数在 `compile_fn`
     /// 末尾还要生成 `type_meta`，所以不走这里。
     fn finish(&mut self, name: &str, params: u8) -> Function {
-        Function {
+        let mut f = Function {
             name: name.to_string(),
             params,
             frame_slots: self.high_water,
@@ -936,7 +943,11 @@ impl<'a> FnCompiler<'a> {
             lines: std::mem::take(&mut self.lines),
             type_meta: Vec::new(),
             profile: Vec::new(),
-        }
+            suspend: Vec::new(),
+        };
+        // 同上：描述符是编译产物，不放给运行期再算。
+        f.suspend = rua_bytecode::liveness::suspend_points(&f);
+        f
     }
 
     /// 表达式**静态**能确定的类型（不求值）。只认两种：单段变量名、struct 字面量。

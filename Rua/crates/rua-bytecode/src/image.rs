@@ -748,6 +748,8 @@ impl<'a> Reader<'a> {
             lines,
             type_meta,
             profile,
+            // 镜像里还没有这段（不升格式版本）：VM 见到空就现算兜底。
+            suspend: Vec::new(),
         })
     }
 }
@@ -809,6 +811,7 @@ mod tests {
                 checked_at: 3,
             }],
             profile: Vec::new(),
+            suspend: Vec::new(),
         };
         Unit {
             name: "main".into(),

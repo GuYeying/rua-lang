@@ -11,7 +11,7 @@
 use std::sync::Arc;
 
 use rua::core::MemoryLoader;
-use rua::{Compiler, Value, Vm};
+use rua::{Compiler, Op, Value, Vm};
 
 fn unit_of(src: &str) -> Arc<rua::Unit> {
     let inner = MemoryLoader::new(vec![("main".to_string(), src.to_string())]);
@@ -327,4 +327,47 @@ async fn main() -> int {
         "没有任何协程的快照小于 frame_slots={} —— 又变回搬整条栈了",
         step.frame_slots
     );
+}
+
+/// 描述符是**编译期**算好的（ADR-067 §11），不是运行期第一次挂起才现算。
+///
+/// 怎么证：只编译、不跑，`Function.suspend` 里就该有这条 `await` 的
+/// 记录，`ip` 正好落在 `Op::Await` 上，活跃集合比整窗窄。
+#[test]
+fn suspend_desc_is_computed_at_compile_time() {
+    let unit = unit_of(
+        r#"
+async fn inner(x: int) -> int {
+    return x + 1;
+}
+
+async fn outer(n: int) -> int {
+    let keep = n * 10;
+    let got = await inner(n);
+    return keep + got;
+}
+
+fn main() {
+    return;
+}
+"#,
+    );
+    let f = unit
+        .functions
+        .iter()
+        .find(|f| f.name.ends_with("outer"))
+        .expect("找不到 outer");
+    assert_eq!(f.suspend.len(), 1, "一条 await 一个挂起点");
+    let pt = &f.suspend[0];
+    assert!(
+        matches!(f.code[pt.ip as usize].op, Op::Await),
+        "挂起点 ip 应该正好指着 Await"
+    );
+    assert!(
+        (pt.live.len() as u32) < f.frame_slots as u32,
+        "活跃集合 {} 不该顶满整窗 {}",
+        pt.live.len(),
+        f.frame_slots
+    );
+    assert_eq!(pt.state, 0, "第一个挂起点状态号从 0 起");
 }

@@ -9,6 +9,7 @@ use rua_core::descriptor::ClassDescriptor;
 use rua_core::span::SymbolId;
 
 use crate::instr::Instr;
+use crate::liveness::SuspendPoint;
 use crate::pool::ConstantPool;
 
 /// 行号表条目：指令偏移 → 源码位置。二分查找。
@@ -44,6 +45,12 @@ pub struct Function {
     pub lines: Vec<LineEntry>,
     pub type_meta: Vec<SlotType>,
     pub profile: Vec<ProfileSlot>,
+    /// 挂起点描述符（ADR-067 §11）：每个 `Op::Await` 一个，含"醒来要写回哪几格"。
+    ///
+    /// **编译期就算好**：`await` 位置静态、槽号静态，活跃集合是反向数据流的定值。
+    /// 放在这里等于"形状"是编译产物的一部分，运行期只填"内容"。
+    /// 不从 `.ruab` 读（镜像还没序列化这段），所以老镜像里是空 —— 空则 VM 现算兜底。
+    pub suspend: Vec<SuspendPoint>,
 }
 
 impl Function {
@@ -160,6 +167,7 @@ mod tests {
             ],
             type_meta: Vec::new(),
             profile: Vec::new(),
+            suspend: Vec::new(),
         }
     }
 

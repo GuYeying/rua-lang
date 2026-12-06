@@ -19,6 +19,7 @@ use crate::unit::Function;
 ///
 /// `state` 现在只是"第几个 `Await`"，等 AOT 那套状态机要用它当 resume 表的下标，
 /// 所以从一开始就跟 `ip` 分开编号（`ip` 会随优化变，状态号不该跟着变）。
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SuspendPoint {
     /// `Op::Await` 所在的 ip。恢复时**重跑这一条**（它还没把值写进目标槽）。
     pub ip: u32,
