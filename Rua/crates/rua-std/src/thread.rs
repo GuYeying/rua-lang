@@ -27,8 +27,8 @@ use std::sync::{Arc, Condvar, Mutex};
 
 use rua_bytecode::Unit;
 use rua_core::wire::Wire;
-use rua_core::{ErrorKind, RuaError, Span, Value};
-use rua_vm::{JobState, Vm};
+use rua_core::{ErrorKind, GcRef, RuaError, Span, Value};
+use rua_vm::{Completions, JobState, Vm};
 
 thread_local! {
     /// 当前线程是不是池里的 worker。`spawn` 用它拦嵌套。
@@ -40,6 +40,8 @@ struct Job {
     func: usize,
     args: Vec<Wire>,
     reply: Sender<(Result<Wire, String>, String)>,
+    /// 票号：worker 用它去 `crefs` 里找回"这单对应哪个句柄、往哪儿投递"。
+    ticket: u64,
 }
 
 pub(crate) struct Pool {
@@ -50,6 +52,9 @@ pub(crate) struct Pool {
     cap: usize,
     /// 票号 → 结果通道。`join` 从这里把通道取走（取走之后第二次 join 读句柄里的状态）。
     slots: Mutex<HashMap<u64, Receiver<(Result<Wire, String>, String)>>>,
+    /// 票号 → (句柄, 投递口)。worker 跑完就把结果塞进投递口，主线程在
+    /// `await` 的轮询点收 —— 这就是 `await` 不用等 `join` 的那条路。
+    crefs: Mutex<HashMap<u64, (GcRef, Completions)>>,
     next: AtomicU64,
 }
 
@@ -65,6 +70,7 @@ impl Pool {
             started: AtomicUsize::new(0),
             cap,
             slots: Mutex::new(HashMap::new()),
+            crefs: Mutex::new(HashMap::new()),
             next: AtomicU64::new(1),
         })
     }
@@ -75,6 +81,7 @@ impl Pool {
         let ticket = self.next.fetch_add(1, Ordering::Relaxed);
         self.slots.lock().unwrap().insert(ticket, rx);
         self.queue.lock().unwrap().push(Job {
+            ticket,
             unit,
             func,
             args,
@@ -96,6 +103,12 @@ impl Pool {
     fn take(&self, ticket: u64) -> Option<Receiver<(Result<Wire, String>, String)>> {
         self.slots.lock().unwrap().remove(&ticket)
     }
+
+    /// 句柄建好之后把"票号 → (句柄, 投递口)"挂上。建句柄必须晚于 `submit`
+    /// （票号由它分配），所以这条路只能事后补。
+    fn bind(&self, ticket: u64, cref: GcRef, comp: Completions) {
+        self.crefs.lock().unwrap().insert(ticket, (cref, comp));
+    }
 }
 
 fn worker_loop(pool: Arc<Pool>) {
@@ -109,6 +122,16 @@ fn worker_loop(pool: Arc<Pool>) {
             q.pop().unwrap()
         };
         let out = run_job(&job);
+        // 投递：主线程 `await` 这个句柄时能直接看见"好了"，不必先 `join`。
+        // worker 手里只有 `GcRef`（一个下标）和 `Wire`（`Send`），不碰主线程的堆。
+        let bound = pool.crefs.lock().unwrap().remove(&job.ticket);
+        if let Some((cref, comp)) = bound {
+            let mut q = match comp.lock() {
+                Ok(q) => q,
+                Err(p) => p.into_inner(),
+            };
+            q.push((cref, out.0.clone()));
+        }
         let _ = job.reply.send(out);
     }
 }
@@ -187,7 +210,12 @@ fn spawn_impl(vm: &mut Vm, pool: &Arc<Pool>, args: &[Value]) -> Result<Value, Ru
     };
 
     let ticket = pool.submit(unit, func, list);
-    Ok(vm.new_job_with_ticket(Some(ticket), JobState::Pending))
+    let h = vm.new_job_with_ticket(Some(ticket), JobState::Pending);
+    // 让 worker 知道往哪个句柄投递。
+    if let Value::Future(r) = h {
+        pool.bind(ticket, r, vm.completions());
+    }
+    Ok(h)
 }
 
 fn join_impl(vm: &mut Vm, pool: &Arc<Pool>, args: &[Value]) -> Result<Value, RuaError> {

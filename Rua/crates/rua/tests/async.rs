@@ -149,3 +149,80 @@ async fn main() -> int {
     let out = call(&mut vm, &unit, "main::main", Vec::new()).expect("跑挂了");
     assert_eq!(int_of(&out), 14);
 }
+/// 5. **真挂起**：`await` 一个线程池任务，协程必须让出执行流再回来。
+///
+/// 这条是整个 B3 的验收点。以前 `await` 遇到 `Pending` 直接报错（"先 join"），
+/// 现在它把协程**挂起**、把现场（`ip` / 值栈 / 帧栈）收回 `Coroutine`，
+/// 执行器轮询到任务有结果后再从那条 `Await` 续跑。
+///
+/// `vm.suspends` 是唯一能从外面看见"它真的挂过"的证据：同步调用它永远是 0。
+#[test]
+fn await_thread_task_suspends() {
+    let src = r#"
+use std::thread;
+
+fn heavy(n: int) -> int {
+    let i = 0;
+    let acc = 0;
+    while i < n {
+        acc = acc + i;
+        i = i + 1;
+    }
+    return acc;
+}
+
+async fn slow(n: int) -> int {
+    let h = thread::spawn(heavy, [n]);
+    return (await h) as int;
+}
+
+async fn main() -> int {
+    let a: int = await slow(1000);
+    return a;
+}
+"#;
+    let unit = unit_of(src);
+    let mut vm = vm_for(&unit);
+    let out = call(&mut vm, &unit, "main::main", Vec::new()).expect("跑挂了");
+    // 0 + 1 + ... + 999
+    assert_eq!(int_of(&out), 499500);
+    // `slow` 挂一次、`main` 跟着挂一次：至少 2 次。
+    assert!(
+        vm.suspends >= 2,
+        "应当真的挂起过，实际 {} 次",
+        vm.suspends
+    );
+}
+
+/// 6. 挂起期间局部变量不能丢。
+///
+/// `slow` 在自己挂起前存了两个局部变量，醒来还要用 —— 它们住在协程自己的值栈里，
+/// 换入换出必须原样搬回来。顺手也验证了"恢复后从正确的 `ip` 继续"：
+/// 挂起点在 `let b` 那句，恢复后如果跳错了位置，`b` 会是错的。
+#[test]
+fn locals_survive_suspension() {
+    let src = r#"
+use std::thread;
+
+fn work(n: int) -> int {
+    return n * 2;
+}
+
+async fn step(n: int) -> int {
+    let before: int = n + 1;
+    let h = thread::spawn(work, [n]);
+    let after: int = (await h) as int;
+    return before * 100 + after;
+}
+
+async fn main() -> int {
+    return await step(7);
+}
+"#;
+    let unit = unit_of(src);
+    let mut vm = vm_for(&unit);
+    let out = call(&mut vm, &unit, "main::main", Vec::new()).expect("跑挂了");
+    // (7+1)*100 + 14 = 814
+    assert_eq!(int_of(&out), 814);
+    assert!(vm.suspends >= 2, "应当真的挂起过，实际 {} 次", vm.suspends);
+}

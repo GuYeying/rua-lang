@@ -18,6 +18,40 @@ mod jit;
 mod coroutine;
 mod handle;
 mod wire;
+/// 线程池任务完成后往这里投递结果的那条道（ADR-067 C 阶段的地基）。
+///
+/// `(handle, 结果)`：`GcRef` 可以直接跨线程传（就是个 `u64` 下标），
+/// 结果本来就是 `Wire`（`Send`）。主线程在 `await` 的轮询点把它收进来、
+/// 写进句柄状态 —— `await thread::spawn(...)` 因此不需要 `join` 也能醒。
+pub type Completions = Arc<std::sync::Mutex<Vec<(GcRef, Result<Wire, String>)>>>;
+/// `execute` 为什么停下。
+///
+/// 这就是"真协程"和"调用即执行"的分界线：`Suspend` 是一条**从解释器主循环
+/// 里出来的正常出口**，不是错误。挂起的现场（`ip` / 栈 / 帧）由驱动搬回协程。
+pub enum Stop {
+    /// 跑完了，带着返回值。
+    Return(Value),
+    /// 挂起了：它在等一个还没好的句柄，现场存在 `Vm.suspend` / `resume_ip` 里。
+    Suspend,
+}
+
+/// `await` 一个值的结果。
+///
+/// `Blocked` **不是错误** —— 单线程协作式里"等一个没好的东西"就是挂起自己，
+/// 让别的协程先跑；报错是把挂起和"你拿错了类型"混成一种情况（ADR-067）。
+pub enum AwaitOut {
+    /// 有值了。
+    Ready(Value),
+    /// 还没好：返回它在等的那个句柄。
+    Blocked(Value),
+}
+
+/// 推一次协程的结果。
+enum Poll {
+    Done(Value),
+    Blocked(Value),
+}
+
 pub use coroutine::{CoroState, Coroutine};
 pub use handle::JobState;
 #[cfg(feature = "jit")]
@@ -30,6 +64,7 @@ use rua_bytecode::builtin::decode_callee;
 use rua_bytecode::op::OP_COUNT;
 use rua_bytecode::{Builtin, Const, Function, Op, Unit, host_index, is_host};
 use rua_core::arena::Arena;
+use rua_core::wire::Wire;
 use rua_core::descriptor::ClassDescriptor;
 use rua_core::dict::Dict;
 use rua_core::span::SymbolId;
@@ -150,6 +185,23 @@ pub struct Vm {
     /// 只给 `run_nested` 用（动态 `Display` 要在 `print` 内部跑一段脚本）。
     /// 0 表示正常执行 —— 那时"最后一帧返回"才是结束，与 `unwind` 的旧行为一致。
     nest_floor: usize,
+    /// 当前在跑的协程在 `coros` 里的下标。`None` = 跑的是普通调用（`run` /
+    /// `run_nested`），挂起无处可存。
+    current_coro: Option<usize>,
+    /// 刚挂起时它在等哪个句柄。`Op::Await` 写、`execute` 返回后由驱动读。
+    suspend: Option<Value>,
+    /// 挂起那一刻的 `ip`（下一条要执行的指令）—— 恢复就从这儿续。
+    resume_ip: usize,
+    /// 被"让位"的调用者栈。轮到一个协程跑时，它上面那条执行流的栈会临时
+    /// 挪到这里：**必须放在 Vm 字段里**，否则 GC 看不到它，那些值会被误收。
+    parked: Vec<Vec<Value>>,
+    /// 同上，被让位的帧栈。
+    parked_frames: Vec<Vec<Frame>>,
+    /// 线程池任务完成后的投递口。worker 拿的是同一份 `Arc`。
+    completions: Completions,
+    /// 挂起过多少次。**只给测试和诊断用** —— 它是"这真是协程而不是同步调用"
+    /// 唯一能从外面看见的证据。
+    pub suspends: u64,
     /// `display_fmt` 的递归深度。`fmt` 里 `print(self)`、自引用容器都会绕回来。
     fmt_depth: u32,
     /// `print` 往哪儿写。
@@ -219,6 +271,13 @@ impl Vm {
             gc_pending: false,
             steps: 0,
             nest_floor: 0,
+            current_coro: None,
+            suspend: None,
+            resume_ip: 0,
+            parked: Vec::new(),
+            parked_frames: Vec::new(),
+            completions: Default::default(),
+            suspends: 0,
             fmt_depth: 0,
             out: None,
             hosts: HashMap::new(),
@@ -412,6 +471,22 @@ impl Vm {
         // 同一个字面量会拿到失效引用）。
         let mut work: Vec<Value> = Vec::with_capacity(self.stack.len() + 32);
         work.extend(self.stack.iter().cloned());
+        // 挂起的协程不在任何一条执行流上，它们的值只能从这里被看见：
+        // 值栈、等待的句柄、已经跑出来的结果。漏一条，那个值就会被收掉
+        // （ADR-067 §3 说的"两条硬代价"里的第一条）。
+        for c in &self.coros {
+            work.extend(c.stack.iter().cloned());
+            if let Some(v) = &c.waiting_on {
+                work.push(v.clone());
+            }
+            if let Some(v) = &c.result {
+                work.push(v.clone());
+            }
+        }
+        // 正在跑协程时，被让位的那几条执行流的栈也在 `parked` 里。
+        for s in &self.parked {
+            work.extend(s.iter().cloned());
+        }
         for r in self.interned.values() {
             if let Some(b) = m_str.get_mut(r.index() as usize) {
                 *b = true;
@@ -638,7 +713,28 @@ impl Vm {
             }
         }
 
-        self.execute(unit)
+        // 入口自己就是 `async fn`（码里含 `Await`）：只能**当协程跑**。
+        // 否则它一挂起就没有现场可存 —— `run` 的栈帧不属于任何协程。
+        // 判据用"码里有没有 `Await`"而不是函数上的 `is_async` 标记：
+        // `.ruab` 里没有那个字段，加它就等于升格式版本。
+        if entry.code.iter().any(|i| matches!(i.op, Op::Await)) {
+            let idx = self.coros.len();
+            let mut c = Coroutine::new(func, Vec::new());
+            c.stack = std::mem::take(&mut self.stack);
+            c.frames = std::mem::take(&mut self.frames);
+            c.ip = 0;
+            // 现场已经铺好了（上面那段就是），等驱动来推。
+            c.state = CoroState::Suspended;
+            self.coros.push(c);
+            return self.drive(idx);
+        }
+
+        match self.execute(unit, 0)? {
+            Stop::Return(v) => Ok(v),
+            // 入口自己挂起了（`async fn main` 里 `await` 了个没好的东西）：
+            // 把当前现场收编成一个协程，交给执行器推到有值。
+            Stop::Suspend => self.drive_entry(func, unit),
+        }
     }
 
     /// 便捷入口：按名字调用，只接受无参函数。
@@ -653,48 +749,289 @@ impl Vm {
         self.run(unit, idx, Vec::new())
     }
 
-    /// 把一个 `Future` 跑到有值，返回里面的值（`await` 的宿主侧对应物）。
+    /// 推一次 `await`：有值就 `Ready`，没好就 `Blocked`（**不是错误**）。
     ///
-    /// 三种句柄，三条路：
-    /// - **协程**（`async fn` 的调用结果）：还没起跑就驱动，跑过了直接取；
-    /// - **线程池任务**：`Pending` 直接报错，**不阻塞** —— 单线程 executor 自己
-    ///   等自己就是死锁，要等去 `thread::join`；
-    /// - **已完成的 Future**（`MakeFuture` 的产物）：本来就只差一次拆包。
-    ///
-    /// 抽出来是因为 `Op::Await` 在主循环里，代码体积是性能项。
-    #[inline(never)]
-    pub fn await_value(&mut self, v: &Value) -> Result<Value, RuaError> {
-        // 只驱动**还没起跑**的协程：`Done` 说明跑过了（`await` 幂等），
-        // 再进一次会把空实参喂给一个已经有值的结果。
-        if let Some(coro) = self.coro_index(v)
-            && matches!(self.coros[coro].state, CoroState::New | CoroState::Suspended)
-        {
-            let (func, args) = {
-                let c = &mut self.coros[coro];
-                c.state = CoroState::Running;
-                (c.func, std::mem::take(&mut c.stack))
+    /// 三条路：
+    /// - **协程**：推它一次（见 `poll_coro`），它挂起就跟着挂；
+    /// - **线程池任务**：`Done` 就取，`Pending` 就 `Blocked`；
+    /// - **已完成的 Future**：直接拆包。
+    fn try_await(&mut self, v: &Value) -> Result<AwaitOut, RuaError> {
+        if let Some(coro) = self.coro_index(v) {
+            return match self.poll_coro(coro)? {
+                Poll::Done(val) => Ok(AwaitOut::Ready(val)),
+                Poll::Blocked(h) => Ok(AwaitOut::Blocked(h)),
             };
-            let unit = self.unit.clone().ok_or_else(|| {
-                RuaError::new(
-                    ErrorKind::HostError,
-                    "驱动协程前要先把 unit 装进来",
-                    Span::empty(),
-                )
-            })?;
-            // 跑在**当前执行流之上**：不清栈、不清帧（见 `run_nested`），
-            // 外层局部变量仍然是 GC 的根。
-            let out = self.run_nested(&unit, func, args)?;
-            // 协程体的 `Return` 已经过 `MakeFuture`，拿到的通常是一个已完成的
-            // Future：掏它的结果，别再包一层。
-            let w = match &out {
-                Value::Future(_) => self.job_take(&out)?,
-                other => self.to_wire(other)?,
-            };
-            self.set_job_state(v, JobState::Done(w))?;
-            self.coros[coro].state = CoroState::Done;
         }
-        let w = self.job_take(v)?;
-        self.from_wire(&w)
+        match self.job_state(v)?.clone() {
+            JobState::Done(w) => Ok(AwaitOut::Ready(self.from_wire(&w)?)),
+            JobState::Pending => {
+                // worker 可能刚跑完：收一遍投递再判一次，`await` 才不用等 `join`。
+                self.drain_completions();
+                match self.job_state(v)?.clone() {
+                    JobState::Done(w) => Ok(AwaitOut::Ready(self.from_wire(&w)?)),
+                    JobState::Failed(m) => Err(RuaError::new(
+                        ErrorKind::HostError,
+                        format!("任务失败：{m}"),
+                        Span::empty(),
+                    )),
+                    _ => Ok(AwaitOut::Blocked(v.clone())),
+                }
+            }
+            JobState::Failed(m) => Err(RuaError::new(
+                ErrorKind::HostError,
+                format!("任务失败：{m}"),
+                Span::empty(),
+            )),
+        }
+    }
+
+    /// 把一个 `Future` 推到有值（宿主侧 / 测试用的"阻塞版 `await`"）。
+    ///
+    /// 和脚本里的 `await` 区别只有一个：这里没有协程可挂，所以**等不到就报错**
+    /// 而不是把当前执行流挂起来（单线程 executor 自己等自己 = 死锁）。
+    pub fn await_value(&mut self, v: &Value) -> Result<Value, RuaError> {
+        match self.try_await(v)? {
+            AwaitOut::Ready(x) => Ok(x),
+            AwaitOut::Blocked(h) => match self.coro_index(&h) {
+                // 等的是协程：推它到完（那是宿主线程在等，不是协程在等）
+                Some(c) => self.drive(c),
+                None => Err(RuaError::new(
+                    ErrorKind::HostError,
+                    "任务还没结束：先 join 再取结果",
+                    Span::empty(),
+                )),
+            },
+        }
+    }
+
+    /// worker 往哪儿投递结果：`thread::spawn` 在提交时拿一份走。
+    pub fn completions(&self) -> Completions {
+        Arc::clone(&self.completions)
+    }
+
+    /// 把投递来的结果写进各自的句柄状态。
+    ///
+    /// 只在 `await` 的轮询点调：那是唯一需要"任务好了没"的地方，
+    /// 别把它挂进主循环（一次锁换不来什么）。
+    fn drain_completions(&mut self) {
+        let list: Vec<(GcRef, Result<Wire, String>)> = {
+            let mut q = match self.completions.lock() {
+                Ok(q) => q,
+                Err(p) => p.into_inner(),
+            };
+            std::mem::take(&mut *q)
+        };
+        for (r, res) in list {
+            let v = Value::Future(r);
+            let st = match res {
+                Ok(w) => JobState::Done(w),
+                Err(m) => JobState::Failed(m),
+            };
+            let _ = self.set_job_state(&v, st);
+        }
+    }
+    /// 推一次协程：让它跑到"返回"或"挂起"，然后把现场原样收回去。
+    ///
+    /// 换入换出的不是优化，是必需：协程有自己的值栈和帧栈，跑它的时候
+    /// `Vm.stack` / `Vm.frames` 必须指向**它**那份。被让位的那份推到
+    /// `parked` 里 —— 只能放 Vm 字段，放局部变量里 GC 就看不见了。
+    fn poll_coro(&mut self, idx: usize) -> Result<Poll, RuaError> {
+        match self.coros[idx].state {
+            CoroState::Done => {
+                return self.coros[idx].result.clone().map(Poll::Done).ok_or_else(|| {
+                    RuaError::new(ErrorKind::HostError, "协程完成了却没有结果", Span::empty())
+                });
+            }
+            CoroState::Failed => {
+                return Err(RuaError::new(
+                    ErrorKind::HostError,
+                    "这个协程已经失败过，不能接着推",
+                    Span::empty(),
+                ));
+            }
+            CoroState::Running => {
+                return Err(RuaError::new(
+                    ErrorKind::HostError,
+                    "协程正在跑（单线程里不该出现这种状态）",
+                    Span::empty(),
+                ));
+            }
+            CoroState::Suspended => {
+                let Some(w) = self.coros[idx].waiting_on.clone() else {
+                    // 没有等待对象 = 现场已经就绪（入口收编成协程时是这样）：
+                    // 直接接着跑，不用等谁。
+                    self.coros[idx].state = CoroState::Running;
+                    return self.run_coro(idx);
+                };
+                match self.try_await(&w)? {
+                    AwaitOut::Ready(_) => {
+                        // 等的东西好了：从上次的 `ip` 续跑，那条 `Await` 会自己写槽。
+                        self.coros[idx].state = CoroState::Running;
+                        self.coros[idx].waiting_on = None;
+                    }
+                    AwaitOut::Blocked(h) => return Ok(Poll::Blocked(h)),
+                }
+            }
+            CoroState::New => {
+                self.prepare_coro(idx)?;
+                self.coros[idx].state = CoroState::Running;
+            }
+        }
+
+        self.run_coro(idx)
+    }
+
+    /// 换入这个协程的现场，跑到"返回"或"挂起"，再把现场收回去。
+    fn run_coro(&mut self, idx: usize) -> Result<Poll, RuaError> {
+        let unit = self.unit.clone().ok_or_else(|| {
+            RuaError::new(
+                ErrorKind::HostError,
+                "推协程前要先把 unit 装进来",
+                Span::empty(),
+            )
+        })?;
+        let start_ip = self.coros[idx].ip as usize;
+        let stack = std::mem::take(&mut self.coros[idx].stack);
+        let frames = std::mem::take(&mut self.coros[idx].frames);
+        self.parked.push(std::mem::replace(&mut self.stack, stack));
+        self.parked_frames
+            .push(std::mem::replace(&mut self.frames, frames));
+        let prev_nest = std::mem::replace(&mut self.nest_floor, 0);
+        let prev_coro = std::mem::replace(&mut self.current_coro, Some(idx));
+
+        let out = self.execute(&unit, start_ip);
+
+        self.coros[idx].stack = std::mem::replace(
+            &mut self.stack,
+            self.parked.pop().unwrap_or_default(),
+        );
+        self.coros[idx].frames = std::mem::replace(
+            &mut self.frames,
+            self.parked_frames.pop().unwrap_or_default(),
+        );
+        self.nest_floor = prev_nest;
+        self.current_coro = prev_coro;
+
+        match out {
+            Err(e) => {
+                self.coros[idx].state = CoroState::Failed;
+                Err(e)
+            }
+            Ok(Stop::Return(v)) => {
+                // 协程体的 `Return` 已经过 `MakeFuture`：掏结果，别再包一层。
+                let val = match &v {
+                    Value::Future(_) => {
+                        let w = self.job_take(&v)?;
+                        self.from_wire(&w)?
+                    }
+                    other => other.clone(),
+                };
+                self.coros[idx].state = CoroState::Done;
+                self.coros[idx].result = Some(val.clone());
+                Ok(Poll::Done(val))
+            }
+            Ok(Stop::Suspend) => {
+                let h = self.suspend.take().ok_or_else(|| {
+                    RuaError::new(ErrorKind::HostError, "挂起了但没记下等什么", Span::empty())
+                })?;
+                self.coros[idx].ip = self.resume_ip as u32;
+                self.coros[idx].waiting_on = Some(h.clone());
+                self.coros[idx].state = CoroState::Suspended;
+                Ok(Poll::Blocked(h))
+            }
+        }
+    }
+
+    /// 第一次推之前，把协程的值栈和入口帧铺好（照 `run` 的布局来）。
+    fn prepare_coro(&mut self, idx: usize) -> Result<(), RuaError> {
+        let unit = self.unit.clone().ok_or_else(|| {
+            RuaError::new(
+                ErrorKind::HostError,
+                "推协程前要先把 unit 装进来",
+                Span::empty(),
+            )
+        })?;
+        let func = self.coros[idx].func;
+        let entry = unit.functions.get(func).ok_or_else(|| {
+            RuaError::new(
+                ErrorKind::Arity,
+                format!("函数下标 {func} 不存在"),
+                Span::empty(),
+            )
+        })?;
+        let mut stack = std::mem::take(&mut self.coros[idx].stack);
+        if stack.len() != entry.params as usize {
+            return Err(RuaError::new(
+                ErrorKind::Arity,
+                format!(
+                    "`{}` 需要 {} 个参数，实际传了 {}",
+                    entry.name,
+                    entry.params,
+                    stack.len()
+                ),
+                Span::empty(),
+            ));
+        }
+        // 参数落在 r0..argc，其余清零；末尾多留一格给返回值（约束 2）。
+        stack.resize(entry.frame_slots as usize + 1, Value::None);
+        let c = &mut self.coros[idx];
+        c.stack = stack;
+        c.frames = vec![Frame {
+            func,
+            base: 0,
+            ret_ip: 0,
+            ret_slot: 0,
+        }];
+        c.ip = 0;
+        Ok(())
+    }
+
+    /// 单线程协作式执行器：推到有值为止。
+    ///
+    /// 等的是**线程池任务**就睡一下再推（那是唯一真会"晚一点才好"的东西）；
+    /// 等的是**协程**就立刻再推一次 —— 它这一轮可能就推进了一步。
+    fn drive(&mut self, idx: usize) -> Result<Value, RuaError> {
+        let started = std::time::Instant::now();
+        let mut spins: u64 = 0;
+        loop {
+            match self.poll_coro(idx)? {
+                Poll::Done(v) => return Ok(v),
+                Poll::Blocked(h) => {
+                    if self.coro_index(&h).is_some() {
+                        spins += 1;
+                        if spins > 1_000_000 {
+                            return Err(RuaError::new(
+                                ErrorKind::HostError,
+                                "协程们互相等，没有能推进的（死锁）",
+                                Span::empty(),
+                            ));
+                        }
+                        continue;
+                    }
+                    std::thread::sleep(std::time::Duration::from_micros(200));
+                    if started.elapsed() > std::time::Duration::from_secs(60) {
+                        return Err(RuaError::new(
+                            ErrorKind::HostError,
+                            "等了 60 秒还没好：任务卡住了？",
+                            Span::empty(),
+                        ));
+                    }
+                }
+            }
+        }
+    }
+
+    /// 入口函数自己挂起了：把现场收编成一个协程，再交给执行器推到有值。
+    fn drive_entry(&mut self, func: usize, _unit: &Unit) -> Result<Value, RuaError> {
+        let idx = self.coros.len();
+        let mut c = Coroutine::new(func, Vec::new());
+        c.stack = std::mem::take(&mut self.stack);
+        c.frames = std::mem::take(&mut self.frames);
+        c.ip = self.resume_ip as u32;
+        c.state = CoroState::Suspended;
+        c.waiting_on = self.suspend.take();
+        self.coros.push(c);
+        self.drive(idx)
     }
 
     /// 这个值背后是不是一个协程？是就给出它在 `coros` 里的下标。
@@ -766,14 +1103,23 @@ impl Vm {
             ret_ip: 0,
             ret_slot: base as u32,
         });
-        let out = self.execute(unit);
+        let out = self.execute(unit, 0);
         // 出错时帧可能没弹干净：清到调用前的深度，再收回栈
         while self.frames.len() > floor {
             self.frames.pop();
         }
         self.nest_floor = prev_floor;
         self.stack.truncate(base);
-        out
+        match out? {
+            Stop::Return(v) => Ok(v),
+            // 这里挂起等于"没法挂"：调用者是宿主（`print` 里调 `fmt`），
+            // 没有协程可以挂，也没有执行器会回来推它。
+            Stop::Suspend => Err(RuaError::new(
+                ErrorKind::HostError,
+                "宿主调用的函数里不能 `await` 一个没准备好的东西",
+                Span::empty(),
+            )),
+        }
     }
 
     /// `print` / `to_string` 用的渲染：对象带 `fmt` 就调它，否则退回结构渲染。
@@ -861,12 +1207,12 @@ impl Vm {
 
     // ------------------------------------------------------------ 主循环
 
-    fn execute(&mut self, unit: &Unit) -> Result<Value, RuaError> {
+    fn execute(&mut self, unit: &Unit, start_ip: usize) -> Result<Stop, RuaError> {
         // 从**最后一帧**起跑：顶层时它就是唯一一帧；`run_nested` 在已有帧之上
         // 压一帧再进来，那时必须从新帧开始，不能回头重跑外层的入口函数。
         let mut func: Arc<Function> =
             Arc::clone(&unit.functions[self.frames[self.frames.len() - 1].func]);
-        let mut ip: usize = 0;
+        let mut ip: usize = start_ip;
 
         #[cfg(feature = "jit-hooks")]
         self.ensure_profiles(unit);
@@ -883,7 +1229,7 @@ impl Vm {
                 // 走到末尾没有 return：当作返回 None（编译器总会补 Return，这里是保险）
                 None => {
                     if let Some(v) = self.unwind(unit, Value::None, &mut func, &mut ip)? {
-                        return Ok(v);
+                        return Ok(Stop::Return(v));
                     }
                     continue;
                 }
@@ -1011,7 +1357,26 @@ impl Vm {
                 // 挂起要等 C 阶段的就绪队列，在那之前 `thread::join` 才是等的办法。
                 Op::Await => {
                     let v = self.stack[r!(b)].clone();
-                    self.stack[r!(a)] = self.await_value(&v)?;
+                    match self.try_await(&v)? {
+                        AwaitOut::Ready(val) => self.stack[r!(a)] = val,
+                        // 挂起：**从主循环里正常退出去**，把现场交给驱动。
+                        // `ip` 已经越过 `Await`，所以退一格 —— 醒来重跑这一条，
+                        // 那时值已经好了，把结果写进 `a` 再往下走。
+                        AwaitOut::Blocked(h) => {
+                            if self.current_coro.is_none() {
+                                return Err(self.err(
+                                    &func,
+                                    ip,
+                                    ErrorKind::HostError,
+                                    "这里挂不住：外面没有协程可以挂",
+                                ));
+                            }
+                            self.resume_ip = ip - 1;
+                            self.suspend = Some(h);
+                            self.suspends += 1;
+                            return Ok(Stop::Suspend);
+                        }
+                    }
                 }
                 // `async fn` 的返回出口（ADR-067）：值包成**已完成**的 Future。
                 // 惰性求值要等 B3 后半的协程帧，这里先把链路打通。
@@ -1070,12 +1435,12 @@ impl Vm {
                 Op::Return => {
                     let v = self.stack[r!(a)].clone();
                     if let Some(out) = self.unwind(unit, v, &mut func, &mut ip)? {
-                        return Ok(out);
+                        return Ok(Stop::Return(out));
                     }
                 }
                 Op::ReturnNone => {
                     if let Some(out) = self.unwind(unit, Value::None, &mut func, &mut ip)? {
-                        return Ok(out);
+                        return Ok(Stop::Return(out));
                     }
                 }
 
@@ -1085,7 +1450,7 @@ impl Vm {
                 // 留在主循环里会把解释器的代码撑大、挤掉分派热点。
                 Op::TryPropagate => {
                     if let Some(out) = self.try_propagate(unit, r!(a), r!(b), &mut func, &mut ip)? {
-                        return Ok(out);
+                        return Ok(Stop::Return(out));
                     }
                 }
 

@@ -46,6 +46,10 @@ pub struct Coroutine {
     /// 搬动窗口时不能重算，所以要把原点一起存下来。
     pub base: u32,
     pub state: CoroState,
+    /// 挂起时它在等哪个句柄（`Value::Future`）。`None` = 没在等。
+    pub waiting_on: Option<Value>,
+    /// 跑完之后的结果，`Poll::Done` 从这儿取。
+    pub result: Option<Value>,
 }
 
 impl Coroutine {
@@ -58,6 +62,8 @@ impl Coroutine {
             frames: Vec::new(),
             base: 0,
             state: CoroState::New,
+            waiting_on: None,
+            result: None,
         }
     }
 
