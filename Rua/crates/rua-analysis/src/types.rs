@@ -1206,7 +1206,24 @@ impl FnScope<'_, '_> {
     }
 
     /// 按声明查一次静态调用：实参个数、逐位类型、返回类型。
+    /// 调用点的返回类型。`async fn` 给的是 `Future<ret>`，不是 `ret`（ADR-067）——
+    /// 这是全语言**唯一**产生 `Ty::Future` 的地方，`await` 是唯一消掉它的地方。
     fn call_sig(
+        &mut self,
+        sig: &FnSig,
+        name: &str,
+        args: &[Expr],
+        arg_tys: &[TyRef],
+        span: Span,
+    ) -> TyRef {
+        let ret = self.call_sig_plain(sig, name, args, arg_tys, span);
+        if sig.is_async {
+            return TyRef::new(Ty::Future(Box::new(ret.ty)));
+        }
+        ret
+    }
+
+    fn call_sig_plain(
         &mut self,
         sig: &FnSig,
         name: &str,
@@ -1373,12 +1390,26 @@ impl FnScope<'_, '_> {
                 rua_syntax::lexer::Lit::None => TyRef::new(Ty::None),
             },
 
-            // `await expr`（ADR-067）。B1 只保证语法进得了 AST：先按 `any` 走，
-            // B2 有了 `Ty::Future` 再收成"操作数必须是 Future、结果取内层"。
-            // 内层仍然要算，它的诊断（比如未定义的函数）不能因为被 await 包住就丢。
+            // `await expr`（ADR-067）：操作数必须是 `Future<T>`，结果是 `T`。
+            // `any` 原样透传（半强类型：没标注就不管）。B1 时这里返回 `any`，
+            // 现在 `Ty::Future` 有了，就能把"await 一个非 Future"拦在编译期。
             ExprKind::Await(inner) => {
-                let _ = self.expr(inner);
-                TyRef::new(Ty::Dynamic)
+                let t = self.expr(inner);
+                match t.ty {
+                    Ty::Future(inner_ty) => TyRef::new(*inner_ty),
+                    Ty::Dynamic => TyRef::new(Ty::Dynamic),
+                    other => {
+                        self.owner.error(
+                            format!(
+                                "`await` 只能用在 Future 上：这里推出来是 {}，\
+                                 `async fn` 的调用才给 Future",
+                                other.display()
+                            ),
+                            e.span,
+                        );
+                        TyRef::new(Ty::Dynamic)
+                    }
+                }
             }
 
             // 名字：先局部变量，再顶层函数（函数值），否则动态（可能是导入项）
