@@ -103,6 +103,8 @@ pub struct Vm {
     dicts: Arena<Dict>,
     /// 任务 / 异步句柄（ADR-065）。`Value::Future(GcRef)` 指向这里。
     handles: Arena<crate::handle::Handle>,
+    /// 所有协程（ADR-067）。挂起时它们的值栈窗口存在这里，是**有出边**的 GC 根。
+    coros: Vec<Coroutine>,
     /// 本实例的进程内唯一编号。句柄记下创建者的编号，取用时比对 ——
     /// `GcRef` 的 `(index, generation)` 在两个新 `Vm` 里会撞（都是 `(0, 0)`），
     /// 光靠它分不出"别人家的句柄"。
@@ -208,6 +210,7 @@ impl Vm {
             objects: Arena::new(),
             dicts: Arena::new(),
             handles: Arena::new(),
+        coros: Vec::new(),
             owner: crate::handle::next_owner(),
             unit: None,
             alloc_since_gc: 0,
@@ -966,11 +969,17 @@ impl Vm {
                 // `async fn` 的调用（ADR-067）：**只建协程，不执行函数体**。
                 // 还差协程对象与驱动入口，先明确报错而不是悄悄当同步调用跑。
                 Op::CallAsync => {
-                    return Err(RuaError::new(
-                        ErrorKind::HostError,
-                        "`async fn` 的调用还不能建协程（ADR-067 B3 后半未完成）",
-                        Span::default(),
-                    ));
+                    // **只建协程，不执行函数体**（ADR-067）。
+                    // 实参按调用窗口的约定排在 dst+1 起的连续槽里。
+                    // 帧不在这里装：第一次被 `await` 驱动时才建，装帧逻辑只写一份。
+                    let dst = r!(a);
+                    let argc = r!(b) as usize;
+                    let args: Vec<Value> =
+                        (0..argc).map(|i| self.stack[dst + 1 + i].clone()).collect();
+                    let idx = self.coros.len();
+                    self.coros.push(Coroutine::new(aux as usize, args));
+                    let h = self.new_coro(idx);
+                    self.stack[dst] = h;
                 }
                 Op::MakeFuture => {
                     let v = self.stack[r!(b)].clone();

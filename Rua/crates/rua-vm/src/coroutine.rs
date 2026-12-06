@@ -48,13 +48,13 @@ pub struct Coroutine {
 
 impl Coroutine {
     /// 建一个还没跑过的协程。
-    pub fn new(func: usize, base: u32, stack: Vec<Value>) -> Self {
+    pub fn new(func: usize, args: Vec<Value>) -> Self {
         Self {
             func,
             ip: 0,
-            stack,
+            stack: args,
             frames: Vec::new(),
-            base,
+            base: 0,
             state: CoroState::New,
         }
     }
