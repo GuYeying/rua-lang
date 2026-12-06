@@ -263,6 +263,157 @@ pub fn emit<M: Module>(
             }
         }
 
+        // 类型旁表 → 每个槽的静态种类：`0` 未知、`1` int、`2` float。
+        //
+        // 只认这两个：别的类型（string / array / 对象）的快路径各有各的形状，
+        // 先拿标量开刀。判据是 `type_id`（`Ty::type_id()`：内建段从 `0x100` 起，
+        // int 是第三位、float 第四位）+ 不可空。
+        //
+        // 这张表的可靠性来自发射器：标注过的槽**每次写**都会补一条 `CheckType`
+        // （`emit_check`），所以"槽里一定是 int"是运行期兜过的，不是猜的。
+        let mut slot_kind = vec![0u8; f.frame_slots as usize];
+        for st in &f.type_meta {
+            if st.nullable {
+                continue;
+            }
+            let k = match st.type_id {
+                0x103 => 1u8, // Ty::Int
+                0x104 => 2,   // Ty::Float
+                _ => continue,
+            };
+            if let Some(cell) = slot_kind.get_mut(st.slot as usize) {
+                *cell = k;
+            }
+        }
+
+        // 旁表只认识**源码里的变量**。`i += 1` 里的 `1` 住在编译器临时槽里
+        // （`LoadConst r8 #1`），旁表里没有它，于是那条 `Add` 还是要跑整套 tag 分派。
+        //
+        // 补一张前向 must 分析：沿 CFG 传播"这个槽的值直接来自一条已知标量的
+        // `LoadConst`，且之后没被写过"。交汇处取交集（一边是 int、另一边 float
+        // 就退化成未知）。写操作一律先杀后生，控制流指令不杀 —— 这份保守让
+        // 结论只可能少、不会错。
+        let n_instr = f.code.len();
+        let base_kind = slot_kind.clone();
+        let mut fact_out: Vec<Vec<u8>> = vec![base_kind.clone(); n_instr];
+        let mut preds: Vec<Vec<usize>> = vec![Vec::new(); n_instr];
+        for ip in 0..n_instr {
+            let instr = f.code[ip];
+            let mut add = |t: i64| {
+                if t >= 0 && (t as usize) < n_instr {
+                    preds[t as usize].push(ip);
+                }
+            };
+            match instr.op {
+                Op::Jump => add(ip as i64 + 1 + instr.rel() as i64),
+                Op::JumpIf | Op::JumpIfNot => {
+                    add(ip as i64 + 1 + instr.rel() as i64);
+                    add(ip as i64 + 1);
+                }
+                Op::Return | Op::ReturnNone | Op::Panic => {}
+                _ => add(ip as i64 + 1),
+            }
+        }
+        // 一条指令对"已知标量槽"的影响。
+        let transfer = |k: &[u8], ip: usize| -> Vec<u8> {
+            let mut o = k.to_vec();
+            let instr = f.code[ip];
+            let a = instr.a as usize;
+            let no_write = matches!(
+                instr.op,
+                Op::Jump
+                    | Op::JumpIf
+                    | Op::JumpIfNot
+                    | Op::GcCheck
+                    | Op::Nop
+                    | Op::Return
+                    | Op::ReturnNone
+                    | Op::Panic
+                    | Op::CheckType
+            );
+            if !no_write && a < o.len() {
+                o[a] = 0;
+            }
+            if instr.op == Op::LoadConst && a < o.len() {
+                o[a] = match f.consts.at(instr.aux) {
+                    Const::Int(_) => 1,
+                    Const::Float(_) => 2,
+                    _ => 0,
+                };
+            }
+            // 算术结果也是确定的：int 配 int 得 int、float 配 float 得 float。
+            // `x = x * 1.0000001 + 0.5` 里第一个 `Mul` 的结果就是这么拿到
+            // 类型的 —— 不然第二条 `Add` 又要跑整套分派。
+            if matches!(instr.op, Op::Add | Op::Sub | Op::Mul) && a < o.len() {
+                let eff = |slot: usize| {
+                    base_kind
+                        .get(slot)
+                        .copied()
+                        .filter(|v| *v != 0)
+                        .unwrap_or_else(|| k.get(slot).copied().unwrap_or(0))
+                };
+                let kb = eff(instr.b as usize);
+                let kc = eff(instr.c as usize);
+                o[a] = if kb == 1 && kc == 1 {
+                    1
+                } else if kb == 2 && kc == 2 {
+                    2
+                } else {
+                    0
+                };
+            }
+            o
+        };
+        let mut fact_in: Vec<Vec<u8>> = vec![base_kind.clone(); n_instr];
+        let mut changed = true;
+        while changed {
+            changed = false;
+            for ip in 0..n_instr {
+                let newin = if ip == 0 || preds[ip].is_empty() {
+                    base_kind.clone()
+                } else {
+                    let mut acc = fact_out[preds[ip][0]].clone();
+                    for p in &preds[ip][1..] {
+                        for (i, v) in acc.iter_mut().enumerate() {
+                            if *v != fact_out[*p][i] {
+                                *v = 0;
+                            }
+                        }
+                    }
+                    acc
+                };
+                if newin != fact_in[ip] {
+                    fact_in[ip] = newin.clone();
+                    changed = true;
+                }
+                let out = transfer(&newin, ip);
+                if out != fact_out[ip] {
+                    fact_out[ip] = out;
+                    changed = true;
+                }
+            }
+        }
+
+        /// 两层：`base_kind` 是**槽的声明**（旁表），写多少次都成立 —— 发射器
+        /// 在每次写之后都补了 `CheckType`，槽里不可能是别的类型；`fact_in` 只是
+        /// 临时槽的一条流事实，写就失效。
+        macro_rules! kind_of {
+            ($ip:expr, $slot:expr) => {{
+                let idx = $slot as usize;
+                match base_kind.get(idx) {
+                    Some(k) if *k != 0 => *k,
+                    _ => fact_in[$ip].get(idx).copied().unwrap_or(0),
+                }
+            }};
+        }
+
+        if std::env::var_os("RUA_AOT_FACT").is_some() {
+            eprintln!(";; 基线 {:?}", base_kind);
+            for ip in 0..n_instr {
+                eprintln!(";; {:2} {:?} {}", ip, fact_in[ip], f.code[ip].op as u32);
+            }
+        }
+
         b.ins().jump(blocks[0], &[]);
 
         for (ip, instr) in f.code.iter().enumerate() {
@@ -358,6 +509,46 @@ pub fn emit<M: Module>(
                 }
 
                 Op::Add | Op::Sub | Op::Mul => {
+                    // 类型旁表说两个操作数都是确定标量：直接算，一条 tag 判断都不发。
+                    // 这是静态 tier 的第一条快路径（ADR-054）。
+                    match (kind_of!(ip, bb), kind_of!(ip, cslot)) {
+                        (1, 1) => {
+                            let s = sb!();
+                            let x = pay_of!(s, bb);
+                            let y = pay_of!(s, cslot);
+                            let (res, of) = match instr.op {
+                                Op::Add => b.ins().sadd_overflow(x, y),
+                                Op::Sub => b.ins().ssub_overflow(x, y),
+                                _ => b.ins().smul_overflow(x, y),
+                            };
+                            // 溢出仍要走 helper：那里抛的是与解释器一字不差的文案。
+                            let slow = b.create_block();
+                            let done = b.create_block();
+                            b.ins().brif(of, slow, &[], done, &[]);
+                            b.switch_to_block(done);
+                            put!(s, a, iconst!(TAG_INT), Some(res));
+                            b.ins().jump(next, &[]);
+                            b.switch_to_block(slow);
+                            let st =
+                                hcall!("rua_h_arith", ip_after, a, bb, cslot, instr.op as i64);
+                            check!(st, next);
+                            continue;
+                        }
+                        (2, 2) => {
+                            let s = sb!();
+                            let fx = b.ins().load(types::F64, flags, s, off!(bb, OFF_PAY));
+                            let fy = b.ins().load(types::F64, flags, s, off!(cslot, OFF_PAY));
+                            let fz = match instr.op {
+                                Op::Add => b.ins().fadd(fx, fy),
+                                Op::Sub => b.ins().fsub(fx, fy),
+                                _ => b.ins().fmul(fx, fy),
+                            };
+                            put_f64!(s, a, fz);
+                            b.ins().jump(next, &[]);
+                            continue;
+                        }
+                        _ => {}
+                    }
                     // 两条快路径：int 配 int、float 配 float 都在机器码里算。
                     // 溢出或类型不配对回 helper —— 那里抛的是与解释器一字不差的那条错。
                     let s = sb!();
@@ -411,6 +602,46 @@ pub fn emit<M: Module>(
                 }
 
                 Op::Lt | Op::Le | Op::Gt | Op::Ge | Op::Eq | Op::Ne => {
+                    // 同 `Add`：两边都是确定标量就不发 tag 判断。
+                    match (kind_of!(ip, bb), kind_of!(ip, cslot)) {
+                        (1, 1) => {
+                            let s = sb!();
+                            let x = pay_of!(s, bb);
+                            let y = pay_of!(s, cslot);
+                            let cc = match instr.op {
+                                Op::Lt => IntCC::SignedLessThan,
+                                Op::Le => IntCC::SignedLessThanOrEqual,
+                                Op::Gt => IntCC::SignedGreaterThan,
+                                Op::Ge => IntCC::SignedGreaterThanOrEqual,
+                                Op::Eq => IntCC::Equal,
+                                _ => IntCC::NotEqual,
+                            };
+                            let bit = b.ins().icmp(cc, x, y);
+                            let pv = b.ins().uextend(types::I64, bit);
+                            put!(s, a, iconst!(TAG_BOOL), Some(pv));
+                            b.ins().jump(next, &[]);
+                            continue;
+                        }
+                        (2, 2) => {
+                            let s = sb!();
+                            let fx = b.ins().load(types::F64, flags, s, off!(bb, OFF_PAY));
+                            let fy = b.ins().load(types::F64, flags, s, off!(cslot, OFF_PAY));
+                            let fcc = match instr.op {
+                                Op::Lt => FloatCC::LessThan,
+                                Op::Le => FloatCC::LessThanOrEqual,
+                                Op::Gt => FloatCC::GreaterThan,
+                                Op::Ge => FloatCC::GreaterThanOrEqual,
+                                Op::Eq => FloatCC::Equal,
+                                _ => FloatCC::NotEqual,
+                            };
+                            let bit = b.ins().fcmp(fcc, fx, fy);
+                            let pv = b.ins().uextend(types::I64, bit);
+                            put!(s, a, iconst!(TAG_BOOL), Some(pv));
+                            b.ins().jump(next, &[]);
+                            continue;
+                        }
+                        _ => {}
+                    }
                     let s = sb!();
                     let tb = tag_of!(s, bb);
                     let tc = tag_of!(s, cslot);
