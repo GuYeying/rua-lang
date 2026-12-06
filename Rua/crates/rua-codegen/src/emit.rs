@@ -654,6 +654,26 @@ pub fn emit<M: Module>(
                             let s = sb!();
                             let fx = b.ins().load(types::F64, flags, s, off!(bb, OFF_PAY));
                             let fy = b.ins().load(types::F64, flags, s, off!(cslot, OFF_PAY));
+                            // 静态已知两边都是 float 时也躲不开 NaN：解释器的排序走
+                            // `partial_cmp`，NaN 参与就是 `None` → 抛"无法比较"。
+                            // 这里必须先判 `Unordered` 再交给 helper（ADR-064）。
+                            if !matches!(instr.op, Op::Eq | Op::Ne) {
+                                let unord = b.ins().fcmp(FloatCC::Unordered, fx, fy);
+                                let ok_blk = b.create_block();
+                                let nan_blk = b.create_block();
+                                b.ins().brif(unord, nan_blk, &[], ok_blk, &[]);
+                                b.switch_to_block(nan_blk);
+                                let st = hcall!(
+                                    "rua_h_compare",
+                                    ip_after,
+                                    a,
+                                    bb,
+                                    cslot,
+                                    instr.op as i64
+                                );
+                                check!(st, next);
+                                b.switch_to_block(ok_blk);
+                            }
                             let fcc = match instr.op {
                                 Op::Lt => FloatCC::LessThan,
                                 Op::Le => FloatCC::LessThanOrEqual,
@@ -699,6 +719,12 @@ pub fn emit<M: Module>(
 
                     // float 比：`fcmp` 的 IEEE 语义与解释器里那一次 `f64` 比较一致
                     // （`NaN` 比什么都不等、`-0.0 == 0.0`）。
+                    //
+                    // **`==` / `!=` 与四个排序要分开**：解释器的排序靠
+                    // `partial_cmp`，`NaN` 参与时它是 `None` → 抛"无法比较"；
+                    // 而 `fcmp` 只会静默给 false。少了下面那道 `Unordered` 检查，
+                    // AOT 就会在该报错的地方给出一个值（ADR-064 抓到的第一个）。
+                    // `==` / `!=` 走 `values_equal`，`NaN != NaN` 本来为真，无需检查。
                     b.switch_to_block(probe);
                     let f1 = b.ins().icmp_imm(IntCC::Equal, tb, TAG_FLOAT);
                     let f2 = b.ins().icmp_imm(IntCC::Equal, tc, TAG_FLOAT);
@@ -708,6 +734,13 @@ pub fn emit<M: Module>(
                     b.switch_to_block(f_blk);
                     let fx = b.ins().load(types::F64, flags, s, off!(bb, OFF_PAY));
                     let fy = b.ins().load(types::F64, flags, s, off!(cslot, OFF_PAY));
+                    if !matches!(instr.op, Op::Eq | Op::Ne) {
+                        // 有 NaN 就交给 helper，让它按解释器那份逻辑抛错。
+                        let unord = b.ins().fcmp(FloatCC::Unordered, fx, fy);
+                        let ord_blk = b.create_block();
+                        b.ins().brif(unord, slow, &[], ord_blk, &[]);
+                        b.switch_to_block(ord_blk);
+                    }
                     let fcc = match instr.op {
                         Op::Lt => FloatCC::LessThan,
                         Op::Le => FloatCC::LessThanOrEqual,
