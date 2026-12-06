@@ -490,6 +490,7 @@ pub fn infer_module(
     let mut inf = Infer {
         module: logical.to_string(),
         current: String::new(),
+        in_async: false,
         symbols,
         aliases: &symbols.aliases,
         known,
@@ -592,6 +593,10 @@ struct Infer<'a> {
     module: String,
     /// 当前正在推导的函数，形如 `geo::a::mk` —— `mod` 内的名字要靠它找前缀作用域。
     current: String,
+    /// 当前函数是不是 `async fn`（ADR-067）：`await` **只**在这里合法。
+    /// 与 `current` 一样，检查每个函数时直接覆盖，不做保存/恢复 ——
+    /// 函数是顺序处理的，不会嵌套。
+    in_async: bool,
     symbols: &'a Symbols,
     /// 类型别名表（ADR-014）。展开在每个使用点发生，不在收集期。
     aliases: &'a HashMap<String, TypeAliasInfo>,
@@ -714,6 +719,9 @@ impl<'a> Infer<'a> {
         let Some(body) = &f.body else { return };
         // `key` 形如 `geo::a::mk`：`qualify` 靠它找 mod 前缀作用域
         self.current = key.clone();
+        // `await` 的合法性只看这一位。同步函数也要显式写回 false ——
+        // 上一个函数是 async 时不能把它漏下来。
+        self.in_async = f.is_async;
 
         let ret = self.resolve_opt(&f.ret);
         // `impl X { fn m(self) }` 里 `self` 无标注，但类型是确定的：就是 `X`。
@@ -1394,6 +1402,14 @@ impl FnScope<'_, '_> {
             // `any` 原样透传（半强类型：没标注就不管）。B1 时这里返回 `any`，
             // 现在 `Ty::Future` 有了，就能把"await 一个非 Future"拦在编译期。
             ExprKind::Await(inner) => {
+                // 位置检查先做：即便类型这块也错了，也不该只报类型不报位置。
+                if !self.owner.in_async {
+                    self.owner.error(
+                        "`await` 只能出现在 `async fn` 里：把外层函数改成 `async fn`"
+                            .to_string(),
+                        e.span,
+                    );
+                }
                 let t = self.expr(inner);
                 match t.ty {
                     Ty::Future(inner_ty) => TyRef::new(*inner_ty),
