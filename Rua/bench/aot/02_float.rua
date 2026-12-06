@@ -1,0 +1,10 @@
+// 浮点乘加。每轮一次 f64 乘、一次加。
+fn main(n: int) -> float {
+    let x = 1.0;
+    let i = 0;
+    while i < n {
+        x = x * 1.0000001 + 0.5;
+        i = i + 1;
+    }
+    return x;
+}

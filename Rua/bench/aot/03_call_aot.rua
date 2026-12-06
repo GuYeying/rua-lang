@@ -1,0 +1,17 @@
+fn add(a: int, b: int) -> int {
+    a + b
+}
+
+fn hot(n: int) -> int {
+    let s = 0;
+    let i = 0;
+    while i < n {
+        s = add(s, i);
+        i += 1;
+    }
+    return s;
+}
+
+fn main() {
+    print(hot(200000));
+}

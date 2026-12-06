@@ -1,0 +1,16 @@
+// 字典：20 万键插入（真实经历扩容），再逐键查回。测摊还后的插入 + 查表。
+fn main(n: int) -> int {
+    let d: dict<int, int> = #{};
+    let i = 0;
+    while i < n {
+        d[i] = i * 2;
+        i += 1;
+    }
+    let s = 0;
+    i = 0;
+    while i < n {
+        s += d[i];
+        i += 1;
+    }
+    return s;
+}

@@ -1,0 +1,17 @@
+// 数组：先 push 建表，再按下标求和。push 编成 CallMethodDyn，取元素是 ArrayGet。
+// 两个循环都要，只测 push 会漏掉读路径。
+fn main(n: int) -> int {
+    let a: array<int> = [];
+    let i = 0;
+    while i < n {
+        a.push(i);
+        i += 1;
+    }
+    let s = 0;
+    i = 0;
+    while i < n {
+        s += a[i];
+        i += 1;
+    }
+    return s;
+}

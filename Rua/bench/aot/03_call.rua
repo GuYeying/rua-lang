@@ -1,0 +1,16 @@
+// 每轮一次 2 参数静态调用。与 01_int 的差就是"压帧 + 跳转 + 返回"的单价。
+// `add` 写成隐式返回（`a + b` 不收 `return`）——写成 `return a + b;` 会多一条 Move，
+// 内联占比从 75% 掉到 50%、过不了 INLINE_PCT=55 的门槛，整个函数回退解释器。
+fn add(a: int, b: int) -> int {
+    a + b
+}
+
+fn main(n: int) -> int {
+    let s = 0;
+    let i = 0;
+    while i < n {
+        s = add(s, i);
+        i += 1;
+    }
+    return s;
+}

@@ -5,6 +5,9 @@ cargo build --release -p rua-cli
 .\target\release\rua.exe bench bench\arith.rua --n 1000000 --iters 5
 ```
 
+这里量的是**纯解释执行**。要量 JIT / AOT 之后的效果，看 `bench/aot/`（同一批负载多两栏：
+AOT exe 与 CPython）。
+
 脚本约定：`fn main(n: int) -> int`，`n` 是内层次数。CLI 只负责计时、预热一轮、
 重复 `--iters` 轮，输出每轮耗时与指令数。`Vm::steps()` 是 VM 里已有的自增计数器，
 所以指标是**实测指令数**，不是估算。
@@ -60,7 +63,8 @@ Windows 11 / 本机，`--n 1000000 --iters 5`，取 best：
 * **GC 是标记-清除，没有分代**。每次回收都要扫全堆，成本与**槽位数**成正比。
   `gc.rua` 就是拿来盯这条的：一次性分配 20 万个数组时，回收成本约占 5%，其余是
   `Vec` 的真实堆分配。
-* **没有 JIT**。设计文档里的 `SlotType` 标注还没被任何优化消费。
+* **这里没有 JIT / AOT**。这个目录的脚本走 `rua bench`（解释器）；热函数 JIT 与 AOT 见
+  `bench/aot/`。`SlotType` 标注仍然没有被任何优化消费。
 * **只测单线程**。没有线程 API。
 * **Windows 上 `Instant` 精度约 100 ns**，`--n` 低于 10 万时噪声会盖过信号。
   这也是默认 `n = 1_000_000` 的原因。

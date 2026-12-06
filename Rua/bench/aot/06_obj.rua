@@ -1,0 +1,18 @@
+// 对象字段读写：每轮两次 GetFieldDyn + 两次 SetFieldDyn，没有分配。
+// 字段上不能用 `p.x += 1`：复合赋值会把字段类型放宽成"未知"（ADR-030），
+// 这个 struct 必须写在 main 之前，写在后面会让 `p.x + p.y` 推不出类型。
+struct P {
+    x: int,
+    y: int,
+}
+
+fn main(n: int) -> int {
+    let p = P { x: 0, y: 0 };
+    let i = 0;
+    while i < n {
+        p.x = p.x + 1;
+        p.y = p.y + 2;
+        i += 1;
+    }
+    return p.x + p.y;
+}

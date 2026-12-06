@@ -1,0 +1,11 @@
+// 整数循环累加。规模 200 万（AOT 侧 11 ms 量级，再小就被进程启动噪声盖住）。
+// `rua bench` 走解释器；注意 --n 2000000。
+fn main(n: int) -> int {
+    let s = 0;
+    let i = 0;
+    while i < n {
+        s += i;
+        i += 1;
+    }
+    return s;
+}

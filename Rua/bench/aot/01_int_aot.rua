@@ -1,0 +1,15 @@
+// AOT 形状：`rua-aot` 出的 exe 不收参数，规模写死在 main 里；计时靠 RUA_AOT_TIME=1。
+// 循环体必须与 01_int.rua 逐字一致，否则两侧不是同一个负载。
+fn hot(n: int) -> int {
+    let s = 0;
+    let i = 0;
+    while i < n {
+        s += i;
+        i += 1;
+    }
+    return s;
+}
+
+fn main() {
+    print(hot(2000000));
+}

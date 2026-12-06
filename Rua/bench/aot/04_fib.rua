@@ -1,0 +1,11 @@
+// 递归 fib：纯调用协议负载，没有循环、没有分配。规模参数是 fib 的 n，不是迭代数。
+fn fib(n: int) -> int {
+    if n < 2 {
+        return n;
+    }
+    return fib(n - 1) + fib(n - 2);
+}
+
+fn main(n: int) -> int {
+    return fib(n);
+}
