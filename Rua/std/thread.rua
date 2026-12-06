@@ -1,0 +1,22 @@
+// `std.thread`：显式线程池（ADR-066）。
+//
+// 这门语言**没有 goroutine**：没有抢占式调度、没有共享可变状态、没有通道。
+// 用户显式提交任务、显式 join，池容量与核数同量级。
+//
+// 为什么敢这么窄：`Vm` 是 `!Send`（宿主函数是 `Rc<dyn Fn>`），所以 worker 必然
+// 自己 `Vm::new()`；两个 Vm 的堆互不相通，所以跨线程只能过 `Wire`（与堆无关的
+// 纯数据）。这三条合起来，"共享可变状态"在今天的类型层面根本表达不出来 ——
+// 不是禁止，是没有形状。
+
+/// 把一个任务提交到池里。
+///
+/// `f` 是函数值（无捕获），`args` 是实参数组 —— 每个实参都要能过 `Wire`，
+/// 所以带 `object` / `function` 的实参在**提交这一刻**就报错。
+pub fn spawn(f: any, args: array) -> any {
+    return __std_thread_spawn(f, args);
+}
+
+/// 等一个任务结束并取结果。同一句柄 join 两次拿到同一个结果。
+pub fn join(h: any) -> any {
+    return __std_thread_join(h);
+}

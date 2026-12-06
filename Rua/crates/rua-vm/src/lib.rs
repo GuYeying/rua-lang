@@ -105,6 +105,10 @@ pub struct Vm {
     /// `GcRef` 的 `(index, generation)` 在两个新 `Vm` 里会撞（都是 `(0, 0)`），
     /// 光靠它分不出"别人家的句柄"。
     owner: u64,
+    /// 本 `Vm` 是以哪份产物启动的（ADR-066）。`None` = 宿主没交底，
+    /// 这时线程池的 `spawn` 会拒绝 —— worker 必须持有一份真的 `Arc<Unit>`，
+    /// 而不是一个借来的 `&Unit`（借的那个在 `run` 返回时就没了）。
+    unit: Option<Arc<Unit>>,
 
     // ── GC（M3：标记-清除）──
     /// 上次回收之后又分配了多少个对象。
@@ -203,6 +207,7 @@ impl Vm {
             dicts: Arena::new(),
             handles: Arena::new(),
             owner: crate::handle::next_owner(),
+            unit: None,
             alloc_since_gc: 0,
             gc_threshold: DEFAULT_GC_THRESHOLD,
             gc_runs: 0,
@@ -309,6 +314,31 @@ impl Vm {
     /// 宿主函数往里塞字符串：intern 一份，返回 `Value::Str`。
     pub fn host_string(&mut self, s: &str) -> Value {
         Value::Str(self.intern(s))
+    }
+
+    /// 告诉本 `Vm`"你是以这份产物启动的"（ADR-066）。
+    ///
+    /// 线程池要靠它：`spawn` 的 worker 需要一份**自己的** `Arc<Unit>`，
+    /// 而 `run(&Unit)` 只是临时借。不在 `run` 之前调，`spawn` 会明确报错，
+    /// 而不是拿一个可能在 `run` 返回后失效的指针去跑。
+    pub fn attach_unit(&mut self, unit: Arc<Unit>) {
+        self.unit = Some(unit);
+    }
+
+    /// 本 `Vm` 的产物（宿主没交底就是 `None`）。
+    pub fn unit_arc(&self) -> Option<Arc<Unit>> {
+        self.unit.clone()
+    }
+
+    /// 往这个 `Vm` 的输出通道写一行（不带换行符）。
+    ///
+    /// worker 的 `print` 攒成文本，`join` 时由主线程按序补打 —— 直接在各线程
+    /// 打会交错成无法阅读的一团（线程池 §5.3）。所以这里要给"替别人打一行"留个口子。
+    pub fn emit_output(&mut self, s: &str) {
+        match self.out.as_mut() {
+            Some(f) => f(s),
+            None => println!("{s}"),
+        }
     }
 
     /// 取 `Value::Str` 的文本。非字符串返回 `None`。

@@ -596,6 +596,9 @@ fn run(args: &[String]) -> ExitCode {
     // 标准库的实现挂在编译产物之后：`Unit` 里只有宿主函数的名字，
     // 同一个 `Unit` 换个 `Vm` 也能跑（ADR-037）。
     rua::std::install(&mut vm);
+    // 交底产物：`std.thread` 的 `spawn` 要一份 worker 自己能持有的 `Arc<Unit>`，
+    // 借来的 `&Unit` 在 `run` 返回时就没了（ADR-066）。
+    vm.attach_unit(unit.clone());
     #[cfg(feature = "jit-hooks")]
     if inv.profile {
         vm.set_op_stats(true);
@@ -809,6 +812,7 @@ fn bench(args: &[String]) -> ExitCode {
         // 基准里也装标准库：脚本可能用 `std.math`，而且 `Vm::new` 在计时外，
         // 不影响读数。
         rua::std::install(&mut vm);
+        vm.attach_unit(unit.clone());
         #[cfg(feature = "jit-hooks")]
         if profile {
             vm.set_op_stats(true);

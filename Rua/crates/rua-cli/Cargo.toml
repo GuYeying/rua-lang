@@ -18,5 +18,6 @@ path = "src/main.rs"
 [dependencies]
 # CLI 是一个完整宿主：它自己就活在文件系统上，所以把 `io` 打开。
 # 嵌入式宿主想保持"脚本碰不到文件"就别开（`rua` 的默认面没有它）。
-rua = { workspace = true, features = ["io"] }
+rua = { workspace = true, features = ["io", "thread"] }
+
 

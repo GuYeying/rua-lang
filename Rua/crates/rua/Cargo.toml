@@ -5,7 +5,7 @@ edition.workspace = true
 license.workspace = true
 
 [features]
-default = ["dynamic-module", "std-time"]
+default = ["dynamic-module", "std-time", "thread"]
 dynamic-module = []
 jit-hooks = ["rua-vm/jit-hooks"]
 jit = ["rua-vm/jit"]
@@ -15,6 +15,7 @@ ffi = ["rua-std/ffi"]
 std-time = ["rua-std/std-time"]
 # 文件读写默认**不开**（`doc/05` §1）。CLI 自己开，因为它就是一个完整宿主。
 io = ["rua-std/io"]
+thread = ["rua-std/thread"]
 
 [dependencies]
 rua-core.workspace = true
@@ -25,4 +26,6 @@ rua-compile.workspace = true
 rua-vm.workspace = true
 rua-std.workspace = true
 rua-macros.workspace = true
+
+
 

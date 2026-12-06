@@ -17,6 +17,8 @@ std-time = []
 # 打开它 = 宿主明确授予"这个脚本能读写本机文件"。设计文档 §12.8 的原话是
 # "脚本核心不假设有文件系统" —— 这条没变，变的只是"宿主可以一次开掉"。
 io = []
+# 显式线程池（ADR-066）。默认关：多线程是能力，不是默认授予。
+thread = []
 ffi = []
 
 [dependencies]
@@ -24,3 +26,4 @@ rua-core.workspace = true
 rua-bytecode.workspace = true
 rua-analysis.workspace = true
 rua-vm.workspace = true
+

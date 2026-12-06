@@ -445,6 +445,7 @@ dependencies = [
  "cranelift-jit",
  "cranelift-module",
  "cranelift-native",
+ "rua",
  "rua-bytecode",
  "rua-codegen",
  "rua-core",

@@ -177,7 +177,7 @@ codegen 才判得动；没标注的部分退回解释器，同一进程里两条
 │   ├── README.md             索引：先读哪篇、ADR 全表
 │   ├── Rua-完整设计文档.md    唯一权威规格
 │   ├── Rua-项目架构.md        各 crate 职责与关键决策
-│   └── Rua-ADR-*.md          设计决策记录（ADR-002 ~ ADR-065，64 篇）
+│   └── Rua-ADR-*.md          设计决策记录（ADR-002 ~ ADR-066，65 篇）
 ├── LICENSE-MIT
 └── LICENSE-APACHE
 ```
@@ -222,3 +222,4 @@ codegen 才判得动；没标注的部分退回解释器，同一进程里两条
 - [Apache License 2.0](LICENSE-APACHE)
 
 除非你明确声明，否则任何有意提交给本项目的贡献都应按上述双许可授权，不附加额外条款。
+

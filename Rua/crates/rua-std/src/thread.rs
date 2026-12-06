@@ -1,0 +1,239 @@
+//! 线程池的实现（ADR-066）。
+//!
+//! 形状很小：一条任务队列 + N 个 worker + 一张"票号 → 结果通道"表。
+//!
+//! | 概念 | 是什么 |
+//! | --- | --- |
+//! | 任务 | `Arc<Unit>` + 函数下标 + `Vec<Wire>` 实参 |
+//! | worker | 自己 `Vm::new()` + 自己 `install`，一次任务一个 `Vm`（用完即弃） |
+//! | 结果 | `Result<Wire, String>` + 这个任务攒下的输出文本 |
+//! | 句柄 | 主 `Vm` 堆里的一格 `Handle{Pending, ticket}`；`join` 拿票号来等 |
+//!
+//! 三条不用商量的约束：
+//!
+//! 1. **worker 必须有真的 `Arc<Unit>`**。`run(&Unit)` 只是临时借，借的那个在
+//!    `run` 返回时就没了，而 worker 可能还在跑。所以 `Vm::attach_unit` 是 `spawn`
+//!    的前置条件，没交底就明确报错。
+//! 2. **禁止嵌套 spawn**。池容量 N，N 个任务各自等待子任务就是死锁；
+//!    `thread_local` 标记拦住它。
+//! 3. **worker 的 `print` 不直接打到标准输出**。攒成文本，`join` 时由主线程
+//!    按序补打 —— 交错输出没法读（设计稿 §5.3）。
+
+use std::cell::Cell;
+use std::collections::HashMap;
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::mpsc::{channel, Receiver, Sender};
+use std::sync::{Arc, Condvar, Mutex};
+
+use rua_bytecode::Unit;
+use rua_core::wire::Wire;
+use rua_core::{ErrorKind, RuaError, Span, Value};
+use rua_vm::{JobState, Vm};
+
+thread_local! {
+    /// 当前线程是不是池里的 worker。`spawn` 用它拦嵌套。
+    static IN_WORKER: Cell<bool> = const { Cell::new(false) };
+}
+
+struct Job {
+    unit: Arc<Unit>,
+    func: usize,
+    args: Vec<Wire>,
+    reply: Sender<(Result<Wire, String>, String)>,
+}
+
+pub(crate) struct Pool {
+    queue: Mutex<Vec<Job>>,
+    ready: Condvar,
+    /// 已起的 worker 数，不超过 `cap`。
+    started: AtomicUsize,
+    cap: usize,
+    /// 票号 → 结果通道。`join` 从这里把通道取走（取走之后第二次 join 读句柄里的状态）。
+    slots: Mutex<HashMap<u64, Receiver<(Result<Wire, String>, String)>>>,
+    next: AtomicU64,
+}
+
+impl Pool {
+    pub(crate) fn new() -> Arc<Pool> {
+        let cap = std::thread::available_parallelism()
+            .map(|n| n.get())
+            .unwrap_or(1)
+            .clamp(1, 32);
+        Arc::new(Pool {
+            queue: Mutex::new(Vec::new()),
+            ready: Condvar::new(),
+            started: AtomicUsize::new(0),
+            cap,
+            slots: Mutex::new(HashMap::new()),
+            next: AtomicU64::new(1),
+        })
+    }
+
+    /// 提交任务，返回票号。线程按需起（第一次提交才起，之后复用）。
+    fn submit(self: &Arc<Self>, unit: Arc<Unit>, func: usize, args: Vec<Wire>) -> u64 {
+        let (tx, rx) = channel();
+        let ticket = self.next.fetch_add(1, Ordering::Relaxed);
+        self.slots.lock().unwrap().insert(ticket, rx);
+        self.queue.lock().unwrap().push(Job {
+            unit,
+            func,
+            args,
+            reply: tx,
+        });
+        // 起线程放在入队之后：worker 一起来就能取到活，不用空转一轮。
+        if self.started.load(Ordering::Relaxed) < self.cap {
+            self.started.fetch_add(1, Ordering::Relaxed);
+            let pool = Arc::clone(self);
+            let _ = std::thread::Builder::new()
+                .name("rua-worker".into())
+                .spawn(move || worker_loop(pool));
+        }
+        self.ready.notify_one();
+        ticket
+    }
+
+    /// 取走某张票的结果通道。取走之后同一张票就没有第二份了。
+    fn take(&self, ticket: u64) -> Option<Receiver<(Result<Wire, String>, String)>> {
+        self.slots.lock().unwrap().remove(&ticket)
+    }
+}
+
+fn worker_loop(pool: Arc<Pool>) {
+    IN_WORKER.with(|c| c.set(true));
+    loop {
+        let job = {
+            let mut q = pool.queue.lock().unwrap();
+            while q.is_empty() {
+                q = pool.ready.wait(q).unwrap();
+            }
+            q.pop().unwrap()
+        };
+        let out = run_job(&job);
+        let _ = job.reply.send(out);
+    }
+}
+
+/// 跑一个任务：新 `Vm`、装宿主、还原实参、跑、导出结果。
+///
+/// 一次任务一个 `Vm`：worker 的堆是**任务私有**的，任务结束整个丢掉，
+/// 不担心上一单的对象漏到下一单（也就不需要"任务结束时回收"这种策略）。
+fn run_job(job: &Job) -> (Result<Wire, String>, String) {
+    let mut vm = Vm::new();
+    crate::install(&mut vm);
+    vm.attach_unit(Arc::clone(&job.unit));
+
+    let buf = Arc::new(Mutex::new(String::new()));
+    let sink = Arc::clone(&buf);
+    vm.set_output(move |s| {
+        let mut b = sink.lock().unwrap();
+        b.push_str(s);
+        b.push('\n');
+    });
+
+    let mut args = Vec::with_capacity(job.args.len());
+    for w in &job.args {
+        match vm.from_wire(w) {
+            Ok(v) => args.push(v),
+            Err(e) => return (Err(e.message), String::new()),
+        }
+    }
+    let r = match vm.run(&job.unit, job.func, args) {
+        Ok(v) => vm.to_wire(&v).map_err(|e| e.message),
+        Err(e) => Err(e.to_string()),
+    };
+    let text = buf.lock().unwrap().clone();
+    (r, text)
+}
+
+pub(crate) fn install(vm: &mut Vm) {
+    let pool = Pool::new();
+
+    let p = Arc::clone(&pool);
+    vm.register("__std_thread_spawn", move |vm: &mut Vm, args: &[Value]| {
+        spawn_impl(vm, &p, args)
+    });
+
+    let p = Arc::clone(&pool);
+    vm.register("__std_thread_join", move |vm: &mut Vm, args: &[Value]| {
+        join_impl(vm, &p, args)
+    });
+}
+
+fn spawn_impl(vm: &mut Vm, pool: &Arc<Pool>, args: &[Value]) -> Result<Value, RuaError> {
+    if IN_WORKER.with(|c| c.get()) {
+        return Err(err(
+            "任务里不能再 spawn：池容量固定，任务之间互相等待就是死锁",
+        ));
+    }
+    let func = match args.first() {
+        Some(Value::Func(f)) => f.0 as usize,
+        Some(other) => return Err(mismatch("spawn", "function", other)),
+        None => return Err(err("`spawn` 需要两个参数：函数、实参数组")),
+    };
+    // worker 要持有真的 `Arc<Unit>`：借来的 `&Unit` 在 `run` 返回时就没了。
+    let unit = vm.unit_arc().ok_or_else(|| {
+        err("`spawn` 需要宿主交底产物：先 `Vm::attach_unit(Arc<Unit>)` 再 `run`")
+    })?;
+    let arg_array = args
+        .get(1)
+        .ok_or_else(|| err("`spawn` 需要两个参数：函数、实参数组"))?;
+
+    // 实参在这里就过一遍 Wire：带 object / function 的实参**提交时**报错，
+    // 而不是等 worker 崩在一半。
+    let wire = vm.to_wire(arg_array)?;
+    let list = match wire {
+        Wire::Array(items) => items,
+        _ => return Err(mismatch("spawn", "array", arg_array)),
+    };
+
+    let ticket = pool.submit(unit, func, list);
+    Ok(vm.new_job_with_ticket(Some(ticket), JobState::Pending))
+}
+
+fn join_impl(vm: &mut Vm, pool: &Arc<Pool>, args: &[Value]) -> Result<Value, RuaError> {
+    let h = args.first().ok_or_else(|| err("`join` 需要一个任务句柄"))?;
+
+    // 已经结束的（含失败）直接给；join 幂等。
+    if !matches!(vm.job_state(h)?, JobState::Pending) {
+        return finish(vm, h);
+    }
+
+    let ticket = vm
+        .job_ticket(h)?
+        .ok_or_else(|| err("这个句柄不是线程池任务（是异步 future？那是下一步的事）"))?;
+    let rx = pool
+        .take(ticket)
+        .ok_or_else(|| err("这个任务的结果已经被取走了"))?;
+
+    let (res, out) = rx
+        .recv()
+        .map_err(|_| err("worker 线程异常退出：结果没有送回来"))?;
+    // 输出按 worker 攒下的顺序补打，主线程这边看见的是一整段，不是交错的行。
+    if !out.is_empty() {
+        for line in out.lines() {
+            vm.emit_output(line);
+        }
+    }
+    match res {
+        Ok(w) => vm.set_job_state(h, JobState::Done(w))?,
+        Err(msg) => vm.set_job_state(h, JobState::Failed(msg))?,
+    }
+    finish(vm, h)
+}
+
+fn finish(vm: &mut Vm, h: &Value) -> Result<Value, RuaError> {
+    let w = vm.job_take(h)?;
+    vm.from_wire(&w)
+}
+
+fn err(msg: &str) -> RuaError {
+    RuaError::new(ErrorKind::HostError, msg, Span::default())
+}
+
+fn mismatch(name: &str, want: &str, v: &Value) -> RuaError {
+    RuaError::new(
+        ErrorKind::TypeMismatch,
+        format!("`{name}` 需要 {want}，拿到 {:?}", v.kind()),
+        Span::default(),
+    )
+}

@@ -41,17 +41,44 @@ pub enum JobState {
 pub(crate) struct Handle {
     /// 创建它的 `Vm`。
     pub owner: u64,
+    /// 池里的票号。`join` 拿它去池里等结果；异步的 future 没有票（`None`）。
+    pub ticket: Option<u64>,
     pub state: JobState,
 }
 
 impl Vm {
     /// 造一个句柄。返回的 `Value::Future` 就是脚本手里的那个东西。
     pub fn new_job(&mut self, state: JobState) -> Value {
+        self.new_job_with_ticket(None, state)
+    }
+
+    /// 造一个带票号的句柄（线程池用：票号 → 池里的结果通道）。
+    pub fn new_job_with_ticket(&mut self, ticket: Option<u64>, state: JobState) -> Value {
         let h = Handle {
             owner: self.owner,
+            ticket,
             state,
         };
         Value::Future(self.handles.insert(h))
+    }
+
+    /// 句柄的票号。不是句柄 / 不属于本 `Vm` 都会报错。
+    pub fn job_ticket(&self, v: &Value) -> Result<Option<u64>, RuaError> {
+        let r = match v {
+            Value::Future(r) => *r,
+            other => {
+                return Err(RuaError::new(
+                    ErrorKind::TypeMismatch,
+                    format!("这不是任务句柄（实际是 {}）", other.kind() as u8),
+                    Span::default(),
+                ));
+            }
+        };
+        let h = self.handles.get(r).ok_or_else(unusable_handle)?;
+        if h.owner != self.owner {
+            return Err(unusable_handle());
+        }
+        Ok(h.ticket)
     }
 
     /// 读状态（不消费）。

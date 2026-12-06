@@ -33,6 +33,9 @@ use rua_core::{
 use rua_vm::{HostFn, Vm};
 use std::rc::Rc;
 
+#[cfg(feature = "thread")]
+mod thread;
+
 // ---------------------------------------------------------------- 脚本源码
 
 /// 一个内嵌的 std 模块。
@@ -69,6 +72,11 @@ pub const SOURCES: &[StdModule] = &[
     StdModule {
         path: "std.io",
         body: include_str!("../../../std/io.rua"),
+    },
+    #[cfg(feature = "thread")]
+    StdModule {
+        path: "std.thread",
+        body: include_str!("../../../std/thread.rua"),
     },
 ];
 
@@ -179,6 +187,12 @@ const IO_HOSTS: &[HostDecl] = &[
     HostDecl { name: "__std_io_list_dir", params: &["string"], ret: Some("array<string>") },
 ];
 
+#[cfg(feature = "thread")]
+const THREAD_HOSTS: &[HostDecl] = &[
+    HostDecl { name: "__std_thread_spawn", params: &["any", "array"], ret: Some("any") },
+    HostDecl { name: "__std_thread_join", params: &["any"], ret: Some("any") },
+];
+
 /// 宿主函数名 → (接收者类型, 方法名)（`__std_string_split` → `("string", "split")`）。
 ///
 /// 显式一张表，不靠名字末段猜：`__std_string_starts_with` 末段是 `with`，
@@ -250,6 +264,8 @@ pub fn hosts() -> Vec<&'static HostDecl> {
     v.extend(TIME_HOSTS.iter());
     #[cfg(feature = "io")]
     v.extend(IO_HOSTS.iter());
+    #[cfg(feature = "thread")]
+    v.extend(THREAD_HOSTS.iter());
     v
 }
 
@@ -288,6 +304,8 @@ pub fn install(vm: &mut Vm) {
     install_time(vm);
     #[cfg(feature = "io")]
     install_io(vm);
+    #[cfg(feature = "thread")]
+    thread::install(vm);
 }
 
 // ---------------------------------------------------------------- 辅助
@@ -1022,3 +1040,4 @@ mod tests {
         assert_eq!(a, Revision::of("1"));
     }
 }
+
