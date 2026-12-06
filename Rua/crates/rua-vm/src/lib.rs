@@ -568,7 +568,12 @@ impl Vm {
                 j.try_compile(unit, func);
             }
             if let Some(r) = self.jit_invoke(unit, func, 0, entry.params as usize) {
-                return r;
+                return match r {
+                    Some(v) => Ok(v),
+                    None => Err(self.jit_err.take().unwrap_or_else(|| {
+                        RuaError::new(ErrorKind::HostError, "JIT 抛出但没有错误", Span::empty())
+                    })),
+                };
             }
         }
 
@@ -982,9 +987,21 @@ impl Vm {
                     // 每一次多余查找都敏感）。
                     #[cfg(any(feature = "jit", feature = "aot"))]
                     if let Some(native) = self.jit_lookup(idx as usize) {
-                        let r = self.jit_call(unit, native, idx as usize, frame_base + a + 1, argc);
-                        self.stack[r!(a)] = r?;
-                        continue;
+                        match self.jit_call(unit, native, idx as usize, frame_base + a + 1, argc) {
+                            Some(v) => {
+                                self.stack[frame_base + a] = v;
+                                continue;
+                            }
+                            None => {
+                                return Err(self.jit_err.take().unwrap_or_else(|| {
+                                    RuaError::new(
+                                        ErrorKind::HostError,
+                                        "JIT 抛出但没有错误",
+                                        Span::empty(),
+                                    )
+                                }));
+                            }
+                        }
                     }
 
                     // 被调帧的 r0 = 调用者的窗口起点（调用约定第 1 步）

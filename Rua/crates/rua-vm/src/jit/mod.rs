@@ -429,11 +429,12 @@ extern "C" fn h_call(
 
     match vm.call_rua_direct_or_interpret(unit, idx as usize, frame_base, a as usize, argc as usize)
     {
-        Ok(v) => {
+        Some(v) => {
             vm.stack[frame_base + a as usize] = v;
             okptr!(vm)
         }
-        Err(e) => thrown_ptr!(vm, e),
+        // 错误已经在 `jit_err` 里了，返回 0 让生成码往错误块走。
+        None => 0,
     }
 }
 
@@ -977,11 +978,11 @@ extern "C" fn h_call_method(
         Err(e) => thrown_ptr!(vm, e),
     };
     match vm.call_rua_direct_or_interpret(unit, idx, frame_base, a as usize, argc as usize) {
-        Ok(v) => {
+        Some(v) => {
             vm.stack[av] = v;
             okptr!(vm)
         }
-        Err(e) => thrown_ptr!(vm, e),
+        None => 0,
     }
 }
 
@@ -1253,6 +1254,13 @@ impl Vm {
     ///
     /// 帧仍然由 Rust 这边开：`new_base` 之后的槽先清成 `None`，native 只读写
     /// `stack[new_base + slot]`。这样 GC 根集合与 `unwind` 一行都不用改。
+    /// 直调一个已编好的函数。**错误不走返回值**，一律就地写进 `jit_err`。
+    ///
+    /// 为什么不用 `Result<Value, RuaError>`：`RuaError` 带 `String` + `Span` +
+    /// `Vec<Frame>`，整个 `Result` 是 80 字节，走隐藏指针返回。而这条链有四层
+    /// （`jit_call → jit_invoke → call_rua_direct_or_interpret → h_call`），
+    /// 一层一层按值搬 80 字节、写完再读出来再写。换成 `Option<Value>` 是 24 字节，
+    /// 而且只有真出错时才构造那个大的 `RuaError`。
     pub(crate) fn jit_call(
         &mut self,
         unit: &Unit,
@@ -1260,13 +1268,14 @@ impl Vm {
         idx: usize,
         new_base: usize,
         argc: usize,
-    ) -> Result<Value, RuaError> {
+    ) -> Option<Value> {
         let Some(callee) = unit.functions.get(idx) else {
-            return Err(RuaError::new(
+            self.jit_err = Some(RuaError::new(
                 ErrorKind::Arity,
                 "调用目标不在函数表里",
                 Span::empty(),
             ));
+            return None;
         };
         self.ensure(new_base + callee.frame_slots as usize);
         for slot in (new_base + argc)..(new_base + callee.frame_slots as usize) {
@@ -1279,15 +1288,22 @@ impl Vm {
         // 只有"helper"那一层改成了"成功给栈基址、失败给 0"。
         let status = native(self as *mut Vm as u64, new_base as u64, idx as u64);
         if status != OK {
-            let e = self.jit_err.take().unwrap_or_else(|| {
-                RuaError::new(ErrorKind::HostError, "JIT 抛出但没有错误", Span::empty())
-            });
-            return Err(e);
+            if self.jit_err.is_none() {
+                self.jit_err = Some(RuaError::new(
+                    ErrorKind::HostError,
+                    "JIT 抛出但没有错误",
+                    Span::empty(),
+                ));
+            }
+            return None;
         }
-        Ok(self.jit_ret.clone())
+        Some(self.jit_ret.clone())
     }
 
-    /// 编过的函数直接调；没编过的走解释器。返回 `None` 表示"这个函数没编"。
+    /// 编过的函数直接调；没编过的走解释器。
+    ///
+    /// 返回 `None` 表示"这个函数没编"；`Some(None)` 表示编过但出错了（错误在
+    /// `jit_err` 里）；`Some(Some(v))` 才是正常值。
     ///
     /// `h_call` 走这条：native 里再 `Call` 一个 Rua 函数时，被调方可能编过
     /// （那就直调），也可能没编（那就压帧跑解释器）——由这里决定。
@@ -1297,7 +1313,7 @@ impl Vm {
         idx: usize,
         new_base: usize,
         argc: usize,
-    ) -> Option<Result<Value, RuaError>> {
+    ) -> Option<Option<Value>> {
         let native = self.jit_lookup(idx)?;
         Some(self.jit_call(unit, native, idx, new_base, argc))
     }
@@ -1305,8 +1321,8 @@ impl Vm {
     /// `Call` 的落地：能直调就直调，否则压帧跑解释器。
     ///
     /// 这是 native 与解释器之间的**唯一**交界：compiled 的被调方不进
-    /// `frames`（它不碰帧），没编过的才压帧。两边返回的都是 `Result<Value>`，
-    /// 调用点不知道中间跨过去了哪一侧。
+    /// `frames`（它不碰帧），没编过的才压帧。两边都返回 `Option<Value>`，
+    /// 出错时把 `RuaError` 放进 `jit_err`（不再按值层层搬运）。
     pub(crate) fn call_rua_direct_or_interpret(
         &mut self,
         unit: &Unit,
@@ -1314,7 +1330,7 @@ impl Vm {
         frame_base: usize,
         a: usize,
         argc: usize,
-    ) -> Result<Value, RuaError> {
+    ) -> Option<Value> {
         let new_base = frame_base + a + 1;
         self.jit_unit = unit as *const Unit;
 
@@ -1323,11 +1339,12 @@ impl Vm {
         }
 
         let Some(callee) = unit.functions.get(idx) else {
-            return Err(RuaError::new(
+            self.jit_err = Some(RuaError::new(
                 ErrorKind::Arity,
                 "调用目标不在函数表里",
                 Span::empty(),
             ));
+            return None;
         };
         self.ensure(new_base + callee.frame_slots as usize);
         for slot in (new_base + argc)..(new_base + callee.frame_slots as usize) {
@@ -1347,6 +1364,12 @@ impl Vm {
         while self.frames.len() > floor {
             self.frames.pop();
         }
-        out
+        match out {
+            Ok(v) => Some(v),
+            Err(e) => {
+                self.jit_err = Some(e);
+                None
+            }
+        }
     }
 }
