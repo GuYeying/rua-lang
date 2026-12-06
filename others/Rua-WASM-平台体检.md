@@ -59,8 +59,9 @@ probe2.rua（print + "abc".len()）
 
 1. **输出是一个口子**：`Vm::set_output(FnMut(&str))`。WASM 宿主把它接到
    `console.log` / 一个 JS 回调，`print` 就出去了，不需要 `std::io`。
-2. **能力是 feature，不是默认**：`rua-std` 的 `std-time` / `io` / `ffi`
-   默认关。`no-default-features` 下脚本碰不到时钟、文件和 FFI。
+2. **能力是 feature，不是默认**：`rua-std` 的 `std-time` / `io` 默认关。
+   `no-default-features` 下脚本碰不到时钟和文件。（原来的 `ffi` feature 已随
+   运行期 C ABI 删除，见 ADR-077。）
 3. **产物与宿主解耦**：`Unit::hosts` 存**名字**，实现挂在 `Vm` 上。
    同一个 `.ruab` 在原生和 WASM 上各挂各的实现，产物不用重编。
 

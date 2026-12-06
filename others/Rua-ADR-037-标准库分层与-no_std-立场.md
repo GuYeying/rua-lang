@@ -27,7 +27,7 @@ default = ["math", "string"]      # 默认面
 math    = []
 string  = []
 std-time = []                     # 要 OS 时钟，单独开
-ffi     = []                      # 预留
+ffi     = []                      # 预留（ADR-077 已删除这个 feature）
 ```
 
 宿主 `default-features = false` 就得到一个"只有语言 + `Result`"的最小面：没有
@@ -228,10 +228,10 @@ if r == 12.0 { }             // 还能过（any 比较放行）
 | `math` | ✅ | `std.math` |
 | `string` | ✅ | `std.string` |
 | `std-time` | ❌（`rua` 默认开） | `std.time` |
-| `ffi` | ❌ | 预留，还没有源码 |
+| ~~`ffi`~~ | — | 预留；ADR-077 删除了运行期 C ABI，这个 feature 已不存在 |
 
-`rua` crate：`default = ["dynamic-module", "std-time"]`、`std-time = ["rua-std/std-time"]`、
-`ffi = ["rua-std/ffi"]`。CLI 用默认 feature，所以 `std.time` 在 CLI 里可用。
+`rua` crate：`default = ["dynamic-module", "std-time"]`、`std-time = ["rua-std/std-time"]`。
+~~`ffi = ["rua-std/ffi"]`~~（ADR-077 已删除）。CLI 用默认 feature，所以 `std.time` 在 CLI 里可用。
 
 **`std.result` 恒在**：`Result` 是语言级类型（prelude、`?`、`match` 穷尽检查都认它），
 不是可选能力。

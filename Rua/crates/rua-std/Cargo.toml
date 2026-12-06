@@ -19,8 +19,6 @@ std-time = []
 io = []
 # 显式线程池（ADR-066）。默认关：多线程是能力，不是默认授予。
 thread = []
-ffi = []
-# 这是比 `io` 更宽的授权 —— 脚本能跳进本机任意导出函数。
 
 [dependencies]
 rua-core.workspace = true

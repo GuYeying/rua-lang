@@ -345,7 +345,6 @@ src/
   math.rs
   time.rs         Clock 注入，保证可复现
   reflect.rs      读 descriptor，只读 + 慢路径 get/set
-  ffi.rs          feature = "ffi"，默认不编译
 ```
 
 **不做什么**：不实现 `std.module` / `std.gc`——它们要碰 VM 内部，内建在 `rua-vm`。
@@ -434,7 +433,6 @@ Value / RuaError
 | feature | 默认 | 作用 | 关掉的影响 |
 | --- | --- | --- | --- |
 | `jit-hooks` | **关** | 编译 `profile` / `type_meta` 旁表 | 不影响语义，只影响 v2 可优化性 |
-| `ffi` | **关** | 编译 `std.ffi` | 无 |
 | `dynamic-module` | 开 | `std.module.load/reload` | 无热重载 |
 | `std-time` | 开 | `std.time` | 无时间函数 |
 
