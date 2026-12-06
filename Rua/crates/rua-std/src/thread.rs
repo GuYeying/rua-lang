@@ -35,13 +35,30 @@ thread_local! {
     static IN_WORKER: Cell<bool> = const { Cell::new(false) };
 }
 
+/// 池里跑的一单。
 struct Job {
-    unit: Arc<Unit>,
-    func: usize,
-    args: Vec<Wire>,
+    task: Task,
     reply: Sender<(Result<Wire, String>, String)>,
     /// 票号：worker 用它去 `crefs` 里找回"这单对应哪个句柄、往哪儿投递"。
     ticket: u64,
+}
+
+/// 池能跑两种活。
+///
+/// 第二种是给 `std.io` 的异步版用的（ADR-068）：**读一个文件不需要 `Vm`**，
+/// 硬把它包成脚本函数反而要造一个空函数、再想办法把路径传进去。这里直接收
+/// 一个闭包，worker 在池线程上把它跑掉、结果按 `Wire` 送回主线程 —— 和
+/// `thread::spawn` 走同一条投递路（`crefs` + `Completions`），所以 `await`
+/// 那边一行都不用改。
+enum Task {
+    /// 脚本函数：worker 自己开一个 `Vm` 跑。
+    Rua {
+        unit: Arc<Unit>,
+        func: usize,
+        args: Vec<Wire>,
+    },
+    /// 一段阻塞的宿主代码（文件 IO 这类）。
+    Blocking(Box<dyn FnOnce() -> Result<Wire, String> + Send>),
 }
 
 pub(crate) struct Pool {
@@ -76,15 +93,13 @@ impl Pool {
     }
 
     /// 提交任务，返回票号。线程按需起（第一次提交才起，之后复用）。
-    fn submit(self: &Arc<Self>, unit: Arc<Unit>, func: usize, args: Vec<Wire>) -> u64 {
+    fn submit(self: &Arc<Self>, task: Task) -> u64 {
         let (tx, rx) = channel();
         let ticket = self.next.fetch_add(1, Ordering::Relaxed);
         self.slots.lock().unwrap().insert(ticket, rx);
         self.queue.lock().unwrap().push(Job {
             ticket,
-            unit,
-            func,
-            args,
+            task,
             reply: tx,
         });
         // 起线程放在入队之后：worker 一起来就能取到活，不用空转一轮。
@@ -121,10 +136,11 @@ fn worker_loop(pool: Arc<Pool>) {
             }
             q.pop().unwrap()
         };
-        let out = run_job(&job);
+        let Job { task, reply, ticket } = job;
+        let out = run_job(task);
         // 投递：主线程 `await` 这个句柄时能直接看见"好了"，不必先 `join`。
         // worker 手里只有 `GcRef`（一个下标）和 `Wire`（`Send`），不碰主线程的堆。
-        let bound = pool.crefs.lock().unwrap().remove(&job.ticket);
+        let bound = pool.crefs.lock().unwrap().remove(&ticket);
         if let Some((cref, comp)) = bound {
             let mut q = match comp.lock() {
                 Ok(q) => q,
@@ -132,7 +148,7 @@ fn worker_loop(pool: Arc<Pool>) {
             };
             q.push((cref, out.0.clone()));
         }
-        let _ = job.reply.send(out);
+        let _ = reply.send(out);
     }
 }
 
@@ -140,10 +156,18 @@ fn worker_loop(pool: Arc<Pool>) {
 ///
 /// 一次任务一个 `Vm`：worker 的堆是**任务私有**的，任务结束整个丢掉，
 /// 不担心上一单的对象漏到下一单（也就不需要"任务结束时回收"这种策略）。
-fn run_job(job: &Job) -> (Result<Wire, String>, String) {
+fn run_job(task: Task) -> (Result<Wire, String>, String) {
+    match task {
+        // 阻塞活没有输出可攒：它的产出就是那个返回值。
+        Task::Blocking(f) => (f(), String::new()),
+        Task::Rua { unit, func, args } => run_rua_job(&unit, func, &args),
+    }
+}
+
+fn run_rua_job(unit: &Arc<Unit>, func: usize, args: &[Wire]) -> (Result<Wire, String>, String) {
     let mut vm = Vm::new();
     crate::install(&mut vm);
-    vm.attach_unit(Arc::clone(&job.unit));
+    vm.attach_unit(Arc::clone(unit));
 
     let buf = Arc::new(Mutex::new(String::new()));
     let sink = Arc::clone(&buf);
@@ -153,14 +177,14 @@ fn run_job(job: &Job) -> (Result<Wire, String>, String) {
         b.push('\n');
     });
 
-    let mut args = Vec::with_capacity(job.args.len());
-    for w in &job.args {
+    let mut vals = Vec::with_capacity(args.len());
+    for w in args {
         match vm.from_wire(w) {
-            Ok(v) => args.push(v),
+            Ok(v) => vals.push(v),
             Err(e) => return (Err(e.message), String::new()),
         }
     }
-    let r = match vm.run(&job.unit, job.func, args) {
+    let r = match vm.run(unit, func, vals) {
         Ok(v) => vm.to_wire(&v).map_err(|e| e.message),
         Err(e) => Err(e.to_string()),
     };
@@ -168,9 +192,7 @@ fn run_job(job: &Job) -> (Result<Wire, String>, String) {
     (r, text)
 }
 
-pub(crate) fn install(vm: &mut Vm) {
-    let pool = Pool::new();
-
+pub(crate) fn install(vm: &mut Vm, pool: Arc<Pool>) {
     let p = Arc::clone(&pool);
     vm.register("__std_thread_spawn", move |vm: &mut Vm, args: &[Value]| {
         spawn_impl(vm, &p, args)
@@ -209,7 +231,7 @@ fn spawn_impl(vm: &mut Vm, pool: &Arc<Pool>, args: &[Value]) -> Result<Value, Ru
         _ => return Err(mismatch("spawn", "array", arg_array)),
     };
 
-    let ticket = pool.submit(unit, func, list);
+    let ticket = pool.submit(Task::Rua { unit, func, args: list });
     let h = vm.new_job_with_ticket(Some(ticket), JobState::Pending);
     // 让 worker 知道往哪个句柄投递。
     if let Value::Future(r) = h {
@@ -264,4 +286,25 @@ fn mismatch(name: &str, want: &str, v: &Value) -> RuaError {
         format!("`{name}` 需要 {want}，拿到 {:?}", v.kind()),
         Span::default(),
     )
+}
+
+/// 把一个**阻塞的宿主动作**丢到池里跑，返回可以直接 `await` 的句柄
+/// （ADR-068：文件 IO 的异步版走这条）。
+///
+/// 与 `spawn` 的区别只有一点：这里不收脚本函数，收闭包。读一个文件不需要
+/// `Vm`，硬包成脚本函数就得造一个空函数再把路径塞进实参数组。
+///
+/// 闭包里**不能碰 `Value`**：它会在池线程上跑，那里的堆不是这边的堆。
+/// 所以签名要求它自己产一个 `Wire`（与堆无关）。
+pub(crate) fn spawn_blocking(
+    vm: &mut Vm,
+    pool: &Arc<Pool>,
+    f: impl FnOnce() -> Result<Wire, String> + Send + 'static,
+) -> Value {
+    let ticket = pool.submit(Task::Blocking(Box::new(f)));
+    let h = vm.new_job_with_ticket(Some(ticket), JobState::Pending);
+    if let Value::Future(r) = h {
+        pool.bind(ticket, r, vm.completions());
+    }
+    h
 }

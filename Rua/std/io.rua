@@ -32,3 +32,29 @@ pub fn append_text(path: string, text: string) {
 pub fn exists(path: string) -> bool { __std_io_exists(path) }
 
 pub fn list_dir(path: string) -> array<string> { __std_io_list_dir(path) }
+
+// ── 异步版（ADR-068）─────────────────────────────────────────────
+//
+// 同样的磁盘操作，跑在**池线程**上：`await io::read_text_async(path)` 期间
+// 别的协程照跑。语义逐条对齐上面那五个同步函数 —— 失败给 `None`、写失败抛错、
+// `exists` 不抛、`list_dir` 出错给空数组。
+//
+// 为什么不是 epoll：普通文件的"就绪"恒真（读磁盘只会让线程缺页阻塞，不会让
+// fd 变成不可读），真要非阻塞得上 `io_uring` / 重叠 IO + IOCP。现在要的是
+// "读文件不挡别的协程"，池线程够用，而且和 `std.thread` 共用一套投递。
+//
+// 返回 `any`：运行期是 `Future`，源码里不写这个类型名（ADR-067 §2）。
+
+pub fn read_text_async(path: string) -> any { return __std_io_read_text_async(path) }
+
+pub fn write_text_async(path: string, text: string) -> any {
+    return __std_io_write_text_async(path, text);
+}
+
+pub fn append_text_async(path: string, text: string) -> any {
+    return __std_io_append_text_async(path, text);
+}
+
+pub fn exists_async(path: string) -> any { return __std_io_exists_async(path) }
+
+pub fn list_dir_async(path: string) -> any { return __std_io_list_dir_async(path) }

@@ -32,8 +32,15 @@ use rua_core::{
 };
 use rua_vm::{HostFn, Vm};
 use std::rc::Rc;
+// 池与异步 io 要用（`std.thread` / `std.io` 任一开着就有）。
+#[cfg(any(feature = "thread", feature = "io"))]
+use std::sync::Arc;
+#[cfg(feature = "io")]
+use rua_core::wire::Wire;
 
-#[cfg(feature = "thread")]
+// 线程池被两件事共用：`std.thread`（ADR-066）与 `std.io` 的异步版（ADR-068）。
+// 所以 io 单独开着也要有这个模块 —— 池本身不依赖脚本层的线程能力。
+#[cfg(any(feature = "thread", feature = "io"))]
 mod thread;
 
 // ---------------------------------------------------------------- 脚本源码
@@ -188,6 +195,21 @@ const IO_HOSTS: &[HostDecl] = &[
     HostDecl { name: "__std_io_append_text", params: &["string", "string"], ret: Some("None") },
     HostDecl { name: "__std_io_exists", params: &["string"], ret: Some("bool") },
     HostDecl { name: "__std_io_list_dir", params: &["string"], ret: Some("array<string>") },
+    // 异步版（ADR-068）：返回 `any`（运行期是 `Future`），`await` 之后拿到
+    // 与同步版同样的类型。同一条磁盘操作，跑在池线程上。
+    HostDecl { name: "__std_io_read_text_async", params: &["string"], ret: Some("any") },
+    HostDecl {
+        name: "__std_io_write_text_async",
+        params: &["string", "string"],
+        ret: Some("any"),
+    },
+    HostDecl {
+        name: "__std_io_append_text_async",
+        params: &["string", "string"],
+        ret: Some("any"),
+    },
+    HostDecl { name: "__std_io_exists_async", params: &["string"], ret: Some("any") },
+    HostDecl { name: "__std_io_list_dir_async", params: &["string"], ret: Some("any") },
 ];
 
 #[cfg(feature = "thread")]
@@ -307,8 +329,13 @@ pub fn install(vm: &mut Vm) {
     install_time(vm);
     #[cfg(feature = "io")]
     install_io(vm);
+    // 池只建一份，两个 feature 共用（谁先要谁不重复起线程）。
+    #[cfg(any(feature = "thread", feature = "io"))]
+    let pool = thread::Pool::new();
+    #[cfg(feature = "io")]
+    install_io_async(vm, &pool);
     #[cfg(feature = "thread")]
-    thread::install(vm);
+    thread::install(vm, pool);
 }
 
 // ---------------------------------------------------------------- 辅助
@@ -872,6 +899,104 @@ fn install_time(vm: &mut Vm) {
     });
 }
 
+/// 文件 IO 的**异步版**（ADR-068）：同一条磁盘操作，丢到池线程上跑。
+///
+/// 为什么不上 `epoll` / IOCP：文件描述符的"就绪"对普通文件是**恒真**的
+/// （读磁盘不会让 fd 变成不可读，只会让线程阻塞在缺页上），真正的非阻塞
+/// 文件 IO 要 `io_uring` 或重叠 IO + 完成端口。那是另一档工程，收益只在
+/// 海量并发小文件时才显出来。当下要的是"读文件时不挡别的协程"，池线程就够，
+/// 而且和 `std.thread` 共用同一套投递机制 —— `await` 那边一行都没改。
+///
+/// 语义与同步版**逐条对齐**：`read_text` 失败给 `None`；写失败让 `await`
+/// 抛"任务失败：…"；`exists` 不抛；`list_dir` 出错给空数组。
+#[cfg(feature = "io")]
+fn install_io_async(vm: &mut Vm, pool: &Arc<thread::Pool>) {
+    use std::fs;
+
+    // 读：失败给 `Wire::None`，`await` 之后就是 `None`。
+    let p = Arc::clone(pool);
+    vm.register("__std_io_read_text_async", move |vm: &mut Vm, args: &[Value]| {
+        let path = need_str(vm, "io.read_text_async", &args[0])?;
+        Ok(thread::spawn_blocking(vm, &p, move || {
+            Ok(match fs::read_to_string(&path) {
+                Ok(s) => Wire::Str(s),
+                Err(_) => Wire::None,
+            })
+        }))
+    });
+
+    // 写：失败让 `await` 抛错（和同步版一样，写不进去不是能静默的事）。
+    let p = Arc::clone(pool);
+    vm.register(
+        "__std_io_write_text_async",
+        move |vm: &mut Vm, args: &[Value]| {
+            let path = need_str(vm, "io.write_text_async", &args[0])?;
+            let text = need_str(vm, "io.write_text_async", &args[1])?;
+            Ok(thread::spawn_blocking(vm, &p, move || {
+                fs::write(&path, text.as_bytes())
+                    .map(|()| Wire::None)
+                    .map_err(|e| write_error("write_text", &path, &e))
+            }))
+        },
+    );
+
+    let p = Arc::clone(pool);
+    vm.register(
+        "__std_io_append_text_async",
+        move |vm: &mut Vm, args: &[Value]| {
+            let path = need_str(vm, "io.append_text_async", &args[0])?;
+            let text = need_str(vm, "io.append_text_async", &args[1])?;
+            Ok(thread::spawn_blocking(vm, &p, move || {
+                use std::io::Write;
+                match fs::OpenOptions::new().create(true).append(true).open(&path) {
+                    Ok(mut f) => f
+                        .write_all(text.as_bytes())
+                        .map(|()| Wire::None)
+                        .map_err(|e| write_error("append_text", &path, &e)),
+                    Err(e) => Err(write_error("append_text", &path, &e)),
+                }
+            }))
+        },
+    );
+
+    // 存在性：从不抛错。
+    let p = Arc::clone(pool);
+    vm.register("__std_io_exists_async", move |vm: &mut Vm, args: &[Value]| {
+        let path = need_str(vm, "io.exists_async", &args[0])?;
+        Ok(thread::spawn_blocking(vm, &p, move || {
+            Ok(Wire::Bool(std::path::Path::new(&path).exists()))
+        }))
+    });
+
+    // 列目录：出错给空数组。
+    let p = Arc::clone(pool);
+    vm.register(
+        "__std_io_list_dir_async",
+        move |vm: &mut Vm, args: &[Value]| {
+            let path = need_str(vm, "io.list_dir_async", &args[0])?;
+            Ok(thread::spawn_blocking(vm, &p, move || {
+                let mut items: Vec<Wire> = Vec::new();
+                if let Ok(rd) = fs::read_dir(&path) {
+                    for e in rd.flatten() {
+                        let name = e.file_name().to_string_lossy().to_string();
+                        items.push(Wire::Str(name));
+                    }
+                }
+                items.sort_by_key(|w| match w {
+                    Wire::Str(s) => s.clone(),
+                    _ => String::new(),
+                });
+                Ok(Wire::Array(items))
+            }))
+        },
+    );
+}
+
+/// 池线程上的错误只能给一句话（`RuaError` 带 `Span`，那是这边的坐标系）。
+#[cfg(feature = "io")]
+fn write_error(op: &str, path: &str, e: &std::io::Error) -> String {
+    format!("`io.{op}` 失败：{path}：{e}")
+}
 #[cfg(feature = "io")]
 fn io_err(op: &str, path: &str, e: &std::io::Error) -> RuaError {
     RuaError::new(
