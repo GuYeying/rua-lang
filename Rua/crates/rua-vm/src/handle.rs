@@ -43,6 +43,12 @@ pub(crate) struct Handle {
     pub owner: u64,
     /// 池里的票号。`join` 拿它去池里等结果；异步的 future 没有票（`None`）。
     pub ticket: Option<u64>,
+    /// 这个句柄背后如果是**协程**（`async fn` 的调用结果），这里是它在
+    /// `Vm.coros` 里的下标（ADR-067）。`None` = 线程池任务或已完成的 Future。
+    ///
+    /// 为什么复用同一个句柄而不新立 `Value::Coro`：`await` 的静态类型就是
+    /// `Future<T>`，运行期就该是同一个值种类；另立一种会让"两型共用"名不副实。
+    pub coro: Option<usize>,
     pub state: JobState,
 }
 
@@ -52,11 +58,27 @@ impl Vm {
         self.new_job_with_ticket(None, state)
     }
 
+
+    /// 造一个**协程**句柄（ADR-067）：值仍是 `Future`，但背后不是池任务，
+    /// 而是 `Vm.coros[coro]` 那个可挂起、可恢复的执行体。
+    ///
+    /// 初态 `Pending` —— 协程还没跑过；它被 `await` 推进到完成时才会变 `Done`。
+    pub fn new_coro(&mut self, coro: usize) -> Value {
+        let h = Handle {
+            owner: self.owner,
+            ticket: None,
+            coro: Some(coro),
+            state: JobState::Pending,
+        };
+        Value::Future(self.handles.insert(h))
+    }
+
     /// 造一个带票号的句柄（线程池用：票号 → 池里的结果通道）。
     pub fn new_job_with_ticket(&mut self, ticket: Option<u64>, state: JobState) -> Value {
         let h = Handle {
             owner: self.owner,
             ticket,
+            coro: None,
             state,
         };
         Value::Future(self.handles.insert(h))
