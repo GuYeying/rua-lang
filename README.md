@@ -4,11 +4,11 @@
 
 - 作者：**GuYeying** · <https://github.com/GuYeying>
 - 许可：MIT 或 Apache-2.0 双许可
-- 状态：语言内核完成，标准库尚未开始（见 [doc/05-能力边界.md](doc/05-能力边界.md)）
+- 状态：语言内核完成，三档执行（解释器 / JIT / AOT）可用，标准库只有最小集（见 [doc/05-能力边界.md](doc/05-能力边界.md)）
 
 ## 这是什么
 
-Rua 是一套用 Rust 写的脚本语言实现，包含 10 个 crate：
+Rua 是一套用 Rust 写的脚本语言实现，包含 12 个 crate：
 
 | crate | 作用 |
 | --- | --- |
@@ -17,13 +17,17 @@ Rua 是一套用 Rust 写的脚本语言实现，包含 10 个 crate：
 | `rua-analysis` | 模块图、类型推导、诊断 |
 | `rua-bytecode` | 指令集、常量池、反汇编 |
 | `rua-compile` | 从 AST 生成字节码 |
-| `rua-vm` | 寄存器式解释器 + 标记-清除 GC |
+| `rua-vm` | 寄存器式解释器 + 标记-清除 GC；JIT 的 helper 桥与入口 |
 | `rua-core` | `Value`、descriptor、错误、arena |
-| `rua-std` | 标准库（**空壳**） |
+| `rua-codegen` | 字节码 → 机器码（Cranelift），**JIT 与 AOT 共用** |
+| `rua-aot` | `.ruab` → 独立 exe，自带运行时 |
+| `rua-std` | 标准库（**最小集**） |
 | `rua-macros` | 宿主绑定宏（**空壳**） |
 | `rua-cli` | `rua` 命令行 |
 
-**零外部依赖**：整个 workspace 不依赖任何第三方 crate，连 `indexmap` 都没用（字典是自己实现的 compact dict）。
+**解释器零外部依赖**：`default` feature 下整个 workspace 不依赖任何第三方 crate，连
+`indexmap` 都没用（字典是自己实现的 compact dict）。只有开 `jit` / `aot` 时才会引入
+cranelift —— 也就是说，只想嵌一个解释器的宿主，依赖树里没有 JIT 的份。
 
 ## 快速开始
 
@@ -128,22 +132,37 @@ rua run doc\examples\all.rua
 
 ## 性能
 
-寄存器式字节码，单条指令 8 字节。本机（Windows / release）实测：
+三条执行路径，**同一套字节码、同一套语义**：
 
-| 基准 | 对 CPython |
-| --- | --- |
-| 整数循环累加（100 万次） | **1.62x** |
-| 函数调用（20 万次） | 1.22x |
-| 列表构建（10 万） | 1.16x |
-| 浮点乘加（50 万） | 1.02x |
-| 类实例化（10 万） | 0.91x |
-| 递归 fib(22) | 0.74x |
-| f-string（5 万） | 0.74x |
-| 字典写入（10 万） | 0.68x |
-| 字符串拼接（2 万） | 0.68x |
-| **合计** | **1.06x** |
+- **解释器**（默认）：寄存器式字节码，单条指令 8 字节。
+- **JIT**（编译期 `--features jit`，运行期 `rua run --jit`）：热函数整函数编成机器码，
+  仅作开发期开关（ADR-046）。
+- **AOT**（`rua-aot build`）：`.ruab` 出独立 exe，自带运行时，约 485 KB（ADR-047）。
 
-`01_int` 是 5 ns/指令（约 200 M 指令/秒）。基准脚本在 `Rua/bench/rp/`，跑法见那里的 README。
+本机（Windows，release，单核）实测 7 个基准，`bench/aot/run.ps1 -Rounds 7` 取最小值：
+
+| 基准 | 规模 | 解释器 | AOT | CPython 3.13 | AOT vs CPython |
+| --- | --- | --- | --- | --- | --- |
+| `01_int` 整数循环 | 200 万次 | 68.0 ms | **8.6 ms** | 107.2 ms | 12.4× |
+| `02_float` 浮点乘加 | 50 万次 | 29.4 ms | **4.7 ms** | 25.7 ms | 5.5× |
+| `03_call` 函数调用 | 20 万次 | 12.9 ms | **3.2 ms** | 15.8 ms | 5.0× |
+| `04_fib` 递归 fib(26) | — | 20.2 ms | **7.6 ms** | 17.0 ms | 2.2× |
+| `05_arr` 数组构建 | 30 万次 | 42.9 ms | **27.2 ms** | 37.9 ms | 1.4× |
+| `06_obj` 对象字段 | 200 万次 | 181.0 ms | **81.1 ms** | 164.2 ms | 2.0× |
+| `07_dict` 字典读写 | 20 万次 | 45.3 ms | **22.8 ms** | 41.2 ms | 1.8× |
+
+几何平均：AOT 比 CPython 快 **3.3×**，比解释器快 **3.9×**。
+
+口径要说清：**AOT 只对"全静态声明"的代码生效** —— 参数、局部变量、字段类型都写出来，
+codegen 才判得动；没标注的部分退回解释器，同一进程里两条路径混跑（行为一致，
+`rua-aot/tests/hazards.rs` + `fuzz.rs` 对拍守着，ADR-064）。
+
+距离 Rust 手写同构循环（同机、`-O`）还有：字典 1.7×、浮点 5.4×、调用 11×、对象 14×、
+整数 15×、数组 19×、fib 26×。**调用约定已经不是瓶颈**（28.9 → 17.2 ns/次，ADR-063），
+剩下的是"每条字节码一次 helper 调用"。
+
+基准脚本在 `Rua/bench/aot/`（三档同图，含 CPython 对照）与 `Rua/bench/rp/`（只比解释器，
+九项合计 1.06×），跑法见各自 README。
 
 ## 项目结构
 
@@ -151,13 +170,14 @@ rua run doc\examples\all.rua
 .
 ├── doc/                     使用文档（新手从这里开始）
 ├── Rua/                     Cargo workspace
-│   ├── crates/              10 个 crate
+│   ├── crates/              12 个 crate
 │   ├── examples/            示例脚本
-│   └── bench/               基准
+│   └── bench/               基准（rp/ 只比解释器，aot/ 三档同图）
 ├── others/                  设计与决策文档
+│   ├── README.md             索引：先读哪篇、ADR 全表
 │   ├── Rua-完整设计文档.md    唯一权威规格
 │   ├── Rua-项目架构.md        各 crate 职责与关键决策
-│   └── Rua-ADR-*.md          设计决策记录（ADR-002 ~ ADR-010）
+│   └── Rua-ADR-*.md          设计决策记录（ADR-002 ~ ADR-064，63 篇）
 ├── LICENSE-MIT
 └── LICENSE-APACHE
 ```
@@ -171,17 +191,25 @@ rua run doc\examples\all.rua
 | [doc/03-与-Rust-的差异.md](doc/03-与-Rust-的差异.md) | Rust 程序员最容易踩的 20 个差别 |
 | [doc/04-嵌入宿主.md](doc/04-嵌入宿主.md) | 在 Rust 程序里嵌入 Rua |
 | [doc/05-能力边界.md](doc/05-能力边界.md) | 已经能做什么、还不能做什么 |
+| [doc/06-构建与交付.md](doc/06-构建与交付.md) | 两种产物怎么打、JIT 为什么不是打包参数、四平台实测到哪 |
 
-设计层面的文档（规格、架构、ADR）在 `others/` 目录，面向改编译器的人。
+设计层面的文档（规格、架构、ADR）在 `others/` 目录，从 [others/README.md](others/README.md) 进。
 
 ## 已知限制
 
 这份清单是**故意的**，不是待办：
 
-- **标准库只有 `print` / `reflect` / `to_string`**。没有字符串方法、文件、数学、时间。写不了有真实 IO 的程序。
-- **宿主函数要靠嵌入方显式挂**：`Compiler::with_host` 声明名字与参数个数，`Vm::register` 挂实现。语言侧不提供默认实现，也不做类型校验（参数类型归嵌入方）。
-- **没有 JIT**，纯解释执行。
-- 没有泛型、继承、`enum`、`async`、宏、变参。
+- **标准库只有 `print` / `reflect` / `to_string` 和少量容器方法**。没有文件、网络、进程、
+  时间（默认 feature 下）。写不了有真实 IO 的程序。
+- **宿主函数要靠嵌入方显式挂**：`Compiler::with_host` 声明名字与参数个数，`Vm::register` 挂实现。
+  语言侧不提供默认实现，也不做类型校验（参数类型归嵌入方）。
+- **静态 tier 只吃全静态声明的代码**。参数、局部、字段都标注了，AOT 才编得动；动态部分
+  一律退回解释器。这不是"两种语言"，是同语义的两条路径，但**性能上的收益只给静态代码**。
+- **JIT 只在开发期**：要编译期 `--features jit`，运行期 `--jit`。交付给最终用户的 exe 不带。
+- **AOT 只在 Windows 上实测过**。Linux / macOS 同源、代码里没有平台分支，但没在真机跑过。
+- **`ruac` 编译缓存只存在于进程内**（`--cache` 会建 `ruac/` 目录但不写文件，落盘格式未实现）：
+  每次启动都重新解析 + 编译。
+- 没有泛型、继承、`async`、宏、变参。
 - wasm 目标能编译，但运行期有三处会崩（`HashMap::new()`、`std::fs`、`Box::leak`）。
 
 详见 [doc/05-能力边界.md](doc/05-能力边界.md)。
