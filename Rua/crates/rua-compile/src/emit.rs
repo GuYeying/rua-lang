@@ -2105,7 +2105,15 @@ impl<'a> FnCompiler<'a> {
                 return Err(CompileError::new("`..` 区间暂未接入指令（M3）"));
             }
             ExprKind::Field { obj, name, .. } => {
-                let o = self.expr(obj)?;
+                // 读字段只读一次接收者，**视图和算术操作数一样可以直接用变量的槽**：
+                // `GetFieldDyn dst, b` 立刻读 `b`，中间没有任何写入，不需要那份拷贝。
+                // `p.x` 因此从 `Move r11 r2; GetFieldDyn r10 r11` 变成
+                // `GetFieldDyn r10 r2` —— 对象基准里每轮省两条 `Move`。
+                let o = if pure_operand(obj) {
+                    self.operand(obj)?
+                } else {
+                    self.expr(obj)?
+                };
                 self.check_not_none(o, obj, e.span);
                 let ty = self.expr_tys.get(&o).cloned();
                 let sid = self.field_sym(name, ty.as_ref())?;
