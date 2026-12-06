@@ -719,6 +719,26 @@ fn compile_fn<'a>(
                 ty.clone()
             };
             if resolved.ty.is_dynamic() {
+                // `is_dynamic()` 把 `Ty::Named` 也算"不确定"（§3.1：具名类型的
+                // 一致性检查要查符号表，`Ty` 这层不敢下判断）。但对 codegen 来说
+                // "这是个 `P`" 是**确定的事实** —— 静态字段偏移全靠它。这里把
+                // 名字解析成 descriptor 的 `type_id`，解析不出来才真的跳过。
+                let rua_analysis::Ty::Named(n) = &resolved.ty else {
+                    continue;
+                };
+                let Some(ti) = c.types.by_name(n) else {
+                    continue;
+                };
+                type_meta.push(SlotType {
+                    slot: *slot as u16,
+                    type_id: c.types.descs[ti].type_id.0,
+                    nullable: resolved.nullable,
+                    checked_at: c
+                        .checked
+                        .iter()
+                        .find(|(s, _)| s == slot)
+                        .map_or(0, |(_, ip)| ip + 1),
+                });
                 continue;
             }
             type_meta.push(SlotType {

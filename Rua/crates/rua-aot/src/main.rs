@@ -143,16 +143,33 @@ fn stats(args: &[String]) -> ExitCode {
     let total = unit.functions.len();
     let mut n = 0;
     println!("函数 {total} 个：");
+    let dump_meta = std::env::var_os("RUA_AOT_META").is_some();
     for idx in 0..total {
+        let f = &unit.functions[idx];
         if rua_codegen::can_compile(&unit, idx) {
             n += 1;
-            println!("  编   {}", unit.functions[idx].name);
+            println!("  编   {}", f.name);
         } else {
             println!(
                 "  不编 {:<28} {}",
-                unit.functions[idx].name,
+                f.name,
                 rua_aot::why_not(&unit, idx)
             );
+        }
+        // `RUA_AOT_META=1`：把类型旁表打出来 —— 静态 tier 的一切优化都要先问
+        // "这个槽有没有确定类型"，没有这张表就只能靠猜。
+        if dump_meta {
+            println!(
+                "       帧 {} 槽，类型旁表 {} 条",
+                f.frame_slots,
+                f.type_meta.len()
+            );
+            for st in &f.type_meta {
+                println!(
+                    "       r{:<3} type_id=0x{:03X} nullable={} checked_at={}",
+                    st.slot, st.type_id, st.nullable, st.checked_at
+                );
+            }
         }
     }
     println!(

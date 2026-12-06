@@ -892,6 +892,33 @@ fn type_meta_survives_module_prefix() {
     assert_eq!(f.type_meta[0].type_id, 0x103); // `Ty::Int.type_id()`：内建段从 `0x100` 起，int 是第三位
 }
 
+/// 具名类型也要进旁表。
+///
+/// `Ty::is_dynamic()` 把 `Ty::Named` 也算"不确定"，于是 `let p: P = P{..}` 这条
+/// 标注以前被整条跳过 —— codegen 永远不知道 `p` 是什么，静态字段偏移无从谈起。
+/// 名字能解析到 descriptor 时，旁表里存 descriptor 发的那颗 `type_id`。
+#[test]
+fn type_meta_keeps_named_types() {
+    let src = "\
+struct P { x: int, y: int }
+
+fn f(p: P) -> int {
+    p.x
+}
+";
+    let unit = graph_std_unit(src);
+    let f = &unit.functions[Vm::find(&unit, "main::f").unwrap()];
+    assert_eq!(f.type_meta.len(), 1, "{:?}", f.type_meta);
+    assert_eq!(f.type_meta[0].slot, 0);
+    // 用户类型的 id 由进程级计数器发（ADR-032），不在 `0x100` 段里；
+    // 这里只断言"有 id 且不是内建段"，具体数值随进程变。
+    assert!(
+        f.type_meta[0].type_id >= 0x1000,
+        "期望拿到 descriptor 的 type_id，实际 {:#X}",
+        f.type_meta[0].type_id
+    );
+}
+
 // ---------------------------------------------------------------- GC
 
 #[test]
