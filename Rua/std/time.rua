@@ -13,3 +13,13 @@ pub fn now_ms() -> int { __std_time_now_ms() }
 
 // 单调时钟，单位毫秒，起点任意（只保证不回退）。测耗时用它。
 pub fn monotonic_ms() -> int { __std_time_monotonic_ms() }
+
+// 睡 `ms` 毫秒。**只能在 `await` 后面用**：`await sleep(100)`。
+//
+// 为什么不是普通阻塞调用：睡的时候**线程不闲着** —— 调度器把控制权交给
+// 别的协程（ADR-067 §13）。`std.thread` 那边能做"真并行"，这里做的是
+// "等待期间不占 CPU、也不挡别人"。
+//
+// 返回 `any` 而不是某个 Future 类型：Rua 的 `Future` 是运行期的东西，
+// 源码里不写它（ADR-067 §2）。类型上它跟 `await f()` 一样，`await` 之后是 `None`。
+pub fn sleep(ms: int) -> any { return __std_time_sleep(ms) }

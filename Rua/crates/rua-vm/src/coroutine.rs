@@ -65,6 +65,14 @@ pub struct Coroutine {
     pub waiting_on: Option<Value>,
     /// 跑完之后的结果，`Poll::Done` 从这儿取。
     pub result: Option<Value>,
+    /// 已经在就绪队列里排着（ADR-067 §13）。
+    ///
+    /// 调度器每个 tick 都会重新判断"谁可以跑了"，没有这个标志就会把同一个
+    /// 协程重复入队，然后同一格窗口被跑两遍。
+    pub queued: bool,
+    /// 失败原因。协程挂掉时它是唯一能被**别的**协程看见的东西：
+    /// 推它的那个已经拿到 `Err` 走了，而等它的协程还在 `waiting` 里。
+    pub fail: Option<String>,
 }
 
 impl Coroutine {
@@ -78,6 +86,8 @@ impl Coroutine {
             state: CoroState::New,
             waiting_on: None,
             result: None,
+            queued: false,
+            fail: None,
         }
     }
 

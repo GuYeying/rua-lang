@@ -7,7 +7,7 @@
 //! M2 的范围：主循环、调用约定、算术 / 比较 / 分支 / 数组 / 字符串 / `print`。
 //! 还没有的：GC（对象只增不减）、描述符与方法分派、错误栈回填、热重载。
 
-use std::collections::HashMap;
+use std::collections::{BinaryHeap, HashMap, VecDeque};
 use std::rc::Rc;
 use std::sync::Arc;
 
@@ -24,6 +24,35 @@ mod wire;
 /// 结果本来就是 `Wire`（`Send`）。主线程在 `await` 的轮询点把它收进来、
 /// 写进句柄状态 —— `await thread::spawn(...)` 因此不需要 `join` 也能醒。
 pub type Completions = Arc<std::sync::Mutex<Vec<(GcRef, Result<Wire, String>)>>>;
+/// 一个定时器（ADR-067 §13）：到点之后把哪个句柄标成完成。
+///
+/// `Ord` 是**反着写**的：`BinaryHeap` 是大顶堆，而调度器每次要的是"最早到点
+/// 的那个"。比较里用 `slot` 兜底，只为让顺序确定（同一刻到点的谁先都行）。
+struct Timer {
+    at: std::time::Instant,
+    slot: u32,
+    generation: u8,
+}
+
+impl PartialEq for Timer {
+    fn eq(&self, o: &Self) -> bool {
+        self.at == o.at && self.slot == o.slot
+    }
+}
+
+impl Eq for Timer {}
+
+impl PartialOrd for Timer {
+    fn partial_cmp(&self, o: &Self) -> Option<std::cmp::Ordering> {
+        Some(self.cmp(o))
+    }
+}
+
+impl Ord for Timer {
+    fn cmp(&self, o: &Self) -> std::cmp::Ordering {
+        o.at.cmp(&self.at).then(o.slot.cmp(&self.slot))
+    }
+}
 /// `execute` 为什么停下。
 ///
 /// 这就是"真协程"和"调用即执行"的分界线：`Suspend` 是一条**从解释器主循环
@@ -47,9 +76,12 @@ pub enum AwaitOut {
 }
 
 /// 推一次协程的结果。
+///
+/// `Blocked` 不带值：**谁在等什么**是协程自己记着的（`waiting_on`），
+/// 调度器只需要知道"这一步没推进"。早先这里挂了个 `Value`，改造后没人读它了。
 enum Poll {
     Done(Value),
-    Blocked(Value),
+    Blocked,
 }
 
 pub use coroutine::{CoroState, Coroutine, Payload};
@@ -201,6 +233,23 @@ pub struct Vm {
     /// 线程池任务完成后的投递口。worker 拿的是同一份 `Arc`。
     completions: Completions,
 
+    // ── 调度器（ADR-067 §13）──
+    /// 就绪队列：**能推进**的协程，先进先出。
+    ///
+    /// 这就是"协作式调度"的全部机制 —— 没有抢占、没有时间片，一条协程一直跑
+    /// 到它自己 `await` 住一个还没好的东西为止。FIFO 保证两个同时就绪的协程
+    /// 轮着来，不是一个跑完才轮到下一个。
+    ready: VecDeque<usize>,
+    /// 挂起表：已经挂住、正在等某个句柄的协程。
+    ///
+    /// 每个 tick 线性探一遍"它等的东西好了没"。为什么不建反查表
+    /// （句柄 → 等它的协程）：那要在**三处**维护（线程投递、定时器到点、
+    /// 协程完成），漏一处就是永久悬挂；而等待中的协程数量在脚本里通常不到
+    /// 百级，一次线性探测比维护一致性便宜。真到十万任务再换。
+    waiting: Vec<usize>,
+    /// 定时器：`sleep` 的到点时刻，小顶堆。
+    timers: BinaryHeap<Timer>,
+
     /// 挂起过多少次。**只给测试和诊断用** —— 它是"这真是协程而不是同步调用"
     /// 唯一能从外面看见的证据。
     pub suspends: u64,
@@ -279,6 +328,9 @@ impl Vm {
             parked: Vec::new(),
             parked_frames: Vec::new(),
             completions: Default::default(),
+            ready: VecDeque::new(),
+            waiting: Vec::new(),
+            timers: BinaryHeap::new(),
             suspends: 0,
             fmt_depth: 0,
             out: None,
@@ -754,17 +806,27 @@ impl Vm {
         self.run(unit, idx, Vec::new())
     }
 
-    /// 推一次 `await`：有值就 `Ready`，没好就 `Blocked`（**不是错误**）。
+    /// 探一次 `await`：有值就 `Ready`，没好就 `Blocked`（**不是错误**）。
+    ///
+    /// **只探不推。** 老版本在这里顺手 `poll_coro` 了等待对象，结果是"谁 await
+    /// 谁就把对方跑到完"，两个协程永远不可能交替推进 —— 那不是协程，是加了
+    /// 断点的同步调用。谁该跑由调度器决定（见 [`Vm::drive`]）。
     ///
     /// 三条路：
-    /// - **协程**：推它一次（见 `poll_coro`），它挂起就跟着挂；
+    /// - **协程**：完成了取结果，还在跑/还挂着就 `Blocked`；
     /// - **线程池任务**：`Done` 就取，`Pending` 就 `Blocked`；
-    /// - **已完成的 Future**：直接拆包。
-    fn try_await(&mut self, v: &Value) -> Result<AwaitOut, RuaError> {
+    /// - **定时器**：到点后与已完成的 `Future` 一样，直接拆包。
+    fn probe_await(&mut self, v: &Value) -> Result<AwaitOut, RuaError> {
         if let Some(coro) = self.coro_index(v) {
-            return match self.poll_coro(coro)? {
-                Poll::Done(val) => Ok(AwaitOut::Ready(val)),
-                Poll::Blocked(h) => Ok(AwaitOut::Blocked(h)),
+            let c = &self.coros[coro];
+            return match c.state {
+                CoroState::Done => Ok(AwaitOut::Ready(c.result.clone().unwrap_or(Value::None))),
+                CoroState::Failed => Err(RuaError::new(
+                    ErrorKind::HostError,
+                    format!("协程失败了：{}", c.fail.clone().unwrap_or_default()),
+                    Span::empty(),
+                )),
+                _ => Ok(AwaitOut::Blocked(v.clone())),
             };
         }
         match self.job_state(v)?.clone() {
@@ -789,13 +851,12 @@ impl Vm {
             )),
         }
     }
-
     /// 把一个 `Future` 推到有值（宿主侧 / 测试用的"阻塞版 `await`"）。
     ///
     /// 和脚本里的 `await` 区别只有一个：这里没有协程可挂，所以**等不到就报错**
     /// 而不是把当前执行流挂起来（单线程 executor 自己等自己 = 死锁）。
     pub fn await_value(&mut self, v: &Value) -> Result<Value, RuaError> {
-        match self.try_await(v)? {
+        match self.probe_await(v)? {
             AwaitOut::Ready(x) => Ok(x),
             AwaitOut::Blocked(h) => match self.coro_index(&h) {
                 // 等的是协程：推它到完（那是宿主线程在等，不是协程在等）
@@ -868,13 +929,13 @@ impl Vm {
                     self.coros[idx].state = CoroState::Running;
                     return self.run_coro(idx);
                 };
-                match self.try_await(&w)? {
+                match self.probe_await(&w)? {
                     AwaitOut::Ready(_) => {
                         // 等的东西好了：从上次的 `ip` 续跑，那条 `Await` 会自己写槽。
                         self.coros[idx].state = CoroState::Running;
                         self.coros[idx].waiting_on = None;
                     }
-                    AwaitOut::Blocked(h) => return Ok(Poll::Blocked(h)),
+                    AwaitOut::Blocked(_) => return Ok(Poll::Blocked),
                 }
             }
             CoroState::New => {
@@ -968,6 +1029,9 @@ impl Vm {
         match out {
             Err(e) => {
                 self.coros[idx].state = CoroState::Failed;
+                // 留一份人话：推它的那个已经拿着 `Err` 走了，等它的协程
+                // 还得从这儿读出"为什么没好"。
+                self.coros[idx].fail = Some(e.to_string());
                 Err(e)
             }
             Ok(Stop::Return(v)) => {
@@ -1018,7 +1082,10 @@ impl Vm {
                 self.coros[idx].resume_state = pt.state;
                 self.coros[idx].waiting_on = Some(h.clone());
                 self.coros[idx].state = CoroState::Suspended;
-                Ok(Poll::Blocked(h))
+                // 挂起表是调度器的"待观察名单"：它每个 tick 扫这张表，
+                // 等的东西好了就把这个协程排回就绪队列（ADR-067 §13）。
+                self.waiting.push(idx);
+                Ok(Poll::Blocked)
             }
         }
     }
@@ -1037,42 +1104,195 @@ impl Vm {
             .collect()
     }
 
-    /// 单线程协作式执行器：推到有值为止。
+    /// 单线程协作式执行器（ADR-067 §13）：一直推到 `idx` 有值。
     ///
-    /// 等的是**线程池任务**就睡一下再推（那是唯一真会"晚一点才好"的东西）；
-    /// 等的是**协程**就立刻再推一次 —— 它这一轮可能就推进了一步。
+    /// 一个 tick 四步，顺序不能换：
+    ///
+    /// 1. **收线程池的投递** —— 那是唯一"别的线程改了我这边状态"的入口；
+    /// 2. **让到点的定时器完成**；
+    /// 3. **把挂起表里等到东西的协程挪进就绪队列**；
+    /// 4. **推一个就绪的**，它要么完成、要么又挂回去。
+    ///
+    /// 就绪队列空了还能等（定时器 / 线程任务），就睡一小会儿再看；
+    /// 只剩协程互相等（谁都等不到谁）就是死锁 —— 直接报错，不转圈。
     fn drive(&mut self, idx: usize) -> Result<Value, RuaError> {
+        // 一次 `drive` 就是一次完整调度：上一轮的残留不清会串味。
+        self.ready.clear();
+        self.waiting.clear();
+        for c in self.coros.iter_mut() {
+            c.queued = false;
+        }
+        self.enqueue(idx);
+
         let started = std::time::Instant::now();
-        let mut spins: u64 = 0;
         loop {
-            match self.poll_coro(idx)? {
-                Poll::Done(v) => return Ok(v),
-                Poll::Blocked(h) => {
-                    if self.coro_index(&h).is_some() {
-                        spins += 1;
-                        if spins > 1_000_000 {
-                            return Err(RuaError::new(
-                                ErrorKind::HostError,
-                                "协程们互相等，没有能推进的（死锁）",
-                                Span::empty(),
-                            ));
-                        }
-                        continue;
-                    }
-                    std::thread::sleep(std::time::Duration::from_micros(200));
-                    if started.elapsed() > std::time::Duration::from_secs(60) {
-                        return Err(RuaError::new(
-                            ErrorKind::HostError,
-                            "等了 60 秒还没好：任务卡住了？",
-                            Span::empty(),
-                        ));
-                    }
+            self.drain_completions();
+            self.expire_timers();
+            self.wake_waiters()?;
+
+            if let Some(i) = self.ready.pop_front() {
+                self.coros[i].queued = false;
+                match self.poll_coro(i)? {
+                    // 根协程完成就是整个 `run` 的结果；别的完成就退出队列。
+                    Poll::Done(v) if i == idx => return Ok(v),
+                    Poll::Done(_) | Poll::Blocked => {}
                 }
+                continue;
+            }
+
+            if !self.has_external_progress() {
+                return Err(self.deadlock());
+            }
+            std::thread::sleep(self.next_nap());
+            if started.elapsed() > std::time::Duration::from_secs(60) {
+                return Err(RuaError::new(
+                    ErrorKind::HostError,
+                    "等了 60 秒还没好：任务卡住了？",
+                    Span::empty(),
+                ));
             }
         }
     }
 
+    /// 死锁文案。带上是哪些协程在等 —— 只报"死锁"等于让人自己猜。
+    fn deadlock(&self) -> RuaError {
+        let mut names: Vec<&str> = self
+            .waiting
+            .iter()
+            .map(|i| match self.unit.as_ref() {
+                Some(u) => u.functions[self.coros[*i].func].name.as_str(),
+                None => "?",
+            })
+            .collect();
+        names.sort_unstable();
+        names.dedup();
+        RuaError::new(
+            ErrorKind::HostError,
+            format!(
+                "协程互相等，没有能推进的（死锁）：{}",
+                if names.is_empty() {
+                    "没有挂起的协程".to_string()
+                } else {
+                    names.join(" / ")
+                }
+            ),
+            Span::empty(),
+        )
+    }
 
+    /// 排进就绪队列。**幂等**：已经在队列里就不重复排。
+    fn enqueue(&mut self, idx: usize) {
+        if self.coros[idx].queued {
+            return;
+        }
+        self.coros[idx].queued = true;
+        self.ready.push_back(idx);
+    }
+
+    /// 到点的定时器把对应句柄标成完成（`Done(None)`：`sleep` 没有返回值）。
+    fn expire_timers(&mut self) {
+        let now = std::time::Instant::now();
+        while let Some(t) = self.timers.peek() {
+            if t.at > now {
+                break;
+            }
+            let t = self.timers.pop().expect("刚 peek 过");
+            let r = GcRef::new(t.slot, t.generation);
+            // 句柄可能已经被 GC 收走（脚本把 Future 丢了）：那不是错误，跳过。
+            if self.handles.get(r).is_some() {
+                let _ = self.set_job_state(&Value::Future(r), JobState::Done(Wire::None));
+            }
+        }
+    }
+
+    /// 扫一遍挂起表：等到了的排进就绪队列，没等到的留着。
+    ///
+    /// 顺带处理一种隐式依赖：父协程在等一个**还没跑过**的子协程（`New`）——
+    /// 那是"没人推它"而不是"它在跑"，把它也排进去，否则父子俩一起永久卡住。
+    ///
+    /// 这也正是**惰性**的落点：`let h = f()` 只建协程、`f` 一行都没跑，
+    /// 直到有人 `await h`，它才被排进队列真的开跑。
+    fn wake_waiters(&mut self) -> Result<(), RuaError> {
+        let pending = std::mem::take(&mut self.waiting);
+        let mut keep = Vec::with_capacity(pending.len());
+        for i in pending {
+            let Some(h) = self.coros[i].waiting_on.clone() else {
+                // 没有等待对象 = 现场已经就绪，直接排回去。
+                self.enqueue(i);
+                continue;
+            };
+            match self.probe_await(&h)? {
+                AwaitOut::Ready(_) => {
+                    self.coros[i].waiting_on = None;
+                    self.enqueue(i);
+                }
+                AwaitOut::Blocked(_) => {
+                    if let Some(c) = self.coro_index(&h)
+                        && matches!(self.coros[c].state, CoroState::New)
+                    {
+                        self.enqueue(c);
+                    }
+                    keep.push(i);
+                }
+            }
+        }
+        self.waiting = keep;
+        Ok(())
+    }
+
+    /// 除了协程之间互相等，还有没有别的东西会改变状态（有就得接着等）。
+    fn has_external_progress(&self) -> bool {
+        if !self.timers.is_empty() {
+            return true;
+        }
+        self.waiting.iter().any(|i| {
+            self.coros[*i]
+                .waiting_on
+                .as_ref()
+                .is_some_and(|h| self.coro_index(h).is_none())
+        })
+    }
+
+    /// 这一觉醒多久：到下一个定时器，但不睡超过 200µs。
+    ///
+    /// 200µs 是**线程池任务的轮询间隔**（那边完成时没有通知机制）；
+    /// 没有线程任务在等时就能一路睡到定时器，`sleep(100)` 不该醒五百次。
+    fn next_nap(&self) -> std::time::Duration {
+        let poll = std::time::Duration::from_micros(200);
+        let waiting_thread = self.waiting.iter().any(|i| {
+            self.coros[*i]
+                .waiting_on
+                .as_ref()
+                .is_some_and(|h| self.coro_index(h).is_none())
+        });
+        match self.timers.peek() {
+            Some(t) => {
+                let d = t.at.saturating_duration_since(std::time::Instant::now());
+                if waiting_thread {
+                    d.min(poll)
+                } else {
+                    d
+                }
+            }
+            None => poll,
+        }
+    }
+
+    /// 造一个"到点就完成"的 `Future`（`std.time.sleep`，ADR-067 §13）。
+    ///
+    /// 值仍是 `Future`：脚本侧 `await sleep(10)` 和 `await f()` 长得一样、
+    /// 类型也一样（`any`）。定时器**不进线程池** —— 睡的是调度器，不是线程。
+    pub fn new_timer(&mut self, ms: i64) -> Value {
+        let ms = ms.max(0) as u64;
+        let at = std::time::Instant::now() + std::time::Duration::from_millis(ms);
+        let v = self.new_job(JobState::Pending);
+        let (slot, generation) = match &v {
+            Value::Future(r) => (r.index(), r.generation()),
+            _ => unreachable!("new_job 一定给 Future"),
+        };
+        self.timers.push(Timer { at, slot, generation });
+        v
+    }
     /// 这个值背后是不是一个协程？是就给出它在 `coros` 里的下标。
     ///
     /// 只认**本 Vm 自己**建的句柄：别的 Vm 的 `GcRef` 在这里根本不可信。
@@ -1396,7 +1616,7 @@ impl Vm {
                 // 挂起要等 C 阶段的就绪队列，在那之前 `thread::join` 才是等的办法。
                 Op::Await => {
                     let v = self.stack[r!(b)].clone();
-                    match self.try_await(&v)? {
+                    match self.probe_await(&v)? {
                         AwaitOut::Ready(val) => self.stack[r!(a)] = val,
                         // 挂起：**从主循环里正常退出去**，把现场交给驱动。
                         // `ip` 已经越过 `Await`，所以退一格 —— 醒来重跑这一条，
@@ -1434,6 +1654,16 @@ impl Vm {
                     self.coros.push(Coroutine::new(aux as usize, args));
                     let h = self.new_coro(idx);
                     self.stack[dst] = h;
+                    // **在协程里创建协程 = 提交一个任务**（ADR-067 §13）：直接排进
+                    // 就绪队列。没有这一条，两个协程永远不可能交替推进 —— 只能
+                    // 父协程 `await` 一个、跑完、再 `await` 下一个，那就退回成
+                    // "加了断点的同步调用"了。
+                    //
+                    // 同步上下文里不排：那时没有调度器在转，`let h = f()` 保持
+                    // "只建对象、一行都不跑"的惰性（`async_fn_is_lazy` 守的就是这条）。
+                    if self.current_coro.is_some() {
+                        self.enqueue(idx);
+                    }
                 }
                 Op::MakeFuture => {
                     let v = self.stack[r!(b)].clone();

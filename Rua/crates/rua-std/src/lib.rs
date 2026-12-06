@@ -176,6 +176,9 @@ const STRING_HOSTS: &[HostDecl] = &[
 const TIME_HOSTS: &[HostDecl] = &[
     HostDecl { name: "__std_time_now_ms", params: &[], ret: Some("int") },
     HostDecl { name: "__std_time_monotonic_ms", params: &[], ret: Some("int") },
+    // `await sleep(10)`：定时器，不是 `thread::sleep`（ADR-067 §13）。
+    // 返回 `any` —— 运行期是 `Future`，源码里不写这个类型名。
+    HostDecl { name: "__std_time_sleep", params: &["int"], ret: Some("any") },
 ];
 
 #[cfg(feature = "io")]
@@ -858,6 +861,14 @@ fn install_time(vm: &mut Vm) {
     vm.register("__std_time_monotonic_ms", |_vm: &mut Vm, _args: &[Value]| {
         let start = START.get_or_init(Instant::now);
         Ok(Value::Int(start.elapsed().as_millis() as i64))
+    });
+
+    // `await sleep(ms)`：只往调度器里放一个定时器就返回，**当场不睡**。
+    // 真正的时间流逝发生在"没有别的协程能跑"的时候（`Vm::drive` 的 `next_nap`）。
+    // 所以睡的是调度器，不是线程 —— 别的协程在这期间照跑。
+    vm.register("__std_time_sleep", |vm: &mut Vm, args: &[Value]| {
+        let ms = need_int("time.sleep", &args[0])?;
+        Ok(vm.new_timer(ms))
     });
 }
 

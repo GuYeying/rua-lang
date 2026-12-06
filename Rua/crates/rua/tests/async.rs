@@ -371,3 +371,160 @@ fn main() {
     );
     assert_eq!(pt.state, 0, "第一个挂起点状态号从 0 起");
 }
+
+// ─────────────────────────────────────────────── 调度器与定时器（ADR-067 §13）
+
+/// 抓 `print` 的输出：返回一个句柄，跑完再取。
+fn capture(vm: &mut Vm) -> std::sync::Arc<std::sync::Mutex<String>> {
+    let buf = std::sync::Arc::new(std::sync::Mutex::new(String::new()));
+    let sink = std::sync::Arc::clone(&buf);
+    vm.set_output(move |s| {
+        sink.lock().unwrap().push_str(s);
+        sink.lock().unwrap().push('\n');
+    });
+    buf
+}
+
+/// 9. **两个协程真的交替推进**（就绪队列的验收点）。
+///
+/// 两个 `ticker` 各睡两次 `1ms`。如果调度器还是老的"谁 await 谁跑到完"，
+/// 输出必然是 `A A B B`；有就绪队列才会是 `A B A B` —— 这一步不是风格差异，
+/// 是"协作式多任务"与"加了断点的顺序调用"的唯一可见区别。
+#[test]
+fn two_coros_interleave() {
+    let src = r#"
+use std::time;
+
+async fn ticker(tag: string, rounds: int) {
+    let i = 0;
+    while i < rounds {
+        print(tag);
+        await time::sleep(1);
+        i = i + 1;
+    }
+    return;
+}
+
+async fn main() {
+    let a = ticker("A", 2);
+    let b = ticker("B", 2);
+    await a;
+    await b;
+    return;
+}
+"#;
+    let unit = unit_of(src);
+    let mut vm = vm_for(&unit);
+    let buf = capture(&mut vm);
+    call(&mut vm, &unit, "main::main", Vec::new()).expect("跑挂了");
+    let printed = buf.lock().unwrap().clone();
+    assert_eq!(printed, "A\nB\nA\nB\n", "两个协程该交替推进，实际：{printed:?}");
+}
+
+/// 10. `sleep` 睡的是**调度器**，不是线程。
+///
+/// `slow` 要睡 120ms；`quick` 是纯计算，几毫秒就跑完。要是 `sleep` 真的
+/// 把线程挡住，`quick` 只能等它睡醒之后才开始（总耗时 ≥ 240ms，顺序 `slow` 在前）；
+/// 现在 `quick` 应当在 sleep 期间跑完，总耗时就在 120ms 这一档。
+#[test]
+fn sleep_does_not_block_other_coros() {
+    let src = r#"
+use std::time;
+
+async fn quick() {
+    let i = 0;
+    let acc = 0;
+    while i < 20000 {
+        acc = acc + i;
+        i = i + 1;
+    }
+    print("quick");
+    return;
+}
+
+async fn slow() {
+    await time::sleep(120);
+    print("slow");
+    return;
+}
+
+async fn main() {
+    let q = quick();
+    let s = slow();
+    await q;
+    await s;
+    return;
+}
+"#;
+    let unit = unit_of(src);
+    let mut vm = vm_for(&unit);
+    let buf = capture(&mut vm);
+    let t0 = std::time::Instant::now();
+    call(&mut vm, &unit, "main::main", Vec::new()).expect("跑挂了");
+    let ms = t0.elapsed().as_millis();
+    let printed = buf.lock().unwrap().clone();
+    assert_eq!(
+        printed, "quick\nslow\n",
+        "`quick` 该在 sleep 期间跑完，不该排在它后面：{printed:?}"
+    );
+    assert!(
+        ms < 200,
+        "总耗时 {ms}ms：`sleep(120)` 不该再把 `quick` 推到后面"
+    );
+}
+
+/// 11. `sleep` 不会提前醒。
+///
+/// 定时器写错方向的经典后果是"立刻返回"（`at <= now` 判断反了、单位算错），
+/// 而那种 bug 在功能测试里完全看不出来 —— 所以单独量一次墙钟。
+#[test]
+fn sleep_waits_at_least_the_requested_time() {
+    let src = r#"
+use std::time;
+
+async fn main() {
+    await time::sleep(60);
+    return;
+}
+"#;
+    let unit = unit_of(src);
+    let mut vm = vm_for(&unit);
+    let t0 = std::time::Instant::now();
+    call(&mut vm, &unit, "main::main", Vec::new()).expect("跑挂了");
+    let ms = t0.elapsed().as_millis();
+    assert!(ms >= 55, "睡了 {ms}ms，比要求的 60ms 短太多了");
+    assert!(ms < 500, "睡了 {ms}ms，超时太久（定时器醒不来？）");
+}
+
+/// 12. **在协程里创建协程 = 提交任务**，不 `await` 也会跑。
+///
+/// 这是 ADR-067 §13 明确定下的语义，也是就绪队列能有用处的前提：
+/// 创建即入队。同步函数里没有调度器在转，那条惰性规则不变（见 `async_fn_is_lazy`）。
+/// 副作用是"丢掉的句柄照样会执行"——它是任务，不是惰性求值表达式。
+#[test]
+fn coro_created_inside_coro_still_runs() {
+    let src = r#"
+use std::time;
+
+async fn noise(n: int) {
+    print("noise");
+    return;
+}
+
+async fn main() {
+    let dropped = noise(1);
+    await time::sleep(5);
+    print("main");
+    return;
+}
+"#;
+    let unit = unit_of(src);
+    let mut vm = vm_for(&unit);
+    let buf = capture(&mut vm);
+    call(&mut vm, &unit, "main::main", Vec::new()).expect("跑挂了");
+    let printed = buf.lock().unwrap().clone();
+    assert_eq!(
+        printed, "noise\nmain\n",
+        "创建即入队：`noise` 应当在 `main` 睡的时候跑完：{printed:?}"
+    );
+}
