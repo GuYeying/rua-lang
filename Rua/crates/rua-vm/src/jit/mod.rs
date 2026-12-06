@@ -427,6 +427,7 @@ extern "C" fn h_call_dyn(
     let unit = unsafe { unit_of(vm) };
     let mut f = std::sync::Arc::clone(&unit.functions[func as usize]);
     let mut ipv = ip as usize;
+    let floor = vm.frames.len();
     match vm.op_call_dyn(
         unit,
         (base + a) as usize,
@@ -435,7 +436,24 @@ extern "C" fn h_call_dyn(
         &mut f,
         &mut ipv,
     ) {
-        Ok(()) => OK,
+        Ok(()) => {}
+        Err(e) => thrown!(vm, e),
+    }
+    // `op_call_dyn` 只做"解析被调值 + 压帧 + 改 `func`/`ip`"——解释器那边靠主循环
+    // 接着跑，机器码这边没有主循环，**必须自己把这一帧跑到底**。
+    //
+    // 跑法照抄 `call_rua_direct_or_interpret`：把 `nest_floor` 抬到这一帧之前，
+    // 它 return 时 `unwind` 就停在边界、把值直接交回来（边界上不写 `ret_slot`，
+    // 所以这里自己写）。
+    let prev = vm.nest_floor;
+    vm.nest_floor = floor;
+    let out = vm.execute(unit);
+    vm.nest_floor = prev;
+    match out {
+        Ok(v) => {
+            vm.stack[(base + a) as usize] = v;
+            OK
+        }
         Err(e) => thrown!(vm, e),
     }
 }

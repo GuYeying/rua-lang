@@ -73,22 +73,29 @@ fn main() {
 "#;
 
 fn unit_of(src: &str) -> std::sync::Arc<rua::Unit> {
+    try_unit_of(src).unwrap_or_else(|e| panic!("编译失败：{e}"))
+}
+
+/// 同 [`unit_of`]，但把失败当返回值 —— 差分测试要能跳过编不过的样例。
+fn try_unit_of(src: &str) -> Result<std::sync::Arc<rua::Unit>, String> {
     let inner = MemoryLoader::new(vec![("main".to_string(), src.to_string())]);
     let loader = rua::StdLoader::new(Box::new(inner));
     let mut ext = rua::ExternalSymbols::default();
     rua::std::declare(&mut ext);
     let graph = rua::load_module_graph_with("main", &loader, &ext);
-    let errors: Vec<&String> = graph
+    let errors: Vec<String> = graph
         .modules
         .iter()
-        .flat_map(|m| m.diagnostics.iter().map(|d| &d.message))
+        .flat_map(|m| m.diagnostics.iter().map(|d| d.message.clone()))
         .collect();
-    assert!(errors.is_empty(), "分析阶段不该有错：{errors:?}");
+    if !errors.is_empty() {
+        return Err(format!("分析阶段就错了：{errors:?}"));
+    }
     let mut cc = Compiler::new(Box::new(loader));
     for h in rua::std::hosts() {
         cc = cc.with_host(h.name, h.params.len());
     }
-    cc.compile_graph(&graph).expect("编译失败")
+    cc.compile_graph(&graph).map_err(|e| format!("{e:?}"))
 }
 
 /// 解释器跑一遍，收 stdout 与错误文案。
@@ -175,4 +182,83 @@ fn aot_exe_reports_the_same_runtime_error() {
     );
 
     let _ = std::fs::remove_dir_all(dir);
+}
+
+/// 差分测试：`examples/` 下每个样例，解释器与 AOT 产物必须给出同样的 stdout、
+/// 同样的"抛不抛错"、同样的错误文案。
+///
+/// 为什么这条比两条定点测试重要：静态 tier 的快路径会**跳过运行期的 tag 检查**，
+/// 前提是"槽里一定是那个类型"这条契约成立。契约一旦被某个新的写槽路径破坏，
+/// AOT 会静默算错而不是抛错 —— 定点测试抓不到，只有全语料对跑才抓得到。
+#[test]
+#[ignore = "要调 cargo 链接一次运行时（每个样例十几秒）"]
+fn aot_exe_matches_the_interpreter_on_examples() {
+    let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../examples");
+    let mut files: Vec<std::path::PathBuf> = std::fs::read_dir(&dir)
+        .expect("找不到 examples/")
+        .filter_map(|e| {
+            let p = e.ok()?.path();
+            (p.extension()? == "rua").then_some(p)
+        })
+        .collect();
+    files.sort();
+    assert!(!files.is_empty(), "examples/ 里没有 .rua");
+
+    let mut compared = 0usize;
+    let mut natives = 0usize;
+    let mut skipped: Vec<String> = Vec::new();
+
+    for path in files {
+        let name = path.file_stem().unwrap().to_string_lossy().to_string();
+        let src = std::fs::read_to_string(&path).expect("读不了样例");
+        let unit = match try_unit_of(&src) {
+            Ok(u) => u,
+            Err(e) => {
+                skipped.push(format!("{name}: {e}"));
+                continue;
+            }
+        };
+        let (want, want_err) = run_interp(&unit);
+        let (tmp, exe, n) = build_exe(&format!("ex-{name}"), &unit);
+        let out = Command::new(&exe)
+            .env("RUA_AOT_TRACE", "1")
+            .output()
+            .expect("跑不了 AOT 产物");
+        let got = String::from_utf8_lossy(&out.stdout).replace("\r\n", "\n");
+        let errtxt = String::from_utf8_lossy(&out.stderr).replace("\r\n", "\n");
+
+        assert_eq!(
+            got.trim_end(),
+            want.trim_end(),
+            "[{name}] 输出与解释器不一致\nAOT：{got:?}\n解释器：{want:?}\n产物 stderr：{errtxt}"
+        );
+        match &want_err {
+            None => assert!(
+                out.status.success(),
+                "[{name}] 解释器没报错，产物却退出 {:?}\n{errtxt}",
+                out.status.code()
+            ),
+            Some(w) => {
+                assert_eq!(
+                    out.status.code(),
+                    Some(1),
+                    "[{name}] 解释器抛错，产物退出码应为 1\n{errtxt}"
+                );
+                assert!(
+                    errtxt.contains(&format!("运行时错误：{w}")),
+                    "[{name}] 错误文案不一致\n想要：{w}\n实际：{errtxt}"
+                );
+            }
+        }
+        natives += n;
+        compared += 1;
+        let _ = std::fs::remove_dir_all(tmp);
+    }
+
+    eprintln!("差分对齐 {compared} 个样例，机器码函数合计 {natives} 个");
+    if !skipped.is_empty() {
+        eprintln!("跳过 {} 个：{skipped:?}", skipped.len());
+    }
+    assert!(compared >= 10, "对上的样例太少：{compared}");
+    assert!(natives > 0, "一个函数都没编进机器码");
 }
