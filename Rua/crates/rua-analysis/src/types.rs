@@ -95,7 +95,7 @@ impl FnTy {
         sig: &crate::FnSig,
         aliases: &HashMap<String, crate::TypeAliasInfo>,
     ) -> FnTy {
-        FnTy { is_async: false,
+        FnTy { is_async: sig.is_async,
             params: sig
                 .params
                 .iter()

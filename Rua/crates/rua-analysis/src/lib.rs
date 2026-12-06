@@ -185,6 +185,9 @@ pub struct FnSig {
     pub params: Vec<ParamSig>,
     pub ret: Option<TypeRef>,
     pub has_body: bool,
+    /// `async fn`（ADR-067）：`ret` 是 `await` 之后的值类型，调用点给的是
+    /// `Future<ret>`。声明在 `.ruai` / trait 里的签名一律 false。
+    pub is_async: bool,
     pub span: Span,
 }
 
@@ -503,6 +506,7 @@ impl ExternalSymbols {
                     .collect(),
                 ret: ret.and_then(type_ref_from_str),
                 has_body: false,
+                is_async: false,
                 span: Span::empty(),
             },
         );
@@ -534,6 +538,7 @@ impl ExternalSymbols {
                     .collect(),
                 ret: ret.and_then(type_ref_from_str),
                 has_body: false,
+                is_async: false,
                 span: Span::empty(),
             },
         );
@@ -564,6 +569,7 @@ impl ExternalSymbols {
                     .collect(),
                 ret: ret.and_then(type_ref_from_str),
                 has_body: false,
+                is_async: false,
                 span: Span::empty(),
             },
         );
@@ -612,6 +618,7 @@ impl ExternalSymbols {
                             params: params_of(&f.params),
                             ret: f.ret.clone(),
                             has_body: false,
+                            is_async: f.is_async,
                             span: f.span,
                         },
                     );
@@ -995,6 +1002,7 @@ impl Analyzer<'_> {
             params: params_of(&f.params),
             ret: f.ret.clone(),
             has_body: f.body.is_some(),
+            is_async: f.is_async,
             span: f.span,
         };
         self.symbols.functions.insert(f.name.clone(), sig);
