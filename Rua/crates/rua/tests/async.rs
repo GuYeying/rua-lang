@@ -226,3 +226,48 @@ async fn main() -> int {
     assert_eq!(int_of(&out), 814);
     assert!(vm.suspends >= 2, "应当真的挂起过，实际 {} 次", vm.suspends);
 }
+/// 7. 活跃槽分析在**真实编译产物**上不漏槽、也不是整帧照搬。
+///
+/// 无栈协程靠这份描述符决定"挂起时存哪几格"。这里守两件事：
+/// 含 `await` 的函数能算出挂起点；算出来的活跃集合**严格小于**整个槽窗口
+/// （否则等于整条栈搬，改了个寂寞）。
+#[test]
+fn liveness_narrows_the_window() {
+    let src = r#"
+use std::thread;
+
+fn work(n: int) -> int {
+    return n * 2;
+}
+
+async fn step(n: int) -> int {
+    let before: int = n + 1;
+    let h = thread::spawn(work, [n]);
+    let after: int = (await h) as int;
+    return before * 100 + after;
+}
+"#;
+    let unit = unit_of(src);
+    let f = unit
+        .functions
+        .iter()
+        .find(|f| f.name.ends_with("step"))
+        .expect("找不到 step");
+    let pts = rua::bytecode::liveness::suspend_points(f);
+    assert_eq!(pts.len(), 1, "`step` 里只有一个 `await`");
+    let live = &pts[0].live;
+    assert!(!live.is_empty(), "至少得有东西活着");
+    assert!(
+        live.len() < f.frame_slots as usize,
+        "活跃槽 {} 不该等于整个窗口 {}",
+        live.len(),
+        f.frame_slots
+    );
+    // 同步函数没有挂起点
+    let w = unit
+        .functions
+        .iter()
+        .find(|f| f.name.ends_with("work"))
+        .expect("找不到 work");
+    assert!(rua::bytecode::liveness::suspend_points(w).is_empty());
+}

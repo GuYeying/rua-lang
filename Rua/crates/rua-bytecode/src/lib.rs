@@ -8,6 +8,7 @@ pub mod builtin;
 pub mod disasm;
 pub mod image;
 pub mod instr;
+pub mod liveness;
 pub mod op;
 pub mod pool;
 pub mod profile;
