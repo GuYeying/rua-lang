@@ -20,6 +20,8 @@ mod handle;
 mod wire;
 /// 外部函数指针的登记表与调用桩（ADR-069 / ADR-070）。
 pub mod native;
+/// C 结构体布局表（ADR-072）：字段名 → 偏移，按布局读写一块缓冲。
+pub mod layout;
 /// 线程池任务完成后往这里投递结果的那条道（ADR-067 C 阶段的地基）。
 ///
 /// `(handle, 结果)`：`GcRef` 可以直接跨线程传（就是个 `u64` 下标），
@@ -790,6 +792,17 @@ impl Vm {
     pub fn bytes_ptr(&self, v: &Value) -> Option<*mut u8> {
         match v {
             Value::Bytes(r) => self.bytes.get(*r).map(|b| b.as_ptr() as *mut u8),
+            _ => None,
+        }
+    }
+
+    /// 整块可变切片，给按布局写字段用（ADR-072）。
+    ///
+    /// 比 `host_bytes_put` 宽，是为了让布局那层直接按偏移写，不必把每个字段
+    /// 的字节先拼出来。**别把这块切片存起来**：它借的是 `Vm`。
+    pub fn host_bytes_mut(&mut self, v: &Value) -> Option<&mut [u8]> {
+        match v {
+            Value::Bytes(r) => self.bytes.get_mut(*r).map(Vec::as_mut_slice),
             _ => None,
         }
     }
@@ -2527,6 +2540,7 @@ impl Vm {
             0x10c => "future",
             0x10d => "c_function",
             0x10e => "bytes",
+            0x10f => "layout",
             _ => return None,
         })
     }
@@ -3731,6 +3745,11 @@ impl Vm {
                 Some(b) => format!("<bytes {}>", b.len()),
                 None => "<bytes?>".into(),
             },
+            // `<layout Point 16>`：名字与总宽度 —— 调字段偏移时最想先看到这两个数。
+            Value::Layout(r) => crate::layout::with(|t| match t.get(r.0 as usize) {
+                Some(l) => format!("<layout {} {}>", l.name, l.size),
+                None => "<layout?>".into(),
+            }),
         }
     }
 }
@@ -4271,6 +4290,12 @@ impl Vm {
         if matches!(self.stack[recv], Value::Bytes(_)) {
             return Some(self.builtin_type_method(
                 "bytes", frame_base, rel, argc - 1, name, unit, f, ip,
+            ));
+        }
+        // 结构体布局（ADR-072）：`lay.get(buf, "x")` / `lay.size()`。
+        if matches!(self.stack[recv], Value::Layout(_)) {
+            return Some(self.builtin_type_method(
+                "layout", frame_base, rel, argc - 1, name, unit, f, ip,
             ));
         }
         if let Value::Int(_) | Value::Float(_) = self.stack[recv] {            let ty = match self.stack[recv] {

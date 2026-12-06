@@ -17,11 +17,12 @@
 use std::rc::Rc;
 use std::sync::{Mutex, OnceLock};
 
+use rua_vm::layout;
 use rua_vm::native::{self, Sig};
 use rua_vm::{HostFn, Vm};
 
 use crate::{need_int, need_str, HostDecl};
-use rua_core::{ErrorKind, RuaError, Span, Value};
+use rua_core::{ErrorKind, LayoutRef, RuaError, Span, Value};
 
 /// 脚本侧的函数名 → 声明。调用点检查用。
 pub(crate) const CTYPES_HOSTS: &[HostDecl] = &[
@@ -69,6 +70,56 @@ pub(crate) const CTYPES_HOSTS: &[HostDecl] = &[
         params: &["bytes", "int", "int"],
         ret: Some("None"),
     },
+    // `b.at(off)`：缓冲里第 off 字节的地址。包装 C 的"取字段地址"
+    // （`strcpy(s.at(S.offset("tag")), "hi")`）必需 —— 只给整块缓冲的指针，
+    // 没法传 `&s->field`。
+    HostDecl {
+        name: "__std_bytes_at",
+        params: &["bytes", "int"],
+        ret: Some("int"),
+    },
+    // 结构体布局（ADR-072）。`get` 的返回可能是 int / float / string，
+    // 所以静态上是 `any` —— 与 `symbol` 同一条口径（运行期才知道形状）。
+    HostDecl {
+        name: "__std_ctypes_layout",
+        params: &["string", "array"],
+        ret: Some("layout"),
+    },
+    HostDecl {
+        name: "__std_layout_size",
+        params: &["layout"],
+        ret: Some("int"),
+    },
+    HostDecl {
+        name: "__std_layout_align",
+        params: &["layout"],
+        ret: Some("int"),
+    },
+    HostDecl {
+        name: "__std_layout_offset",
+        params: &["layout", "string"],
+        ret: Some("int"),
+    },
+    HostDecl {
+        name: "__std_layout_fields",
+        params: &["layout"],
+        ret: Some("array"),
+    },
+    HostDecl {
+        name: "__std_layout_new",
+        params: &["layout"],
+        ret: Some("bytes"),
+    },
+    HostDecl {
+        name: "__std_layout_get",
+        params: &["layout", "bytes", "string"],
+        ret: Some("any"),
+    },
+    HostDecl {
+        name: "__std_layout_set",
+        params: &["layout", "bytes", "string", "any"],
+        ret: Some("None"),
+    },
 ];
 
 /// `__std_bytes_read` → `("bytes", "read")`。
@@ -82,6 +133,14 @@ pub(crate) fn method_of(host: &str) -> Option<(&'static str, &'static str)> {
         "__std_bytes_write" => ("bytes", "write"),
         "__std_bytes_get" => ("bytes", "get"),
         "__std_bytes_set" => ("bytes", "set"),
+        "__std_bytes_at" => ("bytes", "at"),
+        "__std_layout_size" => ("layout", "size"),
+        "__std_layout_align" => ("layout", "align"),
+        "__std_layout_offset" => ("layout", "offset"),
+        "__std_layout_fields" => ("layout", "fields"),
+        "__std_layout_new" => ("layout", "new"),
+        "__std_layout_get" => ("layout", "get"),
+        "__std_layout_set" => ("layout", "set"),
         _ => return None,
     })
 }
@@ -229,6 +288,144 @@ pub(crate) fn install(vm: &mut Vm) {
         let (off, _) = range("set", off, 1, len)?;
         vm.host_bytes_set(&args[0], off, v as u8)
             .ok_or_else(|| bad("`bytes.set` 的缓冲引用已失效".to_string()))?;
+        Ok(Value::None)
+    }));
+
+    // `b.at(off)`：第 off 字节的地址。`off == len` 允许（C 侧当作尾部哨兵），
+    // 再往后就是"缓冲外面"，直接报 —— 地址算术交给脚本，边界留在这儿。
+    both(vm, "__std_bytes_at", "at", Rc::new(|vm: &mut Vm, args: &[Value]| {
+        let len = recv_len(vm, "at", &args[0])?;
+        let off = need_int("bytes.at", &args[1])?;
+        if off < 0 || off as usize > len {
+            return Err(bad(format!(
+                "`bytes.at` 越界：偏移 {off} 超出 [0, {len}]"
+            )));
+        }
+        let base = vm
+            .bytes_ptr(&args[0])
+            .ok_or_else(|| bad("`bytes.at` 的缓冲引用已失效".to_string()))?;
+        Ok(Value::Int((base as usize + off as usize) as i64))
+    }));
+
+    // ---- 结构体布局（ADR-072）----
+    //
+    // 布局是**表**，不是类型：字段名、偏移、宽度都在进程级的只读表里
+    // （`rua_vm::layout`），`Value::Layout` 只放表下标。字段名写错、类型装不下、
+    // 缓冲太小，都只能在运行期报 —— 与 `symbol` 的签名字符串同一条口径。
+
+    fn lay_id(v: &Value, who: &str) -> Result<u32, RuaError> {
+        match v {
+            Value::Layout(r) => Ok(r.0),
+            _ => Err(bad(format!("`{who}` 的接收者不是 `layout`"))),
+        }
+    }
+
+    vm.register("__std_ctypes_layout", |vm: &mut Vm, args: &[Value]| {
+        let name = need_str(vm, "ctypes.layout", &args[0])?;
+        let items = vm.host_array_get(&args[1]).ok_or_else(|| {
+            bad("`ctypes.layout` 第二个参数要数组：`[\"x:i32\", \"y:i32\"]`".to_string())
+        })?;
+        let mut specs = Vec::with_capacity(items.len());
+        for (i, it) in items.iter().enumerate() {
+            let s = vm
+                .host_text(it)
+                .ok_or_else(|| bad(format!("`ctypes.layout` 第 {i} 个字段不是字符串")))?;
+            specs.push(s.to_string());
+        }
+        let id = layout::intern(&name, &specs).map_err(bad)?;
+        Ok(Value::Layout(LayoutRef(id)))
+    });
+
+    both(vm, "__std_layout_size", "size", Rc::new(|_vm: &mut Vm, args: &[Value]| {
+        let id = lay_id(&args[0], "layout.size")?;
+        let n = layout::with(|t| t.get(id as usize).map(|l| l.size))
+            .ok_or_else(|| bad("布局登记号已失效".to_string()))?;
+        Ok(Value::Int(n as i64))
+    }));
+
+    both(vm, "__std_layout_align", "align", Rc::new(|_vm: &mut Vm, args: &[Value]| {
+        let id = lay_id(&args[0], "layout.align")?;
+        let n = layout::with(|t| t.get(id as usize).map(|l| l.align))
+            .ok_or_else(|| bad("布局登记号已失效".to_string()))?;
+        Ok(Value::Int(n as i64))
+    }));
+
+    both(vm, "__std_layout_offset", "offset", Rc::new(|vm: &mut Vm, args: &[Value]| {
+        let id = lay_id(&args[0], "layout.offset")?;
+        let path = need_str(vm, "layout.offset", &args[1])?;
+        // 传 `usize::MAX` 当"缓冲无限长"：这里只想问偏移，不该因为没给缓冲而报越界。
+        let off = layout::with(|t| layout::resolve(t, id, &path, usize::MAX).map(|(o, _)| o))
+            .map_err(bad)?;
+        Ok(Value::Int(off as i64))
+    }));
+
+    both(vm, "__std_layout_fields", "fields", Rc::new(|vm: &mut Vm, args: &[Value]| {
+        let id = lay_id(&args[0], "layout.fields")?;
+        let names: Vec<String> = layout::with(|t| {
+            t.get(id as usize)
+                .map(|l| l.fields.iter().map(|f| f.name.clone()).collect())
+                .unwrap_or_default()
+        });
+        let items: Vec<Value> = names.iter().map(|n| vm.host_string(n)).collect();
+        Ok(vm.host_array(items))
+    }));
+
+    both(vm, "__std_layout_new", "new", Rc::new(|vm: &mut Vm, args: &[Value]| {
+        let id = lay_id(&args[0], "layout.new")?;
+        let n = layout::with(|t| t.get(id as usize).map(|l| l.size))
+            .ok_or_else(|| bad("布局登记号已失效".to_string()))?;
+        Ok(vm.host_bytes(vec![0u8; n]))
+    }));
+
+    both(vm, "__std_layout_get", "get", Rc::new(|vm: &mut Vm, args: &[Value]| {
+        let id = lay_id(&args[0], "layout.get")?;
+        let len = vm
+            .host_bytes_len(&args[1])
+            .ok_or_else(|| bad("`layout.get` 第二个参数要 `bytes`（`layout.new()` 造的）".to_string()))?;
+        let path = need_str(vm, "layout.get", &args[2])?;
+        let got = {
+            let buf = vm
+                .host_bytes_slice(&args[1], 0, len)
+                .ok_or_else(|| bad("缓冲引用已失效".to_string()))?;
+            layout::with(|t| layout::read(t, id, buf, &path)).map_err(bad)?
+        };
+        Ok(match got {
+            layout::Read::Int(i) => Value::Int(i),
+            layout::Read::Float(f) => Value::Float(f),
+            layout::Read::Text(s) => vm.host_string(&s),
+        })
+    }));
+
+    both(vm, "__std_layout_set", "set", Rc::new(|vm: &mut Vm, args: &[Value]| {
+        let id = lay_id(&args[0], "layout.set")?;
+        let path = need_str(vm, "layout.set", &args[2])?;
+        // 先问清楚目标是哪一段：`c[N]` 要写文本，其余走 `layout::write`。
+        let (off, n, is_text) = layout::with(|t| {
+            layout::resolve(t, id, &path, usize::MAX).map(|(off, ty)| {
+                let n = layout::size_of(t, ty).unwrap_or(0);
+                let is_text = matches!(ty, layout::LTy::Arr(inner, _) if matches!(**inner, layout::LTy::U8));
+                (off, n, is_text)
+            })
+        })
+        .map_err(bad)?;
+        if is_text {
+            let s = need_str(vm, "layout.set", &args[3])?;
+            if s.len() > n {
+                return Err(bad(format!(
+                    "字段 `{path}` 是 `c[{n}]`，文本 {} 字节太长（超出部分没有地方放，也不会自动截断）",
+                    s.len()
+                )));
+            }
+            let mut bytes = vec![0u8; n];
+            bytes[..s.len()].copy_from_slice(s.as_bytes());
+            vm.host_bytes_put(&args[1], off, &bytes)
+                .ok_or_else(|| bad("缓冲引用已失效".to_string()))?;
+        } else {
+            let buf = vm
+                .host_bytes_mut(&args[1])
+                .ok_or_else(|| bad("`layout.set` 第二个参数要 `bytes`".to_string()))?;
+            layout::with(|t| layout::write(t, id, buf, &path, &args[3])).map_err(bad)?;
+        }
         Ok(Value::None)
     }));
 }

@@ -284,6 +284,14 @@ const BUILTIN_METHODS: &[&str] = &[
     "write",
     "get",
     "set",
+    // `b.at(off)`：缓冲里某个字节的地址（ADR-072，给 `&s->field` 用）。
+    "at",
+    // `layout` 的方法（ADR-072）：`lay.get(buf, "x")` / `lay.new()`。
+    "size",
+    "align",
+    "offset",
+    "fields",
+    "new",
 ];
 
 /// `for` 每轮怎么调 `next`。
@@ -321,6 +329,8 @@ fn ty_of_kind(k: rua_core::Kind) -> Option<rua_analysis::Ty> {
         Kind::Type => Ty::Type,
         // `bytes`（ADR-071）：字段写 `b: bytes` 时 descriptor 里存的就是它。
         Kind::Bytes => Ty::Bytes,
+        // `layout`（ADR-072）：布局是只读表下标，不是数据。
+        Kind::Layout => Ty::Layout,
         // `Future` / `c_function` 是运行期才定形状的东西，不猜（ADR-067 / ADR-069）。
         Kind::Future | Kind::CFunc => return None,
     })

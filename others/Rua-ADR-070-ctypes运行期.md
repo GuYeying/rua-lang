@@ -18,7 +18,7 @@ let abs: c_function(c_int) -> c_int = ctypes::symbol(h, "abs", "i32(i32)");
 print(abs(-7));            // 7
 ```
 
-不做（与 `ctypes-model.md` 一致）：结构体布局、
+不做（与 `ctypes-model.md` 一致）：结构体布局（已由 ADR-072 单独立项）、
 回调（C 调 Rua）、`free` / `dlclose`、自动推签名、浮点参数。
 
 ## 2. 值怎么表示：`Kind::CFunc = 12` + 登记号

@@ -18,5 +18,5 @@ pub use descriptor::{ClassDescriptor, FieldDesc, GcLayout, MethodDesc, TraitImpl
 pub use error::{ErrorKind, Frame, RuaError};
 pub use loader::{FsLoader, LoaderError, MemoryLoader, ModuleLoader, ModuleSource, Revision};
 pub use span::{ModuleId, Span, SymbolId};
-pub use value::{CFuncRef, FuncRef, GcRef, Kind, TypeId, Value};
+pub use value::{CFuncRef, FuncRef, GcRef, Kind, LayoutRef, TypeId, Value};
 pub use wire::Wire;

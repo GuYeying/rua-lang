@@ -64,6 +64,11 @@ pub enum Ty {
     /// `c_string`：`const char*` 位置，收 `string` 或 `bytes`（缓冲里自己带
     /// 终止符时）。理由同上：它也不止一种来源。
     CStr,
+    /// `layout`（ADR-072）：`ctypes::layout("Point", [...])` 的类型。
+    ///
+    /// 与 `bytes` 刻意分开：布局是"怎么解释一块内存"，缓冲是"那块内存"，
+    /// 两者混用等于把最常错的一对参数（`lay.get(buf, "x")` 写反）留到运行期。
+    Layout,
     Array,
     Dict,
     /// `array<T>`（ADR-013）。**运行期就是 `array`**，这里只记录元素类型。
@@ -160,6 +165,7 @@ impl Ty {
             "number" => Ty::Number,
             "string" => Ty::Str,
             "bytes" => Ty::Bytes,
+            "layout" => Ty::Layout,
             "array" => Ty::Array,
             "dict" => Ty::Dict,
             "object" => Ty::Object,
@@ -203,6 +209,7 @@ impl Ty {
             Ty::Number => "number".into(),
             Ty::Str => "string".into(),
             Ty::Bytes => "bytes".into(),
+            Ty::Layout => "layout".into(),
             Ty::CPtr => "c_ptr".into(),
             Ty::CStr => "c_string".into(),
             Ty::Array => "array".into(),
@@ -264,6 +271,8 @@ impl Ty {
             Ty::Future(_) => BUILTIN + 12,
             // `bytes`（ADR-071）：`0x101 + Kind::Bytes(13)`。
             Ty::Bytes => BUILTIN + 14,
+            // `layout`（ADR-072）：`0x101 + Kind::Layout(14)`。
+            Ty::Layout => BUILTIN + 15,
             // `c_ptr` / `c_string` 没有自己的运行期判别值：它们只是"这个位置
             // 允许哪几种值"的静态说法，值是 `int` / `string` / `bytes`。
             Ty::CPtr => BUILTIN + 3,
@@ -1051,6 +1060,8 @@ fn builtin_ty_name(ty: &Ty) -> Option<&'static str> {
         // `bytes` 的方法（ADR-071）：`len` / `read` / `write` / `get` / `set`，
         // 全由 `rua-std` 的 `ctypes` 挂（`declare_builtin_method` 给签名）。
         Ty::Bytes => Some("bytes"),
+        // `layout` 的方法（ADR-072）：`size` / `offset` / `get` / `set` / `new`。
+        Ty::Layout => Some("layout"),
         _ => None,
     }
 }

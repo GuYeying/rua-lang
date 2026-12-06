@@ -1704,6 +1704,7 @@ pub fn is_builtin_type(name: &str) -> bool {
             | "number"
             | "string"
             | "bytes"
+            | "layout"
             | "array"
             | "dict"
             | "object"

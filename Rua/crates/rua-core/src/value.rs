@@ -47,6 +47,13 @@ pub struct TypeId(pub u32);
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 pub struct CFuncRef(pub u32);
 
+/// 结构体布局的登记号（ADR-072）。
+///
+/// 和 [`CFuncRef`] 同一类东西：布局是**进程级的只读表**里的一项（字段名、
+/// 偏移、宽度），值里只放一个 u32 —— 不碰堆、不用 GC。
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+pub struct LayoutRef(pub u32);
+
 /// 值的粗粒度分类（u8）。
 ///
 /// 判别编号是**约定的一部分**：指令分派、profile 槽、GC 扫描都按这些数字归类，
@@ -73,6 +80,11 @@ pub enum Kind {
     /// 是**堆对象**——载荷是 `Arena<Vec<u8>>` 的 `GcRef`，由 GC 管理。
     /// 与 `c_function` 的分工：那个是"一段机器码在哪"，这个是"一块内存"。
     Bytes = 13,
+    /// 结构体布局（ADR-072）：`ctypes::layout("Point", [...])`。
+    ///
+    /// **不是**堆对象：和 `CFunc` 一样是登记表下标（布局是只读的，
+    /// 生命周期与进程相同）。
+    Layout = 14,
 }
 
 impl Kind {
@@ -93,6 +105,7 @@ impl Kind {
             11 => Kind::Future,
             12 => Kind::CFunc,
             13 => Kind::Bytes,
+            14 => Kind::Layout,
             _ => return None,
         })
     }
@@ -136,6 +149,8 @@ pub enum Value {
     /// 脚本永远拿不到裸指针 —— 只有 `ctypes` 封送时在内部取一次交给 C。
     /// 它**不能**过 `Wire`：缓冲区在某个 `Vm` 的堆里，别的线程要的是自己那份。
     Bytes(GcRef),
+    /// 结构体布局（ADR-072）：载荷是进程级布局表的下标，见 [`LayoutRef`]。
+    Layout(LayoutRef),
 }
 
 impl Value {
@@ -163,6 +178,7 @@ impl Value {
             Value::Future(_) => Kind::Future,
             Value::CFunc(_) => Kind::CFunc,
             Value::Bytes(_) => Kind::Bytes,
+            Value::Layout(_) => Kind::Layout,
         }
     }
 

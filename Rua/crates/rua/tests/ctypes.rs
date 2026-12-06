@@ -358,3 +358,172 @@ fn main() {
     let live = vm.bytes_live();
     assert!(live <= 1, "50 轮之后只剩死槽，实际还活着 {live} 个");
 }
+
+// ── 结构体布局（ADR-072）──────────────────────────────────────
+//
+// 布局算得对不对，最硬的证据是"跟 C 自己的对齐规则对得上"：这里让 C 直接写进
+// 缓冲（`memset` / `strcpy`），再按布局读回来。骨架尺寸与 Rust 的 `#[repr(C)]`
+// 逐条对过的版本在 `rua-vm/src/layout.rs` 的单测里。
+
+#[test]
+fn a_layout_describes_the_c_struct() {
+    let src = format!(
+        r#"
+use std::ctypes;
+
+fn main() {{
+    let h = ctypes::load("{lib}") as int;
+
+    ctypes::layout("Inner", ["u:u8", "w:i32"]);
+    let Inner = ctypes::layout("Inner", ["u:u8", "w:i32"]);   // 同名同形状：复用
+    let Outer = ctypes::layout("Outer", ["i:Inner", "tag:c[8]", "pts:i32[3]", "z:f64"]);
+
+    print(Outer);                       // <layout Outer 40>
+    print(Outer.size());                // 40
+    print(Outer.align());               // 8
+    print(Outer.offset("tag"));         // 8
+    print(Outer.offset("pts[2]"));      // 24
+    print(Outer.fields());
+
+    let o = Outer.new();
+    Outer.set(o, "i.u", 7);
+    Outer.set(o, "i.w", -2);
+    Outer.set(o, "pts[2]", 5);
+    Outer.set(o, "z", 1.5);
+    print(Outer.get(o, "i.u"));
+    print(Outer.get(o, "i.w"));
+    print(Outer.get(o, "pts[2]"));
+    print(Outer.get(o, "z"));
+    print(Outer.get(o, "tag") == "");
+
+    let strcpy: c_function(c_ptr, c_string) -> c_ptr
+        = ctypes::symbol(h, "strcpy", "ptr(ptr,cstring)");
+    strcpy(o.at(Outer.offset("tag")), "hi");
+    print(Outer.get(o, "tag"));
+
+    let memset: c_function(c_ptr, c_int, c_size_t) -> c_ptr
+        = ctypes::symbol(h, "memset", "ptr(ptr,i32,size_t)");
+    memset(o.at(0), 65, 4);
+    print(Outer.get(o, "i.u"));         // 65：C 写进来，布局读出来
+    print(Outer.get(o, "i.w"));         // -2：只动了前 4 个字节
+    return;
+}}
+"#,
+        lib = libc_name()
+    );
+    let out = run(&src).expect("布局跑失败");
+    assert_eq!(
+        out,
+        vec![
+            "<layout Outer 40>",
+            "40",
+            "8",
+            "8",
+            "24",
+            r#"["i", "tag", "pts", "z"]"#,
+            "7",
+            "-2",
+            "5",
+            "1.5",
+            "true",
+            "hi",
+            "65",
+            "-2",
+        ],
+        "{out:?}"
+    );
+}
+
+#[test]
+fn a_layout_write_is_range_checked() {
+    let src = r#"
+use std::ctypes;
+
+fn main() {
+    let L = ctypes::layout("Small", ["a:u8", "b:i16"]);
+    let p = L.new();
+    L.set(p, "a", 300);
+    return;
+}
+"#;
+    let e = run(src).expect_err("300 装不进 u8");
+    assert!(e.contains("u8") && e.contains("装不下"), "{e}");
+}
+
+#[test]
+fn a_layout_path_says_what_is_wrong() {
+    let src = r#"
+use std::ctypes;
+
+fn main() {
+    let L = ctypes::layout("Three", ["pts:i32[3]", "n:u32"]);
+    let p = L.new();
+    print(L.get(p, "pts[3]"));
+    return;
+}
+"#;
+    let e = run(src).expect_err("下标 3 越界");
+    assert!(e.contains("只有 3 个元素"), "{e}");
+
+    let e = run(r#"
+use std::ctypes;
+
+fn main() {
+    let L = ctypes::layout("Three2", ["n:u32"]);
+    let p = L.new();
+    print(L.get(p, "nope"));
+    return;
+}
+"#)
+    .expect_err("字段名写错要报");
+    assert!(e.contains("没有字段") && e.contains("n"), "{e}");
+
+    let e = run(r#"
+use std::ctypes;
+
+fn main() {
+    let L = ctypes::layout("Three3", ["z:f64"]);
+    let small = ctypes::buffer(4);
+    print(L.get(small, "z"));
+    return;
+}
+"#)
+    .expect_err("缓冲比字段小要报");
+    assert!(e.contains("缓冲越界"), "{e}");
+}
+
+#[test]
+fn a_layout_is_not_a_buffer() {
+    let d = diagnostics(
+        r#"
+use std::ctypes;
+
+fn main() {
+    let L = ctypes::layout("P1", ["x:i32"]);
+    let s: string = L;
+    let p = L.new();
+    L.get(p, 1);
+    L.size(1);
+    return;
+}
+"#,
+    );
+    assert!(d.iter().any(|m| m.contains("期望 string，实际 layout")), "{d:?}");
+    assert!(d.iter().any(|m| m.contains("参数类型不匹配")), "{d:?}");
+    assert!(d.iter().any(|m| m.contains("需要 0 个参数")), "{d:?}");
+}
+
+#[test]
+fn a_layout_name_must_keep_its_shape() {
+    let src = r#"
+use std::ctypes;
+
+fn main() {
+    ctypes::layout("Dup", ["x:i32"]);
+    ctypes::layout("Dup", ["x:i64"]);
+    return;
+}
+"#;
+    let e = run(src).expect_err("同名不同形状要报");
+    assert!(e.contains("已经定义过"), "{e}");
+}
