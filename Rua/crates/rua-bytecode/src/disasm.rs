@@ -97,7 +97,7 @@ pub fn instr_text(ip: u32, i: &Instr) -> String {
             let _ = write!(s, "r{a}  #{aux}");
         }
 
-        Op::Call => {
+        Op::Call | Op::CallAsync => {
             let (is_builtin, idx) = decode_callee(aux);
             if is_builtin {
                 let name = crate::builtin::Builtin::from_index(idx)

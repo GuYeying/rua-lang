@@ -961,6 +961,15 @@ impl Vm {
                 }
                 // `async fn` 的返回出口（ADR-067）：值包成**已完成**的 Future。
                 // 惰性求值要等 B3 后半的协程帧，这里先把链路打通。
+                // `async fn` 的调用（ADR-067）：**只建协程，不执行函数体**。
+                // 还差协程对象与驱动入口，先明确报错而不是悄悄当同步调用跑。
+                Op::CallAsync => {
+                    return Err(RuaError::new(
+                        ErrorKind::HostError,
+                        "`async fn` 的调用还不能建协程（ADR-067 B3 后半未完成）",
+                        Span::default(),
+                    ));
+                }
                 Op::MakeFuture => {
                     let v = self.stack[r!(b)].clone();
                     let w = self.to_wire(&v)?;

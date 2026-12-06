@@ -63,6 +63,9 @@ pub enum Op {
     CallDyn = 0x51,
     /// 保留：v1 无闭包捕获，不生成这条指令。
     Closure = 0x52,
+    /// `a = dst, b = 实参数, aux = 函数表下标`（与 `Call` 同一种布局）：**建协程，不执行函数体**（ADR-067）。
+    /// 这是 `async fn` 的唯一调用形态 —— 真正跑起来要等 `Await` 驱动它。
+    CallAsync = 0x53,
 
     // ── 0x60–0x6F 对象与字段 ──
     NewObject = 0x60,
@@ -158,6 +161,7 @@ impl Op {
             Op::Call => "Call",
             Op::CallDyn => "CallDyn",
             Op::Closure => "Closure",
+            Op::CallAsync => "CallAsync",
             Op::NewObject => "NewObject",
             Op::InitField => "InitField",
             Op::GetFieldDyn => "GetFieldDyn",
@@ -259,6 +263,7 @@ pub fn from_u8(b: u8) -> Option<Op> {
         0x50 => Some(Op::Call),
         0x51 => Some(Op::CallDyn),
         0x52 => Some(Op::Closure),
+        0x53 => Some(Op::CallAsync),
         0x60 => Some(Op::NewObject),
         0x61 => Some(Op::InitField),
         0x62 => Some(Op::GetFieldDyn),
@@ -312,6 +317,6 @@ mod tests {
                 assert_eq!(op as u8, b as u8, "编号必须回到原处");
             }
         }
-        assert_eq!(seen, 64, "操作码总数变了就要一起改这个数");
+        assert_eq!(seen, 65, "操作码总数变了就要一起改这个数");
     }
 }
