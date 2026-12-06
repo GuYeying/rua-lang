@@ -1,0 +1,430 @@
+//! 随机程序对拍（ADR-064 §4）：生成一批小程序，解释器与 AOT 产物逐字比。
+//!
+//! 手写案例只能覆盖"我想到的组合"。这里按**类型正确的文法**随机拼表达式，
+//! 专门覆盖单态快路径的边界：整数溢出、负数除法/取余、移位、`int` 与 `float`
+//! 在不同精度档位的比较、`NaN` / `-0.0`、以及循环里的函数调用（直接调用路径）。
+//!
+//! 三条设计约束，缺一条这张表就失去意义：
+//!
+//! 1. **危险运算必须在会被编成机器码的函数里**。所以每条探针都是
+//!    `probe_k(带循环) + main(只调用它)`，并且只比"`can_compile` 为真"的探针 ——
+//!    没有编进机器码的探针对比的是"解释器 vs 解释器"。
+//! 2. **生成器只产类型正确的程序**。按类型构造表达式（`gen_int` / `gen_float` /
+//!    `gen_bool` 各自返回自己那一档），不靠"编不过就跳过"，否则会悄悄退化成
+//!    只生成最简单的那几类。
+//! 3. **可复现**。种子与程序序号都打进断言消息，失败时能原样重跑；
+//!    失败的源码同时落到 `target/fuzz-fail-<seed>.rua`。
+//!
+//! ```text
+//! cargo test -p rua-aot --test fuzz -- --ignored
+//! RUA_FUZZ_PROGRAMS=20 RUA_FUZZ_SEED=7 cargo test -p rua-aot --test fuzz -- --ignored
+//! ```
+
+use std::process::Command;
+
+use rua::core::MemoryLoader;
+use rua::{Compiler, Vm};
+
+// ---------------------------------------------------------------------------
+// 确定性随机
+// ---------------------------------------------------------------------------
+
+struct Rng(u64);
+
+impl Rng {
+    fn new(seed: u64) -> Self {
+        // 0 是 xorshift 的不动点。
+        Rng(if seed == 0 { 0x9E37_79B9_7F4A_7C15 } else { seed })
+    }
+
+    fn next(&mut self) -> u64 {
+        let mut x = self.0;
+        x ^= x << 13;
+        x ^= x >> 7;
+        x ^= x << 17;
+        self.0 = x;
+        x
+    }
+
+    fn below(&mut self, n: usize) -> usize {
+        (self.next() % n as u64) as usize
+    }
+
+    fn pick<'a>(&mut self, items: &[&'a str]) -> &'a str {
+        items[self.below(items.len())]
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 程序生成
+// ---------------------------------------------------------------------------
+
+/// 整数常量：小值、负数由 `-x` 造、两个越界档（乘法溢出、2^53 以上）。
+const INT_LITS: &[&str] = &[
+    "0",
+    "1",
+    "2",
+    "3",
+    "7",
+    "1000000007",
+    "4611686018427387904", // 2^62：乘 4 就溢出
+    "9007199254740993",    // 2^53 + 1：转 f64 会丢一位
+];
+
+/// 浮点常量：全是能精确打印的十进制，不用指数写法（词法不一定吃）。
+const FLOAT_LITS: &[&str] = &[
+    "0.5", "1.5", "-2.25", "1000.0", "0.0000001", "9007199254740992.0", "3.0",
+];
+
+const CMP_OPS: &[&str] = &["<", "<=", ">", ">=", "==", "!="];
+
+struct Gen<'a> {
+    rng: Rng,
+    /// 浮点探针里允许出现 `0.0 / 0.0`（NaN 源）。
+    allow_nan: bool,
+    /// 循环里的可调用函数名（存在时按一定概率插入调用）。
+    helper: Option<&'a str>,
+}
+
+impl Gen<'_> {
+    fn int_expr(&mut self, depth: usize, vars: &[&str]) -> String {
+        if depth == 0 {
+            return match self.rng.below(3) {
+                0 => self.rng.pick(INT_LITS).to_string(),
+                1 => vars[self.rng.below(vars.len())].to_string(),
+                _ => {
+                    let v = vars[self.rng.below(vars.len())];
+                    let c = self.rng.pick(&["1", "2", "7"]);
+                    let op = self.rng.pick(&["+", "-"]);
+                    format!("({v} {op} {c})")
+                }
+            };
+        }
+        match self.rng.below(9) {
+            0 | 1 => {
+                let a = self.int_expr(depth - 1, vars);
+                let b = self.int_expr(depth - 1, vars);
+                let op = self.rng.pick(&["+", "-", "*"]);
+                format!("({a} {op} {b})")
+            }
+            // 除 / 取余：除数是 `(v + 1)`，运行时一定非零；类型仍是 int。
+            2 => {
+                let a = self.int_expr(depth - 1, vars);
+                let v = vars[self.rng.below(vars.len())];
+                let op = self.rng.pick(&["/", "%"]);
+                format!("({a} {op} ({v} + 1))")
+            }
+            3 => {
+                let a = self.int_expr(depth - 1, vars);
+                let sh = self.rng.pick(&["1", "3", "7", "17", "31"]);
+                let op = self.rng.pick(&["<<", ">>"]);
+                format!("({a} {op} {sh})")
+            }
+            4 => {
+                let a = self.int_expr(depth - 1, vars);
+                format!("(-{a})")
+            }
+            5 => match self.helper {
+                Some(h) => format!("{h}({})", self.int_expr(depth - 1, vars)),
+                None => {
+                    let a = self.int_expr(depth - 1, vars);
+                    let b = self.int_expr(depth - 1, vars);
+                    format!("({a} + {b})")
+                }
+            },
+            _ => {
+                let a = self.int_expr(depth - 1, vars);
+                let b = self.int_expr(depth - 1, vars);
+                format!("({a} + {b})")
+            }
+        }
+    }
+
+    fn float_expr(&mut self, depth: usize, ivars: &[&str], fvars: &[&str]) -> String {
+        if depth == 0 {
+            return match self.rng.below(3) {
+                0 => self.rng.pick(FLOAT_LITS).to_string(),
+                1 => fvars[self.rng.below(fvars.len())].to_string(),
+                // 用 `(i + 0.0)` 这种混算把整数变量提升成 float，别指望隐式转换。
+                _ => {
+                    let v = ivars[self.rng.below(ivars.len())];
+                    format!("({v} + {}.0)", self.rng.below(9))
+                }
+            };
+        }
+        match self.rng.below(7) {
+            0 | 1 => {
+                let a = self.float_expr(depth - 1, ivars, fvars);
+                let b = self.float_expr(depth - 1, ivars, fvars);
+                let op = self.rng.pick(&["+", "-", "*"]);
+                format!("({a} {op} {b})")
+            }
+            2 => {
+                let a = self.float_expr(depth - 1, ivars, fvars);
+                let v = fvars[self.rng.below(fvars.len())];
+                format!("({a} / ({v} + 1.0))")
+            }
+            // NaN 源：只有 NaN 专属程序才放，否则整个批次会被一条错误截断。
+            3 if self.allow_nan => "(0.0 / 0.0)".to_string(),
+            4 => {
+                let a = self.float_expr(depth - 1, ivars, fvars);
+                format!("(-{a})")
+            }
+            // int 与 float 混算：走 helper 的隐式提升，结果仍是 float。
+            5 => {
+                let a = self.int_expr(depth - 1, ivars);
+                let b = self.float_expr(depth - 1, ivars, fvars);
+                let op = self.rng.pick(&["+", "-", "*"]);
+                format!("({a} {op} {b})")
+            }
+            _ => {
+                let a = self.float_expr(depth - 1, ivars, fvars);
+                let b = self.float_expr(depth - 1, ivars, fvars);
+                format!("({a} + {b})")
+            }
+        }
+    }
+
+    /// 布尔：只由比较构成（`&&`/`||` 的词法先不碰）。
+    fn bool_expr(&mut self, depth: usize, ivars: &[&str], fvars: &[&str]) -> String {
+        let op = self.rng.pick(CMP_OPS);
+        match self.rng.below(4) {
+            0 => {
+                let a = self.int_expr(depth, ivars);
+                let b = self.int_expr(depth, ivars);
+                format!("({a} {op} {b})")
+            }
+            1 => {
+                let a = self.float_expr(depth, ivars, fvars);
+                let b = self.float_expr(depth, ivars, fvars);
+                format!("({a} {op} {b})")
+            }
+            // 混合档：int 与 float 直接比 —— 精度边界在这里露头。
+            2 => {
+                let a = self.int_expr(depth, ivars);
+                let b = self.float_expr(depth, ivars, fvars);
+                format!("({a} {op} {b})")
+            }
+            _ => {
+                let a = self.int_expr(depth, ivars);
+                format!("({a} {op} 0)")
+            }
+        }
+    }
+
+    /// 一个 int 探针：循环累加，中途带一个条件分支。
+    fn int_probe(&mut self, name: &str, helper: Option<&str>) -> String {
+        let mut g = Gen {
+            rng: Rng::new(self.rng.next()),
+            allow_nan: false,
+            helper,
+        };
+        let body = g.int_expr(3, &["acc", "i"]);
+        let cond = g.bool_expr(2, &["acc", "i"], &["fi"]);
+        let extra = g.int_expr(2, &["acc", "i"]);
+        format!(
+            "fn {name}(n: int) -> int {{\n    let acc: int = 0;\n    let i = 0;\n    \
+             let fi: float = 1.5;\n    while i < n {{\n        acc = acc + {body};\n        \
+             if {cond} {{ acc = acc + {extra}; }}\n        i = i + 1;\n    }}\n    return acc;\n}}\n"
+        )
+    }
+
+    /// 一个 float 探针。
+    fn float_probe(&mut self, name: &str, allow_nan: bool) -> String {
+        let mut g = Gen {
+            rng: Rng::new(self.rng.next()),
+            allow_nan,
+            helper: None,
+        };
+        let body = g.float_expr(3, &["i"], &["facc", "fi"]);
+        let cond = g.bool_expr(2, &["i"], &["facc", "fi"]);
+        let extra = g.float_expr(2, &["i"], &["facc", "fi"]);
+        format!(
+            "fn {name}(n: int) -> float {{\n    let facc: float = 0.5;\n    let fi: float = 1.5;\n    \
+             let i = 0;\n    while i < n {{\n        facc = facc + {body};\n        \
+             fi = fi + 1.0;\n        if {cond} {{ facc = facc + {extra}; }}\n        i = i + 1;\n    }}\n    \
+             return facc;\n}}\n"
+        )
+    }
+}
+
+struct Program {
+    src: String,
+    probes: usize,
+}
+
+/// 生成第 `idx` 个程序。奇数号是 "NaN / -0.0 专属"，条数少但专门踩浮点边界。
+fn generate(seed: u64, idx: usize) -> Program {
+    let nan_flavored = idx % 4 == 3;
+    let mut src = String::new();
+    let mut probes = 0usize;
+
+    // 一个被调用的函数：让循环里出现"生成码直接调生成码"。
+    let helper: Option<&'static str> = if idx % 3 == 0 {
+        src.push_str("fn helper(a: int) -> int {\n    return a + 3;\n}\n");
+        Some("helper")
+    } else {
+        None
+    };
+
+    let mut g = Gen {
+        rng: Rng::new(seed),
+        allow_nan: nan_flavored,
+        helper,
+    };
+
+    let count = if nan_flavored { 2 } else { 4 };
+    for k in 0..count {
+        let name = format!("probe_{k}");
+        if nan_flavored && k == count - 1 {
+            // NaN 只放最后一条：前面那几条的输出先比掉，最后一条大概率两侧同时
+            // 抛"无法比较"，也算一条覆盖（错误文案一致）。
+            src.push_str(&g.float_probe(&name, true));
+        } else if k % 2 == 0 {
+            src.push_str(&g.int_probe(&name, helper));
+        } else {
+            src.push_str(&g.float_probe(&name, false));
+        }
+        probes += 1;
+    }
+
+    src.push_str("fn main() {\n");
+    for k in 0..count {
+        src.push_str(&format!("    print(probe_{k}(3));\n"));
+    }
+    src.push_str("}\n");
+    Program { src, probes }
+}
+
+// ---------------------------------------------------------------------------
+// 两侧跑
+// ---------------------------------------------------------------------------
+
+fn try_unit_of(src: &str) -> Result<std::sync::Arc<rua::Unit>, String> {
+    let inner = MemoryLoader::new(vec![("main".to_string(), src.to_string())]);
+    let loader = rua::StdLoader::new(Box::new(inner));
+    let mut ext = rua::ExternalSymbols::default();
+    rua::std::declare(&mut ext);
+    let graph = rua::load_module_graph_with("main", &loader, &ext);
+    let errors: Vec<String> = graph
+        .modules
+        .iter()
+        .flat_map(|m| m.diagnostics.iter().map(|d| d.message.clone()))
+        .collect();
+    if !errors.is_empty() {
+        return Err(format!("分析阶段就错了：{errors:?}"));
+    }
+    let mut cc = Compiler::new(Box::new(loader));
+    for h in rua::std::hosts() {
+        cc = cc.with_host(h.name, h.params.len());
+    }
+    cc.compile_graph(&graph).map_err(|e| format!("{e:?}"))
+}
+
+fn run_interp(unit: &rua::Unit) -> (String, Option<String>) {
+    let mut vm = Vm::new();
+    rua::std::install(&mut vm);
+    let buf = std::sync::Arc::new(std::sync::Mutex::new(String::new()));
+    let sink = buf.clone();
+    vm.set_output(move |s| {
+        sink.lock().unwrap().push_str(&format!("{s}\n"));
+    });
+    let r = vm.call(unit, "main::main");
+    let text = buf.lock().unwrap().clone();
+    (text, r.err().map(|e| e.to_string()))
+}
+
+#[test]
+#[ignore = "随机程序对拍，每个程序要链接一次运行时"]
+fn random_programs_match_the_interpreter() {
+    let programs: usize = std::env::var("RUA_FUZZ_PROGRAMS")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(6);
+    let seed0: u64 = std::env::var("RUA_FUZZ_SEED")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(0x2026_1206);
+    let keep_src = std::env::var_os("RUA_FUZZ_PRINT").is_some();
+
+    let dir = std::env::temp_dir().join(format!("rua-fuzz-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).expect("建不了临时目录");
+
+    let mut probes_compared = 0usize;
+    let mut probes_compiled = 0usize;
+    let mut errored_both = 0usize;
+    for idx in 0..programs {
+        let seed = seed0 ^ (idx as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+        let prog = generate(seed, idx);
+        if keep_src {
+            eprintln!(";; ---- program {idx} (seed {seed}) ----\n{}", prog.src);
+        }
+        let unit = try_unit_of(&prog.src).unwrap_or_else(|e| {
+            panic!("[seed {seed}] 生成器产出了编不过的程序：{e}\n{}", prog.src)
+        });
+
+        // 只统计"真进了机器码"的探针：没编的探针等于解释器自测。
+        let mut compiled = 0usize;
+        for i in 0..unit.functions.len() {
+            let name = unit.functions[i].name.clone();
+            if name.contains("::probe_") && rua_codegen::can_compile(&unit, i) {
+                compiled += 1;
+            }
+        }
+        assert!(
+            compiled > 0,
+            "[seed {seed}] 一个探针都没进机器码，这条程序退化成了解释器自测：\n{}",
+            prog.src
+        );
+        probes_compiled += compiled;
+
+        let (want, want_err) = run_interp(&unit);
+        let bytes = rua::bytecode::image::encode(&unit);
+        let exe = dir.join(format!("app{idx}{}", std::env::consts::EXE_SUFFIX));
+        rua_aot::build_image(&bytes, &exe, &rua_aot::Options::default())
+            .unwrap_or_else(|e| panic!("[seed {seed}] AOT 构建失败：{e}"));
+
+        let out = Command::new(&exe)
+            .env("RUA_AOT_TRACE", "1")
+            .output()
+            .expect("跑不了 AOT 产物");
+        let got = String::from_utf8_lossy(&out.stdout).replace("\r\n", "\n");
+        let errtxt = String::from_utf8_lossy(&out.stderr).replace("\r\n", "\n");
+
+        if got.trim_end() != want.trim_end() || out.status.success() == want_err.is_some() {
+            // 落到仓库里，便于原样重跑：`rua run target/fuzz-fail-<seed>.rua`。
+            let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join(format!("../../target/fuzz-fail-{seed}.rua"));
+            let _ = std::fs::write(&path, &prog.src);
+            let line = |s: &str| s.lines().count();
+            panic!(
+                "[seed {seed}] 与解释器不一致（已存到 {}）\n\
+                 \x20 解释器：{want:?} err={want_err:?}\n\
+                 \x20 产物　：{got:?} 行数差 {} / 退出 {:?}\n\
+                 \x20 产物 stderr：{errtxt}\n\
+                 源码：\n{}",
+                path.display(),
+                line(&got) as i64 - line(&want) as i64,
+                out.status.code(),
+                prog.src
+            );
+        }
+        probes_compared += got.trim_end().lines().filter(|l| !l.is_empty()).count();
+        if want_err.is_some() {
+            // 两侧都在同一条探针上抛了同样的错：这算"对上了"，但它后面的探针
+            // 一条也没比 —— 单独记数，免得"对拍通过"全靠共享错误撑起来。
+            errored_both += 1;
+        }
+        let _ = std::fs::remove_file(&exe);
+    }
+    eprintln!(
+        "随机对拍 {programs} 个程序 / {probes_compared} 条输出真正比过；\
+         其中 {probes_compiled} 个探针进了机器码，{errored_both} 个程序两侧同时抛错"
+    );
+    assert!(
+        probes_compared * 2 >= probes_compiled,
+        "比过的输出（{probes_compared}）不到编进机器码的探针（{probes_compiled}）的一半：\
+         大批程序都在第一个探针就抛错，这张表已经测不到东西了"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
