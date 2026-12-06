@@ -42,6 +42,14 @@ pub enum LoaderError {
 pub trait ModuleLoader {
     fn load(&self, path: &str) -> Result<ModuleSource, LoaderError>;
     fn exists(&self, path: &str) -> bool;
+
+    /// 逻辑名对应的**显示路径**，只用于诊断。
+    ///
+    /// 默认按 `a/b.rua` 推导；文件系统实现返回真实路径（ADR-078：诊断要指到
+    /// 真正含这段代码的文件，而不是由模块名猜出来的路径）。
+    fn display_path(&self, path: &str) -> String {
+        format!("{}.rua", path.replace('.', "/"))
+    }
 }
 
 /// 文件系统实现：`game.entity` → `<root>/game/entity.rua`。
@@ -79,6 +87,10 @@ impl ModuleLoader for FsLoader {
 
     fn exists(&self, path: &str) -> bool {
         self.resolve(path).is_file()
+    }
+
+    fn display_path(&self, path: &str) -> String {
+        self.resolve(path).display().to_string()
     }
 }
 

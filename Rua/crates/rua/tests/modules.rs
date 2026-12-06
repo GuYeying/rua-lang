@@ -1,0 +1,180 @@
+//! 模块系统：`mod` 与文件模块是同一种东西（ADR-078）。
+//!
+//! 这一组**必须走模块图**：单模块 API（`analyze_source` / `Compiler::compile`）
+//! 装不下多个模块节点，`mod` 在那里被展平成名字前缀，测不到 `pub` 边界、
+//! `mod` 内 `use` 作用域、`mod a;` 与同名冲突。
+
+use rua::core::MemoryLoader;
+use rua::{Compiler, Severity, Value, Vm};
+
+fn graph_of(entry: &str, files: &[(&str, &str)]) -> rua::ModuleGraph {
+    let loader = MemoryLoader::new(
+        files
+            .iter()
+            .map(|(k, v)| (k.to_string(), v.to_string()))
+            .collect::<Vec<_>>(),
+    );
+    rua::load_module_graph(entry, &loader)
+}
+
+fn errors(g: &rua::ModuleGraph) -> Vec<String> {
+    g.modules
+        .iter()
+        .flat_map(|m| &m.diagnostics)
+        .filter(|d| d.severity == Severity::Error)
+        .map(|d| d.message.clone())
+        .collect()
+}
+
+fn run(files: &[(&str, &str)]) -> Value {
+    let g = graph_of("main", files);
+    let errs = errors(&g);
+    assert!(errs.is_empty(), "分析阶段不该有错：{errs:?}");
+    let unit = Compiler::new(Box::new(MemoryLoader::new(Vec::new())))
+        .compile_graph(&g)
+        .unwrap_or_else(|e| panic!("编译失败：{}", e.message));
+    let mut vm = Vm::new();
+    vm.call(&unit, "main::main").expect("运行时不该报错")
+}
+
+fn run_int(files: &[(&str, &str)]) -> i64 {
+    match run(files) {
+        Value::Int(i) => i,
+        other => panic!("期望 int，实际 {other:?}"),
+    }
+}
+
+fn main_only(src: &str) -> [(&str, &str); 1] {
+    [("main", src)]
+}
+
+/// `mod a { ... }` 与 `a.rua` 产出同一个节点：名字都是 `a`，项都是 `a::f`。
+#[test]
+fn inline_mod_and_file_mod_share_the_same_name() {
+    let inline = run_int(&main_only(
+        "mod a { pub fn f() -> int { 1 } }\nfn main() -> int { a::f() }\n",
+    ));
+    let file = run_int(&[
+        ("main", "mod a;\nfn main() -> int { a::f() }\n"),
+        ("a", "pub fn f() -> int { 1 }\n"),
+    ]);
+    assert_eq!(inline, 1);
+    assert_eq!(file, 1, "两种写法应当等价");
+}
+
+/// 同名两处定义必须报错，不再"各叫各的"。
+#[test]
+fn inline_mod_and_file_with_same_name_conflict() {
+    let g = graph_of(
+        "main",
+        &[
+            ("main", "mod a { pub fn g() -> int { 2 } }\nfn main() -> int { a::g() }\n"),
+            ("a", "pub fn f() -> int { 1 }\n"),
+        ],
+    );
+    let errs = errors(&g);
+    assert!(
+        errs.iter().any(|e| e.contains("同名") || e.contains("两个来源")),
+        "{errs:?}"
+    );
+}
+
+/// `mod` 内没有 `pub` 的项，父模块看不见（子可见父、父不可见子）。
+#[test]
+fn mod_private_item_is_hidden_from_parent() {
+    let g = graph_of(
+        "main",
+        &[(
+            "main",
+            "mod m { fn f() -> int { 3 } }\nfn main() -> int { m::f() }\n",
+        )],
+    );
+    assert!(!errors(&g).is_empty(), "私有项不该能从父模块直接调用");
+}
+
+/// `mod` 内 `use` 有独立作用域，`super::` 指父模块。
+#[test]
+fn use_inside_mod_is_scoped_to_it() {
+    let src = "\
+mod b { pub fn c() -> int { 5 } }
+mod a {
+    use super::b::c;
+    pub fn f() -> int { c() + 1 }
+}
+fn main() -> int { a::f() }
+";
+    assert_eq!(run_int(&main_only(src)), 6);
+}
+
+/// `crate::` 从 crate 根算，`self::` 是当前模块。
+#[test]
+fn crate_and_self_paths() {
+    let src = "\
+mod a {
+    pub fn outer() -> int { 1 }
+    pub mod b {
+        pub fn f() -> int { crate::a::outer() + self::g() }
+        fn g() -> int { 1 }
+    }
+}
+fn main() -> int { a::b::f() }
+";
+    assert_eq!(run_int(&main_only(src)), 2);
+}
+
+/// `super::super::` 逐级上溯。
+#[test]
+fn super_super_walks_up() {
+    let src = "\
+mod a {
+    pub fn root() -> int { 9 }
+    pub mod b {
+        pub mod c {
+            pub fn f() -> int { super::super::root() }
+        }
+    }
+}
+fn main() -> int { a::b::c::f() }
+";
+    assert_eq!(run_int(&main_only(src)), 9);
+}
+
+/// `mod a;` 的内容来自同路径的文件，路径按声明处推算（`a.rua` 里的 `mod b` → `a/b.rua`）。
+#[test]
+fn mod_decl_nests_file_paths() {
+    let files: &[(&str, &str)] = &[
+        ("main", "mod a;\nfn main() -> int { a::f() }\n"),
+        ("a", "mod b;\npub fn f() -> int { b::g() }\n"),
+        ("a.b", "pub fn g() -> int { 4 }\n"),
+    ];
+    assert_eq!(run_int(files), 4);
+}
+
+/// 全限定名 = 模块树路径（`a::b::f`），不是"入口名 + 点路径"。
+#[test]
+fn qualified_name_follows_the_module_tree() {
+    let g = graph_of(
+        "main",
+        &[(
+            "main",
+            "mod a { pub mod b { pub fn deep() -> int { 1 } } }\nfn main() -> int { 1 }\n",
+        )],
+    );
+    assert!(errors(&g).is_empty(), "{:?}", errors(&g));
+    let unit = Compiler::new(Box::new(MemoryLoader::new(Vec::new())))
+        .compile_graph(&g)
+        .unwrap();
+    assert!(
+        unit.functions.iter().any(|f| f.name == "a::b::deep"),
+        "实际有：{:?}",
+        unit.functions.iter().map(|f| &f.name).collect::<Vec<_>>()
+    );
+}
+
+/// `mod a;` 指向不存在的文件时，诊断落在声明处并给出期望路径。
+#[test]
+fn mod_decl_missing_file_is_reported() {
+    let g = graph_of("main", &[("main", "mod a;\nfn main() -> int { 0 }\n")]);
+    let errs = errors(&g);
+    assert!(errs.iter().any(|e| e.contains("a.rua")), "{errs:?}");
+}

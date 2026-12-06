@@ -1,6 +1,8 @@
 # ADR-011：`mod` 内联命名空间
 
-- 状态：已实现
+- 状态：⚠️ 已被 [ADR-078](Rua-ADR-078-模块系统正规化.md) 取代 —— `mod` 现在是真模块节点，
+  `mod a;` / `mod` 内 `use` / `mod` 内 `pub` 三条禁令全部取消，文末"等文件内可见性成为
+  真实痛点再做"那件事已经做了
 - 日期：2026-12-04
 - 影响面：`rua-syntax`（lexer、parser）、`rua-compile`（`FnIndex`、`Types`）、`rua-analysis`（`is_known_type`）
 
@@ -97,10 +99,10 @@ Rust 需要 `mod foo;` 是因为它没有目录扫描，编译器必须从一个
 
 ## 测试
 
-`crates/rua/tests/e2e.rs`：
+`crates/rua/tests/e2e.rs`：（⚠️ 下表中后两条的"禁令"已由 ADR-078 取消）
 
 - `mod_groups_functions_and_allows_inner_calls`
 - `mod_holds_struct_and_impl`
 - `mod_nests`
-- `mod_decl_without_body_is_rejected`
-- `use_inside_mod_is_rejected`
+- ~~`mod_decl_without_body_is_rejected`~~ → 现在是 `mod a;`，加载 `a.rua`（`mod_decl_loads_the_file`）
+- ~~`use_inside_mod_is_rejected`~~ → `mod` 内 `use` 合法，作用域是模块自身（见 `modules.rs`）

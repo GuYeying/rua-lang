@@ -707,9 +707,21 @@ game/entity/item.rua → game.entity.item
 
 三点推论：
 
-1. **没有 `mod` 声明**。`use game::entity;` 直接按路径找文件，不需要谁"把子模块挂上来"。Rust 里"文件存在但忘了写 `mod`"这个经典坑在 Rua 不存在。
-2. **没有父子特权**。子模块看不见父模块的私有项，要用就 `use` 父模块。这与 §6.1"可见性必须显式"是同一条规则，不为目录层级开例外。
+1. **`mod` 声明是可选的**。`use game::entity;` 直接按路径找文件，不需要谁"把子模块挂上来"；写 `mod entity;` 则是显式声明"内容在这个路径的文件里"。两种写法加载同一份文件（ADR-078）。Rust 里"文件存在但忘了写 `mod`"这个经典坑在 Rua 不存在。
+2. **父子有单向特权**：子模块能看见父模块（及祖先）的私有项，父看不见子的私有项。要反过来用就 `use` 子模块（ADR-078 修正了本节的旧推论）。
 3. 误写成 `game/mod.rua` 时，诊断会点名建议改名 —— 这是迁移成本最低的一句话。
+
+**内联 `mod` 与文件模块同构**（ADR-078）：
+
+```
+a.rua               → 模块 a
+a/b.rua             → 模块 a.b
+a.rua 里的 mod b { }  → 模块 a.b（同一个模块，两个来源互斥）
+main.rua 里的 mod a { } → 模块 a（入口文件坐在 crate 根，唯一的根特例）
+```
+
+内联写法里 `use` / `pub` / 嵌套全部按模块语义走 —— 它不是文本前缀，而是真模块节点。
+全限定名就是模块树路径（`a::b::f`），不带父文件的额外前缀。
 
 **包根下还有两个约定目录**（可选的，有就用，没有就当空）：
 
@@ -744,6 +756,19 @@ use game::entity::Entity as E;            // 绑一个符号 + 改名
 * 逻辑路径 `game::entity` 对应文件 `game/entity.rua`；`std` 是**内建命名空间**，不去磁盘找文件，由 `rua-std` 提供。
 * **所有 std 模块都要 `use`**，没有隐式可用的模块。
 * `use` 在**编译期**解析：编译器顺着模块图静态解析符号与类型。编译一次产物驻留内存，后续 `use` 直接用缓存。
+
+**路径首段的三种前缀**（ADR-078）：
+
+| 写法 | 起点 |
+| --- | --- |
+| `use a::f;` | 裸首段 = crate 根，等价 `crate::a::f` |
+| `use crate::a::f;` | crate 根（`main.rua`） |
+| `use self::f;` | 当前模块 |
+| `use super::f;` | 父模块；`super::super::f` 逐级 |
+
+`crate` / `super` 是**上下文关键字**（只在路径首段有特殊含义），`self` 复用现有关键字。
+没有 `super::*` / `self::*`：通配导入与本设计"显式可见性"冲突。
+这三条前缀在解析后被一次性折成"从 crate 根起的绝对路径"，之后的环节只认绝对路径。
 
 **三种形态的区别，是最容易踩的地方**：
 
@@ -783,6 +808,8 @@ use game::entity::Entity as E;            // 绑一个符号 + 改名
 pub trait ModuleLoader {
     fn load(&self, path: &str) -> Result<ModuleSource, LoaderError>;
     fn exists(&self, path: &str) -> bool;
+    /// 诊断里显示什么路径（默认 `{path}.rua`；`FsLoader` 给真实磁盘路径）
+    fn display_path(&self, path: &str) -> String { format!("{path}.rua") }
 }
 
 pub struct ModuleSource {

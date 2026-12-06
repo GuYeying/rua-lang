@@ -37,68 +37,6 @@ pub fn parse_expr_source(src: &str) -> (Option<Expr>, DiagnosticBag) {
     (e, bag)
 }
 
-/// 把一层 `mod a { ... }` 的项改名前缀成 `a::xxx`，返回可平铺的顶层项。
-///
-/// 为什么展平而不是新增 `Item::Mod`：Rua 的模块本来就是"名字前缀"模型
-/// （`Function.name = "模块::函数"`），展平后 analysis / emit / VM 全都不用改。
-/// 代价是 `mod` 内没有独立的 `use` 作用域 —— 这一点在 parser 里直接报错拦住。
-fn prefix_items(items: Vec<Item>, prefix: &str, mod_pub: bool) -> Vec<Item> {
-    // 本层定义的类型名：`impl` 的 target 命中它们时要一起加前缀
-    // （`mod a { struct P {} impl P {} }` → target 变 `a::P`）
-    let mut local: Vec<String> = Vec::new();
-    for it in &items {
-        match it {
-            Item::Struct(s) => local.push(s.name.clone()),
-            Item::Enum(e) => local.push(e.name.clone()),
-            Item::Trait(t) => local.push(t.name.clone()),
-            _ => {}
-        }
-    }
-    let is_local = |n: &str| local.iter().any(|x| x == n);
-
-    items
-        .into_iter()
-        .map(|it| match it {
-            Item::Fn(mut f) => {
-                f.name = format!("{prefix}::{}", f.name);
-                // 父级私有 → 子级 `pub` 也出不去（与 Rust 一致）
-                f.is_pub = f.is_pub && mod_pub;
-                Item::Fn(f)
-            }
-            Item::Struct(mut s) => {
-                s.name = format!("{prefix}::{}", s.name);
-                s.is_pub = s.is_pub && mod_pub;
-                Item::Struct(s)
-            }
-            Item::Enum(mut e) => {
-                e.name = format!("{prefix}::{}", e.name);
-                e.is_pub = e.is_pub && mod_pub;
-                Item::Enum(e)
-            }
-            Item::Trait(mut t) => {
-                t.name = format!("{prefix}::{}", t.name);
-                t.is_pub = t.is_pub && mod_pub;
-                Item::Trait(t)
-            }
-            Item::Impl(mut i) => {
-                if is_local(&i.target) {
-                    i.target = format!("{prefix}::{}", i.target);
-                }
-                Item::Impl(i)
-            }
-            Item::Use(u) => Item::Use(u),
-            Item::TypeAlias(mut t) => {
-                t.name = format!("{prefix}::{}", t.name);
-                t.is_pub = t.is_pub && mod_pub;
-                // 目标类型的名字**不加前缀**：`mod geo { type P = Point; }` 里的
-                // `Point` 究竟是本层的 `geo::Point` 还是外层的 `Point`，展平后已无法
-                // 区分。要求用户在 mod 内写全限定名，比猜一个更容易解释。
-                Item::TypeAlias(t)
-            }
-        })
-        .collect()
-}
-
 pub struct Parser<'a> {
     tokens: &'a [Token],
     pub pos: usize,
@@ -301,32 +239,31 @@ impl<'a> Parser<'a> {
         }
     }
 
-    /// `mod a { ... }` —— **内联命名空间**，编译期展平成名字前缀 `a::`。
+    /// `mod a { ... }` / `mod a;` —— 子模块声明（ADR-078）。
     ///
-    /// 只有这一种形态。`mod a;` 明确不支持：Rua 的模块由文件决定（同名文件或同名目录），
-    /// 再加声明会出现"文件在、没声明"这种第二种失效方式，见 ADR-011。
-    ///
-    /// 展开规则：
-    /// * `fn` / `struct` / `enum` / `trait` 的**名字**加 `a::` 前缀；
-    /// * `impl` 的 target 若指向本层定义的类型，同样加前缀；
-    /// * 可见性折合：`mod_pub && item_pub` —— 私有 mod 里的 `pub fn` 出不去，
-    ///   这与 Rust 一致（父级不可见，子级 pub 也白搭）。
-    /// * `use` 在 mod 内暂不支持：展平后它没有独立作用域，放进去只会污染外层。
+    /// 不再展平成名字前缀：它是模块树上的一个节点，有自己的 `use` 作用域、
+    /// 可见性边界和路径。`mod a;` 表示"内容在同目录的 `a.rua` 里"，
+    /// 与 `use a;` 自动发现走同一条路。
     fn parse_mod(&mut self, mod_pub: bool) -> Option<Vec<Item>> {
-        self.bump(); // mod
+        let start = self.bump().span; // mod
         let (name, _) = self.expect_ident("模块名")?;
+
+        if self.eat_punct(P::Semi) {
+            return Some(vec![Item::Mod(ModDecl {
+                name,
+                is_pub: mod_pub,
+                semicolon: true,
+                items: Vec::new(),
+                span: start,
+            })]);
+        }
 
         if !self.at_punct(P::LBrace) {
             let sp = self.span();
             self.err(
-                "只支持内联模块 `mod a { ... }`。Rua 的模块由文件决定，\
-                 不需要 `mod a;` 声明 —— 见 ADR-011",
+                "`mod a` 后面要跟 `{ ... }`（内联模块）或 `;`（内容在同目录的 `a.rua`）",
                 sp,
             );
-            // 吃掉 `;`，否则外层会再报一次"期望 item"，一句话错两遍
-            if self.at_punct(P::Semi) {
-                self.bump();
-            }
             return None;
         }
         self.bump(); // {
@@ -345,19 +282,6 @@ impl<'a> Parser<'a> {
             if self.at_punct(P::RBrace) {
                 break;
             }
-            if self.at_kw(Kw::Use) {
-                let sp = self.span();
-                self.err(
-                    "`mod` 内暂不支持 `use`：展平后它没有独立作用域。\
-                     写在文件顶层，或直接用全限定名 `a::f()` 调用",
-                    sp,
-                );
-                self.parse_use();
-                if self.pos == before {
-                    self.bump();
-                }
-                continue;
-            }
             if let Some(mut v) = self.parse_one_item(is_pub) {
                 items.append(&mut v);
             }
@@ -372,40 +296,14 @@ impl<'a> Parser<'a> {
             self.err("`mod` 缺少 `}`", sp);
         }
 
-        // `pub` 在内联 mod 里**没有落点**：展平后项名是 `a::f`，同文件内任何名字
-        // 都能直接调（私有也调得到），跨文件 `use a::f` 又进不来（`a` 里没有 `f`，
-        // 只有 `a::f`）。写它只会让人以为有可见性边界。与其留个空转的关键字，
-        // 不如当场说清楚。
-        if mod_pub {
-            let sp = self.prev_span();
-            self.err(
-                "内联 `mod` 不支持 `pub`：它在编译期被展平成 `a::名字`，没有独立的\
-                 可见性边界。去掉 `pub`；要跨文件复用，把它拆成单独的 `a.rua`",
-                sp,
-            );
-        }
-        for it in &items {
-            let pub_span = match it {
-                Item::Fn(f) if f.is_pub => Some(f.span),
-                Item::Struct(s) if s.is_pub => Some(s.span),
-                Item::Enum(e) if e.is_pub => Some(e.span),
-                Item::Trait(t) if t.is_pub => Some(t.span),
-                Item::TypeAlias(t) if t.is_pub => Some(t.span),
-                _ => None,
-            };
-            if let Some(sp) = pub_span {
-                self.err(
-                    "内联 `mod` 不支持 `pub`：展平后同文件里私有项也能直接调、\
-                     跨文件又 `use` 不进来，`pub` 在这里不起作用。去掉它；\
-                     要跨文件复用，把这个模块拆成单独的文件",
-                    sp,
-                );
-            }
-        }
-
-        Some(prefix_items(items, &name, mod_pub))
+        Some(vec![Item::Mod(ModDecl {
+            name,
+            is_pub: mod_pub,
+            semicolon: false,
+            items,
+            span: start.to(self.prev_span()),
+        })])
     }
-
     /// 跳到下一个 item 的起点。只用于顶层，函数体内部有各自的恢复点。
     fn recover_item(&mut self) {
         while !self.at_eof() {
@@ -1635,6 +1533,26 @@ impl<'a> Parser<'a> {
                 }
                 Kw::SelfValue => {
                     self.bump();
+                    // `self::f()` —— 路径里的"当前模块"（ADR-078）。`self.x` 仍是
+                    // self 值；只有紧跟 `::` 才按模块路径读。
+                    if self.at_punct(P::PathSep)
+                        && matches!(self.nth_kind(1), TokenKind::Ident(_))
+                    {
+                        let mut segs = vec!["self".to_string()];
+                        let mut sp = start;
+                        while self.at_punct(P::PathSep)
+                            && matches!(self.nth_kind(1), TokenKind::Ident(_))
+                        {
+                            self.bump();
+                            let (seg, s) = self.expect_ident("标识符")?;
+                            segs.push(seg);
+                            sp = sp.to(s);
+                        }
+                        return Some(Expr::new(
+                            ExprKind::Path(Path { segments: segs, span: sp }),
+                            sp,
+                        ));
+                    }
                     Some(Expr::new(ExprKind::SelfValue, start))
                 }
                 Kw::If => self.parse_if(),

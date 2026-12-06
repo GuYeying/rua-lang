@@ -48,6 +48,9 @@ pub struct FnIndex {
     /// 老注释里那句"`use b::odd` 编出来就是未知函数，这是 M2 的阶段缺口"说的
     /// 就是这件事。补上别名之后，缺口只剩"没 `use` 就写全路径"这种用户错误。
     aliases: HashMap<String, String>,
+    /// 当前模块的逻辑名。`b::g` 写在模块 `a` 里指的是 `a.b` 的 `g` ——
+    /// 相对路径要先补上自己这一层再查 `by_module`。
+    module: String,
 }
 
 impl FnIndex {
@@ -62,6 +65,7 @@ impl FnIndex {
             by_module: HashMap::new(),
             methods: HashMap::new(),
             aliases: HashMap::new(),
+            module: String::new(),
         }
     }
 
@@ -106,8 +110,15 @@ impl FnIndex {
                 .get(&module)
                 .cloned()
                 .unwrap_or_else(|| module.replace("::", "."));
-            if let Some(&idx) = self.by_module.get(&(logical, local)) {
+            if let Some(&idx) = self.by_module.get(&(logical.clone(), local.clone())) {
                 return Some(idx);
+            }
+            // 相对路径：`b::g` 在模块 `a` 里是 `a.b` 的 `g`
+            if !self.module.is_empty() {
+                let rel = format!("{}.{}", self.module, logical);
+                if let Some(&idx) = self.by_module.get(&(rel, local)) {
+                    return Some(idx);
+                }
             }
         }
         self.methods.get(&path.segments.join("::")).copied()
@@ -476,6 +487,8 @@ pub fn compile_graph_with(
         .collect();
     struct Job<'a> {
         qualified: String,
+        /// 模块内原名：`f` 或 `Type::method`（`by_module` 的键，模块逻辑名点分隔）。
+        local: String,
         decl: &'a FnDecl,
         has_self: bool,
         module: &'a LoadedModule,
@@ -484,10 +497,13 @@ pub fn compile_graph_with(
     // 1. 全程序收集，先定下标
     let mut jobs: Vec<Job> = Vec::new();
     for m in &graph.modules {
+        // 全名用 `::` 连（`a::b::f`），与源码写法一致；模块逻辑名本身是点分隔的
+        let q = m.logical.replace('.', "::");
         for item in &m.module.items {
             match item {
                 rua_syntax::ast::Item::Fn(f) if f.body.is_some() => jobs.push(Job {
-                    qualified: format!("{}::{}", m.logical, f.name),
+                    qualified: format!("{q}::{}", f.name),
+                    local: f.name.clone(),
                     decl: f,
                     has_self: false,
                     module: m,
@@ -496,7 +512,8 @@ pub fn compile_graph_with(
                     for f in &i.fns {
                         if f.body.is_some() {
                             jobs.push(Job {
-                                qualified: format!("{}::{}::{}", m.logical, i.target, f.name),
+                                qualified: format!("{q}::{}::{}", i.target, f.name),
+                                local: format!("{}::{}", i.target, f.name),
                                 decl: f,
                                 has_self: f.params.first().is_some_and(|p| p.name == "self"),
                                 module: m,
@@ -511,9 +528,7 @@ pub fn compile_graph_with(
 
     let mut by_module: HashMap<(String, String), usize> = HashMap::new();
     for (idx, job) in jobs.iter().enumerate() {
-        // 去掉模块前缀 = 模块内原名；impl 方法是 `Type::method`
-        let local = job.qualified[job.module.logical.len() + 2..].to_string();
-        by_module.insert((job.module.logical.clone(), local), idx);
+        by_module.insert((job.module.logical.clone(), job.local.clone()), idx);
     }
 
     // 2. 类型描述表：方法表要函数下标，所以必须排在函数表之后
@@ -581,6 +596,7 @@ pub fn compile_graph_with(
             by_module: by_module.clone(),
             methods,
             aliases,
+            module: job.module.logical.clone(),
         };
         // 带 `self` 的方法一律保留入口检查：方法表是运行期按 descriptor 查的
         // （`dyn` / 类型未知的接收者），静态调用点不覆盖全部可达路径。

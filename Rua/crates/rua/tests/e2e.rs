@@ -1681,7 +1681,7 @@ fn mod_groups_functions_and_allows_inner_calls() {
     let src = "\
 mod math {
     fn double(x: int) -> int { x * 2 }
-    fn quad(x: int) -> int { double(double(x)) }
+    pub fn quad(x: int) -> int { double(double(x)) }
 }
 
 fn main() -> int {
@@ -1695,7 +1695,7 @@ fn main() -> int {
 fn mod_holds_struct_and_impl() {
     let src = "\
 mod geo {
-    struct Point { x: int, y: int }
+    pub struct Point { x: int, y: int }
     impl Point {
         fn sum(self) -> int { self.x + self.y }
     }
@@ -1714,7 +1714,7 @@ fn mod_nests() {
     let src = "\
 mod a {
     mod b {
-        fn deep() -> int { 42 }
+        pub fn deep() -> int { 42 }
     }
 }
 
@@ -1726,22 +1726,33 @@ fn main() -> int {
 }
 
 #[test]
-fn mod_decl_without_body_is_rejected() {
-    let msg = analyze_errors("mod a;\nfn main() -> int { 1 }\n");
-    assert!(msg.contains("只支持内联模块"), "实际：{msg}");
-}
+fn mod_decl_loads_the_file() {
+    // `mod a;` 与 `a.rua` 是同一条路：内容在子路径对应的文件里
+    let loader = MemoryLoader::new(vec![
+        (
+            "main".to_string(),
+            "mod a;\n\nfn main() -> int { a::f() }\n".to_string(),
+        ),
+        ("a".to_string(), "pub fn f() -> int { 7 }\n".to_string()),
+    ]);
+    let graph = rua::load_module_graph("main", &loader);
+    let errs: Vec<_> = graph
+        .modules
+        .iter()
+        .flat_map(|m| &m.diagnostics)
+        .filter(|d| d.severity == rua::Severity::Error)
+        .map(|d| d.message.clone())
+        .collect();
+    assert!(errs.is_empty(), "{errs:?}");
 
-#[test]
-fn use_inside_mod_is_rejected() {
-    let src = "\
-mod a {
-    use b::c;
-    fn f() -> int { 1 }
-}
-fn main() -> int { 1 }
-";
-    let msg = analyze_errors(src);
-    assert!(msg.contains("不支持 `use`"), "实际：{msg}");
+    let unit = Compiler::new(Box::new(MemoryLoader::new(Vec::new())))
+        .compile_graph(&graph)
+        .unwrap_or_else(|e| panic!("编译失败：{}", e.message));
+    let mut vm = Vm::new();
+    match vm.call(&unit, "main::main").expect("应当跑通") {
+        Value::Int(i) => assert_eq!(i, 7),
+        other => panic!("期望 int，实际 {other:?}"),
+    }
 }
 
 #[test]
@@ -2781,8 +2792,8 @@ fn mod_inner_type_shadows_outer() {
 struct Point { y: int }
 
 mod a {
-    struct Point { x: int }
-    fn mk() -> Point { Point { x: 7 } }
+    pub struct Point { x: int }
+    pub fn mk() -> Point { Point { x: 7 } }
 }
 
 fn main() -> int {
@@ -3279,7 +3290,7 @@ fn enum_or_pattern_binding_is_rejected() {
 fn qualified_variant_path_works() {
     let src = r#"
 mod m {
-    enum E { A, B(int) }
+    pub enum E { A, B(int) }
 }
 fn main() -> int {
     let a = m::E::A;
@@ -3846,25 +3857,23 @@ fn main() -> int {
 /// 内联 `mod` 里的 `pub` 不起作用（展平后没有独立的可见性边界），
 /// 现在直接报错而不是静默无效果。
 #[test]
-fn inline_mod_pub_fn_is_rejected() {
-    let err = compile_err(
-        "\
-mod m { pub fn f() -> int { 1 } }
+fn inline_mod_pub_fn_is_exported() {
+    // `mod` 里有独立可见性边界：`pub` 才出得去（ADR-078）
+    let src = "\
+mod m { pub fn f() -> int { 3 } }
 fn main() -> int { m::f() }
-",
-    );
-    assert!(err.contains("内联 `mod` 不支持 `pub`"), "实际：{err}");
+";
+    assert_eq!(run_int(src), 3);
 }
 
 #[test]
-fn inline_mod_pub_mod_is_rejected() {
-    let err = compile_err(
-        "\
-mod a { pub mod b { fn deep() -> int { 1 } } }
-fn main() -> int { 0 }
-",
-    );
-    assert!(err.contains("内联 `mod` 不支持 `pub`"), "实际：{err}");
+fn inline_mod_pub_mod_compiles() {
+    // `pub mod b` 现在有意义：模块节点本身的一层可见性标记
+    let src = "\
+mod a { pub mod b { pub fn deep() -> int { 1 } } }
+fn main() -> int { a::b::deep() }
+";
+    assert_eq!(run_int(src), 1);
 }
 
 /// 动态类型下 `print` / `to_string` / 插值都要走 `Display`：

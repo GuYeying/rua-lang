@@ -531,6 +531,10 @@ pub fn infer_module(
     (inf.table, inf.diags)
 }
 
+/// 模块路径规则统一放在 `rua_core::path`：`rua-syntax` 要在解析后归一化
+/// `crate::` / `self::` / `super::`，`rua-analysis` 要在 `use` 解析时用，
+/// 两边必须是同一份实现（ADR-078）。
+pub use rua_core::path::{join_module, split_module_prefix};
 /// 把一个裸类型名解析成限定名（`mod a` 里的 `Point` → `a::Point`）。
 ///
 /// 回退顺序：由内层到外层的 `mod` 前缀 → `use` 绑定 → 原名。空名字、内建
@@ -1196,7 +1200,8 @@ impl FnScope<'_, '_> {
             .imports
             .iter()
             .find(|i| i.binds_module && i.module.last().is_some_and(|s| s == head))?;
-        Some(format!("{}::{}", imp.module.join("."), rest))
+        // 外部表里的全名用 `::` 连（`std::string::split`），与源码写法一致
+        Some(format!("{}::{}", imp.module.join("::"), rest))
     }
 
     /// 单段函数名按当前作用域解析：`mod math { fn quad() { double() } }`
@@ -1222,10 +1227,12 @@ impl FnScope<'_, '_> {
                 return Some(s.clone());
             }
         }
-        self.owner
-            .symbols
-            .function(&format!("{}::{}", self.owner.module, name))
-            .cloned()
+        // 还找不到就当作本模块的子模块里的项：`b::g` 在模块 `a` 里是 `a::b::g`
+        let full = format!("{}::{}", self.owner.module, name);
+        if let Some(s) = self.owner.symbols.function(&full) {
+            return Some(s.clone());
+        }
+        self.owner.external.fns.get(&full).cloned()
     }
 
     /// 按声明查一次静态调用：实参个数、逐位类型、返回类型。

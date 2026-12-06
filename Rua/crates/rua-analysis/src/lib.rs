@@ -445,6 +445,9 @@ pub struct ExternalSymbols {
     /// 已加载模块的逻辑名（`game.entity`）。`use` 的名字解析要靠它判断
     /// "这一段是模块还是项"。
     pub modules: HashSet<String>,
+    /// 入口模块的逻辑名（`main`）。`crate::` / `self::` / `super::` 的路径
+    /// 归一化要用它把"根模块"与"crate 根作用域"对应起来（ADR-078）。
+    pub root: String,
     /// 依赖模块里**没带 `pub`** 的名字。查不到且命中这里时，报"是私有的"
     /// 而不是"不存在" —— 两种错因的修法完全不同。
     pub private: HashSet<String>,
@@ -626,7 +629,7 @@ impl ExternalSymbols {
                 // `.ruai` 的别名暂不导出：外部侧拿到别名要先展开，而展开表在
                 // 本文件的 `Symbols` 里，`ExternalSymbols` 没有它。v1 的 `.ruai`
                 // 只描述类型与函数，别名写在 `.rua` 里即可。
-                Item::Enum(_) | Item::Impl(_) | Item::Use(_) | Item::TypeAlias(_) => {}
+                Item::Enum(_) | Item::Impl(_) | Item::Use(_) | Item::TypeAlias(_) | Item::Mod(_) => {}
             }
         }
         // `.ruai` 的声明是"预先加载好的"：源码里不需要再 `use` 一次
@@ -645,7 +648,13 @@ pub fn analyze(module: Module) -> AnalyzedProgram {
 }
 
 /// 带外部声明表分析。
-pub fn analyze_with(module: Module, external: &ExternalSymbols) -> AnalyzedProgram {
+///
+/// **单模块视图**：一个 `Module` 装不下多个模块节点，所以 `mod a { ... }`
+/// 在这里被展平成名字前缀（见 [`rua_syntax::ast::flatten_mods`]）。
+/// 语言语义以模块图为准（ADR-078）：要走严格的 `pub` 边界、`mod` 内 `use`
+/// 作用域与 `mod a;`，用 [`crate::load_module_graph`] + `Compiler::compile_graph`。
+pub fn analyze_with(mut module: Module, external: &ExternalSymbols) -> AnalyzedProgram {
+    rua_syntax::ast::flatten_mods(&mut module);
     let (symbols, types, diagnostics) = analyze_parts(&module, external, "");
     AnalyzedProgram {
         module,
@@ -668,6 +677,7 @@ pub fn analyze_parts(
         symbols: Symbols::default(),
         external,
         diags: Vec::new(),
+        logical,
     };
     a.collect(module);
     // `Result` 是语言级类型：`Ok` / `Err` 与 `?` 都认它，不写 `use` 也要在。
@@ -695,8 +705,11 @@ pub fn analyze_parts(
     // 没有任何依赖模块时 impl 表天然完备（单文件）；有依赖且加载失败才不可信
     let complete = external.assume_complete || external.modules.is_empty();
     let known = known_types(&a.symbols, external);
+    // 类型名 / 函数名的全名用 `::` 连接（`a.b` → `a::b`），和源码写法一致；
+    // 模块逻辑名本身仍是点分隔的（ADR-078）。
+    let full = logical.replace('.', "::");
     let (types, tdiags) = types::infer_module(
-        logical, module, &a.symbols, &impls, complete, &known, external,
+        &full, module, &a.symbols, &impls, complete, &known, external,
     );
     a.diags.extend(tdiags);
     (a.symbols, types, a.diags)
@@ -707,11 +720,12 @@ pub fn analyze_parts(
 /// 图构建阶段只需要"这个模块导出了什么名字"（`analyze_all` 之后会重跑一遍
 /// 完整的 `analyze_parts` 覆盖它），所以那里没必要把整条推导链跑一遍再把结果丢掉。
 /// 这是纯性能入口：结果除了 `Symbols` 之外什么都没有。
-pub fn symbols_only(module: &Module, external: &ExternalSymbols) -> Symbols {
+pub fn symbols_only(module: &Module, external: &ExternalSymbols, logical: &str) -> Symbols {
     let mut a = Analyzer {
         symbols: Symbols::default(),
         external,
         diags: Vec::new(),
+        logical,
     };
     a.collect(module);
     // `Result` 的注入规则与 `analyze_parts` 保持一致：一个类型只能有一份 descriptor
@@ -742,6 +756,8 @@ struct Analyzer<'a> {
     symbols: Symbols,
     external: &'a ExternalSymbols,
     diags: Vec<Diagnostic>,
+    /// 当前模块的逻辑名（ADR-078）：`self::` / `super::` / `crate::` 的归一化要用。
+    logical: &'a str,
 }
 
 impl Analyzer<'_> {
@@ -768,6 +784,16 @@ impl Analyzer<'_> {
         &self,
         u: &rua_syntax::ast::UseDecl,
     ) -> (Vec<String>, Vec<(String, String)>, bool) {
+        let root = self.external.root.as_str();
+        let (base, used) = crate::types::split_module_prefix(&u.path, self.logical, root);
+        let rest = &u.path[used..];
+        let segs = |m: &str| -> Vec<String> { m.split('.').map(String::from).collect() };
+
+        // `use std;` —— 内建命名空间本身，没有可加载的源码
+        if used == 0 && rest.len() == 1 && rest[0] == "std" {
+            return (vec!["std".to_string()], Vec::new(), true);
+        }
+
         if let Some(items) = &u.items {
             let names = items
                 .iter()
@@ -778,23 +804,33 @@ impl Analyzer<'_> {
                     )
                 })
                 .collect();
-            return (u.path.clone(), names, false);
+            let m = crate::types::join_module(&base, rest, root);
+            let m = if m.is_empty() { root.to_string() } else { m };
+            return (segs(&m), names, false);
         }
 
         // `external.modules` 里的键是**逻辑名**（`std.math`，点分隔），不是
         // 源码里那段 `::`。以前拿 `std::math` 去比，永远不中 —— 于是
         // `use std::math;` 被当成"从 `std` 里引入一个叫 `math` 的项"，
         // 绑出来的 `math` 既不是模块也不是函数，`math::sqrt` 就成了未知函数。
-        let full = u.path.join(".");
+        let full = crate::types::join_module(&base, rest, root);
+        let full = if full.is_empty() { root.to_string() } else { full };
         if self.external.modules.contains(&full) {
-            return (u.path.clone(), Vec::new(), true);
+            return (segs(&full), Vec::new(), true);
         }
 
-        // 叶子是项
-        let mut module = u.path.clone();
-        let leaf = module.pop().unwrap_or_default();
+        // 叶子是项：模块部分是"去掉最后一段"，没有最后一段就取基线/根
+        let module = if rest.len() > 1 {
+            let m = crate::types::join_module(&base, &rest[..rest.len() - 1], root);
+            if m.is_empty() { root.to_string() } else { m }
+        } else if base.is_empty() {
+            root.to_string()
+        } else {
+            base
+        };
+        let leaf = rest.last().cloned().unwrap_or_default();
         let bound = u.alias.clone().unwrap_or_else(|| leaf.clone());
-        (module, vec![(bound, leaf)], false)
+        (segs(&module), vec![(bound, leaf)], false)
     }
 
     /// `use` 处就把问题说清：名字不存在，还是存在但私有。
@@ -989,6 +1025,9 @@ impl Analyzer<'_> {
                 Item::Trait(t) => self.collect_trait(t),
                 Item::Impl(i) => self.collect_impl(i),
                 Item::TypeAlias(t) => self.collect_type_alias(t),
+                // 子模块的项由它自己的模块节点收集（`Item::Mod` 这里只是空壳），
+                // 否则同一份源码会在父模块里再登记一遍（ADR-078）。
+                Item::Mod(_) => {}
             }
         }
     }
@@ -1844,6 +1883,17 @@ impl Symbols {
     /// 顶层函数签名。
     pub fn function(&self, name: &str) -> Option<&FnSig> {
         self.functions.get(name)
+    }
+
+    /// 这个名字在本模块里有没有对应的声明（函数 / 类型 / 枚举 / trait / 别名）。
+    ///
+    /// 只用来区分"`use x;` 里的 `x` 是本模块的项"与"`x` 是个没找到的模块"。
+    pub fn has_item(&self, name: &str) -> bool {
+        self.functions.contains_key(name)
+            || self.structs.contains_key(name)
+            || self.enums.contains_key(name)
+            || self.traits.contains_key(name)
+            || self.aliases.contains_key(name)
     }
 
     /// 类型是否有这个方法（结构匹配，设计文档 §3.4）。

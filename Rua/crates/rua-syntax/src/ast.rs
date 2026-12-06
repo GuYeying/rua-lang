@@ -26,6 +26,114 @@ pub enum Item {
     Impl(ImplDecl),
     /// `type A = B;` —— 编译期类型别名（ADR-014）。
     TypeAlias(TypeAliasDecl),
+    /// `mod a { ... }` / `mod a;` —— 子模块声明（ADR-078）。
+    ///
+    /// 与文件模块产出同一个东西：模块树上的一个节点。`items` 为空且
+    /// `semicolon` 为真时表示"内容在文件里"（`mod a;`）。
+    Mod(ModDecl),
+}
+
+/// `mod a { ... }` 或 `mod a;`。
+///
+/// 不再展平成名字前缀：模块有自己的 `use` 作用域、可见性边界与路径
+/// （见 ADR-078）。展平版的实现见 ADR-011，已废弃。
+#[derive(Debug)]
+pub struct ModDecl {
+    pub name: String,
+    pub is_pub: bool,
+    /// `mod a;` —— 内容来自同目录的 `a.rua`。
+    pub semicolon: bool,
+    pub items: Vec<Item>,
+    pub span: Span,
+}
+
+/// 把 `mod a { ... }` 展平成名字前缀（`a::f`），就地替换 [`Item::Mod`]。
+///
+/// **只给"一个 `Module` 装不下多个模块"的老入口用**（`analyze_with` /
+/// `analyze_source` 这类单模块 API）。语言语义以模块图为准（ADR-078）：
+/// 图里 `mod` 是真模块，有独立 `use` 作用域与 `pub` 边界。
+///
+/// 这里的展平只保留名字与前缀，`pub` 折合成 `item_pub && mod_pub` —— 和
+/// ADR-011 的行为一致，`mod a;` 已在这一层丧失意义（内容在别的文件里）。
+pub fn flatten_mods(module: &mut Module) {
+    let items = std::mem::take(&mut module.items);
+    module.items = flatten_items(items, "");
+}
+
+fn flatten_items(items: Vec<Item>, prefix: &str) -> Vec<Item> {
+    // 本层定义的类型名：`impl` 的 target 命中它们时才加前缀
+    // （`mod a { struct P {} impl P {} }` → target 变 `a::P`）
+    let local: Vec<String> = items
+        .iter()
+        .filter_map(|it| match it {
+            Item::Struct(s) => Some(s.name.clone()),
+            Item::Enum(e) => Some(e.name.clone()),
+            Item::Trait(t) => Some(t.name.clone()),
+            _ => None,
+        })
+        .collect();
+    let is_local = |n: &str| local.iter().any(|x| x == n);
+
+    let mut out = Vec::with_capacity(items.len());
+    for it in items {
+        match it {
+            Item::Mod(m) => {
+                let p = if prefix.is_empty() {
+                    m.name.clone()
+                } else {
+                    format!("{prefix}::{}", m.name)
+                };
+                let mut inner = flatten_items(m.items, &p);
+                // 父级私有 → 子级 `pub` 也出不去
+                if !m.is_pub {
+                    for it in &mut inner {
+                        unpub(it);
+                    }
+                }
+                out.append(&mut inner);
+            }
+            _ if prefix.is_empty() => out.push(it),
+            Item::Fn(mut f) => {
+                f.name = format!("{prefix}::{}", f.name);
+                out.push(Item::Fn(f));
+            }
+            Item::Struct(mut s) => {
+                s.name = format!("{prefix}::{}", s.name);
+                out.push(Item::Struct(s));
+            }
+            Item::Enum(mut e) => {
+                e.name = format!("{prefix}::{}", e.name);
+                out.push(Item::Enum(e));
+            }
+            Item::Trait(mut t) => {
+                t.name = format!("{prefix}::{}", t.name);
+                out.push(Item::Trait(t));
+            }
+            Item::Impl(mut i) => {
+                if is_local(&i.target) {
+                    i.target = format!("{prefix}::{}", i.target);
+                }
+                out.push(Item::Impl(i));
+            }
+            Item::TypeAlias(mut t) => {
+                t.name = format!("{prefix}::{}", t.name);
+                out.push(Item::TypeAlias(t));
+            }
+            other => out.push(other),
+        }
+    }
+    out
+}
+
+fn unpub(it: &mut Item) {
+    match it {
+        Item::Fn(f) => f.is_pub = false,
+        Item::Struct(s) => s.is_pub = false,
+        Item::Enum(e) => e.is_pub = false,
+        Item::Trait(t) => t.is_pub = false,
+        Item::TypeAlias(t) => t.is_pub = false,
+        _ => {}
+    }
 }
 
 impl Item {
@@ -38,6 +146,7 @@ impl Item {
             Self::Trait(t) => t.span,
             Self::Impl(i) => i.span,
             Self::TypeAlias(t) => t.span,
+            Self::Mod(m) => m.span,
         }
     }
 }

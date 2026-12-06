@@ -18,15 +18,27 @@ use rua_syntax::{Diagnostic, Span};
 
 use crate::{
     ExternalSymbols, KnownTypes, ModuleExports, Symbols, TypeTable, analyze_parts, symbols_only,
-    types::qualify_name,
+    types::{join_module, qualify_name, split_module_prefix},
 };
 
 /// 一个已加载并分析过的模块。
+///
+/// **模块 ≠ 文件**（ADR-078）：`mod a { ... }` 也是这里的一个节点，
+/// 它和文件模块共用 `src`（`file` 指向父文件），只是内容只占文件的一段。
 pub struct LoadedModule {
     /// 逻辑路径：`game.entity`
     pub logical: String,
     /// 交给 loader 的源码（诊断渲染要用它取行）
     pub src: String,
+    /// 这段代码真正来自哪个文件（诊断显示用）。内联模块指向父文件。
+    pub file: String,
+    /// 内容来自文件还是 `mod a { ... }`。
+    pub inline: bool,
+    /// 声明它的是哪个模块（`mod a { ... }` 的父；文件模块为 `None`）。
+    ///
+    /// 这份"包含关系"不能由名字推出来：`a.b` 既可能是 `a.rua` 里的 `mod b`，
+    /// 也可能来自 `a/b.rua` —— 前者父是 `a`，后者父是"根"（`None`）。
+    pub parent: Option<usize>,
     pub module: Module,
     pub symbols: Symbols,
     /// 表达式级类型标注（JIT 元数据来源）
@@ -38,7 +50,7 @@ pub struct LoadedModule {
 impl LoadedModule {
     /// 诊断里显示的路径：`game/entity.rua`
     pub fn display_path(&self) -> String {
-        format!("{}.rua", self.logical.replace('.', "/"))
+        self.file.clone()
     }
 
     /// 交给后端编译：转成 `AnalyzedProgram`（**不重算**任何东西）。
@@ -100,6 +112,8 @@ enum Dep {
 struct Loader<'a> {
     loader: &'a dyn ModuleLoader,
     opts: LoadOptions,
+    /// 入口模块的逻辑名（`main`）。crate 根作用域与"根模块"靠它对应。
+    root: String,
     /// 分项计时（纳秒）。只在 `RUA_TRACE_TIME` 有值时才打印，其余时候只是
     /// 几个 `Instant` 的加减 —— 代价可以忽略，但它能回答"时间花在解析、
     /// 符号收集还是推导上"，调性能时没有它只能猜。
@@ -159,6 +173,7 @@ pub fn load_opts(
     let mut l = Loader {
         loader,
         opts,
+        root: entry.to_string(),
         parse_ns: 0,
         collect_ns: 0,
         analyze_ns: 0,
@@ -180,6 +195,7 @@ pub fn load_opts(
     // 环在 DFS 阶段只标记不判罚：算出 SCC 才知道"这个环里有没有会执行的东西"
     let (_scc_of, cycles) = l.compute_sccs();
     l.check_init_cycles(&cycles);
+    l.order = l.topological_order();
     l.analyze_all(globals);
 
     if std::env::var_os("RUA_TRACE_TIME").is_some() {
@@ -211,41 +227,108 @@ pub fn load_opts(
     }
 }
 
+/// 一条 `use` 里与"模块部分"有关的信息。只需要这些，不必克隆整棵 AST。
+struct UseSpec {
+    path: Vec<String>,
+    /// 花括号形态：`use a::b::{ X }` 的 `path` 必然是模块。
+    brace: bool,
+    span: Span,
+}
+
 impl Loader<'_> {
-    /// 一条 `use` 指向哪个模块。
+    /// 根模块的内联子模块直接挂在 crate 根下（`a`），其余模块正常嵌套（`a.b`）。
     ///
-    /// * 花括号形态（`use a::b::{ X }`）：`path` 必然是模块，直接用
-    /// * 无花括号：取**最长的、真实存在的**前缀 —— `use game::entity::Entity;` 里
-    ///   `game::entity::Entity` 不是模块，`game::entity` 是
-    fn use_module(&self, u: &rua_syntax::ast::UseDecl) -> String {
-        if u.items.is_some() {
-            return u.path.join(".");
+    /// 这是全系统唯一的"根特例"：`main.rua` 就坐在 loader 根目录里，
+    /// 它旁边的 `a.rua` 叫 `a` —— 不这样映射，"内联 `mod` ≡ 同目录文件"
+    /// 这条等价关系在入口处就断了（ADR-078）。
+    fn child_path(&self, parent: &str, name: &str) -> String {
+        if parent == self.root {
+            name.to_string()
+        } else {
+            format!("{parent}.{name}")
         }
-        for k in (1..=u.path.len()).rev() {
-            let m = u.path[..k].join(".");
-            // `std` 只是搜索根，不是可加载的模块：一路退到它就只能说明
-            // 用户写的子模块不存在。放它命中会让 `use std::io` 静默成功，
-            // 后面的每一处调用再各报一次"未知函数"（ADR-037）。
-            if m == "std" {
+    }
+
+    /// 一条 `use` 指向哪个模块（ADR-078）。
+    ///
+    /// 从 crate 根（或 `self::` / `super::` 给的基线）逐段走：某一段命中
+    /// 已注册模块或 loader 里的文件，它就是模块；整条都不是模块时，最后一段
+    /// 当项、前面当模块。**不再"从最长前缀往回退着猜"** —— 模块部分必须确定，
+    /// 猜错就会把"模块里没有这个项"报成"模块不存在"。
+    fn probe(&self, u: &UseSpec, cur: &str) -> String {
+        let (base, used) = split_module_prefix(&u.path, cur, &self.root);
+        let rest = &u.path[used..];
+
+        // `use std;` —— 内建命名空间本身，没有可加载的源码
+        if used == 0 && rest.len() == 1 && rest[0] == "std" {
+            return "std".to_string();
+        }
+
+        if u.brace {
+            let m = join_module(&base, rest, &self.root);
+            return if m.is_empty() { self.root.clone() } else { m };
+        }
+
+        for k in (1..=rest.len()).rev() {
+            let cand = join_module(&base, &rest[..k], &self.root);
+            // `std` 只是搜索根，不是可加载的模块：放它命中会让 `use std::io`
+            // 静默成功，后面的每一处调用再各报一次"未知函数"（ADR-037）。
+            if cand == "std" {
                 continue;
             }
-            if is_builtin_namespace(&m) || self.loader.exists(&m) {
+            if self.index.contains_key(&cand)
+                || is_builtin_namespace(&cand)
+                || self.loader.exists(&cand)
+            {
+                return cand;
+            }
+        }
+
+        // 整条都不是模块：最后一段是项
+        if !base.is_empty() {
+            return base;
+        }
+        if rest.len() > 1 {
+            let parent = join_module("", &rest[..rest.len() - 1], &self.root);
+            // 父路径是 `std`：报全路径，让诊断说"`std.io` 未找到"（ADR-037）
+            if parent == "std" {
+                return join_module("", rest, &self.root);
+            }
+            if !parent.is_empty() {
+                return parent;
+            }
+        }
+        // 单段且什么都没命中：`use game;` 而磁盘上只有 `game/mod.rua` 时按
+        // "模块不存在"报，才给得到"改名"的提示。但如果这个名字就是**根模块自己的项**
+        // （`use helper;`），它不是模块，退回根，别编出一条"模块未找到"。
+        if rest.len() == 1 {
+            let m = join_module(&base, rest, &self.root);
+            let root_item = self
+                .index
+                .get(&self.root)
+                .is_some_and(|&i| self.modules[i].symbols.has_item(&rest[0]));
+            if !m.is_empty() && !root_item {
                 return m;
             }
         }
-        // 一段都不存在：按"最后一段是项"理解，报父路径 —— 让 `visit` 在用户写的那行
-        // `use` 上提示"模块未找到"。只有一段时就报它自己（没有父路径可退）。
-        if u.path.len() <= 1 {
-            return u.path.join(".");
-        }
-        let parent = u.path[..u.path.len() - 1].join(".");
-        // 父路径是 `std` 时退回它没有意义：`std` 不是模块，退到那里只会被
-        // `is_loaderless_builtin` 跳过，用户看到的是一片安静。报全路径，
-        // 让诊断说"`std.io` 未找到"（ADR-037 的 `no_std` 语义）。
-        if parent == "std" {
-            return u.path.join(".");
-        }
-        parent
+        self.root.clone()
+    }
+
+    /// 本模块自己的 `use` 声明（不含内联子模块的 —— 那是子模块自己的事）。
+    fn uses_of(&self, idx: usize) -> Vec<UseSpec> {
+        self.modules[idx]
+            .module
+            .items
+            .iter()
+            .filter_map(|it| match it {
+                Item::Use(u) => Some(UseSpec {
+                    path: u.path.clone(),
+                    brace: u.items.is_some(),
+                    span: u.span,
+                }),
+                _ => None,
+            })
+            .collect()
     }
 
     /// 这个逻辑名是「内建命名空间，而且 loader 里没有对应源码」吗？
@@ -256,33 +339,225 @@ impl Loader<'_> {
     ///   它和用户的模块没有区别；
     /// * `std.reflect` 这类只有宿主注册的函数、没有源码，仍然跳过加载，
     ///   符号从 `ExternalSymbols` 来。
-    ///
-    /// 判据里的 `loader.exists` 让这条区分自动成立：有源码的会被 loader 认，
-    /// 没有的落到这里。
     fn is_loaderless_builtin(&self, logical: &str) -> bool {
         is_builtin_namespace(logical) && !self.loader.exists(logical)
     }
 
-    /// 直接依赖边（只含已成功加载的模块）。
-    fn adjacency(&self) -> Vec<Vec<usize>> {
+    /// 登记一个模块节点（文件模块与内联模块共用这条路径）。
+    fn push_module(
+        &mut self,
+        logical: String,
+        module: Module,
+        src: String,
+        file: String,
+        inline: bool,
+        parent: Option<usize>,
+        diagnostics: Vec<Diagnostic>,
+    ) -> usize {
+        let t = std::time::Instant::now();
+        let symbols = symbols_only(&module, &ExternalSymbols::default(), &logical);
+        self.collect_ns += t.elapsed().as_nanos();
+
+        let idx = self.modules.len();
+        self.modules.push(LoadedModule {
+            logical: logical.clone(),
+            src,
+            file,
+            inline,
+            parent,
+            module,
+            symbols,
+            types: TypeTable::default(),
+            diagnostics,
+        });
+        self.index.insert(logical, idx);
+        idx
+    }
+
+    /// 拓扑序：被依赖的模块排在依赖它的模块前面。
+    ///
+    /// 登记顺序是 DFS 的**进入**顺序（入口在最前），而 `order` 的口径一直是
+    /// "被依赖的在前"。内联模块与 `mod a;` 让 DFS 在同一文件里嵌套，进入顺序
+    /// 不再等于拓扑序，所以这里按 `use` 依赖重算一次。
+    fn topological_order(&self) -> Vec<usize> {
+        let mut out = Vec::with_capacity(self.modules.len());
+        let mut mark = vec![0u8; self.modules.len()];
+        for i in 0..self.modules.len() {
+            self.topo_visit(i, &mut mark, &mut out);
+        }
+        out
+    }
+
+    fn topo_visit(&self, i: usize, mark: &mut [u8], out: &mut Vec<usize>) {
+        if mark[i] != 0 {
+            return; // 已完成，或正在栈上（环，交给 SCC 报）
+        }
+        mark[i] = 1;
+        let cur = self.modules[i].logical.clone();
+        for u in self.uses_of(i) {
+            let m = self.probe(&u, &cur);
+            if let Some(&j) = self.index.get(&m) {
+                self.topo_visit(j, mark, out);
+            }
+        }
+        mark[i] = 2;
+        out.push(i);
+    }
+
+    /// 把本模块里的 `mod a { ... }` / `mod a;` 登记成子模块。
+    ///
+    /// 内联模块与文件模块产出**同一种节点**（ADR-078）；`mod a;` 只是显式
+    /// 要求"内容在子路径对应的文件里"，与 `use` 自动发现走同一个 loader。
+    fn expand_inline(&mut self, idx: usize) {
+        let parent = self.modules[idx].logical.clone();
+        let file = self.modules[idx].file.clone();
+        let src = self.modules[idx].src.clone();
+
+        // 先把声明搬出来，避免边遍历边改 AST。父模块保留 `Item::Mod` 节点
+        // （它现在是个空壳），子模块拿走 `items` —— 一份源码只解析一次。
+        let mut pending: Vec<(String, bool, Vec<Item>, Span)> = Vec::new();
+        for it in &mut self.modules[idx].module.items {
+            if let Item::Mod(m) = it {
+                pending.push((
+                    m.name.clone(),
+                    m.semicolon,
+                    std::mem::take(&mut m.items),
+                    m.span,
+                ));
+            }
+        }
+
+        for (name, semicolon, items, span) in pending {
+            let child = self.child_path(&parent, &name);
+            if self.index.contains_key(&child) {
+                self.modules[idx].diagnostics.push(Diagnostic::error(
+                    format!("模块 `{child}` 定义了两遍：`mod {name}` 与另一处同名模块冲突"),
+                    span,
+                ));
+                continue;
+            }
+
+            if semicolon {
+                let t = std::time::Instant::now();
+                let loaded = self.loader.load(&child);
+                match loaded {
+                    Ok(s) => {
+                        let (mut m, bag) = rua_syntax::parse_source(&s.text);
+                        self.parse_ns += t.elapsed().as_nanos();
+                        rua_syntax::paths::absolutize(&mut m, &child, &self.root);
+                        let path = self.loader.display_path(&child);
+                        let cidx =
+                            self.push_module(
+                                child.clone(),
+                                m,
+                                s.text,
+                                path,
+                                false,
+                                Some(idx),
+                                bag.into_items(),
+                            );
+                        self.state.insert(child, State::Done);
+                        self.expand_inline(cidx);
+                    }
+                    Err(e) => {
+                        let rel = child.replace('.', "/");
+                        let msg = match e {
+                            rua_core::LoaderError::NotFound => format!(
+                                "`mod {name};` 找不到模块 `{child}`（期望文件 {rel}.rua）"
+                            ),
+                            rua_core::LoaderError::Io(why) => {
+                                format!("`mod {name};` 读取 `{child}` 失败：{why}")
+                            }
+                            rua_core::LoaderError::Refused(why) => {
+                                format!("`mod {name};` 被拒绝加载 `{child}`：{why}")
+                            }
+                        };
+                        self.modules[idx]
+                            .diagnostics
+                            .push(Diagnostic::error(msg, span));
+                    }
+                }
+            } else {
+                // 同名文件与内联模块互斥：两个来源写不出同一个模块
+                if self.loader.exists(&child) {
+                    self.modules[idx].diagnostics.push(
+                        Diagnostic::error(
+                            format!(
+                                "`mod {name}` 与文件 `{}.rua` 同名：同一模块不能有两个来源",
+                                child.replace('.', "/")
+                            ),
+                            span,
+                        )
+                        .with_note("删掉其中一个；要跨文件复用就保留文件版本"),
+                    );
+                }
+                let view = Module { items, span };
+                let cidx = self.push_module(
+                    child.clone(),
+                    view,
+                    src.clone(),
+                    file.clone(),
+                    true,
+                    Some(idx),
+                    Vec::new(),
+                );
+                self.state.insert(child, State::Done);
+                self.expand_inline(cidx);
+            }
+        }
+    }
+
+    /// 某模块的直接子模块（`mod a { ... }` / `mod a;` 声明的）。
+    fn children_of(&self, idx: usize) -> Vec<usize> {
         self.modules
             .iter()
-            .map(|m| {
-                m.module
-                    .items
-                    .iter()
-                    .filter_map(|item| match item {
-                        Item::Use(u) => {
-                            let p = self.use_module(u);
-                            self.index.get(&p).copied()
-                        }
-                        _ => None,
-                    })
+            .enumerate()
+            .filter(|(_, m)| m.parent == Some(idx))
+            .map(|(i, _)| i)
+            .collect()
+    }
+
+    /// 把某模块**及其后代**的导出面并进外部表（只并 `pub` 的）。
+    ///
+    /// 子树是"包含"关系（`parent` 链），不是名字前缀：`a/b.rua` 与
+    /// `a.rua` 里的 `mod b` 同名不同源，只有后者是 `a` 的子树（ADR-078）。
+    fn export_subtree(&self, root: usize, into: &mut ExternalSymbols, bare: bool) {
+        let mut stack = vec![root];
+        while let Some(i) = stack.pop() {
+            export_into(
+                &self.modules[i].logical,
+                &self.modules[i].symbols,
+                into,
+                true,
+                bare,
+            );
+            stack.extend(self.children_of(i));
+        }
+    }
+
+    /// 只并直接子模块的子树：`mod a { ... }` 的内容对声明它的模块天然可见。
+    ///
+    /// **只登记限定名**（`a::f`）：子模块的裸名不并进父作用域，否则
+    /// `mod a { struct Point }` 会顶掉父文件里的 `Point`（同文件不该有这种暗撞）。
+    fn export_children(&self, idx: usize, into: &mut ExternalSymbols) {
+        for c in self.children_of(idx) {
+            self.export_subtree(c, into, false);
+        }
+    }
+
+    /// 直接依赖边（只含已成功加载的模块）。
+    fn adjacency(&self) -> Vec<Vec<usize>> {
+        (0..self.modules.len())
+            .map(|i| {
+                let cur = self.modules[i].logical.clone();
+                self.uses_of(i)
+                    .into_iter()
+                    .map(|u| self.probe(&u, &cur))
+                    .filter_map(|p| self.index.get(&p).copied())
                     .collect()
             })
             .collect()
     }
-
     /// Tarjan 求强连通分量。返回 `(每个模块的 SCC 编号, 环列表)`。
     ///
     /// 环 = size > 1 的 SCC，或带自环的单点 SCC。列表内按模块下标排序，
@@ -319,7 +594,7 @@ impl Loader<'_> {
 
     /// **唯一**因为环而失败的情形：环里有"模块加载时必须执行"的代码。
     ///
-    /// 现在 Rua 的顶层只有声明（`fn` / `struct` / `enum` / `trait` / `impl` / `use`），
+    /// 现在 Rua 的顶层只有声明（`fn` / `struct` / `enum` / `trait` / `impl` / `use` / `mod`），
     /// 所以这条分支目前不可达 —— 它是给"以后加顶层 `let` / 全局初始化"留的闸门。
     /// 加顶层项时 `has_init_code` 会因为 match 不穷尽而编译失败，逼着先回答这个问题。
     fn check_init_cycles(&mut self, cycles: &[Vec<usize>]) {
@@ -353,6 +628,7 @@ impl Loader<'_> {
             self.modules[bad].diagnostics.push(diag);
         }
     }
+
     fn visit(&mut self, logical: &str, importer: Option<usize>, span: Span) -> Dep {
         match self.state.get(logical) {
             Some(State::Done) => return Dep::Resolved,
@@ -427,56 +703,57 @@ impl Loader<'_> {
         self.state.insert(logical.to_string(), State::Visiting);
 
         let t_parse = std::time::Instant::now();
-        let (module, bag) = rua_syntax::parse_source(&src.text);
+        let (mut module, bag) = rua_syntax::parse_source(&src.text);
         self.parse_ns += t_parse.elapsed().as_nanos();
 
-        // 先只收集符号，语义检查等依赖到齐后统一做。
-        //
-        // 这里**只**要 `Symbols`（`analyze_all` 之后会重跑完整分析把它和
-        // `types` 一起覆盖）。早先这里调的是 `analyze_parts` —— 等于把整条
-        // 推导链跑两遍，第一遍的结果原样丢掉，大文件上是实打实的双倍开销。
-        let t_sym = std::time::Instant::now();
-        let symbols = symbols_only(&module, &ExternalSymbols::default());
-        self.collect_ns += t_sym.elapsed().as_nanos();
+        // `crate::` / `self::` / `super::` 一次性折成绝对路径（ADR-078）：
+        // 后面所有环节（`use`、表达式、类型、模式）只处理绝对路径。
+        rua_syntax::paths::absolutize(&mut module, logical, &self.root);
 
-        let idx = self.modules.len();
-        self.modules.push(LoadedModule {
-            logical: logical.to_string(),
-            src: src.text,
+        // 先只收集符号，语义检查等依赖到齐后统一做（见 `analyze_all`）。
+        let file = self.loader.display_path(logical);
+        let start = self.modules.len();
+        let idx = self.push_module(
+            logical.to_string(),
             module,
-            symbols,
-            types: TypeTable::default(),
-            diagnostics: bag.into_items(),
-        });
-        self.index.insert(logical.to_string(), idx);
+            src.text,
+            file,
+            false,
+            None,
+            bag.into_items(),
+        );
 
-        // 依赖清单先取出来，避免边遍历边可变借用
-        let deps: Vec<(String, Span)> = self.modules[idx]
-            .module
-            .items
-            .iter()
-            .filter_map(|item| match item {
-                Item::Use(u) => {
-                    let logical = self.use_module(u);
-                    if self.is_loaderless_builtin(&logical) {
-                        None
-                    } else {
-                        Some((logical, u.span))
-                    }
+        // 内联模块与 `mod a;` 在这里变成真正的模块节点，和文件模块同构（ADR-078）
+        self.expand_inline(idx);
+
+        // 本文件新登记的所有模块（父 + 子）的 `use` 都要处理。visit 期间还会
+        // 追加模块（依赖），所以用下标 while 而不是 for —— `start..` 覆盖到
+        // 本次新登记的全部节点。
+        let mut i = start;
+        while i < self.modules.len() {
+            let cur = self.modules[i].logical.clone();
+            let uses = self.uses_of(i);
+            for u in uses {
+                let m = self.probe(&u, &cur);
+                if self.is_loaderless_builtin(&m) {
+                    continue;
                 }
-                _ => None,
-            })
-            .collect();
-
-        for (dep, dep_span) in deps {
-            self.visit(&dep, Some(idx), dep_span);
+                // 先把"模块部分"拉进来：它解析完会登记自己的内联子模块，
+                // 那时 `use a::b` 里的 `b` 才算得出是不是模块，所以要再探一次。
+                if !self.state.contains_key(&m) {
+                    self.visit(&m, Some(i), u.span);
+                }
+                let m2 = self.probe(&u, &cur);
+                if m2 != m && !self.state.contains_key(&m2) {
+                    self.visit(&m2, Some(i), u.span);
+                }
+            }
+            i += 1;
         }
 
         self.state.insert(logical.to_string(), State::Done);
-        self.order.push(idx);
         Dep::Resolved
     }
-
     /// 依赖齐了之后再逐模块做语义检查。
     fn analyze_all(&mut self, globals: &ExternalSymbols) {
         let t_all = std::time::Instant::now();
@@ -490,14 +767,11 @@ impl Loader<'_> {
             .collect();
 
         for idx in 0..self.modules.len() {
-            let deps: Vec<String> = self.modules[idx]
-                .module
-                .items
-                .iter()
-                .filter_map(|item| match item {
-                    Item::Use(u) => Some(self.use_module(u)),
-                    _ => None,
-                })
+            let cur = self.modules[idx].logical.clone();
+            let deps: Vec<String> = self
+                .uses_of(idx)
+                .into_iter()
+                .map(|u| self.probe(&u, &cur))
                 .filter(|p| !self.is_loaderless_builtin(p))
                 .collect();
 
@@ -509,19 +783,36 @@ impl Loader<'_> {
             // 名字，不是"某个模块的导出"。`prelude` 里也登记 `Result`，让
             // 「无需 use 即可见的类型名」这条判定认得它。
             if let Some(&i) = self.index.get("std.result") {
-                export_into("std.result", &self.modules[i].symbols, &mut ext);
+                export_into("std.result", &self.modules[i].symbols, &mut ext, true, true);
             }
             ext.prelude.insert("Result".to_string());
             let mut complete = true;
             for dep in &deps {
                 match self.index.get(dep).map(|i| *i) {
-                    Some(dep_idx) => export_into(dep, &self.modules[dep_idx].symbols, &mut ext),
+                    Some(dep_idx) => self.export_subtree(dep_idx, &mut ext, true),
                     // 依赖没加载成功：不能断言"外部名字不存在"，退化为 warning 档
                     None => complete = false,
                 }
             }
+            // 本模块**自己的子树**（`mod a { ... }`）天然在作用域里：
+            // 同一份文件里 `a::f()` 不该还要先 `use self::a;`。
+            self.export_children(idx, &mut ext);
+            // 祖先链：子模块能看见父模块的私有项（无 `pub` = 当前模块 + 后代可见）。
+            // 反过来不成立 —— 父看不见子私有的那一半由"只导出子树里带 `pub` 的"保证。
+            let mut p = self.modules[idx].parent;
+            while let Some(pi) = p {
+                export_into(
+                    &self.modules[pi].logical,
+                    &self.modules[pi].symbols,
+                    &mut ext,
+                    false,
+                    true,
+                );
+                p = self.modules[pi].parent;
+            }
             // `use` 的名字解析要知道"哪些是模块"：`use a::b;` 的 b 是模块还是项靠它判
             ext.modules = self.index.keys().cloned().collect();
+            ext.root = self.root.clone();
             ext.assume_complete = complete;
             ext.impls = program_impls.clone();
 
@@ -565,16 +856,17 @@ impl Loader<'_> {
         let mut entries: Vec<(usize, String, Option<String>, String, Span)> = Vec::new();
         for idx in 0..self.modules.len() {
             let logical = self.modules[idx].logical.clone();
+            let qual = logical.replace('.', "::");
             for i in &self.modules[idx].symbols.impls {
                 let name =
-                    |n: &str| qualify_name(n, &logical, "", &self.modules[idx].symbols, &known);
+                    |n: &str| qualify_name(n, &qual, "", &self.modules[idx].symbols, &known);
                 let target = name(&i.target);
                 let tr = i.trait_name.as_deref().map(name);
-                let owned = if logical.is_empty() {
+                let owned = if qual.is_empty() {
                     true
                 } else {
                     target
-                        .strip_prefix(&logical)
+                        .strip_prefix(&qual)
                         .is_some_and(|rest| rest.starts_with("::"))
                 };
                 entries.push((idx, logical.clone(), tr, target, i.span));
@@ -626,6 +918,7 @@ fn has_init_code(module: &Module) -> Option<Span> {
         | Item::Enum(_)
         | Item::Trait(_)
         | Item::Impl(_)
+        | Item::Mod(_)
         | Item::TypeAlias(_) => None,
     })
 }
@@ -728,13 +1021,17 @@ fn is_builtin_namespace(logical: &str) -> bool {
     matches!(logical, "std" | "std.module" | "std.gc" | "std.reflect")
 }
 
-/// 把一个模块导出的东西并进外部表。**只导出带 `pub` 的**；其余记进
-/// `ModuleExports.private`，好让引用方报"是私有的"而不是"不存在"。
+/// 把一个模块导出的东西并进外部表。
 ///
-/// `logical` 是模块逻辑名（`game.entity`）：它让引用方能回答
-/// "这个模块到底有没有 X"，而不是拿一张合并表瞎猜。
-fn export_into(logical: &str, sym: &Symbols, into: &mut ExternalSymbols) {
-    let is_pub = |name: &String| sym.pub_names.contains(name);
+/// `only_pub = true`：只导出带 `pub` 的，其余记进 `ModuleExports.private`，
+/// 好让引用方报"是私有的"而不是"不存在"。
+/// `only_pub = false`：整份导出（给"后代可见父私有"用，ADR-078）。
+///
+/// `logical` 是模块逻辑名（`game.entity`，点分隔）；写进名字表时用 `::`，
+/// 所以 `game.entity` 里的 `f` 全名是 `game::entity::f` —— 和源码里的写法一致。
+fn export_into(logical: &str, sym: &Symbols, into: &mut ExternalSymbols, only_pub: bool, bare: bool) {
+    let q = logical.replace('.', "::");
+    let is_pub = |name: &String| !only_pub || sym.pub_names.contains(name);
     let mut face = ModuleExports::default();
 
     let all_names = sym
@@ -756,41 +1053,54 @@ fn export_into(logical: &str, sym: &Symbols, into: &mut ExternalSymbols) {
     for (name, info) in &sym.structs {
         // 字段表不做 `pub` 过滤：跨模块 `geo::Vec2 { .. }` 已经在用，
         // 字段类型得跟着走，否则 `p.x` 在别的模块里推不出类型。
-        into.fields.insert(name.clone(), info.fields.clone());
+        if bare {
+            into.fields.insert(name.clone(), info.fields.clone());
+        }
         into.fields
-            .insert(format!("{logical}::{name}"), info.fields.clone());
+            .insert(format!("{q}::{name}"), info.fields.clone());
         if is_pub(name) {
-            into.structs.insert(name.clone(), info.span);
+            if bare {
+                into.structs.insert(name.clone(), info.span);
+            }
+            into.structs.insert(format!("{q}::{name}"), info.span);
         }
     }
     for i in &sym.impls {
         for m in &i.methods {
             let key = format!("{}::{}", i.target, m.name);
-            into.methods.insert(key.clone(), m.clone());
-            into.methods.insert(format!("{logical}::{key}"), m.clone());
+            if bare {
+                into.methods.insert(key.clone(), m.clone());
+            }
+            into.methods.insert(format!("{q}::{key}"), m.clone());
         }
     }
     for (name, info) in &sym.enums {
         if is_pub(name) {
-            into.structs.insert(name.clone(), info.span);
+            if bare {
+                into.structs.insert(name.clone(), info.span);
+                into.enums.insert(name.clone(), info.clone());
+            }
+            into.structs.insert(format!("{q}::{name}"), info.span);
             // 变体表要跟着走：只留名字的话，`Result::Ok(x)` 在引用方模块里
-            // 只是"未知的名字"，match 也认不出变体。限定名与裸名各一份，
-            // 和 fields / methods 的键规则一致。
-            into.enums.insert(name.clone(), info.clone());
-            into.enums
-                .insert(format!("{logical}::{name}"), info.clone());
+            // 只是"未知的名字"，match 也认不出变体。
+            into.enums.insert(format!("{q}::{name}"), info.clone());
         }
     }
     for (name, info) in &sym.traits {
         if is_pub(name) {
-            into.traits.insert(name.clone(), info.clone());
+            if bare {
+                into.traits.insert(name.clone(), info.clone());
+            }
+            into.traits.insert(format!("{q}::{name}"), info.clone());
         }
     }
     for (name, sig) in &sym.functions {
         if is_pub(name) {
-            into.fns.insert(name.clone(), sig.clone());
+            if bare {
+                into.fns.insert(name.clone(), sig.clone());
+            }
             // 全名键：`geo::mk(1)` 的返回类型靠它
-            into.fns.insert(format!("{logical}::{name}"), sig.clone());
+            into.fns.insert(format!("{q}::{name}"), sig.clone());
         }
     }
 }

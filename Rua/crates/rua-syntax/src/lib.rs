@@ -11,6 +11,7 @@ pub mod ast;
 pub mod diagnostic;
 pub mod lexer;
 pub mod parser;
+pub mod paths;
 
 pub use ast::{
     AssignOp, BinOp, Block, EnumDecl, Expr, ExprKind, FieldDecl, FnDecl, ImplDecl, Item, LetStmt,

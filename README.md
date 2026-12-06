@@ -177,7 +177,7 @@ codegen 才判得动；没标注的部分退回解释器，同一进程里两条
 │   ├── README.md             索引：先读哪篇、ADR 全表
 │   ├── Rua-完整设计文档.md    唯一权威规格
 │   ├── Rua-项目架构.md        各 crate 职责与关键决策
-│   └── Rua-ADR-*.md          设计决策记录（ADR-002 ~ ADR-077，76 篇）
+│   └── Rua-ADR-*.md          设计决策记录（ADR-002 ~ ADR-078，77 篇）
 ├── LICENSE-MIT
 └── LICENSE-APACHE
 ```

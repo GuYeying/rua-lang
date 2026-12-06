@@ -10,6 +10,7 @@ pub mod error;
 pub mod gc;
 pub mod loader;
 pub mod object;
+pub mod path;
 pub mod span;
 pub mod value;
 pub mod wire;

@@ -85,7 +85,7 @@ fn items_are_recognized_by_kind() {
             Item::Struct(_) => structs += 1,
             Item::Trait(_) => traits += 1,
             Item::Impl(_) => impls += 1,
-            Item::Enum(_) | Item::TypeAlias(_) => {}
+            Item::Enum(_) | Item::TypeAlias(_) | Item::Mod(_) => {}
         }
     }
     assert_eq!((uses, fns, structs, traits, impls), (2, 2, 2, 1, 3));
