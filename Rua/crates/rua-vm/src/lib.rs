@@ -15,8 +15,10 @@ use std::sync::Arc;
 // 两者共用同一份 helper 与同一个 `jit_lookup`（ADR-046 / ADR-047）。
 #[cfg(any(feature = "jit", feature = "aot"))]
 mod jit;
+mod coroutine;
 mod handle;
 mod wire;
+pub use coroutine::{CoroState, Coroutine};
 pub use handle::JobState;
 #[cfg(feature = "jit")]
 pub use jit::supported as jit_supported_op;
