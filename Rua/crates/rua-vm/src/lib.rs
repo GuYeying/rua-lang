@@ -15,7 +15,9 @@ use std::sync::Arc;
 // 两者共用同一份 helper 与同一个 `jit_lookup`（ADR-046 / ADR-047）。
 #[cfg(any(feature = "jit", feature = "aot"))]
 mod jit;
+mod handle;
 mod wire;
+pub use handle::JobState;
 #[cfg(feature = "jit")]
 pub use jit::supported as jit_supported_op;
 
@@ -97,6 +99,12 @@ pub struct Vm {
     /// 字典。`Dict` 自己不复制字符串，比较键时通过 [`Strings`] 回查
     /// `strings` 里的原文 —— 所以这两个字段的借用是分开的。
     dicts: Arena<Dict>,
+    /// 任务 / 异步句柄（ADR-065）。`Value::Future(GcRef)` 指向这里。
+    handles: Arena<crate::handle::Handle>,
+    /// 本实例的进程内唯一编号。句柄记下创建者的编号，取用时比对 ——
+    /// `GcRef` 的 `(index, generation)` 在两个新 `Vm` 里会撞（都是 `(0, 0)`），
+    /// 光靠它分不出"别人家的句柄"。
+    owner: u64,
 
     // ── GC（M3：标记-清除）──
     /// 上次回收之后又分配了多少个对象。
@@ -193,6 +201,8 @@ impl Vm {
             arrays: Arena::new(),
             objects: Arena::new(),
             dicts: Arena::new(),
+            handles: Arena::new(),
+            owner: crate::handle::next_owner(),
             alloc_since_gc: 0,
             gc_threshold: DEFAULT_GC_THRESHOLD,
             gc_runs: 0,
@@ -360,6 +370,7 @@ impl Vm {
         let mut m_arr = vec![false; self.arrays.slots()];
         let mut m_obj = vec![false; self.objects.slots()];
         let mut m_dic = vec![false; self.dicts.slots()];
+        let mut m_hnd = vec![false; self.handles.slots()];
 
         // 根：整个寄存器栈（含已死帧留下的槽，保守但安全 —— 只会少收，
         // 不会误收），加上字面量去重表（那些字符串永远活着，否则下次加载
@@ -412,8 +423,13 @@ impl Vm {
                         }
                     }
                 }
-                // `Future` 的 arena 还没实现（async 留给后面）。现在没有任何
-                // 代码能造出这个值，真造出来了也只会漏标，不会误删。
+                // 任务句柄：只要句柄本身可达就活着。**没有出边** —— 它装的是
+                // `Wire`（与堆无关的纯数据），所以不往 work 里塞任何东西。
+                Value::Future(r) => {
+                    if let Some(b) = m_hnd.get_mut(r.index() as usize) {
+                        *b = true;
+                    }
+                }
                 _ => {}
             }
         }
@@ -450,6 +466,15 @@ impl Vm {
             .collect();
         for r in dead {
             self.dicts.remove(r);
+        }
+
+        let dead: Vec<GcRef> = self
+            .handles
+            .iter_ids()
+            .filter(|r| !m_hnd[r.index() as usize])
+            .collect();
+        for r in dead {
+            self.handles.remove(r);
         }
 
         // 阈值自适应。注意用**槽位数**而不是存活数：`Arena` 的槽只增不减

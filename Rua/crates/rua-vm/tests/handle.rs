@@ -1,0 +1,88 @@
+//! 任务句柄（ADR-065 §4）：状态机、跨 Vm 拒绝、回收后失效。
+//!
+//! 这些断言看着琐碎，但每一条都对应一个"错得安静"的可能：
+//! 句柄在别人家里被当成自己家的、被 GC 收走之后还读到一个后来复用的格、
+//! 任务失败被当成"还没好"。线程池与异步都踩在上面，所以先把它们钉住。
+
+use rua::core::wire::Wire;
+use rua::core::ErrorKind;
+use rua::{JobState, Value, Vm};
+
+fn done_int(n: i64) -> JobState {
+    JobState::Done(Wire::Int(n))
+}
+
+#[test]
+fn job_lifecycle() {
+    let mut vm = Vm::new();
+    let h = vm.new_job(JobState::Pending);
+    assert!(matches!(vm.job_state(&h).unwrap(), JobState::Pending));
+
+    let err = vm.job_take(&h).expect_err("Pending 不该给结果");
+    assert!(err.message.contains("还没结束"), "实际：{}", err.message);
+
+    vm.set_job_state(&h, done_int(42)).expect("落结果");
+    assert_eq!(vm.job_take(&h).unwrap(), Wire::Int(42));
+    // 幂等：取两次拿到同一个结果，不引入"已取走"这种新状态。
+    assert_eq!(vm.job_take(&h).unwrap(), Wire::Int(42));
+
+    vm.set_job_state(&h, JobState::Failed("除零".into()))
+        .expect("落失败");
+    let err = vm.job_take(&h).expect_err("失败要报出去");
+    assert!(err.message.contains("任务失败：除零"), "实际：{}", err.message);
+}
+
+#[test]
+fn handle_belongs_to_one_vm() {
+    let mut a = Vm::new();
+    let mut b = Vm::new();
+    let h = a.new_job(done_int(7));
+
+    // 两个刚出生的 Vm 第一格都是 (0, 0) —— 只有 owner token 分得开。
+    let err = b.job_take(&h).expect_err("跨 Vm 必须拒绝");
+    assert_eq!(err.kind, ErrorKind::StaleObject);
+    assert!(
+        err.message.contains("不属于当前 Vm"),
+        "实际：{}",
+        err.message
+    );
+
+    assert!(b.set_job_state(&h, JobState::Pending).is_err(), "也不许改别人家的");
+    // 自己家照常。
+    assert_eq!(a.job_take(&h).unwrap(), Wire::Int(7));
+}
+
+#[test]
+fn collected_handle_is_stale_not_wrong() {
+    let mut vm = Vm::new();
+    let h = vm.new_job(done_int(1));
+    assert_eq!(vm.handle_count(), 1);
+
+    // 句柄没有留在栈上，就是没人引用 —— GC 该把它收掉。
+    vm.collect();
+    assert_eq!(vm.handle_count(), 0, "没人引用应该被收走");
+
+    // 收掉之后旧句柄必须报错，**不能**读到后来复用这一格的别的东西。
+    let err = vm.job_take(&h).expect_err("失效句柄要报错");
+    assert_eq!(err.kind, ErrorKind::StaleObject);
+    assert!(
+        err.message.contains("不属于当前 Vm"),
+        "实际：{}",
+        err.message
+    );
+
+    // 更狠的一条：让后面那个句柄**复用同一格**，旧句柄仍不能读到它。
+    let h2 = vm.new_job(done_int(99));
+    assert_eq!(vm.job_take(&h2).unwrap(), Wire::Int(99));
+    assert!(
+        vm.job_take(&h).is_err(),
+        "复用同一格之后，旧句柄必须靠代际对不上挡住，而不是读到 99"
+    );
+}
+
+#[test]
+fn not_a_handle_is_a_type_error() {
+    let vm = Vm::new();
+    let err = vm.job_take(&Value::Int(3)).expect_err("整数不是句柄");
+    assert_eq!(err.kind, ErrorKind::TypeMismatch);
+}

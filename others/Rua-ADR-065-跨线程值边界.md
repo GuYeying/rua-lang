@@ -1,6 +1,6 @@
-# Rua ADR-065：跨线程值边界（`Wire`）与多实例执行
+# Rua ADR-065：跨线程值边界（`Wire`）与任务句柄
 
-> 状态：已落地（第 1 步）
+> 状态：已落地（第 1、2 步）
 > 日期：2026-12-06
 > 关联：`thread-pool-model.md`、`async-future-model.md`、ADR-047（AOT）、ADR-064（一致性）
 
@@ -95,23 +95,50 @@ GcRef = (index: u32, generation: u8)   ← 索引的是「这一个 Vm 自己的
 `Unit` 就必须 `Send + Sync`；`Vm` 则相反，`HostFn = Rc<dyn Fn>` 让它**必然 `!Send`**，
 worker 只能自己 `Vm::new()` + 自己装 hosts。这不是约定，是编译器强制。
 
-## 4. 还没做的（下一步）
+## 4. 第二步：任务句柄（已落地）
+
+句柄的表示定了：**`Value::Future(GcRef)` 指向 `Vm.handles` 里的一格 `Handle`**。
+异步将来也用同一个 `Kind`、同一张表、同一个状态机 —— 两条能力不该各造一套句柄再合并。
+
+```rust
+enum JobState { Pending, Done(Wire), Failed(String) }
+struct Handle { owner: u64, state: JobState }
+```
+
+四个决定：
+
+1. **owner token**。`GcRef` 是 `(index, generation)`，两个刚出生的 `Vm` 第一格都是
+   `(0, 0)`；光靠它分不出"别人家的句柄"。所以 `Vm::new` 从一个进程级 `AtomicU64`
+   取号，句柄记下它。
+2. **`Failed` 存文案，不存 `RuaError`**。错误里的 `Span` 与调用栈是**那个** `Vm`
+   的坐标系，搬到这边的线程只会误导，所以只留一句人话。
+3. **`join` 幂等**，不做消费语义。取两次拿到同一个结果，比引入"句柄已取走"这种
+   新错误状态更省事，也不解决任何真问题。
+4. **"别人家的"与"已回收的"共用一个错误**：`这个任务句柄不属于当前 Vm：要么它在
+   别的 Vm 里创建、要么已经被回收`。硬要分开就得先信 `GcRef`，而它恰恰是唯一
+   不可信的东西 —— 两种情况下它在当前 `Vm` 里的表现完全一样。
+
+GC 侧：`Value::Future` 是一条**没有出边**的边（`Wire` 里没有任何句柄），
+所以标记阶段只点亮 `handles` 的位图，不往工作队列里塞东西；清除阶段第五个
+arena 一起扫。
+
+`crates/rua-vm/tests/handle.rs` 四条：状态机（Pending → Done → Failed、取两次幂等）、
+跨 `Vm` 拒绝（并且不许改别人家的状态）、回收后失效（**并让后一个句柄复用同一格**，
+旧句柄必须靠代际挡住而不是读到新值）、非句柄给类型错误。
+
+**没测到的一条**：句柄"可达所以活着"只能由脚本层验证 —— 从 Rust 侧没有办法把一个
+值留在 `Vm` 的栈上当根。现在的测试只证明了"没人引用就会被收"，反方向等池接上
+脚本后再补。
+
+## 5. 还没做的（第三步）
 
 池本身：`spawn` / `join` / worker 循环 / 输出回传 / 禁止嵌套。
+`spawn` 的形态定成 `pool.spawn(f, a, b)` —— 函数 + 参数，因为当前闭包语法明确
+是无捕获的（`ExprKind::Closure` 只允许引用自己的参数与模块级名字）。
 
-卡在一个具体的表示问题上：**任务句柄用什么值表示**。三条路，代价不同：
-
-| 表示 | 做法 | 代价 |
-| --- | --- | --- |
-| `Kind::Future` + 新 arena | 句柄是 `Value::Future(GcRef)`，堆里放 `Handle{ state }` | 要动 GC 的 mark（新 arena 的边）、`heap_stats`、`deep_copy` 已拒绝但 GC 扫描要认；换来的是类型上说得清 |
-| 全局 registry + `int` ticket | `spawn` 返回 `int`，`join(ticket)` 查表 | 零核心改动，但脚本能把 ticket 当普通整数算，类型系统看不见它 |
-| 原生对象（`ClassDescriptor`） | `pool` / 句柄都是 `Object` | 方法表只认脚本函数（`FuncRef`），挂不上宿主闭包，今天做不到 |
-
-第一批实现会走第一条 —— 因为异步的 `Future` 反正要占用 `Kind::Future`，两条能力
-应该共用同一个句柄表示，而不是各造一套再合并。
-
-## 5. 什么情况下推翻这个 ADR
+## 6. 什么情况下推翻这个 ADR
 
 - 真出现"必须多线程读同一份大数组且不能拷"的用例 → 才值得碰共享堆。
 - `Wire` 变体超过 6 个，或者需要表达类型身份 → 说明边界设计错了，应该改成
   "每个 `Vm` 都从同一个 `Unit` 重新求值"，而不是传值。
+
