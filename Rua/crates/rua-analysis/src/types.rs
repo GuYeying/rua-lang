@@ -55,6 +55,12 @@ pub enum Ty {
     ArrayOf(Box<Ty>),
     /// `dict<K, V>`。**运行期就是 `dict`**，键类型仅为静态信息。
     DictOf(Box<Ty>, Box<Ty>),
+    /// `Future<T>`（ADR-067）：`async fn f() -> int` 的**调用**结果，
+    /// `await` 之后才是 `int`。脚本里不写它 —— 写在签名上的永远是 `await`
+    /// 之后的值类型，这一层是调用点推出来的。
+    ///
+    /// 与 `ArrayOf` 同一条口径：没写参数就是 `Future<any>`（内层 `Dynamic`）。
+    Future(Box<Ty>),
     Object,
     /// 函数值。`None` 只知道"这是个函数"（`f: function`）；`Some` 表示形状
     /// 也参与检查（`f: function(int) -> int`，ADR-020）。
@@ -157,6 +163,7 @@ impl Ty {
             Ty::Array => "array".into(),
             Ty::Dict => "dict".into(),
             Ty::ArrayOf(t) => format!("array<{}>", t.display()),
+            Ty::Future(t) => format!("Future<{}>", t.display()),
             Ty::DictOf(k, v) => format!("dict<{}, {}>", k.display(), v.display()),
             Ty::Object => "object".into(),
             Ty::Func(None) => "function".into(),
