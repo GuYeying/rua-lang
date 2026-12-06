@@ -2671,6 +2671,14 @@ impl<'a> FnCompiler<'a> {
                 } else {
                     Vec::new()
                 };
+                // 静态可知的 `async fn` 才编 `CallAsync`（建协程、不执行体）。
+                // 跨模块调用（多段名）的本模块签名表里没有，只能退回同步调用 ——
+                // 那种调用仍会返回已完成的 Future，语义不错，只是不惰性。
+                let is_async_callee = path.segments.len() == 1
+                    && self
+                        .symbols
+                        .function(path.last())
+                        .map_or(false, |s| s.is_async);
                 // 实参按窗口连续摆放：dst+1, dst+2, ...
                 for (i, a) in args.iter().enumerate() {
                     let from = self.static_ty_of(a);
@@ -2680,10 +2688,12 @@ impl<'a> FnCompiler<'a> {
                     }
                     debug_assert_eq!(v, self.next - 1);
                 }
-                self.emit(
-                    Instr::new(Op::Call, dst, args.len() as u8, 0, idx as u32),
-                    span,
-                );
+                let op = if is_async_callee {
+                    Op::CallAsync
+                } else {
+                    Op::Call
+                };
+                self.emit(Instr::new(op, dst, args.len() as u8, 0, idx as u32), span);
                 return Ok(());
             }
             // 宿主函数：编译期只知道名字和参数个数，实现挂在 `Vm` 上。
