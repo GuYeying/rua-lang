@@ -347,6 +347,8 @@ fn walk_block(b: &Block, out: &mut std::collections::HashSet<String>) {
 
 fn walk_expr(e: &Expr, value: bool, out: &mut std::collections::HashSet<String>) {
     match &e.kind {
+        // `await` 不改名字的可见性：它包住的还是那个表达式（ADR-067）。
+        ExprKind::Await(inner) => walk_expr(inner, value, out),
         ExprKind::Path(p) => {
             if value {
                 if let Some(last) = p.segments.last() {
@@ -1606,6 +1608,14 @@ impl<'a> FnCompiler<'a> {
         let dst = self.alloc()?;
         let mark = dst + 1;
         match &e.kind {
+            // ADR-067 的 B1 只做到"能解析、能静态检查"，还没有 `Op::Await`：
+            // 这里明确报错，而不是把它当普通表达式静默编过去。
+            ExprKind::Await(inner) => {
+                let _ = inner;
+                return Err(CompileError::new(
+                    "`await` 还不能执行：协程挂起在 ADR-067 的 B3 落地",
+                ));
+            }
             ExprKind::Int(v) => self.load_const(dst, Const::Int(*v), e.span),
             ExprKind::Float(v) => self.load_const(dst, Const::Float(*v), e.span),
             ExprKind::Str(s) => {

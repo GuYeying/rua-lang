@@ -259,7 +259,19 @@ impl<'a> Parser<'a> {
     fn parse_one_item(&mut self, is_pub: bool) -> Option<Vec<Item>> {
         match self.kind() {
             TokenKind::Keyword(Kw::Use) => self.parse_use().map(|u| vec![Item::Use(u)]),
-            TokenKind::Keyword(Kw::Fn) => self.parse_fn_item(is_pub).map(|f| vec![Item::Fn(f)]),
+            TokenKind::Keyword(Kw::Fn) => self
+                .parse_fn_item(is_pub, false)
+                .map(|f| vec![Item::Fn(f)]),
+            // `async fn` —— `async` 只是 `fn` 前面的修饰（ADR-067）。
+            TokenKind::Keyword(Kw::Async) => {
+                self.bump();
+                if !self.at_kw(Kw::Fn) {
+                    let sp = self.span();
+                    self.err("`async` 只能用在 `fn` 前面：写 `async fn name(...)`", sp);
+                    return None;
+                }
+                self.parse_fn_item(is_pub, true).map(|f| vec![Item::Fn(f)])
+            }
             TokenKind::Keyword(Kw::Struct) => self.parse_struct(is_pub).map(|s| vec![Item::Struct(s)]),
             TokenKind::Keyword(Kw::Enum) => self.parse_enum(is_pub).map(|e| vec![Item::Enum(e)]),
             TokenKind::Keyword(Kw::Trait) => self.parse_trait(is_pub).map(|t| vec![Item::Trait(t)]),
@@ -506,16 +518,16 @@ impl<'a> Parser<'a> {
     }
 
     fn parse_fn(&mut self) -> Option<FnDecl> {
-        self.parse_fn_impl(false, false)
+        self.parse_fn_impl(false, false, false)
     }
 
-    /// 顶层 `fn`：只有它可能带 `pub`。
-    fn parse_fn_item(&mut self, is_pub: bool) -> Option<FnDecl> {
-        self.parse_fn_impl(false, is_pub)
+    /// 顶层 `fn`：只有它可能带 `pub` / `async`。
+    fn parse_fn_item(&mut self, is_pub: bool, is_async: bool) -> Option<FnDecl> {
+        self.parse_fn_impl(false, is_pub, is_async)
     }
 
     /// `sig_only`：trait 方法只写签名。此时缺函数体不算错。
-    fn parse_fn_impl(&mut self, sig_only: bool, is_pub: bool) -> Option<FnDecl> {
+    fn parse_fn_impl(&mut self, sig_only: bool, is_pub: bool, is_async: bool) -> Option<FnDecl> {
         let start = self.bump().span; // fn
         let (name, _) = self.expect_ident("函数名")?;
         let params = self.parse_params()?;
@@ -537,6 +549,7 @@ impl<'a> Parser<'a> {
 
         Some(FnDecl {
             is_pub,
+            is_async,
             name,
             params,
             ret,
@@ -924,7 +937,7 @@ impl<'a> Parser<'a> {
         while !self.at_punct(P::RBrace) && !self.at_eof() {
             if self.at_kw(Kw::Fn) {
                 // trait 方法：只声明，不实现（ADR-002：没有默认方法）
-                if let Some(f) = self.parse_fn_impl(true, false) {
+                if let Some(f) = self.parse_fn_impl(true, false, false) {
                     if f.body.is_some() {
                         let sp = f.span;
                         self.err("trait 方法不能有函数体（Rua 不做默认方法）", sp);
@@ -1449,6 +1462,14 @@ impl<'a> Parser<'a> {
 
     fn parse_unary(&mut self) -> Option<Expr> {
         let start = self.span();
+        // `await` 绑的是 primary（调用 / 下标 / 字段链）：既不吃二元运算符，
+        // 也不吃 `-x`。与 Python 的 `await_primary: 'await' primary` 同一条规则（ADR-067）。
+        if self.at_kw(Kw::Await) {
+            self.bump();
+            let inner = self.parse_postfix()?;
+            let span = start.to(inner.span);
+            return Some(Expr::new(ExprKind::Await(Box::new(inner)), span));
+        }
         let op = match self.kind() {
             TokenKind::Punct(P::Minus) => UnOp::Neg,
             TokenKind::Punct(P::Bang) => UnOp::Not,
@@ -1646,7 +1667,7 @@ impl<'a> Parser<'a> {
                 }
                 Kw::Await => {
                     let sp = self.bump().span;
-                    self.err("`await` 是保留关键字，v2 才实现", sp);
+                    self.err("`await` 后面要跟一个表达式：写 `await f(x)`", sp);
                     None
                 }
                 Kw::Macro => {

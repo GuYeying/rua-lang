@@ -88,6 +88,8 @@ pub struct TypeAliasDecl {
 pub struct FnDecl {
     /// `pub fn` —— 跨模块可见。默认私有。
     pub is_pub: bool,
+    /// `async fn`（ADR-067）：调用点返回 Future，函数体里可以写 `await`。
+    pub is_async: bool,
     pub name: String,
     pub params: Vec<Param>,
     /// `None` 表示未标注。
@@ -267,6 +269,9 @@ pub enum ExprKind {
     Interp(Vec<StrPiece>),
     Path(Path),
     SelfValue,
+    /// `await expr`（ADR-067）。前缀关键字，绑定紧跟的 primary ——
+    /// `await f(x) + 1` 是 `(await f(x)) + 1`，与 Python 的 `await_primary` 同一条规则。
+    Await(Box<Expr>),
     Unary {
         op: UnOp,
         rhs: Box<Expr>,

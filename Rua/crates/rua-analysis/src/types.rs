@@ -1355,6 +1355,14 @@ impl FnScope<'_, '_> {
                 rua_syntax::lexer::Lit::None => TyRef::new(Ty::None),
             },
 
+            // `await expr`（ADR-067）。B1 只保证语法进得了 AST：先按 `any` 走，
+            // B2 有了 `Ty::Future` 再收成"操作数必须是 Future、结果取内层"。
+            // 内层仍然要算，它的诊断（比如未定义的函数）不能因为被 await 包住就丢。
+            ExprKind::Await(inner) => {
+                let _ = self.expr(inner);
+                TyRef::new(Ty::Dynamic)
+            }
+
             // 名字：先局部变量，再顶层函数（函数值），否则动态（可能是导入项）
             ExprKind::Path(p) => {
                 if p.segments.len() == 1 {
