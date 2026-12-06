@@ -206,6 +206,10 @@ impl Ty {
             Ty::DictOf(_, _) => BUILTIN + 8,
             Ty::Object => BUILTIN + 9,
             Ty::Func(_) => BUILTIN + 10,
+            // `Future<T>` 运行期就是一个句柄，与 `array<int>` 同理：断言只看
+            // "是不是句柄"。它**必须**有自己的号 —— 落进下面的 `_ => 0` 就是
+            // 与 `None` 撞号，JIT 按判别值分类槽位时会把句柄当成空值。
+            Ty::Future(_) => BUILTIN + 11,
             // `never` 没有运行期值，不存在"它是什么类型"的问题。
             Ty::Never => 0,
             _ => 0,
@@ -260,6 +264,10 @@ impl Ty {
             (Ty::Array, Ty::ArrayOf(_)) | (Ty::ArrayOf(_), Ty::Array) => true,
             (Ty::Dict, Ty::DictOf(..)) | (Ty::DictOf(..), Ty::Dict) => true,
             (Ty::ArrayOf(a), Ty::ArrayOf(b)) => a.compatible(b),
+            // `Future<T>`：跨线程回来的句柄静态上永远是 `Future<any>`（`Wire` 把内层
+            // 抹掉了），要求它精确匹配内层就等于让 `thread::spawn` 那条路无法赋值。
+            // 内层按协变比即可 —— `Future<any>` 对任何内层都走上面 `Dynamic` 的早退。
+            (Ty::Future(a), Ty::Future(b)) => a.compatible(b),
             (Ty::DictOf(k1, v1), Ty::DictOf(k2, v2)) => {
                 k1.compatible(k2) && v1.compatible(v2)
             }
