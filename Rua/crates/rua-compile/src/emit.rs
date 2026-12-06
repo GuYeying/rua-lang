@@ -697,7 +697,15 @@ fn compile_fn<'a>(
     c.emit(Instr::unary(Op::Return, ret, 0), decl.span);
 
     let mut type_meta = Vec::new();
-    if let Some(types) = types_table.function(name) {
+    // 类型表按**声明名**索引（自由函数是 `hot`，方法是 `P::double`），而 unit 里
+    // 的函数名带模块前缀（`ann::hot`）。两套口径对不上，这张表就一直恒为空 ——
+    // 于是"编译器知道每个槽是什么类型"只是纸面事实，没有任何优化能消费它。
+    // 先精确匹配，不行再剥掉一层模块前缀。
+    let ftypes = types_table.function(name).or_else(|| {
+        let (_, rest) = name.split_once("::")?;
+        types_table.function(rest)
+    });
+    if let Some(types) = ftypes {
         for (slot, var, ty) in &c.slot_types {
             let resolved = if ty.is_dynamic() {
                 types

@@ -880,6 +880,18 @@ fn type_meta_is_emitted_for_annotated_params() {
     assert!(!f.type_meta[0].nullable);
 }
 
+/// 走模块图时单元里的函数名带模块前缀（`main::f`），而类型表按**声明名**（`f`）
+/// 索引。两套口径对不上，这张表就恒为空 —— 而 `rua export` / AOT 走的正是
+/// 带前缀这条路，所以"编译器知道每个槽是什么类型"曾经只是纸面事实。
+#[test]
+fn type_meta_survives_module_prefix() {
+    let unit = graph_std_unit("fn f(a: int, b: float, c: string) -> int {\n    a\n}\n");
+    let f = &unit.functions[Vm::find(&unit, "main::f").unwrap()];
+    assert_eq!(f.type_meta.len(), 3, "{:?}", f.type_meta);
+    assert_eq!(f.type_meta[0].slot, 0);
+    assert_eq!(f.type_meta[0].type_id, 0x103); // `Ty::Int.type_id()`：内建段从 `0x100` 起，int 是第三位
+}
+
 // ---------------------------------------------------------------- GC
 
 #[test]
