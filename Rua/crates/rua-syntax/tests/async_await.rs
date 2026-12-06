@@ -94,5 +94,20 @@ fn await_inside_async_fn_body() {
         other => panic!("实际是 {other:?}"),
     }
 }
-
-
+/// `return await f(x)`：`await` 必须能当 `return` 的操作数起头。
+///
+/// 踩过的坑：`return` 后面用 `can_start_expr()` 判断"有没有值"，而它原来不认
+/// `await`，于是 `return` 被当成裸 `return;`，后面的 `await` 变成下一条语句 ——
+/// 报"语句之间需要 `;`"。
+#[test]
+fn return_await_parses() {
+    let f = only_fn("async fn f() -> int { return await g(5); }");
+    let body = f.body.expect("有函数体");
+    match &body.stmts[0] {
+        Stmt::Value { expr, .. } => match &expr.kind {
+            ExprKind::Return(Some(v)) => assert!(matches!(v.kind, ExprKind::Await(_))),
+            other => panic!("实际是 {other:?}"),
+        },
+        other => panic!("实际是 {other:?}"),
+    }
+}

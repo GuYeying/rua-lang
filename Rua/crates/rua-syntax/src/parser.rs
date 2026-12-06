@@ -1599,6 +1599,10 @@ impl<'a> Parser<'a> {
                     | Kw::Return
                     | Kw::Break
                     | Kw::Continue
+                    // `await` 是前缀表达式：`return await f(x)` 里得能起头，
+                    // 否则 `return` 会当成裸 `return;`，后面的 `await` 就成了
+                    // 下一条语句的开头（ADR-067）。
+                    | Kw::Await
             ),
             TokenKind::Punct(p) => matches!(
                 p,

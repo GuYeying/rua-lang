@@ -653,6 +653,57 @@ impl Vm {
         self.run(unit, idx, Vec::new())
     }
 
+    /// 把一个 `Future` 跑到有值，返回里面的值（`await` 的宿主侧对应物）。
+    ///
+    /// 三种句柄，三条路：
+    /// - **协程**（`async fn` 的调用结果）：还没起跑就驱动，跑过了直接取；
+    /// - **线程池任务**：`Pending` 直接报错，**不阻塞** —— 单线程 executor 自己
+    ///   等自己就是死锁，要等去 `thread::join`；
+    /// - **已完成的 Future**（`MakeFuture` 的产物）：本来就只差一次拆包。
+    ///
+    /// 抽出来是因为 `Op::Await` 在主循环里，代码体积是性能项。
+    #[inline(never)]
+    pub fn await_value(&mut self, v: &Value) -> Result<Value, RuaError> {
+        // 只驱动**还没起跑**的协程：`Done` 说明跑过了（`await` 幂等），
+        // 再进一次会把空实参喂给一个已经有值的结果。
+        if let Some(coro) = self.coro_index(v)
+            && matches!(self.coros[coro].state, CoroState::New | CoroState::Suspended)
+        {
+            let (func, args) = {
+                let c = &mut self.coros[coro];
+                c.state = CoroState::Running;
+                (c.func, std::mem::take(&mut c.stack))
+            };
+            let unit = self.unit.clone().ok_or_else(|| {
+                RuaError::new(
+                    ErrorKind::HostError,
+                    "驱动协程前要先把 unit 装进来",
+                    Span::empty(),
+                )
+            })?;
+            // 跑在**当前执行流之上**：不清栈、不清帧（见 `run_nested`），
+            // 外层局部变量仍然是 GC 的根。
+            let out = self.run_nested(&unit, func, args)?;
+            // 协程体的 `Return` 已经过 `MakeFuture`，拿到的通常是一个已完成的
+            // Future：掏它的结果，别再包一层。
+            let w = match &out {
+                Value::Future(_) => self.job_take(&out)?,
+                other => self.to_wire(other)?,
+            };
+            self.set_job_state(v, JobState::Done(w))?;
+            self.coros[coro].state = CoroState::Done;
+        }
+        let w = self.job_take(v)?;
+        self.from_wire(&w)
+    }
+
+    /// 这个值背后是不是一个协程？是就给出它在 `coros` 里的下标。
+    ///
+    /// 只认**本 Vm 自己**建的句柄：别的 Vm 的 `GcRef` 在这里根本不可信。
+    fn coro_index(&self, v: &Value) -> Option<usize> {
+        let Value::Future(r) = v else { return None };
+        self.handles.get(*r).and_then(|h| h.coro)
+    }
     fn ensure(&mut self, slots: usize) {
         if self.stack.len() < slots {
             self.stack.resize(slots, Value::None);
@@ -960,9 +1011,7 @@ impl Vm {
                 // 挂起要等 C 阶段的就绪队列，在那之前 `thread::join` 才是等的办法。
                 Op::Await => {
                     let v = self.stack[r!(b)].clone();
-                    let w = self.job_take(&v)?;
-                    let val = self.from_wire(&w)?;
-                    self.stack[r!(a)] = val;
+                    self.stack[r!(a)] = self.await_value(&v)?;
                 }
                 // `async fn` 的返回出口（ADR-067）：值包成**已完成**的 Future。
                 // 惰性求值要等 B3 后半的协程帧，这里先把链路打通。
@@ -973,7 +1022,8 @@ impl Vm {
                     // 实参按调用窗口的约定排在 dst+1 起的连续槽里。
                     // 帧不在这里装：第一次被 `await` 驱动时才建，装帧逻辑只写一份。
                     let dst = r!(a);
-                    let argc = r!(b) as usize;
+                    // `b` 是**实参个数**，不是槽号：别加 `frame_base`（和 `Op::Call` 一致）。
+                    let argc = b;
                     let args: Vec<Value> =
                         (0..argc).map(|i| self.stack[dst + 1 + i].clone()).collect();
                     let idx = self.coros.len();

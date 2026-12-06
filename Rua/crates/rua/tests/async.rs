@@ -1,0 +1,151 @@
+//! `async` / `await`：真协程（ADR-067 B3）。
+//!
+//! 守四件事，每一条都是"看起来对、其实语义分叉"的位置：
+//!
+//! 1. **惰性**：调 `async fn` 只建协程，函数体一行都不跑 —— 用"体里除零"
+//!    来证：不 `await` 就绝不报错。
+//! 2. **`await` 取值**：`await` 拿到的是 `Future<T>` 里面的 `T`，不是句柄本身。
+//! 3. **嵌套**：`async fn` 里 `await` 另一个 `async fn`，驱动是递归的。
+//! 4. **幂等**：同一个句柄 `await` 两次拿同一个值，不重跑、不报"任务还没结束"。
+
+use std::sync::Arc;
+
+use rua::core::MemoryLoader;
+use rua::{Compiler, Value, Vm};
+
+fn unit_of(src: &str) -> Arc<rua::Unit> {
+    let inner = MemoryLoader::new(vec![("main".to_string(), src.to_string())]);
+    let loader = rua::StdLoader::new(Box::new(inner));
+    let mut ext = rua::ExternalSymbols::default();
+    rua::std::declare(&mut ext);
+    let graph = rua::load_module_graph_with("main", &loader, &ext);
+    let errors: Vec<String> = graph
+        .modules
+        .iter()
+        .flat_map(|m| m.diagnostics.iter().map(|d| d.message.clone()))
+        .collect();
+    assert!(errors.is_empty(), "分析阶段就错了：{errors:?}");
+    let mut cc = Compiler::new(Box::new(loader));
+    for h in rua::std::hosts() {
+        cc = cc.with_host(h.name, h.params.len());
+    }
+    cc.compile_graph(&graph).expect("编译失败")
+}
+
+fn vm_for(unit: &Arc<rua::Unit>) -> Vm {
+    let mut vm = Vm::new();
+    rua::std::install(&mut vm);
+    vm.attach_unit(Arc::clone(unit));
+    vm
+}
+
+/// 跑一个函数；入口是 `async fn` 时它会返回 `Future`，再 `await` 一次拆包。
+fn call(vm: &mut Vm, unit: &rua::Unit, name: &str, args: Vec<Value>) -> Result<Value, rua::RuaError> {
+    let idx = Vm::find(unit, name).unwrap_or_else(|| panic!("找不到 {name}"));
+    let out = vm.run(unit, idx, args)?;
+    match &out {
+        Value::Future(_) => vm.await_value(&out),
+        _ => Ok(out),
+    }
+}
+
+fn int_of(v: &Value) -> i64 {
+    match v {
+        Value::Int(i) => *i,
+        other => panic!("期望 int，实际 {other:?}"),
+    }
+}
+
+/// 1. 惰性：`async fn` 不 `await` 就不跑体。
+///
+/// `boom` 的体里第一句就是整数除零 —— 一跑必报错。这里调它、把句柄丢掉、
+/// 再返回一个正常值：只要能正常返回，就说明函数体确实没执行。反过来如果哪天
+/// 有人把 `CallAsync` 退化成"调用即执行"，这条会立刻炸在除零上。
+#[test]
+fn async_fn_is_lazy() {
+    let src = r#"
+async fn boom() -> int {
+    let a: int = 1 / 0;
+    return a;
+}
+
+fn main() -> int {
+    let h = boom();
+    return 42;
+}
+"#;
+    let unit = unit_of(src);
+    let mut vm = vm_for(&unit);
+    let out = call(&mut vm, &unit, "main::main", Vec::new()).expect("没 await 的 async fn 不该执行");
+    assert_eq!(int_of(&out), 42);
+}
+
+/// 2. `await` 拆包：拿到 `Future<int>` 里的 `int`。
+#[test]
+fn await_unwraps_value() {
+    let src = r#"
+async fn add1(n: int) -> int {
+    return n + 1;
+}
+
+async fn main() -> int {
+    let a: int = await add1(1);
+    let b: int = await add1(a);
+    return b;
+}
+"#;
+    let unit = unit_of(src);
+    let mut vm = vm_for(&unit);
+    let out = call(&mut vm, &unit, "main::main", Vec::new()).expect("跑挂了");
+    assert_eq!(int_of(&out), 3);
+}
+
+/// 3. 嵌套：`async fn` 里 `await` 另一个 `async fn`。
+///
+/// 期望 `outer(5)`：`dbl(5)=10` → `dbl(10)=20` → `+1 = 21`。
+#[test]
+fn nested_await() {
+    let src = r#"
+async fn dbl(n: int) -> int {
+    return n * 2;
+}
+
+async fn outer(n: int) -> int {
+    let x: int = await dbl(n);
+    let y: int = await dbl(x);
+    return y + 1;
+}
+
+async fn main() -> int {
+    return await outer(5);
+}
+"#;
+    let unit = unit_of(src);
+    let mut vm = vm_for(&unit);
+    let out = call(&mut vm, &unit, "main::main", Vec::new()).expect("跑挂了");
+    assert_eq!(int_of(&out), 21);
+}
+
+/// 4. 幂等：同一个句柄 `await` 两次是同一个值。
+///
+/// `await` 的实现是"看到 `New`/`Suspended` 才驱动"，第二次进 `Await` 直接掏
+/// 已完成的结果。要是没这道闸，第二次会拿空实参再跑一遍函数体 —— 参数个数不对，报错。
+#[test]
+fn await_twice_same_value() {
+    let src = r#"
+async fn seven() -> int {
+    return 7;
+}
+
+async fn main() -> int {
+    let h = seven();
+    let a: int = await h;
+    let b: int = await h;
+    return a + b;
+}
+"#;
+    let unit = unit_of(src);
+    let mut vm = vm_for(&unit);
+    let out = call(&mut vm, &unit, "main::main", Vec::new()).expect("跑挂了");
+    assert_eq!(int_of(&out), 14);
+}

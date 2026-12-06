@@ -39,7 +39,9 @@ pub struct Coroutine {
     /// 该协程的值栈窗口（挂起时脱离 `Vm.stack` 存在这里）。
     pub stack: Vec<Value>,
     /// 帧栈。栈顶是当前帧，恢复时按顺序装回 `Vm.frames`。
-    pub frames: Vec<Frame>,
+    // 现在驱动是跑到完，所以它暂时只写不读；真正挂起时，这里就是**搬出去的窗口**。
+    #[allow(dead_code)]
+    pub(crate) frames: Vec<Frame>,
     /// 窗口的起始槽号：`Frame.base / ret_slot` 都是这个坐标系里的绝对槽号，
     /// 搬动窗口时不能重算，所以要把原点一起存下来。
     pub base: u32,
