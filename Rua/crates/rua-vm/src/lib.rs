@@ -52,7 +52,7 @@ enum Poll {
     Blocked(Value),
 }
 
-pub use coroutine::{CoroState, Coroutine};
+pub use coroutine::{CoroState, Coroutine, Payload};
 pub use handle::JobState;
 #[cfg(feature = "jit")]
 pub use jit::supported as jit_supported_op;
@@ -60,6 +60,7 @@ pub use jit::supported as jit_supported_op;
 #[cfg(feature = "jit-hooks")]
 use rua_bytecode::ProfileSlot;
 use rua_bytecode::builtin::decode_callee;
+use rua_bytecode::liveness::SuspendPoint;
 #[cfg(feature = "jit-hooks")]
 use rua_bytecode::op::OP_COUNT;
 use rua_bytecode::{Builtin, Const, Function, Op, Unit, host_index, is_host};
@@ -199,6 +200,11 @@ pub struct Vm {
     parked_frames: Vec<Vec<Frame>>,
     /// 线程池任务完成后的投递口。worker 拿的是同一份 `Arc`。
     completions: Completions,
+    /// 每个函数一个键的活跃槽描述符（`Await` 点 → 哪几格活着）。
+    ///
+    /// 键用**函数名**而不是下标：同一份 `Unit` 可能挂到别的 `Vm` 上跑，
+    /// 下标会串。算一次就够，之后每次挂起只是查表。
+    desc: HashMap<String, Rc<Vec<SuspendPoint>>>,
     /// 挂起过多少次。**只给测试和诊断用** —— 它是"这真是协程而不是同步调用"
     /// 唯一能从外面看见的证据。
     pub suspends: u64,
@@ -277,6 +283,7 @@ impl Vm {
             parked: Vec::new(),
             parked_frames: Vec::new(),
             completions: Default::default(),
+            desc: HashMap::new(),
             suspends: 0,
             fmt_depth: 0,
             out: None,
@@ -475,7 +482,10 @@ impl Vm {
         // 值栈、等待的句柄、已经跑出来的结果。漏一条，那个值就会被收掉
         // （ADR-067 §3 说的"两条硬代价"里的第一条）。
         for c in &self.coros {
-            work.extend(c.stack.iter().cloned());
+            match &c.payload {
+                Payload::Args(v) => work.extend(v.iter().cloned()),
+                Payload::Saved { vals, .. } => work.extend(vals.iter().cloned()),
+            }
             if let Some(v) = &c.waiting_on {
                 work.push(v.clone());
             }
@@ -676,6 +686,16 @@ impl Vm {
             ));
         }
 
+        // 入口自己就是 `async fn`（码里含 `Await`）：直接当协程跑。
+        // 判据用"码里有没有 `Op::Await`"而不是函数上的 `is_async` 标记 ——
+        // `.ruab` 里没有那个字段，加它就等于升格式版本。
+        // 放在动栈之前：实参还在手上，交给 `run_coro` 去铺窗口，别先写一遍。
+        if entry.code.iter().any(|i| matches!(i.op, Op::Await)) {
+            let idx = self.coros.len();
+            self.coros.push(Coroutine::new(func, args));
+            return self.drive(idx);
+        }
+
         // 栈底留一格：入口帧的返回值写回 `stack[0]`
         self.stack.clear();
         self.stack.push(Value::None);
@@ -713,27 +733,17 @@ impl Vm {
             }
         }
 
-        // 入口自己就是 `async fn`（码里含 `Await`）：只能**当协程跑**。
-        // 否则它一挂起就没有现场可存 —— `run` 的栈帧不属于任何协程。
-        // 判据用"码里有没有 `Await`"而不是函数上的 `is_async` 标记：
-        // `.ruab` 里没有那个字段，加它就等于升格式版本。
-        if entry.code.iter().any(|i| matches!(i.op, Op::Await)) {
-            let idx = self.coros.len();
-            let mut c = Coroutine::new(func, Vec::new());
-            c.stack = std::mem::take(&mut self.stack);
-            c.frames = std::mem::take(&mut self.frames);
-            c.ip = 0;
-            // 现场已经铺好了（上面那段就是），等驱动来推。
-            c.state = CoroState::Suspended;
-            self.coros.push(c);
-            return self.drive(idx);
-        }
+
 
         match self.execute(unit, 0)? {
             Stop::Return(v) => Ok(v),
-            // 入口自己挂起了（`async fn main` 里 `await` 了个没好的东西）：
-            // 把当前现场收编成一个协程，交给执行器推到有值。
-            Stop::Suspend => self.drive_entry(func, unit),
+            // 走到这里是 bug：含 `Await` 的入口上面已经当协程推了，
+            // 同步入口不该挂起。
+            Stop::Suspend => Err(RuaError::new(
+                ErrorKind::HostError,
+                "入口挂起了但没有协程现场（这是 VM 的 bug）",
+                Span::empty(),
+            )),
         }
     }
 
@@ -873,7 +883,7 @@ impl Vm {
                 }
             }
             CoroState::New => {
-                self.prepare_coro(idx)?;
+                // 窗口在 `run_coro` 里现开，这里只改状态。
                 self.coros[idx].state = CoroState::Running;
             }
         }
@@ -881,7 +891,11 @@ impl Vm {
         self.run_coro(idx)
     }
 
-    /// 换入这个协程的现场，跑到"返回"或"挂起"，再把现场收回去。
+    /// 推一次协程：**现开**一个窗口 → 跑 → 把还活着的那几格收走。
+    ///
+    /// 无栈的要点在这里：跑之前按 `frame_slots` 开窗口（不是搬整条栈），
+    /// 挂起时只把 `SuspendPoint.live` 指的那几格存回 `payload`，窗口整个丢掉。
+    /// 恢复时按原槽号写回同一个位置 —— 槽号是编译期常量，所以位置不会错。
     fn run_coro(&mut self, idx: usize) -> Result<Poll, RuaError> {
         let unit = self.unit.clone().ok_or_else(|| {
             RuaError::new(
@@ -890,25 +904,69 @@ impl Vm {
                 Span::empty(),
             )
         })?;
+        let func = self.coros[idx].func;
+        let entry = unit.functions.get(func).ok_or_else(|| {
+            RuaError::new(
+                ErrorKind::Arity,
+                format!("函数下标 {func} 不存在"),
+                Span::empty(),
+            )
+        })?;
+        let n_slots = entry.frame_slots as usize;
+
+        // 铺窗口：`Args` 落在 `r0..argc`；`Saved` 按原槽号写回。
+        // 末尾多留一格给返回值（和 `run` 的布局一致：约束 2）。
+        let mut window = vec![Value::None; n_slots + 1];
+        match &self.coros[idx].payload {
+            Payload::Args(args) => {
+                if args.len() != entry.params as usize {
+                    return Err(RuaError::new(
+                        ErrorKind::Arity,
+                        format!(
+                            "`{}` 需要 {} 个参数，实际传了 {}",
+                            entry.name,
+                            entry.params,
+                            args.len()
+                        ),
+                        Span::empty(),
+                    ));
+                }
+                for (i, v) in args.iter().enumerate() {
+                    if i < window.len() {
+                        window[i] = v.clone();
+                    }
+                }
+            }
+            Payload::Saved { slots, vals } => {
+                for (s, v) in slots.iter().zip(vals.iter()) {
+                    let k = *s as usize;
+                    if k < window.len() {
+                        window[k] = v.clone();
+                    }
+                }
+            }
+        }
+
         let start_ip = self.coros[idx].ip as usize;
-        let stack = std::mem::take(&mut self.coros[idx].stack);
-        let frames = std::mem::take(&mut self.coros[idx].frames);
-        self.parked.push(std::mem::replace(&mut self.stack, stack));
-        self.parked_frames
-            .push(std::mem::replace(&mut self.frames, frames));
+        self.parked.push(std::mem::replace(&mut self.stack, window));
+        self.parked_frames.push(std::mem::replace(
+            &mut self.frames,
+            vec![Frame {
+                func,
+                base: 0,
+                ret_ip: 0,
+                ret_slot: 0,
+            }],
+        ));
         let prev_nest = std::mem::replace(&mut self.nest_floor, 0);
         let prev_coro = std::mem::replace(&mut self.current_coro, Some(idx));
 
         let out = self.execute(&unit, start_ip);
 
-        self.coros[idx].stack = std::mem::replace(
-            &mut self.stack,
-            self.parked.pop().unwrap_or_default(),
-        );
-        self.coros[idx].frames = std::mem::replace(
-            &mut self.frames,
-            self.parked_frames.pop().unwrap_or_default(),
-        );
+        // 窗口此刻在 `self.stack` 里（可能被 `ensure` / `run_nested` 撑长过）：
+        // 先把它整个接下来，再把调用者那份换回去。
+        let window_back = std::mem::replace(&mut self.stack, self.parked.pop().unwrap_or_default());
+        let _ = std::mem::replace(&mut self.frames, self.parked_frames.pop().unwrap_or_default());
         self.nest_floor = prev_nest;
         self.current_coro = prev_coro;
 
@@ -934,7 +992,26 @@ impl Vm {
                 let h = self.suspend.take().ok_or_else(|| {
                     RuaError::new(ErrorKind::HostError, "挂起了但没记下等什么", Span::empty())
                 })?;
-                self.coros[idx].ip = self.resume_ip as u32;
+                let ip = self.resume_ip;
+                let desc = self.suspend_desc(&unit, func);
+                let pt = desc
+                    .iter()
+                    .find(|p| p.ip as usize == ip)
+                    .ok_or_else(|| {
+                        RuaError::new(
+                            ErrorKind::HostError,
+                            format!("活跃槽描述符里没有 ip={ip:#x} 这个挂起点"),
+                            Span::empty(),
+                        )
+                    })?;
+                let slots = pt.live.clone();
+                let vals: Vec<Value> = slots
+                    .iter()
+                    .map(|s| window_back.get(*s as usize).cloned().unwrap_or(Value::None))
+                    .collect();
+                self.coros[idx].payload = Payload::Saved { slots, vals };
+                self.coros[idx].ip = ip as u32;
+                self.coros[idx].resume_state = pt.state;
                 self.coros[idx].waiting_on = Some(h.clone());
                 self.coros[idx].state = CoroState::Suspended;
                 Ok(Poll::Blocked(h))
@@ -942,48 +1019,28 @@ impl Vm {
         }
     }
 
-    /// 第一次推之前，把协程的值栈和入口帧铺好（照 `run` 的布局来）。
-    fn prepare_coro(&mut self, idx: usize) -> Result<(), RuaError> {
-        let unit = self.unit.clone().ok_or_else(|| {
-            RuaError::new(
-                ErrorKind::HostError,
-                "推协程前要先把 unit 装进来",
-                Span::empty(),
-            )
-        })?;
-        let func = self.coros[idx].func;
-        let entry = unit.functions.get(func).ok_or_else(|| {
-            RuaError::new(
-                ErrorKind::Arity,
-                format!("函数下标 {func} 不存在"),
-                Span::empty(),
-            )
-        })?;
-        let mut stack = std::mem::take(&mut self.coros[idx].stack);
-        if stack.len() != entry.params as usize {
-            return Err(RuaError::new(
-                ErrorKind::Arity,
-                format!(
-                    "`{}` 需要 {} 个参数，实际传了 {}",
-                    entry.name,
-                    entry.params,
-                    stack.len()
-                ),
-                Span::empty(),
-            ));
+    /// 诊断：每个协程挂起时存了几个值、状态号多少。
+    ///
+    /// 只给测试和 debug 用 —— 它是"这真是无栈"唯一能从外面看见的证据：
+    /// 它应当**小于**那个函数的 `frame_slots`，否则就是又搬回整条栈了。
+    pub fn coro_snapshots(&self) -> Vec<(usize, u32)> {
+        self.coros
+            .iter()
+            .filter_map(|c| match &c.payload {
+                Payload::Saved { slots, .. } => Some((slots.len(), c.resume_state)),
+                Payload::Args(_) => None,
+            })
+            .collect()
+    }
+    /// 取一个函数的挂起点描述符（算一次，之后查表）。
+    fn suspend_desc(&mut self, unit: &Unit, func: usize) -> Rc<Vec<SuspendPoint>> {
+        let name = unit.functions[func].name.clone();
+        if let Some(d) = self.desc.get(&name) {
+            return Rc::clone(d);
         }
-        // 参数落在 r0..argc，其余清零；末尾多留一格给返回值（约束 2）。
-        stack.resize(entry.frame_slots as usize + 1, Value::None);
-        let c = &mut self.coros[idx];
-        c.stack = stack;
-        c.frames = vec![Frame {
-            func,
-            base: 0,
-            ret_ip: 0,
-            ret_slot: 0,
-        }];
-        c.ip = 0;
-        Ok(())
+        let d = Rc::new(rua_bytecode::liveness::suspend_points(&unit.functions[func]));
+        self.desc.insert(name, Rc::clone(&d));
+        d
     }
 
     /// 单线程协作式执行器：推到有值为止。
@@ -1021,18 +1078,6 @@ impl Vm {
         }
     }
 
-    /// 入口函数自己挂起了：把现场收编成一个协程，再交给执行器推到有值。
-    fn drive_entry(&mut self, func: usize, _unit: &Unit) -> Result<Value, RuaError> {
-        let idx = self.coros.len();
-        let mut c = Coroutine::new(func, Vec::new());
-        c.stack = std::mem::take(&mut self.stack);
-        c.frames = std::mem::take(&mut self.frames);
-        c.ip = self.resume_ip as u32;
-        c.state = CoroState::Suspended;
-        c.waiting_on = self.suspend.take();
-        self.coros.push(c);
-        self.drive(idx)
-    }
 
     /// 这个值背后是不是一个协程？是就给出它在 `coros` 里的下标。
     ///

@@ -271,3 +271,60 @@ async fn step(n: int) -> int {
         .expect("找不到 work");
     assert!(rua::bytecode::liveness::suspend_points(w).is_empty());
 }
+/// 8. **无栈**：挂起时只存活跃槽，不是整条栈。
+///
+/// 这是"无栈"和"有栈"唯一能从这个 API 外面看见的分界：`coro_snapshots()`
+/// 给出的个数必须**小于**该函数的 `frame_slots`。要是哪次重构又变回搬整条栈，
+/// 这条会立刻变红（而其它 7 条照样绿，因为语义没变）。
+#[test]
+fn suspend_snapshot_is_narrower_than_window() {
+    let src = r#"
+use std::thread;
+
+fn work(n: int) -> int {
+    return n * 2;
+}
+
+async fn step(n: int) -> int {
+    let before: int = n + 1;
+    let pad1: int = 111;
+    let pad2: int = 222;
+    let pad3: int = 333;
+    let h = thread::spawn(work, [n]);
+    let after: int = (await h) as int;
+    return before * 100 + after + pad1 - pad1 + pad2 - pad2 + pad3 - pad3;
+}
+
+async fn main() -> int {
+    return await step(7);
+}
+"#;
+    let unit = unit_of(src);
+    let step = unit
+        .functions
+        .iter()
+        .find(|f| f.name.ends_with("step"))
+        .expect("找不到 step");
+    let mut vm = vm_for(&unit);
+    let out = call(&mut vm, &unit, "main::main", Vec::new()).expect("跑挂了");
+    assert_eq!(int_of(&out), 814);
+
+    let snaps = vm.coro_snapshots();
+    assert!(!snaps.is_empty(), "应当有协程留下挂起快照");
+    let mut found = false;
+    for (n_saved, state) in snaps {
+        if n_saved < step.frame_slots as usize {
+            found = true;
+        }
+        // 状态号必须落在描述符范围内
+        assert!(
+            (state as usize) < rua::bytecode::liveness::suspend_points(step).len(),
+            "状态号 {state} 越界"
+        );
+    }
+    assert!(
+        found,
+        "没有任何协程的快照小于 frame_slots={} —— 又变回搬整条栈了",
+        step.frame_slots
+    );
+}

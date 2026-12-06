@@ -529,13 +529,22 @@ extern "C" fn h_call_dyn(
     // 所以这里自己写）。
     let prev = vm.nest_floor;
     vm.nest_floor = floor;
-    let out = vm.execute(unit);
+    let out = vm.execute(unit, 0);
     vm.nest_floor = prev;
     match out {
-        Ok(v) => {
+        Ok(crate::Stop::Return(v)) => {
             vm.stack[(base + a) as usize] = v;
             okptr!(vm)
         }
+        // 机器码调到的那一帧没有协程可挂：`await` 在 JIT 路径上不许挂起。
+        Ok(crate::Stop::Suspend) => thrown_ptr!(
+            vm,
+            rua_core::RuaError::new(
+                rua_core::ErrorKind::HostError,
+                "JIT 调的帧里 `await` 挂不住（这条路径没有协程）",
+                rua_core::Span::empty(),
+            )
+        ),
         Err(e) => thrown_ptr!(vm, e),
     }
 }
@@ -1434,13 +1443,22 @@ impl Vm {
         });
         let prev = self.nest_floor;
         self.nest_floor = floor;
-        let out = self.execute(unit);
+        let out = self.execute(unit, 0);
         self.nest_floor = prev;
         while self.frames.len() > floor {
             self.frames.pop();
         }
         match out {
-            Ok(v) => Some(v),
+            Ok(crate::Stop::Return(v)) => Some(v),
+            // 这条路径同样没有协程可挂（机器码调进来的帧）。
+            Ok(crate::Stop::Suspend) => {
+                self.jit_err = Some(rua_core::RuaError::new(
+                    rua_core::ErrorKind::HostError,
+                    "JIT 调的帧里 `await` 挂不住（这条路径没有协程）",
+                    rua_core::Span::empty(),
+                ));
+                None
+            }
             Err(e) => {
                 self.jit_err = Some(e);
                 None
