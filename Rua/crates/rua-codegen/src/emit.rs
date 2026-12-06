@@ -50,9 +50,9 @@ pub fn emit<M: Module>(
     let f = &unit.functions[idx];
     let n = f.code.len();
 
-    // `(vm, base, func) -> 状态`
+    // `(vm, base, func, sp) -> 状态`
     let mut sig = module.make_signature();
-    for _ in 0..3 {
+    for _ in 0..4 {
         sig.params.push(AbiParam::new(types::I64));
     }
     sig.returns.push(AbiParam::new(types::I64));
@@ -90,6 +90,9 @@ pub fn emit<M: Module>(
         let p = b.block_params(entry)[0];
         let base = b.block_params(entry)[1];
         let funcarg = b.block_params(entry)[2];
+        // 第 4 个参数：`stack.as_ptr()`，由调用方递下来（ADR-062）。
+        // 有了它，函数入口就不用再调一次 `rua_h_stack_ptr`。
+        let sparg = b.block_params(entry)[3];
 
         // 执行过的字节码条数。**放 SSA 变量，不放栈槽**：一指令一块的形状下
         // 它每块都要 +1，放栈槽就成了一条"存了马上取"的串行依赖（store
@@ -137,7 +140,7 @@ pub fn emit<M: Module>(
                 b.ins().iadd(sp, base16)
             }};
         }
-        let sb0 = sb_fresh!();
+        let sb0 = b.ins().iadd(sparg, base16);
         b.def_var(sb_var, sb0);
         macro_rules! sb {
             () => {

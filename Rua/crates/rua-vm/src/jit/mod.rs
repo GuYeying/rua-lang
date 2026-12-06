@@ -41,7 +41,12 @@ use crate::{Vm, decode_callee, host_index, is_host};
 // 解释器"，不是"机器码长什么样"。
 
 /// native 函数：`(vm, base, func) -> 状态`。状态 0 正常、1 抛出。
-pub(crate) type Native = extern "C" fn(u64, u64, u64) -> u64;
+/// 生成函数的入口约定：`(vm, base, func, sp) -> 状态`。
+///
+/// 第 4 个参数 `sp` 是 `stack.as_ptr()`：调用方本来就拿着 `vm`，取一次地址几乎零成本，
+/// 而被调方拿到它就不必在每次进入时再调一次 `rua_h_stack_ptr`。这也是"函数之间
+/// 直接调用"的前置——那时被调方连 `vm` 里的栈都拿不到，只能靠参数传。
+pub(crate) type Native = extern "C" fn(u64, u64, u64, u64) -> u64;
 
 /// helper 统一签名：8 个 u64 进、1 个 u64 出。
 ///
@@ -1284,9 +1289,14 @@ impl Vm {
         self.jit_unit = unit as *const Unit;
         self.jit_ret = Value::None;
         self.jit_err = None;
-        // 生成函数的入口约定没变：0 = 成功，1 = 出错（返回值走 `jit_ret`）。
-        // 只有"helper"那一层改成了"成功给栈基址、失败给 0"。
-        let status = native(self as *mut Vm as u64, new_base as u64, idx as u64);
+        // 生成函数的入口约定：0 = 成功，1 = 出错（返回值走 `jit_ret`）。
+        // 第 4 个参数把栈基址递下去（ADR-062），被调方不必自己再取一次。
+        let status = native(
+            self as *mut Vm as u64,
+            new_base as u64,
+            idx as u64,
+            self.stack.as_ptr() as u64,
+        );
         if status != OK {
             if self.jit_err.is_none() {
                 self.jit_err = Some(RuaError::new(
