@@ -105,7 +105,7 @@ use rua_core::wire::Wire;
 use rua_core::descriptor::ClassDescriptor;
 use rua_core::dict::Dict;
 use rua_core::span::SymbolId;
-use rua_core::{ErrorKind, FuncRef, GcRef, Kind, RuaError, Span, Value};
+use rua_core::{CPtrRef, ErrorKind, FuncRef, GcRef, Kind, RuaError, Span, Value};
 
 /// 初始 GC 阈值。小脚本一次都触发不了，长跑脚本大约每 4096 次分配扫一次。
 /// `Display` 重入的最深嵌套。撞到就退回结构渲染（`render`），不再跑脚本。
@@ -801,6 +801,16 @@ impl Vm {
             Value::Bytes(r) => self.bytes.get(*r).map(|b| b.as_ptr() as *mut u8),
             _ => None,
         }
+    }
+
+    /// `c_ptr` → 真实地址（ADR-075）。
+    ///
+    /// 布局里的 `ptr` 字段要的是地址本身，而 `c_ptr` 是（缓冲, 偏移）。arena 只有
+    /// `Vm` 看得见，布局表看不见，所以换算放在这一层。越界返回 `None`。
+    pub fn cptr_addr(&self, p: CPtrRef) -> Option<usize> {
+        let b = self.bytes.get(p.gc())?;
+        let off = p.offset() as usize;
+        (off <= b.len()).then(|| b.as_ptr() as usize + off)
     }
 
     /// 整块可变切片，给按布局写字段用（ADR-072）。
@@ -2306,6 +2316,22 @@ impl Vm {
                         ));
                     }
                     raw.push(base as usize as u64 + off as u64);
+                }
+                // 代码指针站到指针位置上（ADR-075）：A 库要回调、B 库给实现，
+                // Rua 只把地址从一张登记表搬到另一个参数位 —— 执行流全程在 C
+                // 里，不回到这里，所以不需要蹦床、不会重入、没有跨栈 panic。
+                //
+                // 形状在这一层不查：C 不检查函数指针类型，参数位只认"能 call 的
+                // 地址"。形状的账记在静态层（`c_function(...)` 位置按位置比），
+                // 记在这里只会让"声明成 `ptr` 的回调位"没法用。
+                (CType::Ptr, Value::CFunc(r)) => {
+                    let addr = crate::native::addr_of(*r).ok_or_else(|| {
+                        format!(
+                            "第 {n} 个参数的函数登记号 {} 查不到地址（值不是本进程登记的）",
+                            r.0
+                        )
+                    })?;
+                    raw.push(addr as u64);
                 }
                 // 裸整数不再能站到指针位置上 —— 静态层刚收紧（ADR-074），
                 // 运行期不能从 `any` 这条缝里开回去。

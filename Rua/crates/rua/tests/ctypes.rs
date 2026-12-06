@@ -655,3 +655,76 @@ fn main() {
     vm.collect();
     assert!(vm.bytes_live() >= 1, "指针没把缓冲标住");
 }
+#[test]
+fn a_code_pointer_can_be_passed_as_a_pointer() {
+    // A 库要回调、B 库给实现：Rua 只把地址从一张表搬到参数位，执行流全程在 C。
+    // 这里 `qsort` 会真的跳进 `strcmp` —— 两个指针数组元素换了位，说明 C 侧
+    // 拿到的是可调用的地址，而不是一个"看起来像指针"的数字。
+    let src = format!(
+        r#"
+use std::ctypes;
+
+fn main() {{
+    let h = ctypes::load("{lib}") as int;
+    let qsort: c_function(c_ptr, c_size_t, c_size_t, c_ptr) -> c_void
+        = ctypes::symbol(h, "qsort", "void(ptr,size_t,size_t,ptr)");
+    let strcmp: c_function(c_string, c_string) -> c_int
+        = ctypes::symbol(h, "strcmp", "i32(cstring,cstring)");
+
+    let s = ctypes::buffer(4);
+    s.write(0, "ba");
+    // 元素就是单个字节：`cmp` 收到的正是 `char*`，`strcmp` 用在 qsort 上只有
+    // 这个形状是对的（拿指针数组去配 `strcmp` 比的是指针自己的字节 —— 经典坑）。
+    qsort(s.at(0), 2, 1, strcmp);
+    print(s.read(0, 2));
+    return;
+}}
+"#,
+        lib = libc_name()
+    );
+    let out = run(&src).expect("函数指针封送失败");
+    assert!(out.iter().any(|l| l.contains("ab")), "{out:?}");
+}
+
+#[test]
+fn a_function_shape_must_match_at_a_typed_position() {
+    // 参数个数不同就是真错：`c_function(...)` 位置按位置比形状（ADR-075）。
+    let e = diagnostics(&format!(
+        r#"
+use std::ctypes;
+
+fn main() {{
+    let h = ctypes::load("{lib}") as int;
+    let two: c_function(c_ptr, c_size_t, c_size_t, c_function(c_ptr, c_ptr) -> c_int) -> c_void
+        = ctypes::symbol(h, "qsort", "void(ptr,size_t,size_t,ptr)");
+    let one: c_function(c_string) -> c_int = ctypes::symbol(h, "strlen", "size_t(cstring)");
+    let b = ctypes::buffer(8);
+    two(b.at(0), 0, 8, one);
+}}
+"#,
+        lib = libc_name()
+    ));
+    assert!(e.iter().any(|m| m.contains("参数类型不匹配")), "{e:?}");
+}
+#[test]
+fn a_layout_field_can_hold_a_pointer() {
+    // 链表节点、回调表都靠这一条：`ptr` 字段收 `c_ptr`，宿主层把（缓冲, 偏移）
+    // 算成地址再写（ADR-075）。
+    let src = r#"
+use std::ctypes;
+
+fn main() {
+    let Node = ctypes::layout("PtrNode", ["next:ptr", "v:i32"]);
+    let n = Node.new();
+    let b = ctypes::buffer(4);
+    Node.set(n, "next", b.at(0));
+    Node.set(n, "v", 7);
+    print(Node.get(n, "next") != 0);
+    print(Node.get(n, "v"));
+    return;
+}
+"#;
+    let out = run(src).expect("指针字段写入失败");
+    assert!(out.iter().any(|l| l.contains("true")), "{out:?}");
+    assert!(out.iter().any(|l| l.contains("7")), "{out:?}");
+}

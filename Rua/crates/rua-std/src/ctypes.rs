@@ -402,11 +402,12 @@ pub(crate) fn install(vm: &mut Vm) {
         let id = lay_id(&args[0], "layout.set")?;
         let path = need_str(vm, "layout.set", &args[2])?;
         // 先问清楚目标是哪一段：`c[N]` 要写文本，其余走 `layout::write`。
-        let (off, n, is_text) = layout::with(|t| {
+        let (off, n, is_text, is_ptr) = layout::with(|t| {
             layout::resolve(t, id, &path, usize::MAX).map(|(off, ty)| {
                 let n = layout::size_of(t, ty).unwrap_or(0);
                 let is_text = matches!(ty, layout::LTy::Arr(inner, _) if matches!(**inner, layout::LTy::U8));
-                (off, n, is_text)
+                let is_ptr = matches!(ty, layout::LTy::Ptr);
+                (off, n, is_text, is_ptr)
             })
         })
         .map_err(bad)?;
@@ -423,10 +424,21 @@ pub(crate) fn install(vm: &mut Vm) {
             vm.host_bytes_put(&args[1], off, &bytes)
                 .ok_or_else(|| bad("缓冲引用已失效".to_string()))?;
         } else {
+            // 指针字段收 `c_ptr`（ADR-075）：arena 只有 `Vm` 看得见，布局表看不见，
+            // 所以先把（缓冲, 偏移）算成地址，再按整数写进去。链表节点、回调表、
+            // 指针数组都靠这一条。
+            let v = match &args[3] {
+                Value::CPtr(p) if is_ptr => Value::Int(
+                    vm.cptr_addr(*p)
+                        .ok_or_else(|| bad(format!("字段 `{path}` 的指针越界或缓冲已失效")))?
+                        as i64,
+                ),
+                other => other.clone(),
+            };
             let buf = vm
                 .host_bytes_mut(&args[1])
                 .ok_or_else(|| bad("`layout.set` 第二个参数要 `bytes`".to_string()))?;
-            layout::with(|t| layout::write(t, id, buf, &path, &args[3])).map_err(bad)?;
+            layout::with(|t| layout::write(t, id, buf, &path, &v)).map_err(bad)?;
         }
         Ok(Value::None)
     }));
