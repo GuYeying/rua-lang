@@ -645,6 +645,7 @@ fn compile_fn<'a>(
     c.ret_try_ok = decl.ret.as_ref().is_none_or(|t| t.nullable);
     let rt = c.resolve_opt(&decl.ret);
     c.ret_ty = rt;
+    c.in_async = decl.is_async;
     c.scope();
     // `self` 占槽 0：方法调用的接收者就是这个位置（与 `Call` 窗口 arg0 对齐）
     if has_self {
@@ -687,7 +688,7 @@ fn compile_fn<'a>(
 
     let body = decl.body.as_ref().expect("调用方已过滤无体函数");
     let tail = c.block_tail_ty(body);
-    let ret = c.alloc()?;
+    let mut ret = c.alloc()?;
     c.block_value(body, ret, true)?;
     let want = c.ret_ty.clone();
     c.coerce_numeric(ret, tail.as_ref(), &want, decl.span)?;
@@ -696,6 +697,11 @@ fn compile_fn<'a>(
     // 方法调用密集的基准上这就是十几个百分点。这里再问一次 `proven_ty`。
     let vty = tail.or_else(|| c.block_tail_proven(body));
     c.emit_check(ret, &want, vty, decl.span);
+    if c.in_async {
+        let h = c.alloc()?;
+        c.emit(Instr::new(Op::MakeFuture, h, ret, 0, 0), decl.span);
+        ret = h;
+    }
     c.emit(Instr::unary(Op::Return, ret, 0), decl.span);
 
     let mut type_meta = Vec::new();
@@ -812,6 +818,8 @@ struct FnCompiler<'a> {
     ret_try_ok: bool,
     /// 本函数的返回类型（已展开别名）。`Return` 靠它做隐式 `int → float`。
     ret_ty: TyRef,
+    /// 当前函数是不是 `async fn`（ADR-067）：每个返回出口都要先包成 Future。
+    in_async: bool,
     /// 宿主函数表（名字 + 参数个数）。编译期只做名字解析和参数个数检查，
     /// 实现挂在 `Vm` 上 —— 后端不需要知道宿主那边长什么样。
     hosts: &'a [HostSig],
@@ -858,6 +866,7 @@ impl<'a> FnCompiler<'a> {
             expr_tys: HashMap::new(),
             discard: false,
             ret_ty: TyRef::new(rua_analysis::Ty::Dynamic),
+            in_async: false,
             ret_try_ok: false,
             lambdas: Vec::new(),
             lambda_fixups: Vec::new(),
@@ -2087,6 +2096,13 @@ impl<'a> FnCompiler<'a> {
                     let s = self.expr(v)?;
                     let want = self.ret_ty.clone();
                     let s = self.coerce_numeric(s, from.as_ref(), &want, v.span)?;
+                    let s = if self.in_async {
+                        let h = self.alloc()?;
+                        self.emit(Instr::new(Op::MakeFuture, h, s, 0, 0), e.span);
+                        h
+                    } else {
+                        s
+                    };
                     self.emit(Instr::unary(Op::Return, s, 0), e.span);
                 }
                 None => self.emit(Instr::new(Op::ReturnNone, 0, 0, 0, 0), e.span),

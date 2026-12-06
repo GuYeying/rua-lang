@@ -47,6 +47,9 @@ pub enum Op {
     /// `a = dst, b = src`：`await`（ADR-067）。取 Future 的值。
     /// 已完成的直接取；未完成的在单线程 executor 落地前报错，不阻塞。
     Await = 0x37,
+    /// `a = dst, b = src`：把值包成**已完成**的 Future（ADR-067）。
+    /// `async fn` 的每个返回出口都会先过这一条。
+    MakeFuture = 0x38,
 
     // ── 0x40–0x4F 控制流 ──
     Jump = 0x40,
@@ -146,6 +149,7 @@ impl Op {
             Op::TypeOf => "TypeOf",
             Op::IsType => "IsType",
             Op::Await => "Await",
+            Op::MakeFuture => "MakeFuture",
             Op::Jump => "Jump",
             Op::JumpIf => "JumpIf",
             Op::JumpIfNot => "JumpIfNot",
@@ -246,6 +250,7 @@ pub fn from_u8(b: u8) -> Option<Op> {
         0x35 => Some(Op::TypeOf),
         0x36 => Some(Op::IsType),
         0x37 => Some(Op::Await),
+        0x38 => Some(Op::MakeFuture),
         0x40 => Some(Op::Jump),
         0x41 => Some(Op::JumpIf),
         0x42 => Some(Op::JumpIfNot),
@@ -307,6 +312,6 @@ mod tests {
                 assert_eq!(op as u8, b as u8, "编号必须回到原处");
             }
         }
-        assert_eq!(seen, 63, "操作码总数变了就要一起改这个数");
+        assert_eq!(seen, 64, "操作码总数变了就要一起改这个数");
     }
 }

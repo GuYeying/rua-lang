@@ -959,6 +959,14 @@ impl Vm {
                     let val = self.from_wire(&w)?;
                     self.stack[r!(a)] = val;
                 }
+                // `async fn` 的返回出口（ADR-067）：值包成**已完成**的 Future。
+                // 惰性求值要等 B3 后半的协程帧，这里先把链路打通。
+                Op::MakeFuture => {
+                    let v = self.stack[r!(b)].clone();
+                    let w = self.to_wire(&v)?;
+                    let h = self.new_job(JobState::Done(w));
+                    self.stack[r!(a)] = h;
+                }
 
                 Op::IsType => {
                     self.op_is_type(r!(a), r!(b), aux);

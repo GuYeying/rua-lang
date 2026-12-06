@@ -78,6 +78,7 @@ pub fn instr_text(ip: u32, i: &Instr) -> String {
         | Op::TypeOf
         | Op::IsType
         | Op::Await
+        | Op::MakeFuture
         | Op::Return
         | Op::CheckNotNone
         | Op::ArrayPush
