@@ -278,6 +278,12 @@ const BUILTIN_METHODS: &[&str] = &[
     "sort",
     // `"a\nb".split_lines()`（ADR-044）
     "split_lines",
+    // `bytes` 的方法（ADR-071）：`buf.read(0, 4)` / `buf.write(0, "x")`。
+    // `len` 已经在上面（`array` / `string` 共用同一个符号）。
+    "read",
+    "write",
+    "get",
+    "set",
 ];
 
 /// `for` 每轮怎么调 `next`。
@@ -313,6 +319,8 @@ fn ty_of_kind(k: rua_core::Kind) -> Option<rua_analysis::Ty> {
         Kind::Object => Ty::Object,
         Kind::Func => Ty::Func(None),
         Kind::Type => Ty::Type,
+        // `bytes`（ADR-071）：字段写 `b: bytes` 时 descriptor 里存的就是它。
+        Kind::Bytes => Ty::Bytes,
         // `Future` / `c_function` 是运行期才定形状的东西，不猜（ADR-067 / ADR-069）。
         Kind::Future | Kind::CFunc => return None,
     })

@@ -9,15 +9,16 @@
 //! 1. **库句柄**：进程级，一次 `load` 永不释放。`FreeLibrary` / `dlclose` 会让
 //!    已经发出去的函数指针悬空，热重载不在这一版。
 //! 2. **封送缓冲**：调用级的临时 `CString`，调用返回即丢（见 `Vm::call_cfunc`）。
-//! 3. **`buffer(n)`**：还没做，要等 `Kind::Bytes`（ADR-071）。
+//! 3. **`buffer(n)`**：脚本侧的低频分配，`Kind::Bytes`，由 GC 管（ADR-071）。
 //!
 //! 静态侧只到"调用点的实参个数/类型被查"（ADR-069）；签名对不对是运行期的事，
 //! 抄错了就是 UB —— 用户已明确接受这个代价。
 
+use std::rc::Rc;
 use std::sync::{Mutex, OnceLock};
 
 use rua_vm::native::{self, Sig};
-use rua_vm::Vm;
+use rua_vm::{HostFn, Vm};
 
 use crate::{need_int, need_str, HostDecl};
 use rua_core::{ErrorKind, RuaError, Span, Value};
@@ -36,9 +37,75 @@ pub(crate) const CTYPES_HOSTS: &[HostDecl] = &[
         params: &["int", "string", "string"],
         ret: Some("any"),
     },
+    // 字节缓冲（ADR-071）。方法那几条的 `params[0]` 是接收者 `bytes`，
+    // 与非方法形式的签名同一个形状（VM 调方法时把接收者塞进 `args[0]`）。
+    HostDecl {
+        name: "__std_ctypes_buffer",
+        params: &["int"],
+        ret: Some("bytes"),
+    },
+    HostDecl {
+        name: "__std_bytes_len",
+        params: &["bytes"],
+        ret: Some("int"),
+    },
+    HostDecl {
+        name: "__std_bytes_read",
+        params: &["bytes", "int", "int"],
+        ret: Some("string"),
+    },
+    HostDecl {
+        name: "__std_bytes_write",
+        params: &["bytes", "int", "string"],
+        ret: Some("int"),
+    },
+    HostDecl {
+        name: "__std_bytes_get",
+        params: &["bytes", "int"],
+        ret: Some("int"),
+    },
+    HostDecl {
+        name: "__std_bytes_set",
+        params: &["bytes", "int", "int"],
+        ret: Some("None"),
+    },
 ];
 
+/// `__std_bytes_read` → `("bytes", "read")`。
+///
+/// 与 `CORE_HOSTS` 的 `core_method_of` 同一套机制：一份实现两个入口
+/// （宿主函数名 + `bytes` 上的方法名）。
+pub(crate) fn method_of(host: &str) -> Option<(&'static str, &'static str)> {
+    Some(match host {
+        "__std_bytes_len" => ("bytes", "len"),
+        "__std_bytes_read" => ("bytes", "read"),
+        "__std_bytes_write" => ("bytes", "write"),
+        "__std_bytes_get" => ("bytes", "get"),
+        "__std_bytes_set" => ("bytes", "set"),
+        _ => return None,
+    })
+}
+
+/// 一次 `buffer(n)` 的上限。和 `string.repeat` 的 `REPEAT_LIMIT` 同一个理由：
+/// `buffer(1 << 40)` 会先把进程吃掉再报错。64 MiB 够装下要交给 C 的任何
+/// 单块结构（真要更大就分块，那本来也是 C 侧的常规做法）。
+const BUFFER_LIMIT: usize = 64 * 1024 * 1024;
+
 pub(crate) fn install(vm: &mut Vm) {
+    /// 一份实现挂两个入口：宿主函数名（`bytes::read(b, ...)`）与类型方法
+    /// （`b.read(...)`）。arity 从 `CTYPES_HOSTS` 数出来，不手写。
+    fn both(vm: &mut Vm, host: &'static str, method: &'static str, f: HostFn) {
+        let (ty, name) = method_of(host).expect("每条方法都该在 method_of 里");
+        debug_assert_eq!(name, method, "`{host}` 的方法名两张表不一致");
+        let arity = CTYPES_HOSTS
+            .iter()
+            .find(|h| h.name == host)
+            .map(|h| h.params.len().saturating_sub(1))
+            .unwrap_or(0);
+        vm.register_rc(host, f.clone());
+        vm.register_type_method(ty, name, arity, f);
+    }
+
     vm.register("__std_ctypes_load", |vm: &mut Vm, args: &[Value]| {
         let path = need_str(vm, "ctypes.load", &args[0])?;
         Ok(match sys::open(&path) {
@@ -64,6 +131,106 @@ pub(crate) fn install(vm: &mut Vm) {
         })?;
         Ok(Value::CFunc(native::intern(addr, sig)))
     });
+
+    // ---- 字节缓冲（ADR-071）----
+    //
+    // 一块由 GC 管的内存：脚本只通过下面这几个方法碰它，**永远拿不到裸指针**。
+    // 只有作为 `c_ptr` / `c_string` 实参时才在封送里短暂取一次地址
+    // （`Vm::call_cfunc` 直接认 `Value::Bytes`）。
+
+    vm.register("__std_ctypes_buffer", |vm: &mut Vm, args: &[Value]| {
+        let n = need_int("ctypes.buffer", &args[0])?;
+        if n < 0 {
+            return Err(bad(format!("`ctypes.buffer` 的长度不能是负数（{n}）")));
+        }
+        let n = n as usize;
+        if n > BUFFER_LIMIT {
+            return Err(bad(format!(
+                "`ctypes.buffer` 一次最多 {BUFFER_LIMIT} 字节（要 {n}）：更大的块在 C 侧分块更合适"
+            )));
+        }
+        // 内容全 0：C 那边最常见的期待是"写完一段字符串，后面自然有终止符"。
+        Ok(vm.host_bytes(vec![0u8; n]))
+    });
+
+    fn recv_len(vm: &Vm, name: &str, v: &Value) -> Result<usize, RuaError> {
+        vm.host_bytes_len(v).ok_or_else(|| {
+            bad(format!("`bytes.{name}` 的接收者不是 `bytes`（类型检查该在编译期拦住）"))
+        })
+    }
+
+    /// 越界一律报错，**不截断**：只读写进去半截是最难查的一类错。
+    fn range(name: &str, off: i64, n: i64, len: usize) -> Result<(usize, usize), RuaError> {
+        if off < 0 || n < 0 {
+            return Err(bad(format!(
+                "`bytes.{name}` 的偏移/长度不能是负数（{off}, {n}）"
+            )));
+        }
+        let (off, n) = (off as usize, n as usize);
+        match off.checked_add(n) {
+            Some(end) if end <= len => Ok((off, n)),
+            _ => Err(bad(format!(
+                "`bytes.{name}` 越界：[{off}, {off}+{n}) 超出长度 {len}"
+            ))),
+        }
+    }
+
+    both(vm, "__std_bytes_len", "len", Rc::new(|vm: &mut Vm, args: &[Value]| {
+        let len = recv_len(vm, "len", &args[0])?;
+        Ok(Value::Int(len as i64))
+    }));
+
+    both(vm, "__std_bytes_read", "read", Rc::new(|vm: &mut Vm, args: &[Value]| {
+        let len = recv_len(vm, "read", &args[0])?;
+        let off = need_int("bytes.read", &args[1])?;
+        let n = need_int("bytes.read", &args[2])?;
+        let (off, n) = range("read", off, n, len)?;
+        let text = {
+            let s = vm
+                .host_bytes_slice(&args[0], off, n)
+                .ok_or_else(|| bad("`bytes.read` 的缓冲引用已失效".to_string()))?;
+            // 到第一个 NUL 为止：C 写进来的是 NUL 结尾的文本，后面那截
+            // 是缓冲里上一轮的残留，读出来只会误导人。
+            let cut = s.iter().position(|b| *b == 0).unwrap_or(s.len());
+            // 非 UTF-8 用替换字符，不报错：这块内存是 C 写的，脚本管不了
+            // 它写了什么；要逐字节看有 `get`。
+            String::from_utf8_lossy(&s[..cut]).into_owned()
+        };
+        Ok(vm.host_string(&text))
+    }));
+
+    both(vm, "__std_bytes_write", "write", Rc::new(|vm: &mut Vm, args: &[Value]| {
+        let len = recv_len(vm, "write", &args[0])?;
+        let off = need_int("bytes.write", &args[1])?;
+        let s = need_str(vm, "bytes.write", &args[2])?;
+        let (off, _) = range("write", off, s.len() as i64, len)?;
+        vm.host_bytes_put(&args[0], off, s.as_bytes())
+            .ok_or_else(|| bad("`bytes.write` 的缓冲引用已失效".to_string()))?;
+        Ok(Value::Int(s.len() as i64))
+    }));
+
+    both(vm, "__std_bytes_get", "get", Rc::new(|vm: &mut Vm, args: &[Value]| {
+        let len = recv_len(vm, "get", &args[0])?;
+        let off = need_int("bytes.get", &args[1])?;
+        let (off, _) = range("get", off, 1, len)?;
+        let b = vm
+            .host_bytes_at(&args[0], off)
+            .ok_or_else(|| bad("`bytes.get` 的缓冲引用已失效".to_string()))?;
+        Ok(Value::Int(b as i64))
+    }));
+
+    both(vm, "__std_bytes_set", "set", Rc::new(|vm: &mut Vm, args: &[Value]| {
+        let len = recv_len(vm, "set", &args[0])?;
+        let off = need_int("bytes.set", &args[1])?;
+        let v = need_int("bytes.set", &args[2])?;
+        if !(0..=255).contains(&v) {
+            return Err(bad(format!("`bytes.set` 只写一个字节：{v} 不在 0..=255")));
+        }
+        let (off, _) = range("set", off, 1, len)?;
+        vm.host_bytes_set(&args[0], off, v as u8)
+            .ok_or_else(|| bad("`bytes.set` 的缓冲引用已失效".to_string()))?;
+        Ok(Value::None)
+    }));
 }
 
 fn bad(m: String) -> RuaError {

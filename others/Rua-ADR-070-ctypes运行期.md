@@ -1,6 +1,6 @@
 # Rua ADR-070：`std.ctypes` 的运行期 —— 指针值、调用桩、封送
 
-> 状态：已实现（`load` / `symbol` / 调用；`buffer` 未做）
+> 状态：已实现（`load` / `symbol` / 调用；`buffer` 由 ADR-071 补上）
 > 日期：2026-12-06
 > 关联：ADR-069（`c_function` 注释类型）、ADR-065（`Wire`）、`ctypes-model.md`
 
@@ -18,7 +18,7 @@ let abs: c_function(c_int) -> c_int = ctypes::symbol(h, "abs", "i32(i32)");
 print(abs(-7));            // 7
 ```
 
-不做（与 `ctypes-model.md` 一致）：`buffer`（等 `Kind::Bytes`）、结构体布局、
+不做（与 `ctypes-model.md` 一致）：结构体布局、
 回调（C 调 Rua）、`free` / `dlclose`、自动推签名、浮点参数。
 
 ## 2. 值怎么表示：`Kind::CFunc = 12` + 登记号
@@ -89,7 +89,7 @@ f(a0, a1, a2, a3)
 | 库句柄 | 进程级，永不释放 | `ctypes` 模块的全局表（`Vec<usize>`） |
 | 函数指针 | 进程级，登记后不撤销 | `rua-vm::native` 的全局表 |
 | 封送缓冲 | 调用级 | 调用栈上的 `Vec<CString>`，返回即丢 |
-| `buffer(n)` | 待定（GC 对象） | 还没做，要等 `Kind::Bytes` |
+| `buffer(n)` | `GcRef`（`Kind::Bytes`） | ADR-071 |
 
 "永不释放"是**故意的**：`FreeLibrary` / `dlclose` 会让已经发出去的指针悬空，
 而脚本手里的值没有任何机制知道"这张库没了"。热重载那套东西不在这一版
@@ -133,7 +133,7 @@ AOT 壳的 `Cargo.toml` 里 `rua` 的 feature 从 `["io", "aot"]` 加到
 
 ## 9. 不做
 
-- `buffer(n)` / 字节读写：等 `Kind::Bytes`；
+- `buffer(n)` / 字节读写：由 ADR-071 落地（`Kind::Bytes`）；
 - 回调（把 Rua 函数塞进 C，那要 `extern "C"` 的蹦床 + 查表）；
 - 结构体按值、联合体、位域：要 ABI 布局表；
 - 浮点参数与返回（见 §3）；

@@ -287,6 +287,8 @@ fn kind_of_ty(ty: &rua_analysis::Ty) -> Kind {
         // 8 字节内联，不是引用，GC 不该扫。
         Ty::Number => Kind::Int,
         Ty::Str => Kind::Str,
+        // `bytes` 是引用（`GcRef`），GC 要扫这个字段的槽位（ADR-071）。
+        Ty::Bytes => Kind::Bytes,
         Ty::Array | Ty::ArrayOf(_) => Kind::Array,
         Ty::Dict | Ty::DictOf(..) => Kind::Dict,
         _ => Kind::Object,

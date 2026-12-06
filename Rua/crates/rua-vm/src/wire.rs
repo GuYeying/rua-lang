@@ -74,6 +74,14 @@ impl Vm {
                 return Err(cannot("type", "类型身份属于进程级描述表，v1 不做跨 Vm 传播"));
             }
             Value::Future(_) => return Err(cannot("future", "它还没有跨线程的形态")),
+            // 缓冲区是某个堆里的一段内存，不是值（ADR-071）。要跨线程就由调用方
+            // 自己 `write` 成字符串再传 —— 那才是一次明确的拷贝。
+            Value::Bytes(_) => {
+                return Err(cannot(
+                    "bytes",
+                    "它是一块内存，别的线程拿到的是别人家的地址；要跨线程先拷成 string",
+                ));
+            }
         })
     }
 

@@ -1,6 +1,6 @@
-# Rua ADR-069：`cfunction(...)` 注释类型 —— C 函数指针怎么进类型系统
+# Rua ADR-069：`c_function(...)` 注释类型 —— C 函数指针怎么进类型系统
 
-> 状态：类型层已实现；`std.ctypes` 的运行期未做
+> 状态：已实现（类型层；运行期见 ADR-070，缓冲区见 ADR-071）
 > 日期：2026-12-06
 > 关联：ADR-020（函数类型形状）、ADR-065（`Wire`）、ADR-066（线程池）、`ctypes-model.md`
 
@@ -12,7 +12,7 @@
 
 ```rua
 let lib = ctypes::load("kernel32.dll");
-let sleep: cfunction(c_int) -> c_int = ctypes::symbol(lib, "Sleep");
+let sleep: c_function(c_int) -> c_int = ctypes::symbol(lib, "Sleep");
 sleep(10);
 ```
 
@@ -49,13 +49,13 @@ pub struct FnTy {
 
 `is_extern` 影响三处：
 
-1. **`compatible`**：`cfunction(...)` 与 `function(...)` 互不兼容，且**不给**
+1. **`compatible`**：`c_function(...)` 与 `function(...)` 互不兼容，且**不给**
    "一边没形状就放行"的后门（`f: function` 可能被 spawn，C 指针过不去）。
-2. **显示**：诊断里印 `cfunction(int) -> int`，不印成 `function`。
-3. （待做）**`await`**：`await` 一个 `cfunction` 值要报错 —— 现在它压根不是
+2. **显示**：诊断里印 `c_function(int) -> int`，不印成 `function`。
+3. （待做）**`await`**：`await` 一个 `c_function` 值要报错 —— 现在它压根不是
    `Future`，`await` 的检查本来就会拦住，所以这条是"顺带成立"。
 
-只写 `cfunction` 不带形状也能过（`Ty::Func(None)`），和 `function` 一样表示
+只写 `c_function` 不带形状也能过（`Ty::Func(None)`），和 `function` 一样表示
 "只知道是个函数值"。这种情况丢了 `is_extern` 位，是**故意的**：没写形状就没有
 契约，写形状才谈得上"按 C 的规矩来"。
 
@@ -76,17 +76,17 @@ pub struct FnTy {
 `c_int` 越界编译期报错"这两条要求，靠"名字不同 → 宽度不同 → 运行期按名字取值并查
 范围"就满足了，不需要类型系统多一层。
 
-代价：`fn f(x: c_int)` 在 `cfunction` 之外也能写，且被当成普通 `int`。接受——
+代价：`fn f(x: c_int)` 在 `c_function` 之外也能写，且被当成普通 `int`。接受——
 它没有别的含义，写成这样不会让人误解成"这是个 C 函数参数"。
 
 ## 4. 宿主声明的类型串也得能写这个形状
 
 `ctypes::symbol` 是宿主函数，它的返回类型要写成
-`"cfunction(c_int, c_string) -> c_int"`。`declare_host_fn_full` 的类型串以前只认
+`"c_function(c_int, c_string) -> c_int"`。`declare_host_fn_full` 的类型串以前只认
 `array<int>` 这种，函数类型直接放弃（→ `any`）。现在多认一支：
 
 ```
-cfunction( <类型>, ... ) [-> <类型>]
+c_function( <类型>, ... ) [-> <类型>]
 function(  <类型>, ... ) [-> <类型>]
 ```
 
@@ -97,7 +97,7 @@ function(  <类型>, ... ) [-> <类型>]
 
 现在是**两个来源**：
 
-- 注释里写 `cfunction(c_int, c_string) -> c_int`：管 Rua 侧的静态检查；
+- 注释里写 `c_function(c_int, c_string) -> c_int`：管 Rua 侧的静态检查；
 - 调用 `ctypes::symbol(lib, "Name", "i32(i32,cstring)")` 时给一个运行期签名字符串：
   管真正的封送（`i32` 取低 32 位、`cstring` 走 NUL 结尾缓冲）。
 
@@ -110,12 +110,12 @@ AOT 产物也一样只能到运行期才发现。要消灭这个分叉得让 `sy
 
 ## 6. 已实现的部分（本轮）
 
-- `FnTy.is_extern` + 全部构造点；`Ty::from_name` 认 `cfunction` 与 C 标量名；
-- parser：`cfunction(...)` 与 `function(...)` 走同一条形状解析；
+- `FnTy.is_extern` + 全部构造点；`Ty::from_name` 认 `c_function` 与 C 标量名；
+- parser：`c_function(...)` 与 `function(...)` 走同一条形状解析；
 - `TyRef::from_ref` / `resolve_depth` 按名字决定 `is_extern`；
-- `compatible`：extern 与非 extern 不互认；显示印 `cfunction(...)`；
+- `compatible`：extern 与非 extern 不互认；显示印 `c_function(...)`；
 - `check_type_ref`：函数类型的形状要递归检查（`c_int` 拼错在这里就报，不留到调用点）；
-- `type_ref_from_str`（宿主声明）：认 `cfunction(...) -> T`。
+- `type_ref_from_str`（宿主声明）：认 `c_function(...) -> T`。
 
 测试：`crates/rua-analysis/tests/types.rs` 4 条（形状显示、extern 与 Rua 函数互不
 兼容、C 标量名是别名而非新类型、调用点查个数与返回），`crates/rua/tests/ctypes_type.rs`

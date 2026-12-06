@@ -119,6 +119,7 @@
 | 068 | [`std.io` 的异步版 —— 阻塞活丢给池（不是 epoll）](Rua-ADR-068-异步文件IO.md) |
 | 069 | [`c_function(...)` 注释类型 —— C 函数指针怎么进类型系统](Rua-ADR-069-c_function注释类型.md) |
 | 070 | [`std.ctypes` 的运行期 —— 指针值、调用桩、封送](Rua-ADR-070-ctypes运行期.md) |
+| 071 | [`bytes` —— 交给 C 的一块内存](Rua-ADR-071-字节缓冲.md) |
 
 ---
 

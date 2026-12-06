@@ -49,3 +49,37 @@ pub fn load(path: string) -> int? { return __std_ctypes_load(path); }
 pub fn symbol(lib: int, name: string, sig: string) -> any {
     return __std_ctypes_symbol(lib, name, sig);
 }
+
+// 分配一块 n 字节的内存，交给 C 写、或者自己往里填结构体布局。
+//
+// 内容**全是 0**：所以写完一段字符串后面自然有 NUL 终止符，不用手动补。
+// 这块内存由 GC 管，脚本永远拿不到裸指针 —— 只有作为 `c_ptr` / `c_string`
+// 实参时才在内部短暂取一次交给 C（ADR-071）。
+//
+// ```rua
+// let buf = ctypes::buffer(64);
+// let memset: c_function(c_ptr, c_int, c_size_t) -> c_ptr
+//     = ctypes::symbol(lib, "memset", "ptr(ptr,i32,size_t)");
+// memset(buf, 65, 8);
+// print(buf.read(0, 8));       // AAAAAAAA
+// print(buf.len());            // 64
+// ```
+//
+// 方法：
+//
+// | 方法 | 意思 |
+// | --- | --- |
+// | `b.len()` | 长度 |
+// | `b.read(off, n)` | 读 n 字节当文本：到第一个 `\0` 为止，非 UTF-8 换替换字符 |
+// | `b.write(off, s)` | 写一段字符串的字节，返回写了多少 |
+// | `b.get(off)` | 一个字节，`0..=255` |
+// | `b.set(off, v)` | 改一个字节，`v` 必须在 `0..=255` |
+//
+// **越界一律报错**（不会"写进去能写的那部分"）。C 那边写超了长度是你的责任 ——
+// 这是 ctypes 的固有代价，语言看不见 C 的指针算术。
+//
+// 一次最多 64 MiB。不支持：把 `bytes` 当 `string` 直接赋值、跨线程传
+// （`Wire` 会拒绝，要传就先 `read` 成 string）。
+pub fn buffer(n: int) -> bytes {
+    return __std_ctypes_buffer(n);
+}

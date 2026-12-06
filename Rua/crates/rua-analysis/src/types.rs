@@ -49,6 +49,21 @@ pub enum Ty {
     Float,
     Number,
     Str,
+    /// 字节缓冲（ADR-071）：`ctypes::buffer(n)` 的类型。
+    ///
+    /// 与 `string` 刻意不通：`buf.read(...)` 才是"当文本读"，赋值不做隐式
+    /// 转换。理由和 `c_int` 那一条同源 —— 能悄悄换一种表示的地方，就一定会
+    /// 有人在没意识到的地方换。
+    Bytes,
+    /// `c_ptr`（ADR-071）：C 指针位置。
+    ///
+    /// 为什么不直接塌成 `int`（ADR-069 对其它 C 标量名就是这么做的）：它收
+    /// **两种** Rua 值 —— `bytes` 缓冲和 `int` 裸地址。塌成 `int` 的话
+    /// `memset(buf, 65, 8)` 会在编译期被拒，而那是 `buffer` 唯一的用法。
+    CPtr,
+    /// `c_string`：`const char*` 位置，收 `string` 或 `bytes`（缓冲里自己带
+    /// 终止符时）。理由同上：它也不止一种来源。
+    CStr,
     Array,
     Dict,
     /// `array<T>`（ADR-013）。**运行期就是 `array`**，这里只记录元素类型。
@@ -144,6 +159,7 @@ impl Ty {
             "float" => Ty::Float,
             "number" => Ty::Number,
             "string" => Ty::Str,
+            "bytes" => Ty::Bytes,
             "array" => Ty::Array,
             "dict" => Ty::Dict,
             "object" => Ty::Object,
@@ -155,8 +171,9 @@ impl Ty {
             // 按名字取值（`c_int` 取低 32 位并查越界）。
             "c_int" | "c_uint" | "c_long" | "c_ulong" | "c_size_t" | "c_char" => Ty::Int,
             "c_float" | "c_double" => Ty::Float,
-            "c_string" => Ty::Str,
-            "c_ptr" => Ty::Int,
+            // 这两个不塌：它们各自收两种 Rua 值（见 `Ty::CPtr` 的注释）。
+            "c_string" => Ty::CStr,
+            "c_ptr" => Ty::CPtr,
             "c_void" => Ty::None,
             _ => Ty::Named(name.to_string()),
         }
@@ -185,6 +202,9 @@ impl Ty {
             Ty::Float => "float".into(),
             Ty::Number => "number".into(),
             Ty::Str => "string".into(),
+            Ty::Bytes => "bytes".into(),
+            Ty::CPtr => "c_ptr".into(),
+            Ty::CStr => "c_string".into(),
             Ty::Array => "array".into(),
             Ty::Dict => "dict".into(),
             Ty::ArrayOf(t) => format!("array<{}>", t.display()),
@@ -232,10 +252,22 @@ impl Ty {
             Ty::DictOf(_, _) => BUILTIN + 8,
             Ty::Object => BUILTIN + 9,
             Ty::Func(_) => BUILTIN + 10,
+            Ty::Type => BUILTIN + 11,
             // `Future<T>` 运行期就是一个句柄，与 `array<int>` 同理：断言只看
             // "是不是句柄"。它**必须**有自己的号 —— 落进下面的 `_ => 0` 就是
             // 与 `None` 撞号，JIT 按判别值分类槽位时会把句柄当成空值。
-            Ty::Future(_) => BUILTIN + 11,
+            //
+            // 以前这里写的是 `BUILTIN + 11`，正好撞上 `type`（`0x10b`），
+            // 于是 `Op::CheckType` 拿 Future 的号去比 `0x101 + Kind::Future`
+            // （= `0x10c`）永远不相等。ADR-071 顺手改对：内建编号的公式只有一条，
+            // `0x101 + Kind`。
+            Ty::Future(_) => BUILTIN + 12,
+            // `bytes`（ADR-071）：`0x101 + Kind::Bytes(13)`。
+            Ty::Bytes => BUILTIN + 14,
+            // `c_ptr` / `c_string` 没有自己的运行期判别值：它们只是"这个位置
+            // 允许哪几种值"的静态说法，值是 `int` / `string` / `bytes`。
+            Ty::CPtr => BUILTIN + 3,
+            Ty::CStr => BUILTIN + 6,
             // `never` 没有运行期值，不存在"它是什么类型"的问题。
             Ty::Never => 0,
             _ => 0,
@@ -313,6 +345,14 @@ impl Ty {
                     && a.params.iter().zip(&b.params).all(|(x, y)| x.compatible(y))
                     && a.ret.compatible(&b.ret)
             }
+            // C 指针位置（ADR-071）：收 `bytes` 缓冲，也收 `int` 裸地址
+            // （`ptr` 位置本来就允许脚本递一个数字进去）。
+            (Ty::CPtr, Ty::Bytes) | (Ty::Bytes, Ty::CPtr) => true,
+            (Ty::CPtr, Ty::Int) | (Ty::Int, Ty::CPtr) => true,
+            // `c_string` 位置：`string`（封送时摊成 NUL 结尾的临时缓冲）或
+            // `bytes`（脚本自己保证里面有终止符）。
+            (Ty::CStr, Ty::Str) | (Ty::Str, Ty::CStr) => true,
+            (Ty::CStr, Ty::Bytes) | (Ty::Bytes, Ty::CStr) => true,
             _ => false,
         }
     }
@@ -1008,6 +1048,9 @@ fn builtin_ty_name(ty: &Ty) -> Option<&'static str> {
         // 运行期说"宿主没挂实现"。`number` 不给：int 与 float 不是同一批方法。
         Ty::Int => Some("int"),
         Ty::Float => Some("float"),
+        // `bytes` 的方法（ADR-071）：`len` / `read` / `write` / `get` / `set`，
+        // 全由 `rua-std` 的 `ctypes` 挂（`declare_builtin_method` 给签名）。
+        Ty::Bytes => Some("bytes"),
         _ => None,
     }
 }

@@ -326,6 +326,14 @@ pub fn declare(ext: &mut ExternalSymbols) {
             ext.declare_builtin_method(ty, m, rest, h.ret);
         }
     }
+    // `bytes` 的方法形式（ADR-071）：`buf.read(0, 4)`。同一套机制，接收者
+    // 那一位从 `params[0]` 里去掉。
+    #[cfg(feature = "ctypes")]
+    for h in ctypes::CTYPES_HOSTS {
+        if let Some((ty, m)) = ctypes::method_of(h.name) {
+            ext.declare_builtin_method(ty, m, &h.params[1..], h.ret);
+        }
+    }
 }
 
 /// 把实现挂到 VM 上。**必须在编译之后**——编译产物只记名字，实现随时可换。

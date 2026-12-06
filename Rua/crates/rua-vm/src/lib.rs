@@ -173,6 +173,11 @@ pub struct Vm {
     dicts: Arena<Dict>,
     /// 任务 / 异步句柄（ADR-065）。`Value::Future(GcRef)` 指向这里。
     handles: Arena<crate::handle::Handle>,
+    /// 字节缓冲（ADR-071）。`Value::Bytes(GcRef)` 指向这里。
+    ///
+    /// 内容由 GC 管理、**不扫**（`Vec<u8>` 里没有 `GcRef`，没有出边）——
+    /// 这一点和句柄一样：标记位只需要问"这块内存还活着吗"。
+    bytes: Arena<Vec<u8>>,
     /// 所有协程（ADR-067）。挂起时它们的值栈窗口存在这里，是**有出边**的 GC 根。
     coros: Vec<Coroutine>,
     /// 本实例的进程内唯一编号。句柄记下创建者的编号，取用时比对 ——
@@ -315,6 +320,7 @@ impl Vm {
             objects: Arena::new(),
             dicts: Arena::new(),
             handles: Arena::new(),
+            bytes: Arena::new(),
         coros: Vec::new(),
             owner: crate::handle::next_owner(),
             unit: None,
@@ -396,7 +402,7 @@ impl Vm {
     /// 少传一个就是索引越界 panic，所以这个数必须和 `Args` 一致 ——
     /// `rua-std` 从 `HostDecl` 的 `params.len() - 1` 推出来，不手写。
     ///
-    /// 目前只认 `"string"`：`array` / `dict` 的方法在 VM 里硬编码，
+    /// 目前认 `"string"` 与 `"bytes"`：`array` / `dict` 的方法在 VM 里硬编码，
     /// 改成可注册会让主循环多一次查表，等有真实需求再动。
     pub fn register_type_method(
         &mut self,
@@ -521,6 +527,7 @@ impl Vm {
         let mut m_obj = vec![false; self.objects.slots()];
         let mut m_dic = vec![false; self.dicts.slots()];
         let mut m_hnd = vec![false; self.handles.slots()];
+        let mut m_byt = vec![false; self.bytes.slots()];
 
         // 根：整个寄存器栈（含已死帧留下的槽，保守但安全 —— 只会少收，
         // 不会误收），加上字面量去重表（那些字符串永远活着，否则下次加载
@@ -599,6 +606,12 @@ impl Vm {
                         *b = true;
                     }
                 }
+                // 字节缓冲：只标记，**没有出边**（`Vec<u8>` 里没有 `GcRef`）。
+                Value::Bytes(r) => {
+                    if let Some(b) = m_byt.get_mut(r.index() as usize) {
+                        *b = true;
+                    }
+                }
                 _ => {}
             }
         }
@@ -646,6 +659,15 @@ impl Vm {
             self.handles.remove(r);
         }
 
+        let dead: Vec<GcRef> = self
+            .bytes
+            .iter_ids()
+            .filter(|r| !m_byt[r.index() as usize])
+            .collect();
+        for r in dead {
+            self.bytes.remove(r);
+        }
+
         // 阈值自适应。注意用**槽位数**而不是存活数：`Arena` 的槽只增不减
         // （空洞留给 free list 复用），如果一次峰值之后剩下很少的活对象，
         // 按存活数定阈值会导致"几千次分配就扫一遍巨大的位图"。按槽位数定，
@@ -653,8 +675,11 @@ impl Vm {
         self.gc_pending = false;
         self.alloc_since_gc = 0;
         let live = self.strings.len() + self.arrays.len() + self.objects.len() + self.dicts.len();
-        let slots =
-            self.strings.slots() + self.arrays.slots() + self.objects.slots() + self.dicts.slots();
+        let slots = self.strings.slots()
+            + self.arrays.slots()
+            + self.objects.slots()
+            + self.dicts.slots()
+            + self.bytes.slots();
         self.gc_threshold = slots.max(DEFAULT_GC_THRESHOLD);
         let _ = live;
     }
@@ -701,6 +726,77 @@ impl Vm {
         let r = self.dicts.insert(d);
         self.tick();
         r
+    }
+
+    fn alloc_bytes(&mut self, data: Vec<u8>) -> GcRef {
+        let r = self.bytes.insert(data);
+        self.tick();
+        r
+    }
+
+    // ---- 字节缓冲的宿主面（ADR-071 §4）----
+    //
+    // 只给"读写一块已知长度的内存"这几件，不给裸指针的所有权：
+    // 指针只从 `bytes_ptr` 出一次、用完就丢，脚本侧永远拿不到它。
+
+    /// 宿主造一块字节缓冲。`ctypes::buffer(n)` 走这里，内容全 0
+    /// （C 那边的常见期待：写完一段字符串，后面自然有终止符）。
+    pub fn host_bytes(&mut self, data: Vec<u8>) -> Value {
+        Value::Bytes(self.alloc_bytes(data))
+    }
+
+    /// 缓冲长度。不是缓冲就 `None`（调用方据此区分"类型不对"与"越界"）。
+    pub fn host_bytes_len(&self, v: &Value) -> Option<usize> {
+        match v {
+            Value::Bytes(r) => self.bytes.get(*r).map(Vec::len),
+            _ => None,
+        }
+    }
+
+    /// 读 `[off, off+n)`。越界返回 `None` —— **不**做"取能取的那部分"。
+    pub fn host_bytes_slice(&self, v: &Value, off: usize, n: usize) -> Option<&[u8]> {
+        let Value::Bytes(r) = v else { return None };
+        let b = self.bytes.get(*r)?;
+        if off.checked_add(n)? > b.len() {
+            return None;
+        }
+        Some(&b[off..off + n])
+    }
+
+    /// 写 `[off, off+src.len())`。越界返回 `None`：只写进去半截是最难查的一类错。
+    pub fn host_bytes_put(&mut self, v: &Value, off: usize, src: &[u8]) -> Option<usize> {
+        let Value::Bytes(r) = v else { return None };
+        let b = self.bytes.get_mut(*r)?;
+        if off.checked_add(src.len())? > b.len() {
+            return None;
+        }
+        b[off..off + src.len()].copy_from_slice(src);
+        Some(src.len())
+    }
+
+    /// 取一个字节（`0..=255`）。
+    pub fn host_bytes_at(&self, v: &Value, off: usize) -> Option<u8> {
+        self.host_bytes_slice(v, off, 1)?.first().copied()
+    }
+
+    /// 改一个字节。
+    pub fn host_bytes_set(&mut self, v: &Value, off: usize, b: u8) -> Option<()> {
+        self.host_bytes_put(v, off, &[b]).map(|_| ())
+    }
+
+    /// 交给 C 的裸地址。**只在封送的那一刻用**，不要往任何地方存。
+    ///
+    /// `Arena` 不移动对象，所以这个地址在缓冲活着的期间是稳的。
+    pub fn bytes_ptr(&self, v: &Value) -> Option<*mut u8> {
+        match v {
+            Value::Bytes(r) => self.bytes.get(*r).map(|b| b.as_ptr() as *mut u8),
+            _ => None,
+        }
+    }
+
+    /// 当前活着的缓冲个数（GC 测试用）。
+    pub fn bytes_live(&self) -> usize {
+        self.bytes.len()
     }
 
     /// 把一个值渲染成 `Display` 文本。宿主打印结果、测试断言都用它。
@@ -2154,18 +2250,28 @@ impl Vm {
                     raw.push(c.as_ptr() as usize as u64);
                     hold.push(c);
                 }
+                // 字节缓冲当指针递（ADR-071）：这就是 `buffer(n)` 存在的理由。
+                // 缓冲活在 GC 堆里、`Arena` 不搬对象，所以地址在调用期间是稳的
+                // —— 不需要 `hold`，也不需要复制。`cstring` 位置也认它：
+                // 脚本自己保证里面有终止符（缓冲初始全 0，写完自然有）。
+                (CType::Ptr | CType::CStr, Value::Bytes(_)) => {
+                    let p = self
+                        .bytes_ptr(got)
+                        .ok_or_else(|| format!("第 {n} 个参数的缓冲引用已失效"))?;
+                    raw.push(p as usize as u64);
+                }
                 (CType::CStr, other) => {
                     return Err(format!(
-                        "第 {n} 个参数要 cstring（`string`），实际是 {:?}",
+                        "第 {n} 个参数要 cstring（`string` 或 `bytes`），实际是 {:?}",
                         other.kind()
                     ));
-                }
-                (CType::Float, _) => {
+                }                (CType::Float, _) => {
                     return Err(format!(
                         "第 {n} 个参数是浮点：v1 的调用桩只有整数寄存器（ADR-070 §2）"
                     ));
                 }
                 (CType::Void, _) => return Err(format!("第 {n} 个参数是 `void`，没法传")),
+
                 (_, Value::Int(v)) => {
                     match want {
                         CType::I32 | CType::U32 => {
@@ -2419,6 +2525,8 @@ impl Vm {
             0x10a => "function",
             0x10b => "type",
             0x10c => "future",
+            0x10d => "c_function",
+            0x10e => "bytes",
             _ => return None,
         })
     }
@@ -3617,6 +3725,12 @@ impl Vm {
             Value::Future(r) => {
                 format!("<{:?}#{}>", v.kind(), r.index())
             }
+            // `<bytes 64>`：印长度，不印内容 —— 里面多半是二进制，
+            // 而且脚本要看内容有 `read` / `get`，不该从 `print` 走。
+            Value::Bytes(r) => match self.bytes.get(*r) {
+                Some(b) => format!("<bytes {}>", b.len()),
+                None => "<bytes?>".into(),
+            },
         }
     }
 }
@@ -4152,8 +4266,14 @@ impl Vm {
                 ip,
             ));
         }
-        if let Value::Int(_) | Value::Float(_) = self.stack[recv] {
-            let ty = match self.stack[recv] {
+        // 字节缓冲（ADR-071）：`buf.read(0, 4)` 的全部实现由 `std.ctypes` 挂
+        // （它才知道越界该怎么说），这里只负责分派。
+        if matches!(self.stack[recv], Value::Bytes(_)) {
+            return Some(self.builtin_type_method(
+                "bytes", frame_base, rel, argc - 1, name, unit, f, ip,
+            ));
+        }
+        if let Value::Int(_) | Value::Float(_) = self.stack[recv] {            let ty = match self.stack[recv] {
                 Value::Int(_) => "int",
                 _ => "float",
             };

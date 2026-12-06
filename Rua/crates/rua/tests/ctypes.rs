@@ -219,3 +219,142 @@ fn main() {{
     assert!(d.iter().any(|m| m.contains("参数类型不匹配")), "{d:?}");
     assert!(d.iter().any(|m| m.contains("c_function(int) -> int")), "{d:?}");
 }
+
+// ── 字节缓冲（ADR-071）──────────────────────────────────────────
+
+#[test]
+fn c_writes_into_a_buffer() {
+    let src = format!(
+        r#"
+use std::ctypes;
+
+fn main() {{
+    let h = ctypes::load("{lib}") as int;
+
+    let buf: bytes = ctypes::buffer(64);
+    print(buf.len());                       // 64
+    print(buf.write(0, "hello"));           // 5，缓冲初始全 0，所以后面自带 NUL
+    print(buf.read(0, 64));                 // hello（读到第一个 0 为止）
+    print(buf.get(5));                      // 0
+
+    let memset: c_function(c_ptr, c_int, c_size_t) -> c_ptr
+        = ctypes::symbol(h, "memset", "ptr(ptr,i32,size_t)");
+    memset(buf, 65, 8);
+    print(buf.read(0, 8));                  // AAAAAAAA
+
+    let strlen: c_function(c_string) -> c_size_t
+        = ctypes::symbol(h, "strlen", "size_t(cstring)");
+    print(strlen(buf));                     // 8：C 看见的是同一块内存
+
+    buf.set(0, 66);
+    print(buf.get(0));                      // 66
+    print(buf.read(0, 2));                  // BA
+    print(buf);                             // <bytes 64>
+    return;
+}}
+"#,
+        lib = libc_name()
+    );
+    let out = run(&src).expect("缓冲调用失败");
+    assert_eq!(
+        out,
+        vec![
+            "64", "5", "hello", "0", "AAAAAAAA", "8", "66", "BA", "<bytes 64>"
+        ],
+        "{out:?}"
+    );
+}
+
+#[test]
+fn an_out_of_range_write_is_caught() {
+    let src = r#"
+use std::ctypes;
+
+fn main() {
+    let b = ctypes::buffer(4);
+    b.write(2, "abc");
+    return;
+}
+"#;
+    let e = run(src).expect_err("写到缓冲外面要报");
+    assert!(e.contains("越界") && e.contains("长度 4"), "{e}");
+}
+
+#[test]
+fn a_one_byte_set_takes_a_byte() {
+    let src = r#"
+use std::ctypes;
+
+fn main() {
+    let b = ctypes::buffer(4);
+    b.set(0, 300);
+    return;
+}
+"#;
+    let e = run(src).expect_err("300 不是一个字节");
+    assert!(e.contains("0..=255"), "{e}");
+}
+
+#[test]
+fn a_buffer_is_not_a_string() {
+    // 隐式转换一律不做：要当文本看得自己 `read`。
+    let d = diagnostics(
+        r#"
+use std::ctypes;
+
+fn main() {
+    let b = ctypes::buffer(8);
+    let s: string = b;
+    return;
+}
+"#,
+    );
+    assert!(
+        d.iter()
+            .any(|m| m.contains("期望 string，实际 bytes")),
+        "{d:?}"
+    );
+}
+
+#[test]
+fn a_buffer_cannot_cross_threads() {
+    let mut vm = Vm::new();
+    let v = vm.host_bytes(vec![0u8; 8]);
+    let e = vm.to_wire(&v).expect_err("缓冲是一块内存，不该过 `Wire`");
+    assert!(e.message.contains("bytes"), "{}", e.message);
+}
+
+#[test]
+fn a_dropped_buffer_is_collected() {
+    // GC 的根只有 VM 自己的寄存器栈（Rust 侧一个 `Value` 局部量**不是**根），
+    // 所以这条只能从脚本侧造：函数里分配的缓冲随帧一起消失，下一轮扫描就该收掉。
+    let src = r#"
+use std::ctypes;
+
+fn churn(n: int) {
+    let b = ctypes::buffer(n);
+    b.write(0, "x");
+    return;
+}
+
+fn main() {
+    let i = 0;
+    while i < 50 {
+        churn(32);
+        i = i + 1;
+    }
+    return;
+}
+"#;
+    let unit = unit_of(src);
+    let mut vm = Vm::new();
+    rua::std::install(&mut vm);
+    vm.attach_unit(Arc::clone(&unit));
+    let idx = Vm::find(&unit, "main::main").expect("找不到入口");
+    vm.run(&unit, idx, Vec::new()).expect("跑 main 失败");
+    vm.collect();
+    // 留一个是可以解释的：栈上"已死帧留下的槽"保守地算作根（ADR-067 的 GC
+    // 说明）。留着 50 个就说明 `bytes` 根本没被扫。
+    let live = vm.bytes_live();
+    assert!(live <= 1, "50 轮之后只剩死槽，实际还活着 {live} 个");
+}

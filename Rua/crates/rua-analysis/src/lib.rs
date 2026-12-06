@@ -1703,6 +1703,7 @@ pub fn is_builtin_type(name: &str) -> bool {
             | "float"
             | "number"
             | "string"
+            | "bytes"
             | "array"
             | "dict"
             | "object"

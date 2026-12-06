@@ -68,6 +68,11 @@ pub enum Kind {
     Future = 11,
     /// 外部（C）函数指针。**不是**堆对象：载荷是登记表下标。
     CFunc = 12,
+    /// 字节缓冲（ADR-071）：`ctypes::buffer(n)`。
+    ///
+    /// 是**堆对象**——载荷是 `Arena<Vec<u8>>` 的 `GcRef`，由 GC 管理。
+    /// 与 `c_function` 的分工：那个是"一段机器码在哪"，这个是"一块内存"。
+    Bytes = 13,
 }
 
 impl Kind {
@@ -87,6 +92,7 @@ impl Kind {
             10 => Kind::Type,
             11 => Kind::Future,
             12 => Kind::CFunc,
+            13 => Kind::Bytes,
             _ => return None,
         })
     }
@@ -95,7 +101,7 @@ impl Kind {
     pub const fn is_heap(self) -> bool {
         matches!(
             self,
-            Kind::Str | Kind::Array | Kind::Dict | Kind::Object | Kind::Future
+            Kind::Str | Kind::Array | Kind::Dict | Kind::Object | Kind::Future | Kind::Bytes
         )
     }
 }
@@ -125,6 +131,11 @@ pub enum Value {
     /// 它**不能**过 `Wire`（ADR-065）：地址只在当前进程有效，扔给池线程去调
     /// 就是拿着别人的地址跑机器码。所以跨线程的地方会明确拒绝它。
     CFunc(CFuncRef),
+    /// 字节缓冲（ADR-071）：`ctypes::buffer(n)`，载荷指向 `Arena<Vec<u8>>`。
+    ///
+    /// 脚本永远拿不到裸指针 —— 只有 `ctypes` 封送时在内部取一次交给 C。
+    /// 它**不能**过 `Wire`：缓冲区在某个 `Vm` 的堆里，别的线程要的是自己那份。
+    Bytes(GcRef),
 }
 
 impl Value {
@@ -151,6 +162,7 @@ impl Value {
             Value::Type(_) => Kind::Type,
             Value::Future(_) => Kind::Future,
             Value::CFunc(_) => Kind::CFunc,
+            Value::Bytes(_) => Kind::Bytes,
         }
     }
 
@@ -165,7 +177,8 @@ impl Value {
             | Value::Array(r)
             | Value::Dict(r)
             | Value::Object(r)
-            | Value::Future(r) => Some(*r),
+            | Value::Future(r)
+            | Value::Bytes(r) => Some(*r),
             _ => None,
         }
     }
@@ -236,6 +249,14 @@ mod tests {
         assert_eq!(Kind::Int as u8, 2);
         assert_eq!(Kind::Type as u8, 10);
         assert_eq!(Kind::Future as u8, 11);
+        assert_eq!(Kind::CFunc as u8, 12);
+        assert_eq!(Kind::Bytes as u8, 13);
+    }
+
+    #[test]
+    fn bytes_is_a_heap_kind() {
+        assert!(Kind::Bytes.is_heap());
+        assert!(!Kind::CFunc.is_heap());
     }
 
     #[test]
