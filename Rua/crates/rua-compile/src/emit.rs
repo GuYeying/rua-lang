@@ -1794,7 +1794,11 @@ impl<'a> FnCompiler<'a> {
                     }
                     let v = self.expr(value)?;
                     self.emit(Instr::new(Op::SetFieldDyn, o, v, 0, sid.0), e.span);
-                    self.emit(Instr::unary(Op::LoadNone, dst, 0), e.span);
+                    // 语句位置上没人读这个值 —— 别写那条 `LoadNone`
+                    // （`p.x = ...;` 是循环体里最常见的形状，每轮省一条）。
+                    if !self.discard {
+                        self.emit(Instr::unary(Op::LoadNone, dst, 0), e.span);
+                    }
                     self.free_to(mark);
                     return Ok(dst);
                 }
@@ -1821,7 +1825,10 @@ impl<'a> FnCompiler<'a> {
                     let i = self.expr(index)?;
                     let v = self.expr(value)?;
                     self.emit(Instr::three(Op::ArraySet, o, i, v), e.span);
-                    self.emit(Instr::unary(Op::LoadNone, dst, 0), e.span);
+                    // 同上：语句位置不读返回值，省掉 `d[i] = v;` 的 `LoadNone`
+                    if !self.discard {
+                        self.emit(Instr::unary(Op::LoadNone, dst, 0), e.span);
+                    }
                     self.free_to(mark);
                     return Ok(dst);
                 }
