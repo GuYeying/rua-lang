@@ -81,6 +81,26 @@ extern "C" fn h_stack_ptr(p: u64, _: u64, _: u64, _: u64, _: u64, _: u64, _: u64
     vm.stack.as_ptr() as u64
 }
 
+/// 会 `ensure()` 的那几个 helper 的返回约定：**成功给新的栈基址，失败给 0**。
+///
+/// 以前它们返回状态码，生成端拿到状态码之后还要再调一次 `rua_h_stack_ptr`
+/// 才能知道栈有没有被 realloc 挪走 —— 每次调用都多穿一道门。现在直接给地址：
+/// 非 0 就是新的 `stack.as_ptr()`，0 表示出错（`vm.jit_err` 已经写好）。
+///
+/// 栈是 `Vec<Value>`，`as_ptr()` 不可能是 0，所以 0 这个哨兵不会误判。
+macro_rules! okptr {
+    ($vm:expr) => {
+        $vm.stack.as_ptr() as u64
+    };
+}
+
+macro_rules! thrown_ptr {
+    ($vm:expr, $e:expr) => {{
+        $vm.jit_err = Some($e);
+        return 0;
+    }};
+}
+
 #[unsafe(export_name = "rua_h_gccheck")]
 extern "C" fn h_gccheck(p: u64, _: u64, _: u64, _: u64, _: u64, _: u64, _: u64, _: u64) -> u64 {
     let vm = unsafe { vm_of(p) };
@@ -381,15 +401,15 @@ extern "C" fn h_call(
         ) {
             Ok(v) => {
                 vm.stack[frame_base + a as usize] = v;
-                return OK;
+                return okptr!(vm);
             }
-            Err(e) => thrown!(vm, e),
+            Err(e) => thrown_ptr!(vm, e),
         }
     }
     if is_builtin {
         let Some(bi) = Builtin::from_index(idx) else {
             let e = vm.err(f, ip as usize, ErrorKind::HostError, "未知的内建函数编号");
-            thrown!(vm, e)
+            thrown_ptr!(vm, e)
         };
         match vm.call_builtin(
             unit,
@@ -401,9 +421,9 @@ extern "C" fn h_call(
         ) {
             Ok(v) => {
                 vm.stack[frame_base + a as usize] = v;
-                return OK;
+                return okptr!(vm);
             }
-            Err(e) => thrown!(vm, e),
+            Err(e) => thrown_ptr!(vm, e),
         }
     }
 
@@ -411,9 +431,9 @@ extern "C" fn h_call(
     {
         Ok(v) => {
             vm.stack[frame_base + a as usize] = v;
-            OK
+            okptr!(vm)
         }
-        Err(e) => thrown!(vm, e),
+        Err(e) => thrown_ptr!(vm, e),
     }
 }
 
@@ -446,7 +466,7 @@ extern "C" fn h_call_dyn(
         &mut ipv,
     ) {
         Ok(()) => {}
-        Err(e) => thrown!(vm, e),
+        Err(e) => thrown_ptr!(vm, e),
     }
     // `op_call_dyn` 只做"解析被调值 + 压帧 + 改 `func`/`ip`"——解释器那边靠主循环
     // 接着跑，机器码这边没有主循环，**必须自己把这一帧跑到底**。
@@ -461,9 +481,9 @@ extern "C" fn h_call_dyn(
     match out {
         Ok(v) => {
             vm.stack[(base + a) as usize] = v;
-            OK
+            okptr!(vm)
         }
-        Err(e) => thrown!(vm, e),
+        Err(e) => thrown_ptr!(vm, e),
     }
 }
 
@@ -947,21 +967,21 @@ extern "C" fn h_call_method(
         return match v {
             Ok(v) => {
                 vm.stack[av] = v;
-                OK
+                okptr!(vm)
             }
-            Err(e) => thrown!(vm, e),
+            Err(e) => thrown_ptr!(vm, e),
         };
     }
     let idx = match vm.resolve_method(unit, av, argc as usize, name, f, ip as usize) {
         Ok(i) => i,
-        Err(e) => thrown!(vm, e),
+        Err(e) => thrown_ptr!(vm, e),
     };
     match vm.call_rua_direct_or_interpret(unit, idx, frame_base, a as usize, argc as usize) {
         Ok(v) => {
             vm.stack[av] = v;
-            OK
+            okptr!(vm)
         }
-        Err(e) => thrown!(vm, e),
+        Err(e) => thrown_ptr!(vm, e),
     }
 }
 
@@ -1255,6 +1275,8 @@ impl Vm {
         self.jit_unit = unit as *const Unit;
         self.jit_ret = Value::None;
         self.jit_err = None;
+        // 生成函数的入口约定没变：0 = 成功，1 = 出错（返回值走 `jit_ret`）。
+        // 只有"helper"那一层改成了"成功给栈基址、失败给 0"。
         let status = native(self as *mut Vm as u64, new_base as u64, idx as u64);
         if status != OK {
             let e = self.jit_err.take().unwrap_or_else(|| {

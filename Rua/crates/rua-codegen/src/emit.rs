@@ -206,14 +206,26 @@ pub fn emit<M: Module>(
             }};
         }
 
-        /// 会进 `ensure()` 的 helper（调用族）：返回后值栈可能被 realloc 过，
-        /// 必须重新取一次栈头，并写回那个 SSA 变量。
+        /// 会进 `ensure()` 的 helper（调用族）：**返回值就是新的栈基址**，0 = 出错。
+        ///
+        /// 以前它返回状态码，之后还要再调一次 `rua_h_stack_ptr` 把栈指针要回来
+        /// （因为 `ensure()` 可能 realloc）—— 每个 `Call` 因此多穿一道门。
+        /// 现在地址直接从同一次调用里回来：成功时 `ptr + base*16` 就是新值栈，
+        /// 失败时 `ptr == 0`。栈是 `Vec<Value>`，`as_ptr()` 不可能为 0。
         macro_rules! hcall_alloc {
             ($name:literal, $ip:expr, $a:expr, $bb:expr, $c:expr, $aux:expr) => {{
-                let st = hcall!($name, $ip, $a, $bb, $c, $aux);
-                let fresh = sb_fresh!();
-                b.def_var(sb_var, fresh);
-                st
+                let ptr = hcall!($name, $ip, $a, $bb, $c, $aux);
+                let sb = b.ins().iadd(ptr, base16);
+                b.def_var(sb_var, sb);
+                ptr
+            }};
+        }
+
+        /// `hcall_alloc!` 的取值检查：0 表示 helper 已经把错误放进 `jit_err`。
+        macro_rules! check_ptr {
+            ($ptr:expr, $next:expr) => {{
+                let bad = b.ins().icmp_imm(IntCC::Equal, $ptr, 0);
+                b.ins().brif(bad, err, &[], $next, &[]);
             }};
         }
 
@@ -772,12 +784,12 @@ pub fn emit<M: Module>(
                     // 调用会分配、也可能跑脚本 —— 安全点由 helper 自己摸（`h_call`
                     // 进门第一件事就是处理 `gc_pending`）。以前这里先单独调一次
                     // `rua_h_gccheck`，等于每次调用多穿一道 Rust 门，而保证完全相同。
-                    let st = if instr.op == Op::Call {
+                    let ptr = if instr.op == Op::Call {
                         hcall_alloc!("rua_h_call", ip_after, a, bb, 0, aux)
                     } else {
                         hcall_alloc!("rua_h_call_dyn", ip_after, a, bb, cslot, 0)
                     };
-                    check!(st, next);
+                    check_ptr!(ptr, next);
                 }
 
                 // 容器 / 对象 / 字符串：语义在 `Vm::op_*`，这里只是把参数摆好。
@@ -864,17 +876,22 @@ pub fn emit<M: Module>(
                     check!(st, next);
                 }
                 Op::CallMethodDyn => {
-                    // 同 `Call`：安全点在 helper 里，别在热路径上多穿一道门。
-                    let st = hcall_alloc!("rua_h_call_method", ip_after, a, bb, 0, aux);
-                    check!(st, next);
+                    // 同 `Call`：安全点在 helper 里，栈指针也从同一次调用里回来。
+                    let ptr = hcall_alloc!("rua_h_call_method", ip_after, a, bb, 0, aux);
+                    check_ptr!(ptr, next);
                 }
                 Op::Panic => {
                     let _ = hcall!("rua_h_panic", ip_after, a, 0, 0, 0);
                     b.ins().jump(err, &[]);
                 }
                 // `?`：0 继续、1 抛错、2 已把返回值放进 `jit_ret` —— 立刻出函数。
+                //
+                // 它是唯一一个"返回值不是栈指针"的调用类 helper（要表达三种状态），
+                // 所以这里仍旧单取一次栈指针。`?` 不是热路径，这笔钱不值得为它改协议。
                 Op::TryPropagate => {
-                    let st = hcall_alloc!("rua_h_try_propagate", ip_after, a, bb, 0, 0);
+                    let st = hcall!("rua_h_try_propagate", ip_after, a, bb, 0, 0);
+                    let frac = sb_fresh!();
+                    b.def_var(sb_var, frac);
                     let is_err = b.ins().icmp_imm(IntCC::Equal, st, 1);
                     let probe = b.create_block();
                     b.ins().brif(is_err, err, &[], probe, &[]);
