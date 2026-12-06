@@ -18,6 +18,8 @@ mod jit;
 mod coroutine;
 mod handle;
 mod wire;
+/// 外部函数指针的登记表与调用桩（ADR-069 / ADR-070）。
+pub mod native;
 /// 线程池任务完成后往这里投递结果的那条道（ADR-067 C 阶段的地基）。
 ///
 /// `(handle, 结果)`：`GcRef` 可以直接跨线程传（就是个 `u64` 下标），
@@ -1806,6 +1808,8 @@ impl Vm {
                 }
 
                 Op::CallDyn => {
+                    // 返回值 `false` = 这次没压帧（外部函数指针），结果已经在
+                    // `stack[a]` 里了，主循环直接往下走。
                     self.op_call_dyn(unit, r!(a), b, r!(c), &mut func, &mut ip)?;
                 }
 
@@ -2062,6 +2066,12 @@ impl Vm {
             // 内建类型的编号住在 `0x100` 段（`0x101 + Kind as u32`，与
             // `Ty::type_id()` 同一套），用户类型的编号是 `Unit.types` 的下标
             // （从 0 起）。两段不重叠，`x as int` 才不会把某个 struct 认成整数。
+            // 外部函数指针（ADR-070）与普通函数值是同一个静态类型槽
+            // （`Ty::Func` 的编号不区分 extern），所以 `as c_function(...)`
+            // 断言也得认它 —— 否则 `any` 断言成本地函数只能走注释那一句。
+            ref v if matches!(v, Value::CFunc(_)) => {
+                type_id == 0x101 + Kind::Func as u32 || type_id == 0x101 + Kind::CFunc as u32
+            }
             ref v => 0x101 + v.kind() as u32 == type_id,
         };
         self.stack[a] = Value::Bool(ok);
@@ -2109,7 +2119,112 @@ impl Vm {
         self.stack[dst] = Value::Str(g);
     }
 
+    /// 调一个外部函数指针（ADR-070）。
+    ///
+    /// 两头都要摊：进来是 `Value`（字符串要临时摊成 NUL 结尾的缓冲，且缓冲必须
+    /// 活到调用返回），出去是一个 `u64`（按返回类型解释成 `int` / `None`）。
+    ///
+    /// 越界在这里查，不是"信任调用方"：`c_int` 位置传 `70000` 静态查不出来
+    /// （Rua 只有一个 `int`），截断成 `4464` 就是静默算错。
+    fn call_cfunc(&mut self, id: rua_core::CFuncRef, args: &[Value]) -> Result<Value, String> {
+        use crate::native::{self, CType};
+        let sig = native::sig_of(id).ok_or_else(|| "外部函数登记号已失效".to_string())?;
+        if sig.params.len() != args.len() {
+            return Err(format!(
+                "外部函数需要 {} 个参数，实际传了 {}",
+                sig.params.len(),
+                args.len()
+            ));
+        }
+        let mut raw: Vec<u64> = Vec::with_capacity(args.len());
+        // 缓冲的生命周期：C 只看得见指针，所以这份 `CString` 必须活到调用返回。
+        let mut hold: Vec<std::ffi::CString> = Vec::new();
+        for (i, (want, got)) in sig.params.iter().zip(args).enumerate() {
+            let n = i + 1;
+            match (want, got) {
+                (CType::CStr, Value::Str(r)) => {
+                    let s = self
+                        .strings
+                        .get(*r)
+                        .ok_or_else(|| "字符串引用已失效".to_string())?;
+                    // 中间带 NUL 的串在 C 那边会看到截断 —— 与其静默，直接报。
+                    let c = std::ffi::CString::new(s.as_bytes()).map_err(|_| {
+                        format!("第 {n} 个参数是 cstring，但字符串中间有 `\\0`")
+                    })?;
+                    raw.push(c.as_ptr() as usize as u64);
+                    hold.push(c);
+                }
+                (CType::CStr, other) => {
+                    return Err(format!(
+                        "第 {n} 个参数要 cstring（`string`），实际是 {:?}",
+                        other.kind()
+                    ));
+                }
+                (CType::Float, _) => {
+                    return Err(format!(
+                        "第 {n} 个参数是浮点：v1 的调用桩只有整数寄存器（ADR-070 §2）"
+                    ));
+                }
+                (CType::Void, _) => return Err(format!("第 {n} 个参数是 `void`，没法传")),
+                (_, Value::Int(v)) => {
+                    match want {
+                        CType::I32 | CType::U32 => {
+                            let fits = if *want == CType::I32 {
+                                i32::try_from(*v).is_ok()
+                            } else {
+                                u32::try_from(*v).is_ok()
+                            };
+                            if !fits {
+                                return Err(format!(
+                                    "第 {n} 个参数越界：{} 装不进 {}（值是 {v}）",
+                                    want_name(*want),
+                                    want_name(*want)
+                                ));
+                            }
+                        }
+                        _ => {}
+                    }
+                    raw.push(*v as u64);
+                }
+                (_, other) => {
+                    return Err(format!(
+                        "第 {n} 个参数要 {}，实际是 {:?}",
+                        want_name(*want),
+                        other.kind()
+                    ));
+                }
+            }
+        }
+        if raw.len() > 4 {
+            return Err(format!(
+                "外部函数有 {} 个参数：v1 的调用桩只摆四张整数寄存器（ADR-070 §2）",
+                raw.len()
+            ));
+        }
+        let addr = native::addr_of(id).ok_or_else(|| "外部函数登记号已失效".to_string())?;
+        // SAFETY：签名与地址由 `ctypes::symbol` 一起登记，实参已按签名摊好；
+        // 缓冲 `hold` 活到这一行之后。签名抄错是 UB —— 这是 ctypes 的固有代价。
+        let out = unsafe { native::call_addr(addr, &raw) };
+        drop(hold);
+        Ok(match sig.ret {
+            CType::Void => Value::None,
+            // 小整数要按符号位收窄再放宽：`(u64) -1` 的低 32 位是 0xFFFFFFFF，
+            // 当 `i32` 读回来必须是 -1，按无符号读就成了 42 亿。
+            CType::I32 => Value::Int(i64::from(out as u32 as i32)),
+            CType::U32 => Value::Int(i64::from(out as u32)),
+            CType::I64 | CType::U64 | CType::Ptr => Value::Int(out as i64),
+            CType::CStr => {
+                return Err("返回 cstring 的外部函数 v1 不支持：那块内存归谁释放说不清".into());
+            }
+            CType::Float => {
+                return Err("返回浮点的外部函数 v1 不支持（调用桩只有整数寄存器）".into());
+            }
+        })
+    }
+
     #[inline(never)]
+    /// 返回 `true` 表示"压了一帧，调用方接着跑那一帧"；`false` 表示这次调用
+    /// **没有**压帧，返回值已经写进 `a`（外部函数指针就走这条，ADR-070）。
     fn op_call_dyn(
         &mut self,
         unit: &Unit,
@@ -2118,10 +2233,24 @@ impl Vm {
         c: usize,
         func: &mut Arc<Function>,
         ip: &mut usize,
-    ) -> Result<(), RuaError> {
+    ) -> Result<bool, RuaError> {
         let callee_val = self.stack[c].clone();
         let (idx, want_args) = match callee_val {
             Value::Func(FuncRef(idx)) => (idx, argc),
+            // 外部函数指针（ADR-070）：不建帧、不进解释循环，直接把实参按签名
+            // 摊成整数塞给机器码。返回值写回调用点的 `a` 槽 —— 和 Rua 函数
+            // 返回时走的是同一条约定。
+            Value::CFunc(id) => {
+                let mut vals = Vec::with_capacity(argc);
+                for i in 0..argc {
+                    vals.push(self.stack[a + 1 + i].clone());
+                }
+                let out = self
+                    .call_cfunc(id, &vals)
+                    .map_err(|m| self.err(&func, *ip, ErrorKind::HostError, m))?;
+                self.stack[a] = out;
+                return Ok(false);
+            }
             Value::Object(r) => {
                 let Some(obj) = self.objects.get(r) else {
                     return Err(self.err(&func, *ip, ErrorKind::HostError, "对象引用已失效"));
@@ -2203,7 +2332,7 @@ impl Vm {
         });
         *func = callee;
         *ip = 0;
-        Ok(())
+        Ok(true)
     }
 
     /// `?`：值是 `None` 就上抛，其余原样透传（ADR-029）。
@@ -2337,6 +2466,9 @@ impl Vm {
             _ => {
                 (type_id == 0x105 && matches!(v, Value::Int(_) | Value::Float(_)))
                     || 0x101 + v.kind() as u32 == type_id
+                    // 外部函数指针与普通函数值同占 `function` 那个编号
+                    // （`Ty::Func` 不区分 extern，ADR-070）。
+                    || (matches!(v, Value::CFunc(_)) && type_id == 0x101 + Kind::Func as u32)
             }
         };
         if ok {
@@ -3451,6 +3583,8 @@ impl Vm {
                 None => "<array?>".into(),
             },
             Value::Func(FuncRef(i)) => format!("<fn#{i}>"),
+            // 登记号而不是地址：地址印出来对人没用，也不该出现在日志里。
+            Value::CFunc(r) => format!("<c_function#{}>", r.0),
             Value::Type(t) => format!("<type#{}>", t.0),
             Value::Object(r) => match self.objects.get(*r) {
                 Some(o) => {
@@ -4102,4 +4236,18 @@ impl Default for Vm {
 #[allow(dead_code)]
 fn _kind_is_used(k: Kind) -> u8 {
     k as u8
+}
+/// 外部函数签名里一个类型的名字（诊断用）。
+fn want_name(k: crate::native::CType) -> &'static str {
+    use crate::native::CType;
+    match k {
+        CType::I32 => "c_int",
+        CType::U32 => "c_uint",
+        CType::I64 => "c_long",
+        CType::U64 => "c_size_t",
+        CType::Ptr => "c_ptr",
+        CType::CStr => "cstring",
+        CType::Void => "void",
+        CType::Float => "double",
+    }
 }

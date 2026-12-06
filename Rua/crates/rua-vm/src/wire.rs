@@ -56,6 +56,14 @@ impl Vm {
             Value::Object(_) => {
                 return Err(cannot("object", "它的方法表挂在创建它的那个 Vm 上"));
             }
+            // 裸地址只在当前进程有效，扔给池线程去调就是拿着别人的地址跑机器码
+            // （ADR-065 / ADR-069）。
+            Value::CFunc(_) => {
+                return Err(cannot(
+                    "c_function",
+                    "外部函数地址只在这个进程里有效，别的线程拿着它没法调",
+                ));
+            }
             Value::Func(_) => {
                 return Err(cannot(
                     "function",

@@ -1,7 +1,7 @@
-//! `cfunction(...)` 注释类型（ADR-069）：只到静态检查与发码，不带运行期。
+//! `c_function(...)` 注释类型（ADR-069）：只到静态检查与发码，不带运行期。
 //!
 //! 这条测试守的是**宿主声明的类型串**那一段：`ctypes::symbol` 的返回类型要写成
-//! `cfunction(c_int, c_string) -> c_int`，这个串得能从 `declare_host_fn_full`
+//! `c_function(c_int, c_string) -> c_int`，这个串得能从 `declare_host_fn_full`
 //! 一路解析成静态类型，调用点的实参个数与类型才查得到。写不出这个串，那条路
 //! 只能退成 `any`，检查等于没有。
 
@@ -18,7 +18,7 @@ fn diagnostics(src: &str) -> Vec<String> {
     ext.declare_host_fn_full(
         "__test_symbol",
         &[],
-        Some("cfunction(c_int, c_string) -> c_int"),
+        Some("c_function(c_int, c_string) -> c_int"),
     );
     let graph = rua::load_module_graph_with("main", &loader, &ext);
     graph
@@ -36,7 +36,7 @@ fn compiles(src: &str) -> bool {
     ext.declare_host_fn_full(
         "__test_symbol",
         &[],
-        Some("cfunction(c_int, c_string) -> c_int"),
+        Some("c_function(c_int, c_string) -> c_int"),
     );
     let graph = rua::load_module_graph_with("main", &loader, &ext);
     let mut cc = Compiler::new(Box::new(loader));
@@ -46,7 +46,7 @@ fn compiles(src: &str) -> bool {
 
 const OK: &str = r#"
 fn main() -> None {
-    let atoi: cfunction(c_int, c_string) -> c_int = __test_symbol();
+    let atoi: c_function(c_int, c_string) -> c_int = __test_symbol();
     let n: int = atoi(1, "7");
     print(n);
 }
@@ -55,7 +55,7 @@ fn main() -> None {
 #[test]
 fn host_ret_type_string_parses_into_an_extern_shape() {
     let d = diagnostics(OK);
-    assert!(d.is_empty(), "宿主的 `cfunction(...)` 串没解析对：{d:?}");
+    assert!(d.is_empty(), "宿主的 `c_function(...)` 串没解析对：{d:?}");
     assert!(compiles(OK), "调用点过不了发码");
 }
 
@@ -64,7 +64,7 @@ fn call_site_on_an_extern_pointer_is_checked() {
     let d = diagnostics(
         r#"
 fn main() -> None {
-    let atoi: cfunction(c_int, c_string) -> c_int = __test_symbol();
+    let atoi: c_function(c_int, c_string) -> c_int = __test_symbol();
     atoi(1);
 }
 "#,
@@ -74,7 +74,7 @@ fn main() -> None {
     let d = diagnostics(
         r#"
 fn main() -> None {
-    let atoi: cfunction(c_int, c_string) -> c_int = __test_symbol();
+    let atoi: c_function(c_int, c_string) -> c_int = __test_symbol();
     let s: string = atoi(1, "7");
 }
 "#,
@@ -88,7 +88,7 @@ fn an_extern_pointer_is_not_a_rua_function_value() {
     let d = diagnostics(
         r#"
 fn main() -> None {
-    let atoi: cfunction(c_int) -> c_int = __test_symbol();
+    let atoi: c_function(c_int) -> c_int = __test_symbol();
     let f: function = atoi;
 }
 "#,

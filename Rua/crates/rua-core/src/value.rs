@@ -39,6 +39,14 @@ pub struct FuncRef(pub u32);
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 pub struct TypeId(pub u32);
 
+/// 外部函数指针的登记号（ADR-069 / ADR-070）。
+///
+/// 载荷是**进程级登记表**的下标，不是地址本身：地址在 `rua-vm` 的
+/// `native` 表里，和调用约定、签名放在一起。值里只放一个 u32 的好处是
+/// 它和 `Func` 一样是个纯数字 —— 不碰堆、不用 GC、也不进 `Wire`。
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+pub struct CFuncRef(pub u32);
+
 /// 值的粗粒度分类（u8）。
 ///
 /// 判别编号是**约定的一部分**：指令分派、profile 槽、GC 扫描都按这些数字归类，
@@ -58,6 +66,8 @@ pub enum Kind {
     Func = 9,
     Type = 10,
     Future = 11,
+    /// 外部（C）函数指针。**不是**堆对象：载荷是登记表下标。
+    CFunc = 12,
 }
 
 impl Kind {
@@ -76,6 +86,7 @@ impl Kind {
             9 => Kind::Func,
             10 => Kind::Type,
             11 => Kind::Future,
+            12 => Kind::CFunc,
             _ => return None,
         })
     }
@@ -109,6 +120,11 @@ pub enum Value {
     Type(TypeId),
     /// 预留：v1 不实现 async，但值分类先占位，避免以后重排编号。
     Future(GcRef),
+    /// 外部函数指针（ADR-069）：载荷是进程级登记表的下标，见 [`CFuncRef`]。
+    ///
+    /// 它**不能**过 `Wire`（ADR-065）：地址只在当前进程有效，扔给池线程去调
+    /// 就是拿着别人的地址跑机器码。所以跨线程的地方会明确拒绝它。
+    CFunc(CFuncRef),
 }
 
 impl Value {
@@ -134,6 +150,7 @@ impl Value {
             Value::Func(_) => Kind::Func,
             Value::Type(_) => Kind::Type,
             Value::Future(_) => Kind::Future,
+            Value::CFunc(_) => Kind::CFunc,
         }
     }
 

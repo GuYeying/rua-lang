@@ -1,0 +1,51 @@
+// 标准库 `std::ctypes`（ADR-070）：运行期加载动态库、按签名调外部函数。
+//
+// **默认不编进来**：`rua-std` 的 `ctypes` feature 关着时，`use std::ctypes;`
+// 在那一行就报"模块未找到"。打开它等于宿主明确授予"这个脚本能跳进本机任意
+// 动态库"——比 `std.io` 更宽的授权，默认绝不能有。
+//
+// 用法只有三步：load 一张库、symbol 拿一个指向、按签名调。
+//
+// ```rua
+// let lib = ctypes::load("msvcrt.dll");
+// if lib != None {
+//     let abs: c_function(c_int) -> c_int = ctypes::symbol(lib as int, "abs", "i32(i32)");
+//     print(abs(-7));            // 7
+// }
+// ```
+//
+// 两处签名各管一段，这是这一版的代价（ADR-069 §5）：
+//
+//   * `c_function(c_int) -> c_int` 是**注释**，管 Rua 侧的静态检查（实参个数、类型）；
+//   * `"i32(i32)"` 是**运行期签名**，管真正的封送（取低 32 位、NUL 结尾缓冲）。
+//
+// 两份不一致就在调的那一刻崩 —— AOT 产物同样只能到运行期才发现。想少踩就用
+// 同一套名字写两遍：`c_int`/`i32`、`c_long`/`i64`、`c_string`/`cstring`、
+// `c_ptr`/`ptr`、`c_void`/`void`。
+//
+// 这一版不支持：浮点参数与返回值（调用桩只摆整数寄存器）、返回 `cstring`、
+// 参数多于 4 个、结构体按值、回调（C 调 Rua）、`free`/`dlclose`（句柄永不释放）。
+
+// 加载一张动态库。失败给 `None`（库不在、路径错、架构不匹配都是这一种）。
+// 句柄是进程级的，一次 `load` 永不释放。同一个库重复 `load` 拿到同一个号。
+pub fn load(path: string) -> int? { return __std_ctypes_load(path); }
+
+// 取一个导出符号，连同它的运行期签名一起登记。
+//
+// `sig` 的写法是 `返回(参数, ...)`：`"i32(i32,cstring)"`、`"void()"`、
+// `"void(ptr,i32)"`。名字认这些：
+//
+// | 签名里的名字 | 意思 |
+// | --- | --- |
+// | `void` | 不返回值 |
+// | `i32` / `int` / `c_int` / `c_char` | 32 位有符号 |
+// | `u32` / `c_uint` | 32 位无符号 |
+// | `i64` / `long` / `c_long` | 64 位有符号 |
+// | `u64` / `size_t` / `c_size_t` | 64 位无符号 |
+// | `ptr` / `c_ptr` | 指针（脚本侧用 `int` 递地址） |
+// | `cstring` / `c_string` | `const char*`（脚本侧递 `string`） |
+//
+// 返回 `any`：调用点那句 `c_function(...)` 注释才给它静态类型。
+pub fn symbol(lib: int, name: string, sig: string) -> any {
+    return __std_ctypes_symbol(lib, name, sig);
+}

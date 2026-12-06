@@ -313,7 +313,8 @@ fn ty_of_kind(k: rua_core::Kind) -> Option<rua_analysis::Ty> {
         Kind::Object => Ty::Object,
         Kind::Func => Ty::Func(None),
         Kind::Type => Ty::Type,
-        Kind::Future => return None,
+        // `Future` / `c_function` 是运行期才定形状的东西，不猜（ADR-067 / ADR-069）。
+        Kind::Future | Kind::CFunc => return None,
     })
 }
 

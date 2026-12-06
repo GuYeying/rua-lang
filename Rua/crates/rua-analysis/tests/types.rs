@@ -888,7 +888,7 @@ impl Display for P {
 
 
 
-// ── `cfunction` 注释类型（ADR-069）────────────────────────────────
+// ── `c_function` 注释类型（ADR-069）────────────────────────────────
 //
 // 这一族守的不是"能不能调"（调用语法和函数值一样），而是**两条边界**：
 // 1. C 函数指针不能当成 Rua 函数值用（那边可能把它交给 `thread::spawn`，
@@ -897,24 +897,24 @@ impl Display for P {
 //    别指望语言再开一套隐式转换。
 
 #[test]
-fn cfunction_annotation_parses_and_displays() {
-    // 赋值目标写成 `cfunction(...)`：给的却是 `int`，诊断里要能把这名字印出来。
-    let e = errors("fn f() {\n    let g: cfunction(c_int) -> c_int = 1;\n}\n");
+fn c_function_annotation_parses_and_displays() {
+    // 赋值目标写成 `c_function(...)`：给的却是 `int`，诊断里要能把这名字印出来。
+    let e = errors("fn f() {\n    let g: c_function(c_int) -> c_int = 1;\n}\n");
     assert_eq!(e.len(), 1, "{e:?}");
-    assert!(e.iter().any(|m| m.contains("cfunction(int) -> int")), "{e:?}");
+    assert!(e.iter().any(|m| m.contains("c_function(int) -> int")), "{e:?}");
 }
 
 #[test]
 fn extern_and_rua_function_values_do_not_mix() {
     // 把 C 指针当 Rua 函数值：不放行（`function` 可能被 spawn 到别的 Vm）。
     let e = errors(
-        "fn use(f: cfunction(c_int) -> c_int) {\n    let g: function = f;\n}\n",
+        "fn use(f: c_function(c_int) -> c_int) {\n    let g: function = f;\n}\n",
     );
     assert!(!e.is_empty(), "C 指针不该静默变成 function：{e:?}");
 
-    // 反过来也一样：Rua 函数不满足 `cfunction` 的形状要求。
+    // 反过来也一样：Rua 函数不满足 `c_function` 的形状要求。
     let e = errors(
-        "fn cb(x: int) -> int { x }\nfn use(f: cfunction(c_int) -> c_int) {\n    let h = f;\n}\nfn main() {\n    use(cb);\n}\n",
+        "fn cb(x: int) -> int { x }\nfn use(f: c_function(c_int) -> c_int) {\n    let h = f;\n}\nfn main() {\n    use(cb);\n}\n",
     );
     assert!(!e.is_empty(), "Rua 函数不该静默变成 C 指针：{e:?}");
 }
@@ -933,14 +933,14 @@ fn c_scalar_names_are_aliases_not_new_types() {
 }
 
 #[test]
-fn cfunction_call_site_checks_arity_and_types() {
+fn c_function_call_site_checks_arity_and_types() {
     let e = errors(
-        "fn use(f: cfunction(c_int, c_string) -> c_int) {\n    f(1);\n}\n",
+        "fn use(f: c_function(c_int, c_string) -> c_int) {\n    f(1);\n}\n",
     );
     assert!(!e.is_empty(), "少一个实参应该报：{e:?}");
 
     let e = errors(
-        "fn use(f: cfunction(c_int) -> c_int) {\n    let n: string = f(1);\n}\n",
+        "fn use(f: c_function(c_int) -> c_int) {\n    let n: string = f(1);\n}\n",
     );
     assert!(!e.is_empty(), "返回类型不是 string：{e:?}");
 }

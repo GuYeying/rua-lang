@@ -705,9 +705,9 @@ impl<'a> Parser<'a> {
         // 检查更伤人"。反过来同样成立：能标形状就该查 —— 标了不查等于骗人。
         // 所以现在参数表按普通类型引用解析，写错就报。想彻底不查就写字符串：
         // `f: "function(int) -> int"`（第三档）。
-        // `cfunction(int) -> int`（ADR-069）走同一条：形状一样，只是这个类型
+        // `c_function(int) -> int`（ADR-069）走同一条：形状一样，只是这个类型
         // 表示"C 函数指针"，赋值与调用点的规矩不同（见 `Ty::Func::is_extern`）。
-        if (name == "function" || name == "cfunction") && self.at_punct(P::LParen) {
+        if (name == "function" || name == "c_function") && self.at_punct(P::LParen) {
             let sig = self.parse_fn_type_sig()?;
             // 签名里各参数、返回类型各自吃掉了自己的 `?`，这里的 `?` 属于函数值本身
             let nullable = self.eat_punct(P::Question);

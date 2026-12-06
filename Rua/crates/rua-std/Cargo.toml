@@ -20,6 +20,9 @@ io = []
 # 显式线程池（ADR-066）。默认关：多线程是能力，不是默认授予。
 thread = []
 ffi = []
+# 运行期 FFI（ADR-070）：`std.ctypes` 能 load 动态库、按签名调。**默认关**：
+# 这是比 `io` 更宽的授权 —— 脚本能跳进本机任意导出函数。
+ctypes = []
 
 [dependencies]
 rua-core.workspace = true

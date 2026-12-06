@@ -87,7 +87,7 @@ pub struct FnTy {
     /// `async fn`（ADR-067）：调用点给的是 `Future<ret>`，不是 `ret`。
     /// 函数体里 `return` 仍按 `ret` 查 —— 这一位只作用于调用点。
     pub is_async: bool,
-    /// `cfunction(...)`（ADR-069）：这是个 C 函数指针，按外部调用约定进。
+    /// `c_function(...)`（ADR-069）：这是个 C 函数指针，按外部调用约定进。
     ///
     /// 与 Rua 函数值的差别不在"能不能调"（调用语法一样），而在三处：
     ///
@@ -148,9 +148,9 @@ impl Ty {
             "dict" => Ty::Dict,
             "object" => Ty::Object,
             "function" => Ty::Func(None),
-            // 只写了 `cfunction` 没写形状：只知道"这是个 C 函数指针"。
-            "cfunction" => Ty::Func(None),
-            // C 标量名（ADR-069）：只该出现在 `cfunction(...)` 的参数/返回位置，
+            // 只写了 `c_function` 没写形状：只知道"这是个 C 函数指针"。
+            "c_function" => Ty::Func(None),
+            // C 标量名（ADR-069）：只该出现在 `c_function(...)` 的参数/返回位置，
             // 静态检查时塌到 Rua 自己的标量上 —— 宽度由名字本身表达，运行期
             // 按名字取值（`c_int` 取低 32 位并查越界）。
             "c_int" | "c_uint" | "c_long" | "c_ulong" | "c_size_t" | "c_char" => Ty::Int,
@@ -194,7 +194,7 @@ impl Ty {
             Ty::Func(None) => "function".into(),
             Ty::Func(Some(s)) => {
                 let ps: Vec<String> = s.params.iter().map(|t| t.display()).collect();
-                let head = if s.is_extern { "cfunction" } else { "function" };
+                let head = if s.is_extern { "c_function" } else { "function" };
                 // 返回类型没标注就不写 `->`，免得诊断里出现 "-> 动态"
                 if *s.ret == Ty::Dynamic {
                     format!("{head}({})", ps.join(", "))
@@ -359,10 +359,10 @@ impl TyRef {
     pub fn from_ref(r: &TypeRef) -> Self {
         let ty = if let Some(sig) = &r.fn_sig {
             // `function(int) -> int` 的形状是真契约（ADR-020）；
-            // `cfunction(...)` 同一套形状，只是进出方式不同（ADR-069）。
+            // `c_function(...)` 同一套形状，只是进出方式不同（ADR-069）。
             Ty::Func(Some(Box::new(FnTy {
                 is_async: false,
-                is_extern: r.name == "cfunction",
+                is_extern: r.name == "c_function",
                 params: sig.params.iter().map(|p| TyRef::from_ref(p).ty).collect(),
                 ret: Box::new(match &sig.ret {
                     Some(t) => TyRef::from_ref(t).ty,
@@ -423,7 +423,7 @@ impl TyRef {
         let ty = if let Some(sig) = &r.fn_sig {
             Ty::Func(Some(Box::new(FnTy {
                 is_async: false,
-                is_extern: r.name == "cfunction",
+                is_extern: r.name == "c_function",
                 params: sig
                     .params
                     .iter()
@@ -2963,6 +2963,16 @@ impl FnScope<'_, '_> {
         }
         // 期望 `any`：收一切（这是唯一一个"什么都不查"的方向）。
         if want.ty == Ty::Dynamic {
+            return;
+        }
+        // 外部函数指针是这一条的唯一例外（ADR-070）：`ctypes::symbol` 的返回
+        // 只能声明成 `any`（签名是运行期字符串，宿主编不出静态形状），所以
+        // `let f: c_function(...) = ctypes::symbol(...)` 这句里的 `any` 必须
+        // 放行 —— 否则每个调用点都得补一句 `as`，而那句 `as` 只是把同一份
+        // 类型抄第二遍。真正的防线在调用点：签名与实参不符在调的那一刻报。
+        if got.ty == Ty::Dynamic
+            && matches!(&want.ty, Ty::Func(Some(s)) if s.is_extern)
+        {
             return;
         }
         // 实际推不出类型：不再静默放行。界限在于"未知要走到确定接口，

@@ -259,8 +259,9 @@ publish = false
 [workspace]
 
 [dependencies]
-# `io` 与 CLI 对齐（脚本能读文件）；`aot` 打开"装表 + 直调"那一半运行时。
-rua = {{ path = "{deps}", features = ["io", "aot"] }}
+# `io` / `ctypes` 与 CLI 对齐（脚本能读文件、能调动态库）；`aot` 打开
+# "装表 + 直调"那一半运行时。
+rua = {{ path = "{deps}", features = ["io", "ctypes", "aot"] }}
 "#
     );
     std::fs::write(work.join("Cargo.toml"), manifest).map_err(|e| e.to_string())?;

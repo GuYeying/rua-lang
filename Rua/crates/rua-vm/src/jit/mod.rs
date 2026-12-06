@@ -518,7 +518,9 @@ extern "C" fn h_call_dyn(
         &mut f,
         &mut ipv,
     ) {
-        Ok(()) => {}
+        // 外部函数指针（ADR-070）走这条：没压帧，结果已经写回 `base + a`。
+        Ok(false) => return okptr!(vm),
+        Ok(true) => {}
         Err(e) => thrown_ptr!(vm, e),
     }
     // `op_call_dyn` 只做"解析被调值 + 压帧 + 改 `func`/`ip`"——解释器那边靠主循环
