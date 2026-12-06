@@ -43,7 +43,7 @@ pub fn load(path: string) -> int? { return __std_ctypes_load(path); }
 // | `u32` / `c_uint` | 32 位无符号 |
 // | `i64` / `long` / `c_long` | 64 位有符号 |
 // | `u64` / `size_t` / `c_size_t` | 64 位无符号 |
-// | `ptr` / `c_ptr` | 指针（脚本侧用 `int` 递地址） |
+// | `ptr` / `c_ptr` | 指针（脚本侧只有 `buf.at(off)` 一个来源，ADR-074） |
 // | `cstring` / `c_string` | `const char*`（脚本侧递 `string`） |
 //
 // 返回 `any`：调用点那句 `c_function(...)` 注释才给它静态类型。
@@ -75,7 +75,7 @@ pub fn symbol(lib: int, name: string, sig: string) -> any {
 // | `b.write(off, s)` | 写一段字符串的字节，返回写了多少 |
 // | `b.get(off)` | 一个字节，`0..=255` |
 // | `b.set(off, v)` | 改一个字节，`v` 必须在 `0..=255` |
-// | `b.at(off)` | 第 `off` 字节的地址（`int`）：给 C 传 `&s->field` 用 |
+// | `b.at(off)` | 第 `off` 字节的地址（`c_ptr`）：给 C 传 `&s->field` 用 |
 //
 // **越界一律报错**（不会"写进去能写的那部分"）。C 那边写超了长度是你的责任 ——
 // 这是 ctypes 的固有代价，语言看不见 C 的指针算术。

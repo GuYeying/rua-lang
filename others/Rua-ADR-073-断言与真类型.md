@@ -1,6 +1,6 @@
 # ADR-073：`c_ptr` 与 `c_function` —— 一个"位置的放宽"，一个"真的类型"
 
-- 状态：已落地
+- 状态：已落地（§3.3 与 §4 由 [ADR-074](Rua-ADR-074-指针只有一个类型.md) 取代）
 - 日期：2026-12-06
 - 关联：[ADR-069](Rua-ADR-069-c_function注释类型.md)、[ADR-070](Rua-ADR-070-ctypes运行期.md)、[ADR-071](Rua-ADR-071-字节缓冲.md)、[ADR-072](Rua-ADR-072-结构体布局.md)
 
@@ -64,6 +64,10 @@ Ty::CFunc(_) => BUILTIN + 13   // = 0x101 + Kind::CFunc(12) = 0x10d
 
 ### 3.3 `c_ptr` / `c_string` 不是类型，是"位置"
 
+> **已被 ADR-074 取代。** `c_ptr` 后来还是拿到了运行期形态（缓冲 + 偏移的
+> `Value::CPtr`）与自己的号 `0x110`，`c_function(...)` 也只是它的"带形状拼写"。
+> 下面这段留作当时的推理记录，`c_string` 那一半仍然有效。
+
 它们是"这个位置收哪几种值"的说法：`c_ptr` 收 `int | bytes`，`c_string` 收
 `string | bytes`。两个直接后果：
 
@@ -82,6 +86,9 @@ Ty::CFunc(_) => BUILTIN + 13   // = 0x101 + Kind::CFunc(12) = 0x10d
   不进描述符。
 
 ## 4. 为什么不给 `c_ptr` 一个联合号
+
+> **已被 ADR-074 推翻**：`c_ptr` 拿到了联合判定（`0x110` = `kind ∈ {CPtr, CFunc}`），
+> 因为它的值现在有真形态了，不再是"两种值的外号"。
 
 `number`（`0x105`）就是"静态号 + 联合特例"的先例（`Int | Float`），照抄给
 `c_ptr` 一个 `0x110`、断言里写 `Int | Bytes` 也是可行的。没这么做，理由是一旦

@@ -331,6 +331,8 @@ fn ty_of_kind(k: rua_core::Kind) -> Option<rua_analysis::Ty> {
         Kind::Bytes => Ty::Bytes,
         // `layout`（ADR-072）：布局是只读表下标，不是数据。
         Kind::Layout => Ty::Layout,
+        // `c_ptr`（ADR-074）：字段能存它，反查时也就得认得回来。
+        Kind::CPtr => Ty::CPtr(None),
         // `Future` / `c_function` 是运行期才定形状的东西，不猜（ADR-067 / ADR-069）。
         Kind::Future | Kind::CFunc => return None,
     })

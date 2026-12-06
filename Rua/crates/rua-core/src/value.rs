@@ -85,6 +85,11 @@ pub enum Kind {
     /// **不是**堆对象：和 `CFunc` 一样是登记表下标（布局是只读的，
     /// 生命周期与进程相同）。
     Layout = 14,
+    /// 指针（ADR-074）：`ctypes::buffer(n).at(off)`。
+    ///
+    /// 载荷是 `(缓冲的 GcRef, 偏移)`，**不是地址**。地址由宿主在封送时算出来，
+    /// 脚本永远拿不到；GC 顺着 `GcRef` 标那块缓冲，所以指针活着，内存就活着。
+    CPtr = 15,
 }
 
 impl Kind {
@@ -151,6 +156,40 @@ pub enum Value {
     Bytes(GcRef),
     /// 结构体布局（ADR-072）：载荷是进程级布局表的下标，见 [`LayoutRef`]。
     Layout(LayoutRef),
+    /// 指针（ADR-074）：`(缓冲, 偏移)`，见 [`CPtrRef`]。
+    ///
+    /// 为什么不存裸地址：地址是"这一刻的 `Vec<u8>` 首地址 + 偏移"，缓冲一旦被
+    /// GC 回收，那个整数就悬垂了。存缓冲引用的话，指针自己就是一条根 —— 它
+    /// 活着，那块内存就收不走。
+    CPtr(CPtrRef),
+}
+
+/// 指针载荷（ADR-074）：把 `(缓冲, 偏移)` 压进一个 `u64`。
+///
+/// 为什么不写成 `CPtr(GcRef, u32)`：`Value` 必须正好 16 字节（`SLOT_SIZE`），
+/// 而 `repr(C, u8)` 下"tag + 两个字段"的载荷会被对齐到 16，整个枚举变 24，
+/// JIT / AOT 那边 `slot * 16` 的寻址当场全错。所以载荷只能是一个 `u64`。
+///
+/// 布局：`[index:32][generation:8][offset:24]`。偏移 24 位 = 16 MiB，
+/// 所以 `BUFFER_LIMIT` 同步降到 16 MiB —— 一块交给 C 的结构就不该超过这个
+/// 量级，真要更大是分块的事，不是把指针加宽的事。
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+pub struct CPtrRef(u64);
+
+impl CPtrRef {
+    pub fn new(r: GcRef, off: u32) -> Self {
+        debug_assert!(off < (1 << 24), "指针偏移超出 24 位");
+        Self(r.0 | ((off as u64) << 40))
+    }
+
+    /// 指着的那块缓冲。GC 与封送都从这里取。
+    pub const fn gc(self) -> GcRef {
+        GcRef(self.0 & 0x0000_00FF_FFFF_FFFF)
+    }
+
+    pub const fn offset(self) -> u32 {
+        (self.0 >> 40) as u32
+    }
 }
 
 impl Value {
@@ -179,6 +218,7 @@ impl Value {
             Value::CFunc(_) => Kind::CFunc,
             Value::Bytes(_) => Kind::Bytes,
             Value::Layout(_) => Kind::Layout,
+            Value::CPtr(_) => Kind::CPtr,
         }
     }
 
@@ -195,6 +235,8 @@ impl Value {
             | Value::Object(r)
             | Value::Future(r)
             | Value::Bytes(r) => Some(*r),
+            // 指针的载荷是"指着哪块缓冲"（ADR-074）：GC 必须顺着它标。
+            Value::CPtr(p) => Some(p.gc()),
             _ => None,
         }
     }

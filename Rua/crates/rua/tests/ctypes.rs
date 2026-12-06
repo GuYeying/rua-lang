@@ -239,7 +239,9 @@ fn main() {{
 
     let memset: c_function(c_ptr, c_int, c_size_t) -> c_ptr
         = ctypes::symbol(h, "memset", "ptr(ptr,i32,size_t)");
-    memset(buf, 65, 8);
+    // `c_ptr` 不是"随便一块缓冲"（ADR-074）：指针要从 `at` 拿，它有边界、
+    // 也能让 GC 认出来这块内存还有人用。
+    memset(buf.at(0), 65, 8);
     print(buf.read(0, 8));                  // AAAAAAAA
 
     let strlen: c_function(c_string) -> c_size_t
@@ -527,19 +529,71 @@ fn main() {
     let e = run(src).expect_err("同名不同形状要报");
     assert!(e.contains("已经定义过"), "{e}");
 }
-// ── 断言与真类型（ADR-073）─────────────────────────────────────────
+// ── 指针：一个类型、两个拼写（ADR-074）──────────────────────────────
 
 #[test]
-fn c_ptr_and_c_string_have_no_runtime_form() {
-    // `as c_ptr`：这不是"断言"，因为 `c_ptr` 本身没有判别值（`int | bytes`）。
+fn c_string_is_a_position_not_a_type() {
+    // `c_string` 没有值：不能 `as`。
+    let e = diagnostics("use std::ctypes;\nfn main() {\n    let s = \"x\" as c_string;\n}\n");
+    assert!(e.iter().any(|m| m.contains("没有意义")), "{e:?}");
+
+    // 也不能做字段：一个字段只有一种 kind，它却收三种值。
+    let e = diagnostics("use std::ctypes;\nstruct S {\n    s: c_string,\n}\nfn main() {}\n");
+    assert!(e.iter().any(|m| m.contains("GC 会扫错堆")), "{e:?}");
+
+    // `c_ptr` 相反：它是值，能 `as`，能进字段。
+    let e = diagnostics("use std::ctypes;\nstruct S {\n    p: c_ptr,\n}\nfn main() {}\n");
+    assert!(e.is_empty(), "{e:?}");
+}
+
+#[test]
+fn a_pointer_is_not_a_number() {
+    // `bytes` 不是指针：要显式 `at`，指针永远连着"哪块内存、偏移多少"。
     let e = diagnostics(
         "use std::ctypes;\nfn main() {\n    let b = ctypes::buffer(8);\n    let p = b as c_ptr;\n}\n",
     );
-    assert!(e.iter().any(|m| m.contains("没有意义")), "{e:?}");
+    assert!(e.iter().any(|m| m.contains("`as` 一定失败")), "{e:?}");
 
-    // 也不能做字段类型：描述符一个字段只有一种 kind，GC 会扫错堆。
-    let e = diagnostics("use std::ctypes;\nstruct S {\n    p: c_ptr,\n}\nfn main() {}\n");
-    assert!(e.iter().any(|m| m.contains("GC 会扫错堆")), "{e:?}");
+    // 反过来也不行：地址不外泄成整数，否则算术和截断都会回来。
+    let e = diagnostics(
+        "use std::ctypes;\nfn main() {\n    let b = ctypes::buffer(8);\n    let n = b.at(0) as int;\n}\n",
+    );
+    assert!(e.iter().any(|m| m.contains("`as` 一定失败")), "{e:?}");
+}
+
+#[test]
+fn a_known_data_pointer_is_not_code() {
+    // 静态就知道是数据指针：`as c_function(...)` 是恒假断言，编译期就拒。
+    let e = diagnostics(
+        "use std::ctypes;\nfn main() {\n    let b = ctypes::buffer(8);\n    let p = b.at(2) as c_function(c_int) -> c_int;\n}\n",
+    );
+    assert!(e.iter().any(|m| m.contains("`as` 一定失败")), "{e:?}");
+}
+
+#[test]
+fn any_narrows_to_pointer_but_not_to_code() {
+    let src = format!(
+        r#"
+use std::ctypes;
+
+fn main() {{
+    let h = ctypes::load("{lib}") as int;
+    // 代码指针也是指针：`as c_ptr` 通过。
+    let f = ctypes::symbol(h, "abs", "i32(i32)");
+    print(f as c_ptr);
+    // 数据指针也是指针（经 `any` 走运行期判定，因为静态上它就是 c_ptr）。
+    let b = ctypes::buffer(8);
+    let q: any = b.at(2);
+    print(q as c_ptr);
+    // 但它没有可跳的代码：`as c_function(...)` 运行期必假。
+    print(q as c_function(c_int) -> c_int);
+    return;
+}}
+"#,
+        lib = libc_name()
+    );
+    let e = run(&src).expect_err("数据指针不可能按 ABI 调");
+    assert!(e.contains("不是 c_function"), "{e}");
 }
 
 #[test]
@@ -569,4 +623,35 @@ fn main() {{
     );
     let e = run(&src).expect_err("C 函数不是 function");
     assert!(e.contains("不是 function"), "{e}");
+}
+#[test]
+fn a_pointer_keeps_its_buffer_alive() {
+    // 缓冲只被"结构体里那个指针"持有。它能活过 GC，说明 `Kind::CPtr` 真的
+    // 被扫 —— 否则 `let p = b.at(0)` 之后 `b` 一消失，指针立刻悬垂。
+    let src = r#"
+use std::ctypes;
+
+struct Holder {
+    p: c_ptr,
+}
+
+fn make() -> Holder {
+    let b = ctypes::buffer(8);
+    b.write(0, "hi");
+    return Holder { p: b.at(0) };
+}
+
+fn main() {
+    let h: Holder = make();
+    return;
+}
+"#;
+    let unit = unit_of(src);
+    let mut vm = Vm::new();
+    rua::std::install(&mut vm);
+    vm.attach_unit(Arc::clone(&unit));
+    let idx = Vm::find(&unit, "main::main").expect("找不到入口");
+    vm.run(&unit, idx, Vec::new()).expect("跑 main 失败");
+    vm.collect();
+    assert!(vm.bytes_live() >= 1, "指针没把缓冲标住");
 }

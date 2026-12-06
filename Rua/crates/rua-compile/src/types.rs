@@ -289,6 +289,14 @@ fn kind_of_ty(ty: &rua_analysis::Ty) -> Kind {
         Ty::Str => Kind::Str,
         // `bytes` 是引用（`GcRef`），GC 要扫这个字段的槽位（ADR-071）。
         Ty::Bytes => Kind::Bytes,
+        // `c_ptr`（ADR-074）也是引用：它装着缓冲的 `GcRef`，GC 顺着它标。
+        // 落到 `_ => Kind::Object` 就会去 `objects` 里查，缓冲永远标不到 ——
+        // 那就是"指针还活着、内存被收了"。
+        // 指针字段（ADR-074）：数据指针的 kind 是 `CPtr`（载荷是缓冲引用，
+        // GC 顺着它标）；带形状的那个是代码指针，kind 是 `CFunc`（没有出边）。
+        // 两种值在 GC 眼里本来就是两种东西，字段描述符照实写就对得上。
+        Ty::CPtr(None) => Kind::CPtr,
+        Ty::CPtr(Some(_)) => Kind::CFunc,
         Ty::Array | Ty::ArrayOf(_) => Kind::Array,
         Ty::Dict | Ty::DictOf(..) => Kind::Dict,
         _ => Kind::Object,

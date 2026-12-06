@@ -76,7 +76,7 @@ pub(crate) const CTYPES_HOSTS: &[HostDecl] = &[
     HostDecl {
         name: "__std_bytes_at",
         params: &["bytes", "int"],
-        ret: Some("int"),
+        ret: Some("c_ptr"),
     },
     // 结构体布局（ADR-072）。`get` 的返回可能是 int / float / string，
     // 所以静态上是 `any` —— 与 `symbol` 同一条口径（运行期才知道形状）。
@@ -148,7 +148,7 @@ pub(crate) fn method_of(host: &str) -> Option<(&'static str, &'static str)> {
 /// 一次 `buffer(n)` 的上限。和 `string.repeat` 的 `REPEAT_LIMIT` 同一个理由：
 /// `buffer(1 << 40)` 会先把进程吃掉再报错。64 MiB 够装下要交给 C 的任何
 /// 单块结构（真要更大就分块，那本来也是 C 侧的常规做法）。
-const BUFFER_LIMIT: usize = 64 * 1024 * 1024;
+const BUFFER_LIMIT: usize = 16 * 1024 * 1024;
 
 pub(crate) fn install(vm: &mut Vm) {
     /// 一份实现挂两个入口：宿主函数名（`bytes::read(b, ...)`）与类型方法
@@ -291,8 +291,8 @@ pub(crate) fn install(vm: &mut Vm) {
         Ok(Value::None)
     }));
 
-    // `b.at(off)`：第 off 字节的地址。`off == len` 允许（C 侧当作尾部哨兵），
-    // 再往后就是"缓冲外面"，直接报 —— 地址算术交给脚本，边界留在这儿。
+    // `b.at(off)`：第 off 字节的**指针**（ADR-074）。`off == len` 允许（C 侧当
+    // 尾部哨兵），再往后就是"缓冲外面"，直接报 —— 边界留在这儿，脚本不用自己算。
     both(vm, "__std_bytes_at", "at", Rc::new(|vm: &mut Vm, args: &[Value]| {
         let len = recv_len(vm, "at", &args[0])?;
         let off = need_int("bytes.at", &args[1])?;
@@ -301,10 +301,12 @@ pub(crate) fn install(vm: &mut Vm) {
                 "`bytes.at` 越界：偏移 {off} 超出 [0, {len}]"
             )));
         }
-        let base = vm
-            .bytes_ptr(&args[0])
-            .ok_or_else(|| bad("`bytes.at` 的缓冲引用已失效".to_string()))?;
-        Ok(Value::Int((base as usize + off as usize) as i64))
+        // 返回 `(缓冲, 偏移)` 而不是地址：地址在封送那一刻才算，脚本侧永远拿不到
+        // 一个可以丢来丢去的整数。这样指针自己就是一条 GC 根。
+        match &args[0] {
+            Value::Bytes(r) => Ok(Value::CPtr(rua_core::CPtrRef::new(*r, off as u32))),
+            _ => Err(bad("`bytes.at` 的接收者不是缓冲".to_string())),
+        }
     }));
 
     // ---- 结构体布局（ADR-072）----

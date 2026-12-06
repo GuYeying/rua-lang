@@ -614,6 +614,13 @@ impl Vm {
                         *b = true;
                     }
                 }
+                // 指针（ADR-074）：标它指着的那块缓冲，没有出边。
+                // 这一条是"指针活着、内存就活着"的全部实现。
+                Value::CPtr(p) => {
+                    if let Some(b) = m_byt.get_mut(p.gc().index() as usize) {
+                        *b = true;
+                    }
+                }
                 _ => {}
             }
         }
@@ -2179,10 +2186,15 @@ impl Vm {
         // `0x105` 是 `number`（`Ty::type_id()` 的 `BUILTIN + 5`）。它是**纯静态
         // 标注**：没有任何值带 `Kind::Number`（ADR-015），运行期只可能是 `Int`
         // 或 `Float`，所以这里特判一次，下面那条公式不再适用。
-        // 内建段的静态号只有它一个 —— `c_ptr` / `c_string` 没有号（ADR-073）。
+        // 内建段的静态号只有它和 `c_ptr` 两个有联合判定。
         (type_id == 0x105 && matches!(v, Value::Int(_) | Value::Float(_)))
+            // `c_ptr`（ADR-074）：一个类型、两种值。数据指针（`CPtr`，带缓冲和
+            // 偏移）与代码指针（`CFunc`，带登记表下标）都是"指针"，`as c_ptr`
+            // 问的就是这件事。这是唯一需要联合的地方 —— 有形状的
+            // `c_function(...)` 落在 `0x10d`，走下面那条公式，数据指针过不去。
+            || (type_id == 0x110 && matches!(v, Value::CPtr(_) | Value::CFunc(_)))
             // 内建类型的编号住在 `0x100` 段：`0x101 + Kind`，与 `Ty::type_id()`
-            // 同一套。`c_function(...)` 因此自动对上 `Kind::CFunc`，不再要特例。
+            // 同一套。
             || 0x101 + v.kind() as u32 == type_id
     }
 
@@ -2269,15 +2281,39 @@ impl Vm {
                     raw.push(c.as_ptr() as usize as u64);
                     hold.push(c);
                 }
-                // 字节缓冲当指针递（ADR-071）：这就是 `buffer(n)` 存在的理由。
-                // 缓冲活在 GC 堆里、`Arena` 不搬对象，所以地址在调用期间是稳的
-                // —— 不需要 `hold`，也不需要复制。`cstring` 位置也认它：
-                // 脚本自己保证里面有终止符（缓冲初始全 0，写完自然有）。
-                (CType::Ptr | CType::CStr, Value::Bytes(_)) => {
+                // `cstring` 位置认缓冲：脚本自己保证里面有终止符（缓冲初始全 0，
+                // 写完自然有）。`ptr` 位置不再认（ADR-074）—— 指针只能从
+                // `buf.at(off)` 来，那条路会算边界、也会被 GC 标住。
+                (CType::CStr, Value::Bytes(_)) => {
                     let p = self
                         .bytes_ptr(got)
                         .ok_or_else(|| format!("第 {n} 个参数的缓冲引用已失效"))?;
                     raw.push(p as usize as u64);
+                }
+                // 指针（ADR-074）：`(缓冲, 偏移)` → 首地址 + 偏移。这里才第一次
+                // 把地址算出来，算完就交给 C，脚本侧永远看不到这个整数。
+                // `cstring` 位置也收它：一个指向 NUL 结尾文本的指针就是
+                // `const char*`（ADR-073 说的"位置"而不是"类型"）。
+                (CType::Ptr | CType::CStr, Value::CPtr(p)) => {
+                    let (base, len) = match self.bytes.get(p.gc()) {
+                        Some(v) => (v.as_ptr(), v.len()),
+                        None => return Err(format!("第 {n} 个参数的缓冲引用已失效")),
+                    };
+                    let off = p.offset() as usize;
+                    if off > len {
+                        return Err(format!(
+                            "第 {n} 个参数的指针越界：偏移 {off} 超出 [0, {len}]"
+                        ));
+                    }
+                    raw.push(base as usize as u64 + off as u64);
+                }
+                // 裸整数不再能站到指针位置上 —— 静态层刚收紧（ADR-074），
+                // 运行期不能从 `any` 这条缝里开回去。
+                (CType::Ptr, other) => {
+                    return Err(format!(
+                        "第 {n} 个参数要 c_ptr（`buf.at(off)` 的结果），实际是 {:?}",
+                        other.kind()
+                    ));
                 }
                 (CType::CStr, other) => {
                     return Err(format!(
@@ -2545,6 +2581,8 @@ impl Vm {
             0x10b => "type",
             0x10c => "future",
             0x10d => "c_function",
+            // `c_ptr`（ADR-074）：`0x101 + Kind::CPtr(15)`。
+            0x110 => "c_ptr",
             0x10e => "bytes",
             0x10f => "layout",
             _ => return None,
@@ -3700,6 +3738,8 @@ impl Vm {
             Value::Func(FuncRef(i)) => format!("<fn#{i}>"),
             // 登记号而不是地址：地址印出来对人没用，也不该出现在日志里。
             Value::CFunc(r) => format!("<c_function#{}>", r.0),
+            // 指针印偏移，不印地址：地址每次 GC 之后都可能变，印出来对人没用。
+            Value::CPtr(p) => format!("<c_ptr+{}>", p.offset()),
             Value::Type(t) => format!("<type#{}>", t.0),
             Value::Object(r) => match self.objects.get(*r) {
                 Some(o) => {
