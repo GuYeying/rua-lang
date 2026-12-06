@@ -99,9 +99,12 @@ fn try_unit_of(src: &str) -> Result<std::sync::Arc<rua::Unit>, String> {
 }
 
 /// 解释器跑一遍，收 stdout 与错误文案。
-fn run_interp(unit: &rua::Unit) -> (String, Option<String>) {
+fn run_interp(unit: &std::sync::Arc<rua::Unit>) -> (String, Option<String>) {
     let mut vm = Vm::new();
     rua::std::install(&mut vm);
+    // 含 `await` 的入口要当协程推，`run_coro` 需要一份 `Arc<Unit>`。
+    // 不交底就只会拿到一句"推协程前要先把 unit 装进来"——壳里就是踩的这个坑。
+    vm.attach_unit(std::sync::Arc::clone(unit));
     let buf = std::sync::Arc::new(std::sync::Mutex::new(String::new()));
     let sink = buf.clone();
     vm.set_output(move |s| {
@@ -261,4 +264,79 @@ fn aot_exe_matches_the_interpreter_on_examples() {
     }
     assert!(compared >= 10, "对上的样例太少：{compared}");
     assert!(natives > 0, "一个函数都没编进机器码");
+}
+
+/// 含 `async` 的程序在 AOT 产物里**必须跑对**。
+///
+/// 这一档不做状态机降低：含 `Await` / `CallAsync` / `MakeFuture` 的函数不在
+/// 机器码支持面里，编的时候会**跳过去**，运行期由同一个解释器接手。所以这条
+/// 测试要同时钉两件事：
+///
+/// 1. 语义没分叉 —— 产物 stdout 与解释器逐字一致（协程调度、`sleep`、跨层
+///    `await` 都得对）；
+/// 2. **同一个 exe 里两套执行方式共存** —— 机器码那几个函数（`hot`）照样装上了。
+///
+/// 第二条最容易坏：壳里少一句 `attach_unit`，异步入口就会报"推协程前要先把
+/// unit 装进来"，而纯同步的样例完全测不出来。
+#[test]
+#[ignore = "要调 cargo 链接一次运行时（十几秒）"]
+fn aot_exe_runs_async_the_same_way() {
+    const ASYNC_SRC: &str = r#"
+use std::time;
+
+fn hot(n: int) -> int {
+    let i = 0;
+    let acc = 0;
+    while i < n {
+        acc = acc + i * 2 - 1;
+        i = i + 1;
+    }
+    return acc;
+}
+
+async fn part(lo: int, hi: int) -> int {
+    let s = 0;
+    let i = lo;
+    while i < hi {
+        s = s + i;
+        i = i + 1;
+    }
+    return s;
+}
+
+async fn main() {
+    print(hot(1000));
+    let a = part(0, 1000);
+    let b = part(1000, 2000);
+    await time::sleep(2);
+    let x = await a;
+    let y = await b;
+    print(x + y);
+    print(x > y);
+}
+"#;
+    let unit = unit_of(ASYNC_SRC);
+    let (want, err) = run_interp(&unit);
+    assert!(err.is_none(), "解释器这边就不该错：{err:?}");
+    assert_eq!(want.lines().count(), 3, "应该打印三行：{want:?}");
+
+    let (dir, exe, n) = build_exe("async", &unit);
+    let out = Command::new(&exe)
+        .env("RUA_AOT_TRACE", "1")
+        .output()
+        .expect("跑不了 AOT 产物");
+    let stdout = String::from_utf8_lossy(&out.stdout).replace("\r\n", "\n");
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        out.status.success(),
+        "产物退出码 {:?}：{stderr}",
+        out.status.code()
+    );
+    assert_eq!(stdout.trim_end(), want.trim_end(), "异步路径输出该逐字一致");
+    assert!(
+        stderr.contains(&format!("装了 {n} 个 native 函数")),
+        "机器码没装上：{stderr}"
+    );
+
+    let _ = std::fs::remove_dir_all(dir);
 }

@@ -45,11 +45,17 @@ pub struct Function {
     pub lines: Vec<LineEntry>,
     pub type_meta: Vec<SlotType>,
     pub profile: Vec<ProfileSlot>,
+    /// 这个函数是 `async fn` 吗（ADR-067 §12）。
+    ///
+    /// 它是**形状**的一部分：`Op::Await` 只出现在 `async fn` 里，恢复表要按它
+    /// 建、AOT 要按它决定这函数要不要降成状态机。运行期其实能靠"码里有没有
+    /// `Await`"推出来，但那是猜；`.ruab` 里写一位才是确定的。
+    pub is_async: bool,
     /// 挂起点描述符（ADR-067 §11）：每个 `Op::Await` 一个，含"醒来要写回哪几格"。
     ///
     /// **编译期就算好**：`await` 位置静态、槽号静态，活跃集合是反向数据流的定值。
     /// 放在这里等于"形状"是编译产物的一部分，运行期只填"内容"。
-    /// 不从 `.ruab` 读（镜像还没序列化这段），所以老镜像里是空 —— 空则 VM 现算兜底。
+    /// 镜像 v2 起序列化这段（`image::VERSION = 2`）；v1 产物已经在解码时被拒，
     pub suspend: Vec<SuspendPoint>,
 }
 
@@ -167,6 +173,7 @@ mod tests {
             ],
             type_meta: Vec::new(),
             profile: Vec::new(),
+            is_async: false,
             suspend: Vec::new(),
         }
     }

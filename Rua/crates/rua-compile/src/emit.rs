@@ -777,6 +777,7 @@ fn compile_fn<'a>(
                 lines: c.lines,
                 type_meta,
                 profile: Vec::new(),
+                is_async: decl.is_async,
                 suspend: Vec::new(),
             };
             f.suspend = rua_bytecode::liveness::suspend_points(&f);
@@ -943,6 +944,10 @@ impl<'a> FnCompiler<'a> {
             lines: std::mem::take(&mut self.lines),
             type_meta: Vec::new(),
             profile: Vec::new(),
+            // 匿名函数没有 `async` 写法，但可能被写在 `async fn` 里：
+            // 跟着外层的标志走，别让"码里有 `Await` 却不是 async"这种自相矛盾
+            // 的形状进镜像（解码那边会拒）。
+            is_async: self.in_async,
             suspend: Vec::new(),
         };
         // 同上：描述符是编译产物，不放给运行期再算。

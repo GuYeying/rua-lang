@@ -956,7 +956,7 @@ impl Vm {
         let unit = self.unit.clone().ok_or_else(|| {
             RuaError::new(
                 ErrorKind::HostError,
-                "推协程前要先把 unit 装进来",
+                "含 `await` 的入口要当协程推，得先交底产物：`Vm::attach_unit(Arc::clone(&unit))`",
                 Span::empty(),
             )
         })?;

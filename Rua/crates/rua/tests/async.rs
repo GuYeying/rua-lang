@@ -528,3 +528,71 @@ async fn main() {
         "创建即入队：`noise` 应当在 `main` 睡的时候跑完：{printed:?}"
     );
 }
+
+/// 13. 描述符**过镜像不走样**（镜像 v2）：`is_async` 一位、挂起点一张表。
+///
+/// v1 里 `suspend` 是空的，VM 见到空就现算 —— 语义对，但 AOT 与"编译期定死"
+/// 的说法都落不了地。v2 把这两样写进 `.ruab`，这里守三件事：
+/// 编解码后 `is_async` 还是真、挂起点还在原处、解出来的 `Unit` 换个新 `Vm`
+/// **照样能跑**（不是只有字节对得上、跑起来才炸）。
+#[test]
+fn image_carries_async_shape() {
+    let src = r#"
+use std::time;
+
+async fn inner(x: int) -> int {
+    return x + 1;
+}
+
+async fn outer(n: int) -> int {
+    let keep = n * 10;
+    await time::sleep(1);
+    let got = await inner(n);
+    return keep + got;
+}
+
+async fn main() -> int {
+    return await outer(4);
+}
+
+fn plain(n: int) -> int {
+    return n * 2;
+}
+"#;
+    let unit = unit_of(src);
+    let bytes = rua::bytecode::image::encode(&unit);
+    let back = rua::bytecode::image::decode(&bytes).expect("解不回来");
+
+    let find = |u: &rua::Unit, name: &str| {
+        u.functions
+            .iter()
+            .position(|f| f.name.ends_with(name))
+            .unwrap_or_else(|| panic!("找不到 {name}"))
+    };
+
+    let o = find(&back, "outer");
+    let f = &back.functions[o];
+    assert!(f.is_async, "`outer` 过一趟镜像该还是 async");
+    assert_eq!(f.suspend.len(), 2, "`outer` 有两条 `await`");
+    assert!(
+        f.suspend.iter().all(|p| back.functions[o]
+            .code
+            .get(p.ip as usize)
+            .is_some_and(|i| matches!(i.op, Op::Await))),
+        "每个挂起点都该指着一条 `Await`"
+    );
+
+    let p = find(&back, "plain");
+    assert!(!back.functions[p].is_async, "同步函数不该被标成 async");
+    assert!(back.functions[p].suspend.is_empty());
+
+    // 真的跑一遍：描述符对了但恢复路径错了的话，这里会挂。
+    // 再解一份而不是复用 `back`：`attach_unit` 要 `Arc`，而上面那些断言
+    // 借的是解码结果里的字段。
+    let run_unit = std::sync::Arc::new(rua::bytecode::image::decode(&bytes).expect("再解一次"));
+    let mut vm = Vm::new();
+    rua::std::install(&mut vm);
+    vm.attach_unit(std::sync::Arc::clone(&run_unit));
+    let out = call(&mut vm, &run_unit, "main::main", Vec::new());
+    assert_eq!(int_of(&out.expect("跑挂了")), 45, "4*10 + (4+1)");
+}

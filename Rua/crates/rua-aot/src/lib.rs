@@ -294,6 +294,11 @@ fn main() {
 
     let mut vm = rua::Vm::new();
     rua::std::install(&mut vm);
+    // **必须交底**：含 `await` 的入口当协程推（`run_coro` 要一份 `Arc<Unit>`
+    // 才能开窗口），`std.thread` 的 worker 也要一份自己持得住的。少了这一句，
+    // 异步程序在 AOT 产物里一跑就报"推协程前要先把 unit 装进来"——
+    // 而解释器路径（`rua run`）一直是装了的，所以只在 AOT 这边露头。
+    vm.attach_unit(Arc::clone(&unit));
     // SAFETY：表是本次链接进来的产物，里头每一项都是同一份镜像编出来的
     // `(vm, base, func) -> u64`。
     unsafe { vm.install_natives(&raw const rua_aot_table as *const usize) };

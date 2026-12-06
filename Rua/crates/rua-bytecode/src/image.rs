@@ -31,7 +31,9 @@
 //! （各段都是 `u32 n` + 定长条目）
 //!
 //! function = `name str | params u8 | frame_slots u16 | code | consts | lines |
-//! type_meta | profile`
+//! type_meta | profile | is_async u8 | suspend`
+//!
+//! suspend = `u32 n, n × (ip u32 | state u32 | u32 k | k × u16 槽号)`（v2 起）
 //!
 //! # 刻意不写的东西
 //!
@@ -52,6 +54,7 @@ use rua_core::value::{FuncRef, Kind, TypeId};
 
 use crate::builtin::{Builtin, decode_callee, host_index, is_host};
 use crate::instr::Instr;
+use crate::liveness::SuspendPoint;
 use crate::op::{self, Op};
 use crate::pool::{Const, ConstantPool};
 use crate::profile::ProfileSlot;
@@ -60,7 +63,7 @@ use crate::unit::{Function, LineEntry, SlotType, Unit};
 /// 镜像魔数。
 pub const MAGIC: [u8; 4] = *b"RUAB";
 /// 格式版本。**改格式必须加一**，解码按版本号决定怎么读。
-pub const VERSION: u16 = 1;
+pub const VERSION: u16 = 2;
 
 /// 反序列化失败。
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -240,6 +243,22 @@ impl Writer {
                 self.u32(c);
             }
             self.u32(p.target);
+        }
+
+        // v2：`is_async` + 挂起点描述符（ADR-067 §12）。
+        //
+        // 描述符本来能从代码重算（v1 就是这么活的），写进去是**为了让编译期
+        // 拿到它**：AOT 要按这张表把 `await` 点降成状态机的恢复入口，
+        // 运行期现算意味着编译期无从下手。
+        self.u8(f.is_async as u8);
+        self.u32(f.suspend.len() as u32);
+        for p in &f.suspend {
+            self.u32(p.ip);
+            self.u32(p.state);
+            self.u32(p.live.len() as u32);
+            for s in &p.live {
+                self.u16(*s);
+            }
         }
     }
 }
@@ -738,6 +757,43 @@ impl<'a> Reader<'a> {
             profile.push(ProfileSlot { counts, target });
         }
 
+        // v2：`is_async` + 挂起点描述符。ip 必须真的指着一条 `Op::Await`，
+        // 否则"醒来重跑的那条指令"跟描述符对不上，恢复出来的现场是错的。
+        let is_async = self.u8()? != 0;
+        let n = self.u32()? as usize;
+        let mut suspend = Vec::with_capacity(n.min(1 << 16));
+        for _ in 0..n {
+            let ip = self.u32()?;
+            let state = self.u32()?;
+            let k = self.u32()? as usize;
+            let mut live = Vec::with_capacity(k.min(1 << 16));
+            for _ in 0..k {
+                let s = self.u16()?;
+                if s as usize >= frame_slots.max(1) as usize {
+                    return Err(ImageError::new(format!(
+                        "{name} 的挂起点指向槽 {s}，帧只有 {frame_slots} 格"
+                    )));
+                }
+                live.push(s);
+            }
+            match code.get(ip as usize) {
+                Some(i) if i.op == Op::Await => {}
+                _ => {
+                    return Err(ImageError::new(format!(
+                        "{name} 的挂起点 ip={ip} 不是一条 `Await`，镜像坏了"
+                    )));
+                }
+            }
+            suspend.push(SuspendPoint { ip, state, live });
+        }
+        // 反向的一致性：有挂起点就一定是 `async fn`。反过来不成立 ——
+        // 一个 `async fn` 可以一条 `await` 都没有（那它不会真挂起）。
+        if !is_async && !suspend.is_empty() {
+            return Err(ImageError::new(format!(
+                "{name} 有挂起点却不是 `async fn`，镜像坏了"
+            )));
+        }
+
         let _ = symbols;
         Ok(Function {
             name,
@@ -748,8 +804,8 @@ impl<'a> Reader<'a> {
             lines,
             type_meta,
             profile,
-            // 镜像里还没有这段（不升格式版本）：VM 见到空就现算兜底。
-            suspend: Vec::new(),
+            is_async,
+            suspend,
         })
     }
 }
@@ -811,6 +867,7 @@ mod tests {
                 checked_at: 3,
             }],
             profile: Vec::new(),
+            is_async: true,
             suspend: Vec::new(),
         };
         Unit {
