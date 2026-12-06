@@ -907,6 +907,19 @@ impl Analyzer<'_> {
                     }
                     let mut fields: Vec<FieldInfo> = Vec::new();
                     for f in &s.fields {
+                        // `c_ptr` / `c_string` 不是能存值的类型（ADR-073）：一个字段
+                        // 只有一个 kind，而这两个位置同时收 `int` 和 `bytes`
+                        // （`string` 和 `bytes`），GC 没法按字段名决定该扫哪个堆。
+                        // 要让 C 拿到字段地址，用 `int` 存 `b.at(off)` 的结果。
+                        if f.ty.name == "c_ptr" || f.ty.name == "c_string" {
+                            self.error(
+                                format!(
+                                    "struct `{}` 的字段 `{}` 不能是 `{}`：它同时收两种值，字段描述符只能记一种，GC 会扫错堆；要地址就存 `int`",
+                                    s.name, f.name, f.ty.name
+                                ),
+                                f.span,
+                            );
+                        }
                         if fields.iter().any(|x| x.name == f.name) {
                             self.error(
                                 format!("struct `{}` 的字段 `{}` 重复定义", s.name, f.name),

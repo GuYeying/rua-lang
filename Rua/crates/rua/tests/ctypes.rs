@@ -527,3 +527,46 @@ fn main() {
     let e = run(src).expect_err("同名不同形状要报");
     assert!(e.contains("已经定义过"), "{e}");
 }
+// ── 断言与真类型（ADR-073）─────────────────────────────────────────
+
+#[test]
+fn c_ptr_and_c_string_have_no_runtime_form() {
+    // `as c_ptr`：这不是"断言"，因为 `c_ptr` 本身没有判别值（`int | bytes`）。
+    let e = diagnostics(
+        "use std::ctypes;\nfn main() {\n    let b = ctypes::buffer(8);\n    let p = b as c_ptr;\n}\n",
+    );
+    assert!(e.iter().any(|m| m.contains("没有意义")), "{e:?}");
+
+    // 也不能做字段类型：描述符一个字段只有一种 kind，GC 会扫错堆。
+    let e = diagnostics("use std::ctypes;\nstruct S {\n    p: c_ptr,\n}\nfn main() {}\n");
+    assert!(e.iter().any(|m| m.contains("GC 会扫错堆")), "{e:?}");
+}
+
+#[test]
+fn c_function_is_its_own_type_not_function() {
+    // 静态已知时 `as` 必失败：`compatible` 说这两者互不相容。
+    let e = diagnostics(
+        "use std::ctypes;\nfn main() {\n    let g: c_function(c_int) -> c_int = ctypes::symbol(0, \"abs\", \"i32(i32)\");\n    let x = g as function;\n}\n",
+    );
+    assert!(e.iter().any(|m| m.contains("`as` 一定失败")), "{e:?}");
+
+    let src = format!(
+        r#"
+use std::ctypes;
+
+fn main() {{
+    let h = ctypes::load("{lib}") as int;
+    let f = ctypes::symbol(h, "abs", "i32(i32)");
+    // `any` 断言成 `c_function(...)`：唯一的合法路径
+    let g = f as c_function(c_int) -> c_int;
+    print(g(-7));
+    // `any` 断言成 `function`：运行期必假（CFunc 的 kind 是 12，不是 9）
+    let x = f as function;
+    return;
+}}
+"#,
+        lib = libc_name()
+    );
+    let e = run(&src).expect_err("C 函数不是 function");
+    assert!(e.contains("不是 function"), "{e}");
+}

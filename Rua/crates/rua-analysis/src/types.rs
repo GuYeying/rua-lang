@@ -85,6 +85,17 @@ pub enum Ty {
     /// 函数值。`None` 只知道"这是个函数"（`f: function`）；`Some` 表示形状
     /// 也参与检查（`f: function(int) -> int`，ADR-020）。
     Func(Option<Box<FnTy>>),
+    /// 外部（C）函数指针（ADR-069 / ADR-073）。
+    ///
+    /// 为什么不塞进 `Func(Some)` 再加一个"是不是 extern"的位：`as` 要一个
+    /// 运行期判别号，而值是 `Kind::CFunc`（12）。挤在 `Ty::Func` 里就给不出
+    /// 属于 extern 的号 —— 只能在两个断言函数里各写一条"`CFunc` 也算
+    /// `function`"的特例，那还让 `f as function` 为真，与 `compatible` 的
+    /// "extern 与普通函数互斥"自相矛盾。
+    ///
+    /// `None` = 裸 `c_function`（只知道"是个 C 函数指针"）；`Some` 带形状，
+    /// 调用点按形状查实参。
+    CFunc(Option<Box<FnTy>>),
     Type,
     /// 用户定义的 struct / enum / 外部类型名。
     Named(String),
@@ -107,15 +118,6 @@ pub struct FnTy {
     /// `async fn`（ADR-067）：调用点给的是 `Future<ret>`，不是 `ret`。
     /// 函数体里 `return` 仍按 `ret` 查 —— 这一位只作用于调用点。
     pub is_async: bool,
-    /// `c_function(...)`（ADR-069）：这是个 C 函数指针，按外部调用约定进。
-    ///
-    /// 与 Rua 函数值的差别不在"能不能调"（调用语法一样），而在三处：
-    ///
-    /// 1. 不给"一边没形状就放行"开后门 —— `f: function` 可能被交给
-    ///    `thread::spawn`，而 C 指针过不了 `Wire`；
-    /// 2. 不能 `await`：`await` 要的是 `Future`，C 调用是同步进同步出；
-    /// 3. 参数类型名按 C 的宽度解释（`c_int` 是 32 位，`c_long` 随平台）。
-    pub is_extern: bool,
 }
 
 impl FnTy {
@@ -126,8 +128,6 @@ impl FnTy {
     ) -> FnTy {
         FnTy {
             is_async: sig.is_async,
-            // 声明出来的函数都是 Rua 函数：C 指针只能从 `ctypes::symbol` 拿到。
-            is_extern: false,
             params: sig
                 .params
                 .iter()
@@ -171,7 +171,7 @@ impl Ty {
             "object" => Ty::Object,
             "function" => Ty::Func(None),
             // 只写了 `c_function` 没写形状：只知道"这是个 C 函数指针"。
-            "c_function" => Ty::Func(None),
+            "c_function" => Ty::CFunc(None),
             // C 标量名（ADR-069）：只该出现在 `c_function(...)` 的参数/返回位置，
             // 静态检查时塌到 Rua 自己的标量上 —— 宽度由名字本身表达，运行期
             // 按名字取值（`c_int` 取低 32 位并查越界）。
@@ -182,6 +182,17 @@ impl Ty {
             "c_ptr" => Ty::CPtr,
             "c_void" => Ty::None,
             _ => Ty::Named(name.to_string()),
+        }
+    }
+
+    /// `function(...)` / `c_function(...)` 的形状显示（诊断用）。
+    fn fn_shape(head: &str, s: &FnTy) -> String {
+        let ps: Vec<String> = s.params.iter().map(|t| t.display()).collect();
+        // 返回类型没标注就不写 `->`，免得诊断里出现 "-> 动态"
+        if *s.ret == Ty::Dynamic {
+            format!("{head}({})", ps.join(", "))
+        } else {
+            format!("{head}({}) -> {}", ps.join(", "), s.ret.display())
         }
     }
 
@@ -219,16 +230,9 @@ impl Ty {
             Ty::DictOf(k, v) => format!("dict<{}, {}>", k.display(), v.display()),
             Ty::Object => "object".into(),
             Ty::Func(None) => "function".into(),
-            Ty::Func(Some(s)) => {
-                let ps: Vec<String> = s.params.iter().map(|t| t.display()).collect();
-                let head = if s.is_extern { "c_function" } else { "function" };
-                // 返回类型没标注就不写 `->`，免得诊断里出现 "-> 动态"
-                if *s.ret == Ty::Dynamic {
-                    format!("{head}({})", ps.join(", "))
-                } else {
-                    format!("{head}({}) -> {}", ps.join(", "), s.ret.display())
-                }
-            }
+            Ty::Func(Some(s)) => Self::fn_shape("function", s),
+            Ty::CFunc(None) => "c_function".into(),
+            Ty::CFunc(Some(s)) => Self::fn_shape("c_function", s),
             Ty::Type => "type".into(),
             Ty::Named(n) => last_seg(n).to_string(),
             Ty::Dynamic => "动态".into(),
@@ -259,6 +263,9 @@ impl Ty {
             Ty::DictOf(_, _) => BUILTIN + 8,
             Ty::Object => BUILTIN + 9,
             Ty::Func(_) => BUILTIN + 10,
+            // `c_function(...)`（ADR-069 / ADR-073）：`0x101 + Kind::CFunc(12)`。
+            // 带不带形状是同一类值，号一样 —— 形状只影响调用点的静态检查。
+            Ty::CFunc(_) => BUILTIN + 13,
             Ty::Type => BUILTIN + 11,
             // `Future<T>` 运行期就是一个句柄，与 `array<int>` 同理：断言只看
             // "是不是句柄"。它**必须**有自己的号 —— 落进下面的 `_ => 0` 就是
@@ -273,10 +280,16 @@ impl Ty {
             Ty::Bytes => BUILTIN + 14,
             // `layout`（ADR-072）：`0x101 + Kind::Layout(14)`。
             Ty::Layout => BUILTIN + 15,
-            // `c_ptr` / `c_string` 没有自己的运行期判别值：它们只是"这个位置
-            // 允许哪几种值"的静态说法，值是 `int` / `string` / `bytes`。
-            Ty::CPtr => BUILTIN + 3,
-            Ty::CStr => BUILTIN + 6,
+            // `c_ptr` / `c_string` **没有**运行期判别值（ADR-073）：它们是"这个
+            // 位置收哪几种值"的说法，值是 `int` / `string` / `bytes`。以前这里
+            // 借 `int`（+3）和 `string`（+6）的号，结果 `buf as c_ptr` 拿 int 的
+            // 号去比一块 `bytes`，必然失败 —— 而 `compatible` 刚说 `bytes` 就是
+            // 合法的 `c_ptr`。现在 `as` 与字段类型在检查层就拒了，走到这里是
+            // 内部有别的路把它们当成了值的类型。
+            Ty::CPtr | Ty::CStr => {
+                debug_assert!(false, "`c_ptr` / `c_string` 没有运行期判别值");
+                0
+            }
             // `never` 没有运行期值，不存在"它是什么类型"的问题。
             Ty::Never => 0,
             _ => 0,
@@ -338,22 +351,24 @@ impl Ty {
             (Ty::DictOf(k1, v1), Ty::DictOf(k2, v2)) => {
                 k1.compatible(k2) && v1.compatible(v2)
             }
-            // 函数：一边没写形状就放行（`f: function` 只要求"是函数"）。
-            // 两边都有形状就按位置比 —— 参数少一个、类型不对都算不兼容。
-            // C 函数指针不给"一边没形状就放行"开后门（ADR-069）：`f: function`
-            // 可能被交给 `thread::spawn`，C 指针过不了 `Wire`。
-            (Ty::Func(Some(s)), Ty::Func(None)) | (Ty::Func(None), Ty::Func(Some(s)))
-                if s.is_extern =>
-            {
-                false
-            }
-            (Ty::Func(_), Ty::Func(None)) | (Ty::Func(None), Ty::Func(_)) => true,
+            // 函数：两边都有形状就按位置比 —— 参数少一个、类型不对都算不兼容；
+            // 一边没形状（`f: function`）就放行，它只要求"是函数"。
             (Ty::Func(Some(a)), Ty::Func(Some(b))) => {
-                a.is_extern == b.is_extern
-                    && a.params.len() == b.params.len()
+                a.params.len() == b.params.len()
                     && a.params.iter().zip(&b.params).all(|(x, y)| x.compatible(y))
                     && a.ret.compatible(&b.ret)
             }
+            (Ty::Func(_), Ty::Func(None)) | (Ty::Func(None), Ty::Func(_)) => true,
+            // C 函数指针不给"一边没形状就放行"开后门（ADR-069 §4）：`f: function`
+            // 可能被交给 `thread::spawn`（C 指针过不了 `Wire`），也可能被当成
+            // 回调交给 `array.sort`（那是 Rua 调用，不是机器码调用）。
+            (Ty::CFunc(Some(a)), Ty::CFunc(Some(b))) => {
+                a.params.len() == b.params.len()
+                    && a.params.iter().zip(&b.params).all(|(x, y)| x.compatible(y))
+                    && a.ret.compatible(&b.ret)
+            }
+            (Ty::CFunc(_), Ty::CFunc(_)) => false,
+            // `function` 与 `c_function` 互不相容 —— 落到 `_ => false`。
             // C 指针位置（ADR-071）：收 `bytes` 缓冲，也收 `int` 裸地址
             // （`ptr` 位置本来就允许脚本递一个数字进去）。
             (Ty::CPtr, Ty::Bytes) | (Ty::Bytes, Ty::CPtr) => true,
@@ -408,16 +423,20 @@ impl TyRef {
     pub fn from_ref(r: &TypeRef) -> Self {
         let ty = if let Some(sig) = &r.fn_sig {
             // `function(int) -> int` 的形状是真契约（ADR-020）；
-            // `c_function(...)` 同一套形状，只是进出方式不同（ADR-069）。
-            Ty::Func(Some(Box::new(FnTy {
+            // `c_function(...)` 同一套形状，只是值是机器码地址（ADR-069）。
+            let ft = Box::new(FnTy {
                 is_async: false,
-                is_extern: r.name == "c_function",
                 params: sig.params.iter().map(|p| TyRef::from_ref(p).ty).collect(),
                 ret: Box::new(match &sig.ret {
                     Some(t) => TyRef::from_ref(t).ty,
                     None => Ty::Dynamic,
                 }),
-            })))
+            });
+            if r.name == "c_function" {
+                Ty::CFunc(Some(ft))
+            } else {
+                Ty::Func(Some(ft))
+            }
         } else if r.is_dyn {
             // `dyn Shape`：以前这里抹成 `Object`，把 trait 身份丢了。
             // 保留名字后，`array<dyn Shape>` 才有意义，静态检查也能回答
@@ -470,9 +489,9 @@ impl TyRef {
             }
         }
         let ty = if let Some(sig) = &r.fn_sig {
-            Ty::Func(Some(Box::new(FnTy {
+            // 与 `from_ref` 同一条：形状一样，只有变体不同（ADR-020 / 069）。
+            let ft = Box::new(FnTy {
                 is_async: false,
-                is_extern: r.name == "c_function",
                 params: sig
                     .params
                     .iter()
@@ -482,7 +501,12 @@ impl TyRef {
                     Some(t) => Self::resolve_depth(t, aliases, depth + 1).ty,
                     None => Ty::Dynamic,
                 }),
-            })))
+            });
+            if r.name == "c_function" {
+                Ty::CFunc(Some(ft))
+            } else {
+                Ty::Func(Some(ft))
+            }
         } else if r.is_dyn {
             Ty::Named(r.name.clone())
         } else if r.name == "array" && r.args.len() == 1 {
@@ -1862,7 +1886,13 @@ impl FnScope<'_, '_> {
                 let name = p.last();
                 // 局部变量里的函数值：`let f = |x| x + 1; f(1)` —— 形状是有的，
                 // 就按形状查实参、取返回，别再当动态。
-                if let Ty::Func(Some(ft)) = &self.lookup(name).ty {
+                // `c_function(...)` 同一套（ADR-069）：形状与调用点的检查一模一样，
+                // 真伪由 `ctypes::symbol` 的签名串在调的那一刻负责。
+                let local_ft = match &self.lookup(name).ty {
+                    Ty::Func(Some(ft)) | Ty::CFunc(Some(ft)) => Some(ft.clone()),
+                    _ => None,
+                };
+                if let Some(ft) = local_ft {
                     if ft.params.len() != args.len() {
                         self.owner.error(
                             format!(
@@ -2308,7 +2338,6 @@ impl FnScope<'_, '_> {
                 // 形状能给出参数，返回类型取函数体的推导结果
                 let ft = FnTy {
                     is_async: false,
-                    is_extern: false,
                     params: params
                         .iter()
                         .map(|p| self.resolve_opt(&p.ty).ty)
@@ -2856,6 +2885,19 @@ impl FnScope<'_, '_> {
     /// 但静态类型已经确定时，`as` 只有两种结局：恒真（冗余）或恒假（必然 panic）。
     /// 后者是目标写错了，丢到运行期等于把 bug 推迟到别处。
     fn cast_check(&mut self, got: &TyRef, want: &TyRef, span: Span) {
+        // `c_ptr` / `c_string` 没有运行期形态（ADR-073）：它们说的是"这个位置
+        // 收哪几种值"（`int|bytes` / `string|bytes`），而 `as` 问的是"这个值
+        // 当下是哪种类型"—— 一个判别号表达不了联合。给地址用 `buf.at(off)`。
+        if matches!(want.ty, Ty::CPtr | Ty::CStr) {
+            self.owner.error(
+                format!(
+                    "`as {}` 没有意义：它只在 `c_function(...)` 的参数与返回位置生效，不是运行期类型；要地址用 `buf.at(off)`",
+                    want.ty.display()
+                ),
+                span,
+            );
+            return;
+        }
         // 不知道 —— 这正是 `as` 存在的理由
         if got.ty == Ty::Dynamic || want.ty == Ty::Dynamic {
             return;
@@ -3024,9 +3066,7 @@ impl FnScope<'_, '_> {
         // `let f: c_function(...) = ctypes::symbol(...)` 这句里的 `any` 必须
         // 放行 —— 否则每个调用点都得补一句 `as`，而那句 `as` 只是把同一份
         // 类型抄第二遍。真正的防线在调用点：签名与实参不符在调的那一刻报。
-        if got.ty == Ty::Dynamic
-            && matches!(&want.ty, Ty::Func(Some(s)) if s.is_extern)
-        {
+        if got.ty == Ty::Dynamic && matches!(&want.ty, Ty::CFunc(_)) {
             return;
         }
         // 实际推不出类型：不再静默放行。界限在于"未知要走到确定接口，

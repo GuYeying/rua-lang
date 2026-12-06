@@ -2161,28 +2161,34 @@ impl Vm {
         }
     }
 
+    /// "这个值当下是不是 `type_id` 这个类型"（ADR-073）。
+    ///
+    /// `as`（`Op::CheckType`，失败要报错）与 `match`（`Op::IsType`，只回答
+    /// 是/不是）都走这一处。以前两边各写一遍特例，加一个静态号要改两处，
+    /// 漏一处就是两个断言对同一个值给出不同答案 —— 那条"`CFunc` 也算
+    /// `function`"的特例就是这么来的，它让 `f as function` 为真，与
+    /// `compatible` 的"extern 与普通函数互斥"直接对立。
+    fn is_of_type(&self, v: &Value, type_id: u32) -> bool {
+        // 用户类型（struct / enum）的编号是 `Unit.types` 的下标，与内建段不重叠。
+        if let Value::Object(g) = v {
+            return self
+                .objects
+                .get(*g)
+                .is_some_and(|o| o.desc.type_id.0 == type_id);
+        }
+        // `0x105` 是 `number`（`Ty::type_id()` 的 `BUILTIN + 5`）。它是**纯静态
+        // 标注**：没有任何值带 `Kind::Number`（ADR-015），运行期只可能是 `Int`
+        // 或 `Float`，所以这里特判一次，下面那条公式不再适用。
+        // 内建段的静态号只有它一个 —— `c_ptr` / `c_string` 没有号（ADR-073）。
+        (type_id == 0x105 && matches!(v, Value::Int(_) | Value::Float(_)))
+            // 内建类型的编号住在 `0x100` 段：`0x101 + Kind`，与 `Ty::type_id()`
+            // 同一套。`c_function(...)` 因此自动对上 `Kind::CFunc`，不再要特例。
+            || 0x101 + v.kind() as u32 == type_id
+    }
+
     #[inline(never)]
     fn op_is_type(&mut self, a: usize, b: usize, type_id: u32) {
-        let ok = match self.stack[b] {
-            Value::Object(g) => self
-                .objects
-                .get(g)
-                .is_some_and(|o| o.desc.type_id.0 == type_id),
-            // `0x105` 是 `number`（`Ty::type_id()` 的 `BUILTIN + 5`）。它现在是
-            // **纯静态标注**：没有任何值带 `Kind::Number`（ADR-015），运行期只
-            // 可能是 `Int` 或 `Float`，所以这里特判一次，下面那条公式不再适用。
-            _ if type_id == 0x105 => matches!(self.stack[b], Value::Int(_) | Value::Float(_)),
-            // 内建类型的编号住在 `0x100` 段（`0x101 + Kind as u32`，与
-            // `Ty::type_id()` 同一套），用户类型的编号是 `Unit.types` 的下标
-            // （从 0 起）。两段不重叠，`x as int` 才不会把某个 struct 认成整数。
-            // 外部函数指针（ADR-070）与普通函数值是同一个静态类型槽
-            // （`Ty::Func` 的编号不区分 extern），所以 `as c_function(...)`
-            // 断言也得认它 —— 否则 `any` 断言成本地函数只能走注释那一句。
-            ref v if matches!(v, Value::CFunc(_)) => {
-                type_id == 0x101 + Kind::Func as u32 || type_id == 0x101 + Kind::CFunc as u32
-            }
-            ref v => 0x101 + v.kind() as u32 == type_id,
-        };
+        let ok = self.is_of_type(&self.stack[b], type_id);
         self.stack[a] = Value::Bool(ok);
     }
 
@@ -2579,20 +2585,7 @@ impl Vm {
         ip: usize,
     ) -> Result<(), RuaError> {
         let v = &self.stack[slot];
-        // `number`（`0x105`）是纯静态标注，运行期只可能是 int / float
-        let ok = match *v {
-            Value::Object(g) => self
-                .objects
-                .get(g)
-                .is_some_and(|o| o.desc.type_id.0 == type_id),
-            _ => {
-                (type_id == 0x105 && matches!(v, Value::Int(_) | Value::Float(_)))
-                    || 0x101 + v.kind() as u32 == type_id
-                    // 外部函数指针与普通函数值同占 `function` 那个编号
-                    // （`Ty::Func` 不区分 extern，ADR-070）。
-                    || (matches!(v, Value::CFunc(_)) && type_id == 0x101 + Kind::Func as u32)
-            }
-        };
+        let ok = self.is_of_type(v, type_id);
         if ok {
             return Ok(());
         }

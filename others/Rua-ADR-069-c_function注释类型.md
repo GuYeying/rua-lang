@@ -1,6 +1,9 @@
 # Rua ADR-069：`c_function(...)` 注释类型 —— C 函数指针怎么进类型系统
 
 > 状态：已实现（类型层；运行期见 ADR-070，缓冲区见 ADR-071）
+> 修订：类型层由 [ADR-073](Rua-ADR-073-断言与真类型.md) 改形 —— `c_function(...)` 独立成
+> `Ty::CFunc`，号 `0x10d`，`FnTy.is_extern` 已删除（原因见 073 §2：它让
+> `f as function` 为真，与本文 §4 的"互不相容"冲突）。
 > 日期：2026-12-06
 > 关联：ADR-020（函数类型形状）、ADR-065（`Wire`）、ADR-066（线程池）、`ctypes-model.md`
 
