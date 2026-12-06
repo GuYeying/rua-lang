@@ -359,6 +359,11 @@ extern "C" fn h_call(
     aux: u64,
 ) -> u64 {
     let vm = unsafe { vm_of(p) };
+    // 调用是安全点：`gc_pending` 在这里处理掉，生成端就不用先单独调一次
+    // `rua_h_gccheck`（每次调用省一道 Rust 门，保证一样）。
+    if vm.gc_pending {
+        vm.collect();
+    }
     let unit = unsafe { unit_of(vm) };
     let f = &unit.functions[func as usize];
     let frame_base = base as usize;
@@ -424,6 +429,10 @@ extern "C" fn h_call_dyn(
     _: u64,
 ) -> u64 {
     let vm = unsafe { vm_of(p) };
+    // 同上：安全点收进 helper。
+    if vm.gc_pending {
+        vm.collect();
+    }
     let unit = unsafe { unit_of(vm) };
     let mut f = std::sync::Arc::clone(&unit.functions[func as usize]);
     let mut ipv = ip as usize;
@@ -924,6 +933,10 @@ extern "C" fn h_call_method(
     aux: u64,
 ) -> u64 {
     let vm = unsafe { vm_of(p) };
+    // 同上：安全点收进 helper。
+    if vm.gc_pending {
+        vm.collect();
+    }
     let unit = unsafe { unit_of(vm) };
     let f = &unit.functions[func as usize];
     let frame_base = base as usize;

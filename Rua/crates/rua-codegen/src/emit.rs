@@ -769,8 +769,9 @@ pub fn emit<M: Module>(
                 }
 
                 Op::Call | Op::CallDyn => {
-                    // 调用会分配、也可能跑脚本 → 先摸一次安全点。
-                    let _ = hcall!("rua_h_gccheck", ip_after, 0, 0, 0, 0);
+                    // 调用会分配、也可能跑脚本 —— 安全点由 helper 自己摸（`h_call`
+                    // 进门第一件事就是处理 `gc_pending`）。以前这里先单独调一次
+                    // `rua_h_gccheck`，等于每次调用多穿一道 Rust 门，而保证完全相同。
                     let st = if instr.op == Op::Call {
                         hcall_alloc!("rua_h_call", ip_after, a, bb, 0, aux)
                     } else {
@@ -863,7 +864,7 @@ pub fn emit<M: Module>(
                     check!(st, next);
                 }
                 Op::CallMethodDyn => {
-                    let _ = hcall!("rua_h_gccheck", ip_after, 0, 0, 0, 0);
+                    // 同 `Call`：安全点在 helper 里，别在热路径上多穿一道门。
                     let st = hcall_alloc!("rua_h_call_method", ip_after, a, bb, 0, aux);
                     check!(st, next);
                 }
