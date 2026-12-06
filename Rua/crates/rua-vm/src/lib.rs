@@ -950,6 +950,15 @@ impl Vm {
                 }
 
                 Op::ToString => self.op_to_string(unit, r!(a), r!(b)),
+                // `await`（ADR-067 B3）：已完成的 Future 直接取值。
+                // 未完成**报错不阻塞** —— 阻塞会把单线程 executor 自己卡死；
+                // 挂起要等 C 阶段的就绪队列，在那之前 `thread::join` 才是等的办法。
+                Op::Await => {
+                    let v = self.stack[r!(b)].clone();
+                    let w = self.job_take(&v)?;
+                    let val = self.from_wire(&w)?;
+                    self.stack[r!(a)] = val;
+                }
 
                 Op::IsType => {
                     self.op_is_type(r!(a), r!(b), aux);

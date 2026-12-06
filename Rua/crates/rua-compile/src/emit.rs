@@ -1610,11 +1610,11 @@ impl<'a> FnCompiler<'a> {
         match &e.kind {
             // ADR-067 的 B1 只做到"能解析、能静态检查"，还没有 `Op::Await`：
             // 这里明确报错，而不是把它当普通表达式静默编过去。
+            // `await`（ADR-067 B3）：操作数编进一个槽，再交给 `Op::Await`。
+            // 挂起尚未实现 —— 现在只支持"已经完成的 Future"，未完成的由 VM 报错。
             ExprKind::Await(inner) => {
-                let _ = inner;
-                return Err(CompileError::new(
-                    "`await` 还不能执行：协程挂起在 ADR-067 的 B3 落地",
-                ));
+                let src = self.expr(inner)?;
+                self.emit(Instr::new(Op::Await, dst, src, 0, 0), e.span);
             }
             ExprKind::Int(v) => self.load_const(dst, Const::Int(*v), e.span),
             ExprKind::Float(v) => self.load_const(dst, Const::Float(*v), e.span),
