@@ -134,3 +134,40 @@ async fn main() {
 **顺带一个未决口子**：若这套降低做在**字节码层**而不是 codegen 里，解释器也能用同一份产物，
 那就等于把 §3 的 stackful 换成 stackless，两套实现并一套。现在不换（stackful 在解释器里
 几乎零成本：存窗口就是 memcpy 一段切片），等 AOT-async 真要动手时，有真实代码可量再决定。
+## 10. B3 现状：驱动能跑通，挂起还没有
+
+`async fn` 的调用现在**只建协程**（`Op::CallAsync` 把函数下标和实参塞进
+`Vm.coros`，返回一个 `Value::Future` 句柄），函数体一行都不执行。跑到
+`await` 时才驱动 —— 由 `Vm::await_value` 分派：
+
+- 协程句柄、状态是 `New` / `Suspended` → 驱动它；
+- 协程句柄、状态是 `Done` → 直接取（`await` 幂等）；
+- 线程池任务 `Pending` → 报错，**不阻塞**（单线程 executor 自己等自己 = 死锁，
+  要等去 `thread::join`）；
+- `MakeFuture` 造出的已完成 Future → 只差一次拆包。
+
+驱动本身是**跑到完**，不是跑到挂起：`CoroState::Suspended` 这个状态目前没有
+任何一条代码路径会写进去。所以现在拿到的是"惰性 + 递归嵌套"，还没有并发收益 ——
+两个协程轮转要等 C 阶段就绪队列。
+
+**踩过的三个坑（都已修，别走回头路）：**
+
+1. **`Vm::run` 不能重入。** 它假定自己从空栈空帧起手（`stack.clear()`、
+   `frames.clear()`），在解释器循环里调它就等于把调用者的帧抹掉，下一轮
+   `frames.last()` 直接撞"至少一帧"。驱动必须用 `run_nested` ——
+   它不清栈不清帧，把被调函数跑在**当前执行流之上**，外层局部变量仍是 GC 的根。
+2. **`CallAsync` 的 `argc` 是 `b` 本身，不是 `r!(b)`。** 实参个数不是槽号，
+   加 `frame_base` 会读到窗口外面（`index out of bounds`），而且只在嵌套调用时
+   才炸（顶层 `frame_base == 0`，看起来一切正常）。
+3. **协程体的 `Return` 已经过 `MakeFuture`。** 所以驱动拿到的返回值通常是一个
+   **已完成的 Future**，要掏它的结果，不能再 `to_wire` 包一层 —— 否则
+   `await f()` 得到 `Future<Future<T>>`，运行期报"这个值不能跨线程"。
+
+**留给下一步的（都是硬缺口，不是收尾）：**
+
+- `CoroState::Suspended` 没有生产者：真正的"跑一行/跑到挂起"驱动入口还不存在，
+  需要给 `execute` 一个"跨过某帧就停"的边界（`Coroutine.frames` 目前只写不读）；
+- `Vm.coros[*].stack` 还没进 `collect()` 根集：协程挂起时它的值会被误收；
+- `job_take` / `job_state` / `join` 碰到协程句柄还在报"先 join"，文案误导，
+  要按 `coro` 分派；
+- 跨模块 / 动态调用拿不到本模块签名，退回同步 `Call`（语义不错，但不惰性）。
