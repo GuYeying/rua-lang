@@ -56,14 +56,6 @@ impl Vm {
             Value::Object(_) => {
                 return Err(cannot("object", "它的方法表挂在创建它的那个 Vm 上"));
             }
-            // 裸地址只在当前进程有效，扔给池线程去调就是拿着别人的地址跑机器码
-            // （ADR-065 / ADR-069）。
-            Value::CFunc(_) => {
-                return Err(cannot(
-                    "c_function",
-                    "外部函数地址只在这个进程里有效，别的线程拿着它没法调",
-                ));
-            }
             Value::Func(_) => {
                 return Err(cannot(
                     "function",
@@ -74,34 +66,6 @@ impl Vm {
                 return Err(cannot("type", "类型身份属于进程级描述表，v1 不做跨 Vm 传播"));
             }
             Value::Future(_) => return Err(cannot("future", "它还没有跨线程的形态")),
-            // 缓冲区是某个堆里的一段内存，不是值（ADR-071）。要跨线程就由调用方
-            // 自己 `write` 成字符串再传 —— 那才是一次明确的拷贝。
-            Value::Bytes(_) => {
-                return Err(cannot(
-                    "bytes",
-                    "它是一块内存，别的线程拿到的是别人家的地址；要跨线程先拷成 string",
-                ));
-            }
-            // 指针指着某块缓冲（ADR-074）：跨线程等于把别人堆里的地址递过去。
-            Value::CPtr(_) => {
-                return Err(cannot(
-                    "c_ptr",
-                    "它指着某块缓冲，别的线程拿到的是别人堆里的位置；要跨线程先拷成 string",
-                ));
-            }
-            // 外部地址（ADR-076）：同一个道理，而且更彻底 —— 那块内存在 C 那边，
-            // 我们连长度都不知道。
-            Value::ExtPtr(_) => {
-                return Err(cannot(
-                    "c_ptr",
-                    "它是 C 那边的地址，别的线程拿到也用不了；要跨线程先把内容拷成 string",
-                ));
-            }
-            // 布局是进程级只读表的下标，跨线程技术上没问题，但这一版没有
-            // "布局在另一个 Vm 里还成立"的保证（两个 Vm 可能跑不同产物）。
-            Value::Layout(_) => {
-                return Err(cannot("layout", "布局表是进程级的只读表，不随值传"));
-            }
         })
     }
 

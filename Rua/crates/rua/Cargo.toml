@@ -17,7 +17,6 @@ std-time = ["rua-std/std-time"]
 io = ["rua-std/io"]
 thread = ["rua-std/thread"]
 # 运行期 FFI 默认**不开**（`doc/05`）：能跳进本机任意动态库。
-ctypes = ["rua-std/ctypes"]
 
 [dependencies]
 rua-core.workspace = true

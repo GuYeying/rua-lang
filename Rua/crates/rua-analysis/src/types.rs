@@ -49,22 +49,6 @@ pub enum Ty {
     Float,
     Number,
     Str,
-    /// 字节缓冲（ADR-071）：`ctypes::buffer(n)` 的类型。
-    ///
-    /// 与 `string` 刻意不通：`buf.read(...)` 才是"当文本读"，赋值不做隐式
-    /// 转换。理由和 `c_int` 那一条同源 —— 能悄悄换一种表示的地方，就一定会
-    /// 有人在没意识到的地方换。
-    Bytes,
-    /// `c_string`：`const char*` 位置，收 `string` / `bytes` / `c_ptr`。
-    ///
-    /// 它**不是值**（ADR-073）：一个参数位置收哪几种"文本的写法"，本身没有
-    /// 判别值，所以不能 `as`、不能做变量标注、不能做字段。
-    CStr,
-    /// `layout`（ADR-072）：`ctypes::layout("Point", [...])` 的类型。
-    ///
-    /// 与 `bytes` 刻意分开：布局是"怎么解释一块内存"，缓冲是"那块内存"，
-    /// 两者混用等于把最常错的一对参数（`lay.get(buf, "x")` 写反）留到运行期。
-    Layout,
     Array,
     Dict,
     /// `array<T>`（ADR-013）。**运行期就是 `array`**，这里只记录元素类型。
@@ -81,16 +65,6 @@ pub enum Ty {
     /// 函数值。`None` 只知道"这是个函数"（`f: function`）；`Some` 表示形状
     /// 也参与检查（`f: function(int) -> int`，ADR-020）。
     Func(Option<Box<FnTy>>),
-    /// 指针（ADR-074）：`c_ptr`。
-    ///
-    /// **一个类型，两个拼写**：无形状写 `c_ptr`（数据指针），带形状写
-    /// `c_function(...)`（代码指针，调用点按形状查实参）。运行期的值也不一样
-    /// —— `c_ptr` 是 `(缓冲, 偏移)`，`c_function` 是登记表下标 —— 但两者都是
-    /// "一个地址"，`as c_ptr` 问的正是这件事。
-    ///
-    /// 为什么形状是属性、不是第二个类型：一个地址不该因为你怎么描述它而变成
-    /// 两种东西；而"能按这个 ABI 跳过去"是**用法**，不是值本身。
-    CPtr(Option<Box<FnTy>>),
     Type,
     /// 用户定义的 struct / enum / 外部类型名。
     Named(String),
@@ -159,29 +133,15 @@ impl Ty {
             "float" => Ty::Float,
             "number" => Ty::Number,
             "string" => Ty::Str,
-            "bytes" => Ty::Bytes,
-            "layout" => Ty::Layout,
             "array" => Ty::Array,
             "dict" => Ty::Dict,
             "object" => Ty::Object,
             "function" => Ty::Func(None),
-            // 裸 `c_function` 与 `c_ptr` 同义（ADR-074）：形状是属性，不是另一个类型。
-            "c_function" => Ty::CPtr(None),
-            // C 标量名（ADR-069）：只该出现在 `c_function(...)` 的参数/返回位置，
-            // 静态检查时塌到 Rua 自己的标量上 —— 宽度由名字本身表达，运行期
-            // 按名字取值（`c_int` 取低 32 位并查越界）。
-            "c_int" | "c_uint" | "c_long" | "c_ulong" | "c_size_t" | "c_char" => Ty::Int,
-            "c_float" | "c_double" => Ty::Float,
-            // 这两个不塌：`c_string` 是位置谓词（收三种来源，ADR-073），
-            // `c_ptr` 是值的类型（ADR-074）。
-            "c_string" => Ty::CStr,
-            "c_ptr" => Ty::CPtr(None),
-            "c_void" => Ty::None,
             _ => Ty::Named(name.to_string()),
         }
     }
 
-    /// `function(...)` / `c_function(...)` 的形状显示（诊断用）。
+    /// `function(...)` 的形状显示（诊断用）。
     fn fn_shape(head: &str, s: &FnTy) -> String {
         let ps: Vec<String> = s.params.iter().map(|t| t.display()).collect();
         // 返回类型没标注就不写 `->`，免得诊断里出现 "-> 动态"
@@ -215,10 +175,6 @@ impl Ty {
             Ty::Float => "float".into(),
             Ty::Number => "number".into(),
             Ty::Str => "string".into(),
-            Ty::Bytes => "bytes".into(),
-            Ty::Layout => "layout".into(),
-            Ty::CPtr(None) => "c_ptr".into(),
-            Ty::CStr => "c_string".into(),
             Ty::Array => "array".into(),
             Ty::Dict => "dict".into(),
             Ty::ArrayOf(t) => format!("array<{}>", t.display()),
@@ -227,8 +183,6 @@ impl Ty {
             Ty::Object => "object".into(),
             Ty::Func(None) => "function".into(),
             Ty::Func(Some(s)) => Self::fn_shape("function", s),
-            // 有形状就印 `c_function(...)` —— 拼写按"有没有形状"分工（ADR-074）。
-            Ty::CPtr(Some(s)) => Self::fn_shape("c_function", s),
             Ty::Type => "type".into(),
             Ty::Named(n) => last_seg(n).to_string(),
             Ty::Dynamic => "动态".into(),
@@ -259,17 +213,6 @@ impl Ty {
             Ty::DictOf(_, _) => BUILTIN + 8,
             Ty::Object => BUILTIN + 9,
             Ty::Func(_) => BUILTIN + 10,
-            // 指针（ADR-074）：一个类型，两个号 —— 号跟着"问的是哪件事"走。
-            //
-            // - 无形状 `c_ptr`：`0x101 + Kind::CPtr(15)` = `0x110`，判定是联合
-            //   （`CPtr | CFunc`）：数据指针与代码指针都是"指针"，这就是
-            //   `as c_ptr` 的全部意义。
-            // - 有形状 `c_function(...)`：`0x101 + Kind::CFunc(12)` = `0x10d`，
-            //   问的是"这是不是能按这个 ABI 调的东西"，数据指针不该通过。
-            //   形状本身不参与判定：宽度名已经塌成 `int`（ADR-069），跟签名串
-            //   比不了；能静态查的实参在调用点已经查过。
-            Ty::CPtr(None) => BUILTIN + 16,
-            Ty::CPtr(Some(_)) => BUILTIN + 13,
             Ty::Type => BUILTIN + 11,
             // `Future<T>` 运行期就是一个句柄，与 `array<int>` 同理：断言只看
             // "是不是句柄"。它**必须**有自己的号 —— 落进下面的 `_ => 0` 就是
@@ -280,20 +223,6 @@ impl Ty {
             // （= `0x10c`）永远不相等。ADR-071 顺手改对：内建编号的公式只有一条，
             // `0x101 + Kind`。
             Ty::Future(_) => BUILTIN + 12,
-            // `bytes`（ADR-071）：`0x101 + Kind::Bytes(13)`。
-            Ty::Bytes => BUILTIN + 14,
-            // `layout`（ADR-072）：`0x101 + Kind::Layout(14)`。
-            Ty::Layout => BUILTIN + 15,
-            // `c_string` **没有**运行期判别值（ADR-073）：它说的是"这个位置收
-            // `string` 或 `bytes`"，两种值都不是它自己。以前这里借 `string`
-            // （+6）的号，结果 `buf as c_string` 拿 string 的号去比一块 `bytes`，
-            // 必然失败 —— 而 `compatible` 刚说 `bytes` 是合法 `c_string`。
-            // 现在 `as` 与字段类型在检查层就拒了，走到这里是内部有别的路把它
-            // 当成了值的类型。
-            Ty::CStr => {
-                debug_assert!(false, "`c_string` 没有运行期判别值");
-                0
-            }
             // `never` 没有运行期值，不存在"它是什么类型"的问题。
             Ty::Never => 0,
             _ => 0,
@@ -363,40 +292,6 @@ impl Ty {
                     && a.ret.compatible(&b.ret)
             }
             (Ty::Func(_), Ty::Func(None)) | (Ty::Func(None), Ty::Func(_)) => true,
-            // 指针（ADR-074）：一个类型，两个拼写。
-            //
-            // - 带形状 → 带形状：按位置比（同 `function(...)`）。
-            // - 带形状 → 无形状：**可以**。丢掉的只是"能按这个形状调"，参数位置
-            //   本来就不需要它。这是唯一一条子类型规则，方向只有这一边。
-            // - 无形状 → 带形状：不行。要调它得显式 `as c_function(...)`，
-            //   运行期可能失败（数据指针没有可跳的代码）。
-            (Ty::CPtr(Some(a)), Ty::CPtr(Some(b))) => {
-                a.params.len() == b.params.len()
-                    && a.params.iter().zip(&b.params).all(|(x, y)| x.compatible(y))
-                    && a.ret.compatible(&b.ret)
-            }
-            (Ty::CPtr(Some(_)), Ty::CPtr(None)) => true,
-            (Ty::CPtr(None), Ty::CPtr(_)) => false,
-            // 指针与 `function` 互不相容：一个过不了 `Wire`、一个进不了机器码调用。
-            // `c_string` 位置收指针（一个指向 NUL 结尾文本的指针就是
-            // `const char*`）；反过来不行 —— `c_string` 没有值（ADR-073）。
-            // 两个方向都写：`compatible(self = 实际, other = 期望)` 与少数
-            // `(期望, 实际)` 的调用点同时存在，缺一边就会有一条路走不通
-            // （实测漏的正是 `strlen(b.at(0))`：实参 `c_ptr`、形参 `c_string`）。
-            (Ty::CStr, Ty::CPtr(_)) | (Ty::CPtr(_), Ty::CStr) => true,
-            // 指针位置（ADR-074）：**只收 `c_ptr` 自己**。
-            //
-            // 以前这里还放行 `bytes` 和 `int`：前者是"缓冲的下标 0"，后者是
-            // "裸地址"。两条都在把"指针"这个概念摊薄 —— `int` 那条尤其糟，
-            // 任何整数都能站到指针位置上，越界与悬垂全靠调用方自觉。现在
-            // 唯一的来源是 `buf.at(off)`，它带着缓冲、能算边界、GC 也认；
-            // `c_ptr ↔ c_ptr` 由上面 `self == other` 早退处理。
-            //
-            // `c_string` 位置：`string`（封送时摊成 NUL 结尾的临时缓冲）或
-            // `bytes`（脚本自己保证里面有终止符）。这两种都是"文本"，没有
-            // "拿数字当文本"的口子，所以不算放宽。
-            (Ty::CStr, Ty::Str) | (Ty::Str, Ty::CStr) => true,
-            (Ty::CStr, Ty::Bytes) | (Ty::Bytes, Ty::CStr) => true,
             _ => false,
         }
     }
@@ -442,8 +337,7 @@ impl TyRef {
 
     pub fn from_ref(r: &TypeRef) -> Self {
         let ty = if let Some(sig) = &r.fn_sig {
-            // `function(int) -> int` 的形状是真契约（ADR-020）；
-            // `c_function(...)` 同一套形状，只是值是机器码地址（ADR-069）。
+            // `function(int) -> int` 的形状是真契约（ADR-020）。
             let ft = Box::new(FnTy {
                 is_async: false,
                 params: sig.params.iter().map(|p| TyRef::from_ref(p).ty).collect(),
@@ -452,11 +346,7 @@ impl TyRef {
                     None => Ty::Dynamic,
                 }),
             });
-            if r.name == "c_function" {
-                Ty::CPtr(Some(ft))
-            } else {
-                Ty::Func(Some(ft))
-            }
+            Ty::Func(Some(ft))
         } else if r.is_dyn {
             // `dyn Shape`：以前这里抹成 `Object`，把 trait 身份丢了。
             // 保留名字后，`array<dyn Shape>` 才有意义，静态检查也能回答
@@ -522,11 +412,7 @@ impl TyRef {
                     None => Ty::Dynamic,
                 }),
             });
-            if r.name == "c_function" {
-                Ty::CPtr(Some(ft))
-            } else {
-                Ty::Func(Some(ft))
-            }
+            Ty::Func(Some(ft))
         } else if r.is_dyn {
             Ty::Named(r.name.clone())
         } else if r.name == "array" && r.args.len() == 1 {
@@ -1101,11 +987,6 @@ fn builtin_ty_name(ty: &Ty) -> Option<&'static str> {
         // 运行期说"宿主没挂实现"。`number` 不给：int 与 float 不是同一批方法。
         Ty::Int => Some("int"),
         Ty::Float => Some("float"),
-        // `bytes` 的方法（ADR-071）：`len` / `read` / `write` / `get` / `set`，
-        // 全由 `rua-std` 的 `ctypes` 挂（`declare_builtin_method` 给签名）。
-        Ty::Bytes => Some("bytes"),
-        // `layout` 的方法（ADR-072）：`size` / `offset` / `get` / `set` / `new`。
-        Ty::Layout => Some("layout"),
         _ => None,
     }
 }
@@ -1906,10 +1787,8 @@ impl FnScope<'_, '_> {
                 let name = p.last();
                 // 局部变量里的函数值：`let f = |x| x + 1; f(1)` —— 形状是有的，
                 // 就按形状查实参、取返回，别再当动态。
-                // `c_function(...)` 同一套（ADR-069）：形状与调用点的检查一模一样，
-                // 真伪由 `ctypes::symbol` 的签名串在调的那一刻负责。
                 let local_ft = match &self.lookup(name).ty {
-                    Ty::Func(Some(ft)) | Ty::CPtr(Some(ft)) => Some(ft.clone()),
+                    Ty::Func(Some(ft)) => Some(ft.clone()),
                     _ => None,
                 };
                 if let Some(ft) = local_ft {
@@ -2905,19 +2784,6 @@ impl FnScope<'_, '_> {
     /// 但静态类型已经确定时，`as` 只有两种结局：恒真（冗余）或恒假（必然 panic）。
     /// 后者是目标写错了，丢到运行期等于把 bug 推迟到别处。
     fn cast_check(&mut self, got: &TyRef, want: &TyRef, span: Span) {
-        // `c_string` 没有运行期形态（ADR-073）：它说的是"这个位置收 `string`
-        // 或 `bytes`"，而 `as` 问的是"这个值当下是哪种类型"—— 一个判别号
-        // 表达不了两种来源。`c_ptr` 不同，它有自己的值（ADR-074），`as` 合法。
-        if matches!(want.ty, Ty::CStr) {
-            self.owner.error(
-                format!(
-                    "`as {}` 没有意义：它只在 `c_function(...)` 的参数与返回位置生效，不是运行期类型；要地址用 `buf.at(off)`",
-                    want.ty.display()
-                ),
-                span,
-            );
-            return;
-        }
         // 不知道 —— 这正是 `as` 存在的理由
         if got.ty == Ty::Dynamic || want.ty == Ty::Dynamic {
             return;
@@ -3079,14 +2945,6 @@ impl FnScope<'_, '_> {
         }
         // 期望 `any`：收一切（这是唯一一个"什么都不查"的方向）。
         if want.ty == Ty::Dynamic {
-            return;
-        }
-        // 外部函数指针是这一条的唯一例外（ADR-070）：`ctypes::symbol` 的返回
-        // 只能声明成 `any`（签名是运行期字符串，宿主编不出静态形状），所以
-        // `let f: c_function(...) = ctypes::symbol(...)` 这句里的 `any` 必须
-        // 放行 —— 否则每个调用点都得补一句 `as`，而那句 `as` 只是把同一份
-        // 类型抄第二遍。真正的防线在调用点：签名与实参不符在调的那一刻报。
-        if got.ty == Ty::Dynamic && matches!(&want.ty, Ty::CPtr(_)) {
             return;
         }
         // 实际推不出类型：不再静默放行。界限在于"未知要走到确定接口，

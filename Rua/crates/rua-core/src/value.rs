@@ -39,21 +39,6 @@ pub struct FuncRef(pub u32);
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 pub struct TypeId(pub u32);
 
-/// 外部函数指针的登记号（ADR-069 / ADR-070）。
-///
-/// 载荷是**进程级登记表**的下标，不是地址本身：地址在 `rua-vm` 的
-/// `native` 表里，和调用约定、签名放在一起。值里只放一个 u32 的好处是
-/// 它和 `Func` 一样是个纯数字 —— 不碰堆、不用 GC、也不进 `Wire`。
-#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
-pub struct CFuncRef(pub u32);
-
-/// 结构体布局的登记号（ADR-072）。
-///
-/// 和 [`CFuncRef`] 同一类东西：布局是**进程级的只读表**里的一项（字段名、
-/// 偏移、宽度），值里只放一个 u32 —— 不碰堆、不用 GC。
-#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
-pub struct LayoutRef(pub u32);
-
 /// 值的粗粒度分类（u8）。
 ///
 /// 判别编号是**约定的一部分**：指令分派、profile 槽、GC 扫描都按这些数字归类，
@@ -73,29 +58,7 @@ pub enum Kind {
     Func = 9,
     Type = 10,
     Future = 11,
-    /// 外部（C）函数指针。**不是**堆对象：载荷是登记表下标。
-    CFunc = 12,
-    /// 字节缓冲（ADR-071）：`ctypes::buffer(n)`。
-    ///
-    /// 是**堆对象**——载荷是 `Arena<Vec<u8>>` 的 `GcRef`，由 GC 管理。
-    /// 与 `c_function` 的分工：那个是"一段机器码在哪"，这个是"一块内存"。
-    Bytes = 13,
-    /// 结构体布局（ADR-072）：`ctypes::layout("Point", [...])`。
-    ///
-    /// **不是**堆对象：和 `CFunc` 一样是登记表下标（布局是只读的，
-    /// 生命周期与进程相同）。
-    Layout = 14,
-    /// 指针（ADR-074）：`ctypes::buffer(n).at(off)`。
-    ///
-    /// 载荷是 `(缓冲的 GcRef, 偏移)`，**不是地址**。地址由宿主在封送时算出来，
-    /// 脚本永远拿不到；GC 顺着 `GcRef` 标那块缓冲，所以指针活着，内存就活着。
-    CPtr = 15,
-    /// 外部地址（ADR-076）：C 返回给我们的指针，不在本进程的 `Arena` 里。
-    ///
-    /// 载荷**就是**那个 64 位地址。它是 `CPtr` 的第二种运行期形态 —— 同一个
-    /// 静态类型 `c_ptr`，两种来源：`buf.at(off)`（`CPtr`，GC 认）与 C 的返回值
-    /// （这里，GC 不管）。
-    ExtPtr = 16,
+    // 编号 12-16 曾给 c_function / bytes / layout / c_ptr 用（ADR-069~076），已随 ctypes 一起移除。
 }
 
 impl Kind {
@@ -114,11 +77,6 @@ impl Kind {
             9 => Kind::Func,
             10 => Kind::Type,
             11 => Kind::Future,
-            12 => Kind::CFunc,
-            13 => Kind::Bytes,
-            14 => Kind::Layout,
-            15 => Kind::CPtr,
-            16 => Kind::ExtPtr,
             _ => return None,
         })
     }
@@ -127,7 +85,7 @@ impl Kind {
     pub const fn is_heap(self) -> bool {
         matches!(
             self,
-            Kind::Str | Kind::Array | Kind::Dict | Kind::Object | Kind::Future | Kind::Bytes
+            Kind::Str | Kind::Array | Kind::Dict | Kind::Object | Kind::Future
         )
     }
 }
@@ -152,63 +110,6 @@ pub enum Value {
     Type(TypeId),
     /// 预留：v1 不实现 async，但值分类先占位，避免以后重排编号。
     Future(GcRef),
-    /// 外部函数指针（ADR-069）：载荷是进程级登记表的下标，见 [`CFuncRef`]。
-    ///
-    /// 它**不能**过 `Wire`（ADR-065）：地址只在当前进程有效，扔给池线程去调
-    /// 就是拿着别人的地址跑机器码。所以跨线程的地方会明确拒绝它。
-    CFunc(CFuncRef),
-    /// 字节缓冲（ADR-071）：`ctypes::buffer(n)`，载荷指向 `Arena<Vec<u8>>`。
-    ///
-    /// 脚本永远拿不到裸指针 —— 只有 `ctypes` 封送时在内部取一次交给 C。
-    /// 它**不能**过 `Wire`：缓冲区在某个 `Vm` 的堆里，别的线程要的是自己那份。
-    Bytes(GcRef),
-    /// 结构体布局（ADR-072）：载荷是进程级布局表的下标，见 [`LayoutRef`]。
-    Layout(LayoutRef),
-    /// 指针（ADR-074）：`(缓冲, 偏移)`，见 [`CPtrRef`]。
-    ///
-    /// 为什么不存裸地址：地址是"这一刻的 `Vec<u8>` 首地址 + 偏移"，缓冲一旦被
-    /// GC 回收，那个整数就悬垂了。存缓冲引用的话，指针自己就是一条根 —— 它
-    /// 活着，那块内存就收不走。
-    CPtr(CPtrRef),
-    /// 外部地址（ADR-076）：C 返回的指针，载荷就是那个 64 位地址。
-    ///
-    /// 和 `CPtr` 是**同一个静态类型**（`c_ptr`）的两种运行期形态：
-    ///
-    /// - `CPtr`：指向我们 `Arena` 里的缓冲，GC 顺着它标内存，指针活着内存就活着；
-    /// - `ExtPtr`：指向别人的内存（`fopen` 的 `FILE*`、`sqlite3*`、`getenv` 的
-    ///   `char*`）。GC 不管它 —— 那块内存的生死在 C 那边，我们只有个地址。
-    ///
-    /// 不能过 `Wire`：地址只在当前进程有意义。也不能用 `bytes` 的读写方法：
-    /// 我们不知道它有多长。
-    ExtPtr(u64),
-}
-
-/// 指针载荷（ADR-074）：把 `(缓冲, 偏移)` 压进一个 `u64`。
-///
-/// 为什么不写成 `CPtr(GcRef, u32)`：`Value` 必须正好 16 字节（`SLOT_SIZE`），
-/// 而 `repr(C, u8)` 下"tag + 两个字段"的载荷会被对齐到 16，整个枚举变 24，
-/// JIT / AOT 那边 `slot * 16` 的寻址当场全错。所以载荷只能是一个 `u64`。
-///
-/// 布局：`[index:32][generation:8][offset:24]`。偏移 24 位 = 16 MiB，
-/// 所以 `BUFFER_LIMIT` 同步降到 16 MiB —— 一块交给 C 的结构就不该超过这个
-/// 量级，真要更大是分块的事，不是把指针加宽的事。
-#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
-pub struct CPtrRef(u64);
-
-impl CPtrRef {
-    pub fn new(r: GcRef, off: u32) -> Self {
-        debug_assert!(off < (1 << 24), "指针偏移超出 24 位");
-        Self(r.0 | ((off as u64) << 40))
-    }
-
-    /// 指着的那块缓冲。GC 与封送都从这里取。
-    pub const fn gc(self) -> GcRef {
-        GcRef(self.0 & 0x0000_00FF_FFFF_FFFF)
-    }
-
-    pub const fn offset(self) -> u32 {
-        (self.0 >> 40) as u32
-    }
 }
 
 impl Value {
@@ -234,11 +135,6 @@ impl Value {
             Value::Func(_) => Kind::Func,
             Value::Type(_) => Kind::Type,
             Value::Future(_) => Kind::Future,
-            Value::CFunc(_) => Kind::CFunc,
-            Value::Bytes(_) => Kind::Bytes,
-            Value::Layout(_) => Kind::Layout,
-            Value::CPtr(_) => Kind::CPtr,
-            Value::ExtPtr(_) => Kind::ExtPtr,
         }
     }
 
@@ -253,10 +149,7 @@ impl Value {
             | Value::Array(r)
             | Value::Dict(r)
             | Value::Object(r)
-            | Value::Future(r)
-            | Value::Bytes(r) => Some(*r),
-            // 指针的载荷是"指着哪块缓冲"（ADR-074）：GC 必须顺着它标。
-            Value::CPtr(p) => Some(p.gc()),
+            | Value::Future(r) => Some(*r),
             _ => None,
         }
     }
@@ -327,14 +220,12 @@ mod tests {
         assert_eq!(Kind::Int as u8, 2);
         assert_eq!(Kind::Type as u8, 10);
         assert_eq!(Kind::Future as u8, 11);
-        assert_eq!(Kind::CFunc as u8, 12);
-        assert_eq!(Kind::Bytes as u8, 13);
     }
 
     #[test]
-    fn bytes_is_a_heap_kind() {
-        assert!(Kind::Bytes.is_heap());
-        assert!(!Kind::CFunc.is_heap());
+    fn only_arena_kinds_are_heap() {
+        assert!(Kind::Str.is_heap());
+        assert!(!Kind::Float.is_heap());
     }
 
     #[test]

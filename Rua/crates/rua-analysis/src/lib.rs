@@ -907,19 +907,6 @@ impl Analyzer<'_> {
                     }
                     let mut fields: Vec<FieldInfo> = Vec::new();
                     for f in &s.fields {
-                        // `c_string` 不是能存值的类型（ADR-073）：一个字段只有一种
-                        // kind，而它同时收 `string` 和 `bytes`，GC 没法按字段名决定
-                        // 该扫哪个堆。`c_ptr` 相反（ADR-074）：它有自己的一块
-                        // （`Kind::CPtr`，载荷是缓冲的 `GcRef`），字段能存、GC 会标。
-                        if f.ty.name == "c_string" {
-                            self.error(
-                                format!(
-                                    "struct `{}` 的字段 `{}` 不能是 `{}`：它同时收两种值，字段描述符只能记一种，GC 会扫错堆；要地址就存 `int`",
-                                    s.name, f.name, f.ty.name
-                                ),
-                                f.span,
-                            );
-                        }
                         if fields.iter().any(|x| x.name == f.name) {
                             self.error(
                                 format!("struct `{}` 的字段 `{}` 重复定义", s.name, f.name),
@@ -1651,10 +1638,9 @@ pub(crate) fn check_type_ref(k: &KnownTypes, r: &TypeRef, out: &mut Vec<Diagnost
         );
         return;
     }
-    // 函数类型的名字也是关键字：查形状里的每个参数和返回类型。
-    // `c_function(...)` 走同一条 —— 里面的 `c_int` 这类 C 标量名照样要认
+    // 函数类型的名字也是关键字：查形状里的每个参数和返回类型
     // （认不出的名字在这里就报，别等到调用点才发现写错了）。
-    if r.name == "function" || r.name == "c_function" {
+    if r.name == "function" {
         if let Some(sig) = &r.fn_sig {
             for p in &sig.params {
                 check_type_ref(k, p, out);
@@ -1716,26 +1702,10 @@ pub fn is_builtin_type(name: &str) -> bool {
             | "float"
             | "number"
             | "string"
-            | "bytes"
-            | "layout"
             | "array"
             | "dict"
             | "object"
             | "function"
-            // `c_function` 与 C 标量名（ADR-069）：语言认这几个名字，
-            // 静态检查时它们塌到 Rua 自己的标量上（见 `Ty::from_name`）。
-            | "c_function"
-            | "c_int"
-            | "c_uint"
-            | "c_long"
-            | "c_ulong"
-            | "c_size_t"
-            | "c_char"
-            | "c_float"
-            | "c_double"
-            | "c_string"
-            | "c_ptr"
-            | "c_void"
     )
 }
 
@@ -1746,10 +1716,10 @@ pub fn is_builtin_type(name: &str) -> bool {
 /// 把 `"array<int>"` 这类类型串解析成 `TypeRef`（ADR-034）。
 ///
 /// 认两种形状：值类型（名字 + 可选 `?` + 可选 `<...>`），以及函数类型
-/// `function(...) -> T` / `c_function(...) -> T`（ADR-020 / ADR-069）。
+/// `function(...) -> T`（ADR-020）。
 ///
-/// 函数类型这一支是给 `ctypes` 用的：`ctypes::symbol` 的返回类型就是
-/// `c_function(...)`，写清楚之后调用点的实参个数与类型才查得到。以前一律不解析，
+/// 函数类型这一支是给宿主函数用的：`register_type` 的返回类型写成
+/// `function(int) -> int`，调用点的实参个数与类型才查得到。以前一律不解析，
 /// 那意味着这类宿主函数只能写 `any`，等于放弃检查。
 ///
 /// 解析不出来返回 `None`，调用方按"未标注"处理：那是嵌入方写错了类型串，
@@ -1760,14 +1730,14 @@ fn type_ref_from_str(s: &str) -> Option<rua_syntax::ast::TypeRef> {
         Some(t) => (t.trim_end(), true),
         None => (s, false),
     };
-    // 函数类型：`c_function(c_int, c_string) -> c_int`
+    // 函数类型：`function(int) -> int`
     if let Some(open) = body.find('(') {
         let close = body.rfind(')')?;
         if close < open {
             return None;
         }
         let head = body[..open].trim();
-        if head != "function" && head != "c_function" {
+        if head != "function" {
             return None;
         }
         let inner = &body[open + 1..close];

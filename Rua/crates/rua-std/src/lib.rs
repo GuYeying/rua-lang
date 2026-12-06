@@ -42,9 +42,6 @@ use rua_core::wire::Wire;
 // 所以 io 单独开着也要有这个模块 —— 池本身不依赖脚本层的线程能力。
 #[cfg(any(feature = "thread", feature = "io"))]
 mod thread;
-/// 运行期 FFI（ADR-070）。默认关：能跳进本机任意动态库。
-#[cfg(feature = "ctypes")]
-mod ctypes;
 
 // ---------------------------------------------------------------- 脚本源码
 
@@ -87,11 +84,6 @@ pub const SOURCES: &[StdModule] = &[
     StdModule {
         path: "std.thread",
         body: include_str!("../../../std/thread.rua"),
-    },
-    #[cfg(feature = "ctypes")]
-    StdModule {
-        path: "std.ctypes",
-        body: include_str!("../../../std/ctypes.rua"),
     },
 ];
 
@@ -299,8 +291,6 @@ pub fn hosts() -> Vec<&'static HostDecl> {
     v.extend(IO_HOSTS.iter());
     #[cfg(feature = "thread")]
     v.extend(THREAD_HOSTS.iter());
-    #[cfg(feature = "ctypes")]
-    v.extend(ctypes::CTYPES_HOSTS.iter());
     v
 }
 
@@ -326,14 +316,6 @@ pub fn declare(ext: &mut ExternalSymbols) {
             ext.declare_builtin_method(ty, m, rest, h.ret);
         }
     }
-    // `bytes` 的方法形式（ADR-071）：`buf.read(0, 4)`。同一套机制，接收者
-    // 那一位从 `params[0]` 里去掉。
-    #[cfg(feature = "ctypes")]
-    for h in ctypes::CTYPES_HOSTS {
-        if let Some((ty, m)) = ctypes::method_of(h.name) {
-            ext.declare_builtin_method(ty, m, &h.params[1..], h.ret);
-        }
-    }
 }
 
 /// 把实现挂到 VM 上。**必须在编译之后**——编译产物只记名字，实现随时可换。
@@ -354,8 +336,6 @@ pub fn install(vm: &mut Vm) {
     install_io_async(vm, &pool);
     #[cfg(feature = "thread")]
     thread::install(vm, pool);
-    #[cfg(feature = "ctypes")]
-    ctypes::install(vm);
 }
 
 // ---------------------------------------------------------------- 辅助

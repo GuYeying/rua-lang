@@ -18,10 +18,6 @@ mod jit;
 mod coroutine;
 mod handle;
 mod wire;
-/// 外部函数指针的登记表与调用桩（ADR-069 / ADR-070）。
-pub mod native;
-/// C 结构体布局表（ADR-072）：字段名 → 偏移，按布局读写一块缓冲。
-pub mod layout;
 /// 线程池任务完成后往这里投递结果的那条道（ADR-067 C 阶段的地基）。
 ///
 /// `(handle, 结果)`：`GcRef` 可以直接跨线程传（就是个 `u64` 下标），
@@ -105,7 +101,7 @@ use rua_core::wire::Wire;
 use rua_core::descriptor::ClassDescriptor;
 use rua_core::dict::Dict;
 use rua_core::span::SymbolId;
-use rua_core::{CPtrRef, ErrorKind, FuncRef, GcRef, Kind, RuaError, Span, Value};
+use rua_core::{ErrorKind, FuncRef, GcRef, Kind, RuaError, Span, Value};
 
 /// 初始 GC 阈值。小脚本一次都触发不了，长跑脚本大约每 4096 次分配扫一次。
 /// `Display` 重入的最深嵌套。撞到就退回结构渲染（`render`），不再跑脚本。
@@ -175,11 +171,6 @@ pub struct Vm {
     dicts: Arena<Dict>,
     /// 任务 / 异步句柄（ADR-065）。`Value::Future(GcRef)` 指向这里。
     handles: Arena<crate::handle::Handle>,
-    /// 字节缓冲（ADR-071）。`Value::Bytes(GcRef)` 指向这里。
-    ///
-    /// 内容由 GC 管理、**不扫**（`Vec<u8>` 里没有 `GcRef`，没有出边）——
-    /// 这一点和句柄一样：标记位只需要问"这块内存还活着吗"。
-    bytes: Arena<Vec<u8>>,
     /// 所有协程（ADR-067）。挂起时它们的值栈窗口存在这里，是**有出边**的 GC 根。
     coros: Vec<Coroutine>,
     /// 本实例的进程内唯一编号。句柄记下创建者的编号，取用时比对 ——
@@ -322,7 +313,6 @@ impl Vm {
             objects: Arena::new(),
             dicts: Arena::new(),
             handles: Arena::new(),
-            bytes: Arena::new(),
         coros: Vec::new(),
             owner: crate::handle::next_owner(),
             unit: None,
@@ -404,7 +394,7 @@ impl Vm {
     /// 少传一个就是索引越界 panic，所以这个数必须和 `Args` 一致 ——
     /// `rua-std` 从 `HostDecl` 的 `params.len() - 1` 推出来，不手写。
     ///
-    /// 目前认 `"string"` 与 `"bytes"`：`array` / `dict` 的方法在 VM 里硬编码，
+    /// 目前只认 `"string"`：`array` / `dict` 的方法在 VM 里硬编码，
     /// 改成可注册会让主循环多一次查表，等有真实需求再动。
     pub fn register_type_method(
         &mut self,
@@ -529,7 +519,6 @@ impl Vm {
         let mut m_obj = vec![false; self.objects.slots()];
         let mut m_dic = vec![false; self.dicts.slots()];
         let mut m_hnd = vec![false; self.handles.slots()];
-        let mut m_byt = vec![false; self.bytes.slots()];
 
         // 根：整个寄存器栈（含已死帧留下的槽，保守但安全 —— 只会少收，
         // 不会误收），加上字面量去重表（那些字符串永远活着，否则下次加载
@@ -608,19 +597,6 @@ impl Vm {
                         *b = true;
                     }
                 }
-                // 字节缓冲：只标记，**没有出边**（`Vec<u8>` 里没有 `GcRef`）。
-                Value::Bytes(r) => {
-                    if let Some(b) = m_byt.get_mut(r.index() as usize) {
-                        *b = true;
-                    }
-                }
-                // 指针（ADR-074）：标它指着的那块缓冲，没有出边。
-                // 这一条是"指针活着、内存就活着"的全部实现。
-                Value::CPtr(p) => {
-                    if let Some(b) = m_byt.get_mut(p.gc().index() as usize) {
-                        *b = true;
-                    }
-                }
                 _ => {}
             }
         }
@@ -668,15 +644,6 @@ impl Vm {
             self.handles.remove(r);
         }
 
-        let dead: Vec<GcRef> = self
-            .bytes
-            .iter_ids()
-            .filter(|r| !m_byt[r.index() as usize])
-            .collect();
-        for r in dead {
-            self.bytes.remove(r);
-        }
-
         // 阈值自适应。注意用**槽位数**而不是存活数：`Arena` 的槽只增不减
         // （空洞留给 free list 复用），如果一次峰值之后剩下很少的活对象，
         // 按存活数定阈值会导致"几千次分配就扫一遍巨大的位图"。按槽位数定，
@@ -687,8 +654,7 @@ impl Vm {
         let slots = self.strings.slots()
             + self.arrays.slots()
             + self.objects.slots()
-            + self.dicts.slots()
-            + self.bytes.slots();
+            + self.dicts.slots();
         self.gc_threshold = slots.max(DEFAULT_GC_THRESHOLD);
         let _ = live;
     }
@@ -735,98 +701,6 @@ impl Vm {
         let r = self.dicts.insert(d);
         self.tick();
         r
-    }
-
-    fn alloc_bytes(&mut self, data: Vec<u8>) -> GcRef {
-        let r = self.bytes.insert(data);
-        self.tick();
-        r
-    }
-
-    // ---- 字节缓冲的宿主面（ADR-071 §4）----
-    //
-    // 只给"读写一块已知长度的内存"这几件，不给裸指针的所有权：
-    // 指针只从 `bytes_ptr` 出一次、用完就丢，脚本侧永远拿不到它。
-
-    /// 宿主造一块字节缓冲。`ctypes::buffer(n)` 走这里，内容全 0
-    /// （C 那边的常见期待：写完一段字符串，后面自然有终止符）。
-    pub fn host_bytes(&mut self, data: Vec<u8>) -> Value {
-        Value::Bytes(self.alloc_bytes(data))
-    }
-
-    /// 缓冲长度。不是缓冲就 `None`（调用方据此区分"类型不对"与"越界"）。
-    pub fn host_bytes_len(&self, v: &Value) -> Option<usize> {
-        match v {
-            Value::Bytes(r) => self.bytes.get(*r).map(Vec::len),
-            _ => None,
-        }
-    }
-
-    /// 读 `[off, off+n)`。越界返回 `None` —— **不**做"取能取的那部分"。
-    pub fn host_bytes_slice(&self, v: &Value, off: usize, n: usize) -> Option<&[u8]> {
-        let Value::Bytes(r) = v else { return None };
-        let b = self.bytes.get(*r)?;
-        if off.checked_add(n)? > b.len() {
-            return None;
-        }
-        Some(&b[off..off + n])
-    }
-
-    /// 写 `[off, off+src.len())`。越界返回 `None`：只写进去半截是最难查的一类错。
-    pub fn host_bytes_put(&mut self, v: &Value, off: usize, src: &[u8]) -> Option<usize> {
-        let Value::Bytes(r) = v else { return None };
-        let b = self.bytes.get_mut(*r)?;
-        if off.checked_add(src.len())? > b.len() {
-            return None;
-        }
-        b[off..off + src.len()].copy_from_slice(src);
-        Some(src.len())
-    }
-
-    /// 取一个字节（`0..=255`）。
-    pub fn host_bytes_at(&self, v: &Value, off: usize) -> Option<u8> {
-        self.host_bytes_slice(v, off, 1)?.first().copied()
-    }
-
-    /// 改一个字节。
-    pub fn host_bytes_set(&mut self, v: &Value, off: usize, b: u8) -> Option<()> {
-        self.host_bytes_put(v, off, &[b]).map(|_| ())
-    }
-
-    /// 交给 C 的裸地址。**只在封送的那一刻用**，不要往任何地方存。
-    ///
-    /// `Arena` 不移动对象，所以这个地址在缓冲活着的期间是稳的。
-    pub fn bytes_ptr(&self, v: &Value) -> Option<*mut u8> {
-        match v {
-            Value::Bytes(r) => self.bytes.get(*r).map(|b| b.as_ptr() as *mut u8),
-            _ => None,
-        }
-    }
-
-    /// `c_ptr` → 真实地址（ADR-075）。
-    ///
-    /// 布局里的 `ptr` 字段要的是地址本身，而 `c_ptr` 是（缓冲, 偏移）。arena 只有
-    /// `Vm` 看得见，布局表看不见，所以换算放在这一层。越界返回 `None`。
-    pub fn cptr_addr(&self, p: CPtrRef) -> Option<usize> {
-        let b = self.bytes.get(p.gc())?;
-        let off = p.offset() as usize;
-        (off <= b.len()).then(|| b.as_ptr() as usize + off)
-    }
-
-    /// 整块可变切片，给按布局写字段用（ADR-072）。
-    ///
-    /// 比 `host_bytes_put` 宽，是为了让布局那层直接按偏移写，不必把每个字段
-    /// 的字节先拼出来。**别把这块切片存起来**：它借的是 `Vm`。
-    pub fn host_bytes_mut(&mut self, v: &Value) -> Option<&mut [u8]> {
-        match v {
-            Value::Bytes(r) => self.bytes.get_mut(*r).map(Vec::as_mut_slice),
-            _ => None,
-        }
-    }
-
-    /// 当前活着的缓冲个数（GC 测试用）。
-    pub fn bytes_live(&self) -> usize {
-        self.bytes.len()
     }
 
     /// 把一个值渲染成 `Display` 文本。宿主打印结果、测试断言都用它。
@@ -2196,15 +2070,8 @@ impl Vm {
         // `0x105` 是 `number`（`Ty::type_id()` 的 `BUILTIN + 5`）。它是**纯静态
         // 标注**：没有任何值带 `Kind::Number`（ADR-015），运行期只可能是 `Int`
         // 或 `Float`，所以这里特判一次，下面那条公式不再适用。
-        // 内建段的静态号只有它和 `c_ptr` 两个有联合判定。
+        // 内建段的静态号只有 `number` 有联合判定（`int` 与 `float` 都满足）。
         (type_id == 0x105 && matches!(v, Value::Int(_) | Value::Float(_)))
-            // `c_ptr`（ADR-074 / 076）：一个类型、三种值。数据指针（`CPtr`，带
-            // 缓冲和偏移）、代码指针（`CFunc`，带登记表下标）、外部地址
-            // （`ExtPtr`，带 C 给的 64 位地址）都是"指针"，`as c_ptr` 问的就是
-            // 这件事。这是唯一需要联合的地方 —— 有形状的 `c_function(...)` 落在
-            // `0x10d`，走下面那条公式，数据指针与外部地址都过不去。
-            || (type_id == 0x110
-                && matches!(v, Value::CPtr(_) | Value::CFunc(_) | Value::ExtPtr(_)))
             // 内建类型的编号住在 `0x100` 段：`0x101 + Kind`，与 `Ty::type_id()`
             // 同一套。
             || 0x101 + v.kind() as u32 == type_id
@@ -2258,169 +2125,6 @@ impl Vm {
         self.stack[dst] = Value::Str(g);
     }
 
-    /// 调一个外部函数指针（ADR-070）。
-    ///
-    /// 两头都要摊：进来是 `Value`（字符串要临时摊成 NUL 结尾的缓冲，且缓冲必须
-    /// 活到调用返回），出去是一个 `u64`（按返回类型解释成 `int` / `None`）。
-    ///
-    /// 越界在这里查，不是"信任调用方"：`c_int` 位置传 `70000` 静态查不出来
-    /// （Rua 只有一个 `int`），截断成 `4464` 就是静默算错。
-    fn call_cfunc(&mut self, id: rua_core::CFuncRef, args: &[Value]) -> Result<Value, String> {
-        use crate::native::{self, CType};
-        let sig = native::sig_of(id).ok_or_else(|| "外部函数登记号已失效".to_string())?;
-        if sig.params.len() != args.len() {
-            return Err(format!(
-                "外部函数需要 {} 个参数，实际传了 {}",
-                sig.params.len(),
-                args.len()
-            ));
-        }
-        let mut raw: Vec<u64> = Vec::with_capacity(args.len());
-        // 缓冲的生命周期：C 只看得见指针，所以这份 `CString` 必须活到调用返回。
-        let mut hold: Vec<std::ffi::CString> = Vec::new();
-        for (i, (want, got)) in sig.params.iter().zip(args).enumerate() {
-            let n = i + 1;
-            match (want, got) {
-                (CType::CStr, Value::Str(r)) => {
-                    let s = self
-                        .strings
-                        .get(*r)
-                        .ok_or_else(|| "字符串引用已失效".to_string())?;
-                    // 中间带 NUL 的串在 C 那边会看到截断 —— 与其静默，直接报。
-                    let c = std::ffi::CString::new(s.as_bytes()).map_err(|_| {
-                        format!("第 {n} 个参数是 cstring，但字符串中间有 `\\0`")
-                    })?;
-                    raw.push(c.as_ptr() as usize as u64);
-                    hold.push(c);
-                }
-                // `cstring` 位置认缓冲：脚本自己保证里面有终止符（缓冲初始全 0，
-                // 写完自然有）。`ptr` 位置不再认（ADR-074）—— 指针只能从
-                // `buf.at(off)` 来，那条路会算边界、也会被 GC 标住。
-                (CType::CStr, Value::Bytes(_)) => {
-                    let p = self
-                        .bytes_ptr(got)
-                        .ok_or_else(|| format!("第 {n} 个参数的缓冲引用已失效"))?;
-                    raw.push(p as usize as u64);
-                }
-                // 指针（ADR-074）：`(缓冲, 偏移)` → 首地址 + 偏移。这里才第一次
-                // 把地址算出来，算完就交给 C，脚本侧永远看不到这个整数。
-                // `cstring` 位置也收它：一个指向 NUL 结尾文本的指针就是
-                // `const char*`（ADR-073 说的"位置"而不是"类型"）。
-                (CType::Ptr | CType::CStr, Value::CPtr(p)) => {
-                    let (base, len) = match self.bytes.get(p.gc()) {
-                        Some(v) => (v.as_ptr(), v.len()),
-                        None => return Err(format!("第 {n} 个参数的缓冲引用已失效")),
-                    };
-                    let off = p.offset() as usize;
-                    if off > len {
-                        return Err(format!(
-                            "第 {n} 个参数的指针越界：偏移 {off} 超出 [0, {len}]"
-                        ));
-                    }
-                    raw.push(base as usize as u64 + off as u64);
-                }
-                // 外部地址（ADR-076）：C 给我们的指针，原样递回去。`fopen` 的
-                // `FILE*` 交给 `fclose`、`sqlite3_open` 的句柄交给 `prepare`，
-                // 走的就是这一行。
-                (CType::Ptr | CType::CStr, Value::ExtPtr(a)) => {
-                    raw.push(*a);
-                }
-                // 代码指针站到指针位置上（ADR-075）：A 库要回调、B 库给实现，
-                // Rua 只把地址从一张登记表搬到另一个参数位 —— 执行流全程在 C
-                // 里，不回到这里，所以不需要蹦床、不会重入、没有跨栈 panic。
-                //
-                // 形状在这一层不查：C 不检查函数指针类型，参数位只认"能 call 的
-                // 地址"。形状的账记在静态层（`c_function(...)` 位置按位置比），
-                // 记在这里只会让"声明成 `ptr` 的回调位"没法用。
-                (CType::Ptr, Value::CFunc(r)) => {
-                    let addr = crate::native::addr_of(*r).ok_or_else(|| {
-                        format!(
-                            "第 {n} 个参数的函数登记号 {} 查不到地址（值不是本进程登记的）",
-                            r.0
-                        )
-                    })?;
-                    raw.push(addr as u64);
-                }
-                // 裸整数不再能站到指针位置上 —— 静态层刚收紧（ADR-074），
-                // 运行期不能从 `any` 这条缝里开回去。
-                (CType::Ptr, other) => {
-                    return Err(format!(
-                        "第 {n} 个参数要 c_ptr（`buf.at(off)` 的结果），实际是 {:?}",
-                        other.kind()
-                    ));
-                }
-                (CType::CStr, other) => {
-                    return Err(format!(
-                        "第 {n} 个参数要 cstring（`string` 或 `bytes`），实际是 {:?}",
-                        other.kind()
-                    ));
-                }                (CType::Float, _) => {
-                    return Err(format!(
-                        "第 {n} 个参数是浮点：v1 的调用桩只有整数寄存器（ADR-070 §2）"
-                    ));
-                }
-                (CType::Void, _) => return Err(format!("第 {n} 个参数是 `void`，没法传")),
-
-                (_, Value::Int(v)) => {
-                    match want {
-                        CType::I32 | CType::U32 => {
-                            let fits = if *want == CType::I32 {
-                                i32::try_from(*v).is_ok()
-                            } else {
-                                u32::try_from(*v).is_ok()
-                            };
-                            if !fits {
-                                return Err(format!(
-                                    "第 {n} 个参数越界：{} 装不进 {}（值是 {v}）",
-                                    want_name(*want),
-                                    want_name(*want)
-                                ));
-                            }
-                        }
-                        _ => {}
-                    }
-                    raw.push(*v as u64);
-                }
-                (_, other) => {
-                    return Err(format!(
-                        "第 {n} 个参数要 {}，实际是 {:?}",
-                        want_name(*want),
-                        other.kind()
-                    ));
-                }
-            }
-        }
-        if raw.len() > 4 {
-            return Err(format!(
-                "外部函数有 {} 个参数：v1 的调用桩只摆四张整数寄存器（ADR-070 §2）",
-                raw.len()
-            ));
-        }
-        let addr = native::addr_of(id).ok_or_else(|| "外部函数登记号已失效".to_string())?;
-        // SAFETY：签名与地址由 `ctypes::symbol` 一起登记，实参已按签名摊好；
-        // 缓冲 `hold` 活到这一行之后。签名抄错是 UB —— 这是 ctypes 的固有代价。
-        let out = unsafe { native::call_addr(addr, &raw) };
-        drop(hold);
-        Ok(match sig.ret {
-            CType::Void => Value::None,
-            // 小整数要按符号位收窄再放宽：`(u64) -1` 的低 32 位是 0xFFFFFFFF，
-            // 当 `i32` 读回来必须是 -1，按无符号读就成了 42 亿。
-            CType::I32 => Value::Int(i64::from(out as u32 as i32)),
-            CType::U32 => Value::Int(i64::from(out as u32)),
-            CType::I64 | CType::U64 => Value::Int(out as i64),
-            // 指针的返回值（ADR-076）：**必须**给 `ExtPtr`，不能退成 `Int` ——
-            // 退成整数就等于把"这是个地址"说掉了，而 `int` 进不了指针位置。
-            // `fopen` / `sqlite3_open` / `getenv` 全指这条。
-            CType::Ptr => Value::ExtPtr(out),
-            CType::CStr => {
-                return Err("返回 cstring 的外部函数 v1 不支持：那块内存归谁释放说不清".into());
-            }
-            CType::Float => {
-                return Err("返回浮点的外部函数 v1 不支持（调用桩只有整数寄存器）".into());
-            }
-        })
-    }
-
     #[inline(never)]
     /// 返回 `true` 表示"压了一帧，调用方接着跑那一帧"；`false` 表示这次调用
     /// **没有**压帧，返回值已经写进 `a`（外部函数指针就走这条，ADR-070）。
@@ -2436,20 +2140,6 @@ impl Vm {
         let callee_val = self.stack[c].clone();
         let (idx, want_args) = match callee_val {
             Value::Func(FuncRef(idx)) => (idx, argc),
-            // 外部函数指针（ADR-070）：不建帧、不进解释循环，直接把实参按签名
-            // 摊成整数塞给机器码。返回值写回调用点的 `a` 槽 —— 和 Rua 函数
-            // 返回时走的是同一条约定。
-            Value::CFunc(id) => {
-                let mut vals = Vec::with_capacity(argc);
-                for i in 0..argc {
-                    vals.push(self.stack[a + 1 + i].clone());
-                }
-                let out = self
-                    .call_cfunc(id, &vals)
-                    .map_err(|m| self.err(&func, *ip, ErrorKind::HostError, m))?;
-                self.stack[a] = out;
-                return Ok(false);
-            }
             Value::Object(r) => {
                 let Some(obj) = self.objects.get(r) else {
                     return Err(self.err(&func, *ip, ErrorKind::HostError, "对象引用已失效"));
@@ -2618,11 +2308,6 @@ impl Vm {
             0x10a => "function",
             0x10b => "type",
             0x10c => "future",
-            0x10d => "c_function",
-            // `c_ptr`（ADR-074）：`0x101 + Kind::CPtr(15)`。
-            0x110 => "c_ptr",
-            0x10e => "bytes",
-            0x10f => "layout",
             _ => return None,
         })
     }
@@ -3774,13 +3459,6 @@ impl Vm {
                 None => "<array?>".into(),
             },
             Value::Func(FuncRef(i)) => format!("<fn#{i}>"),
-            // 登记号而不是地址：地址印出来对人没用，也不该出现在日志里。
-            Value::CFunc(r) => format!("<c_function#{}>", r.0),
-            // 指针印偏移，不印地址：地址每次 GC 之后都可能变，印出来对人没用。
-            Value::CPtr(p) => format!("<c_ptr+{}>", p.offset()),
-            // 外部地址（ADR-076）：这个地址不归我们管，印出来才有意义
-            // （它是唯一能让人拿着去 C 那边核对的东西）。
-            Value::ExtPtr(a) => format!("<c_ptr 0x{a:x}>"),
             Value::Type(t) => format!("<type#{}>", t.0),
             Value::Object(r) => match self.objects.get(*r) {
                 Some(o) => {
@@ -3813,17 +3491,6 @@ impl Vm {
             Value::Future(r) => {
                 format!("<{:?}#{}>", v.kind(), r.index())
             }
-            // `<bytes 64>`：印长度，不印内容 —— 里面多半是二进制，
-            // 而且脚本要看内容有 `read` / `get`，不该从 `print` 走。
-            Value::Bytes(r) => match self.bytes.get(*r) {
-                Some(b) => format!("<bytes {}>", b.len()),
-                None => "<bytes?>".into(),
-            },
-            // `<layout Point 16>`：名字与总宽度 —— 调字段偏移时最想先看到这两个数。
-            Value::Layout(r) => crate::layout::with(|t| match t.get(r.0 as usize) {
-                Some(l) => format!("<layout {} {}>", l.name, l.size),
-                None => "<layout?>".into(),
-            }),
         }
     }
 }
@@ -4359,19 +4026,6 @@ impl Vm {
                 ip,
             ));
         }
-        // 字节缓冲（ADR-071）：`buf.read(0, 4)` 的全部实现由 `std.ctypes` 挂
-        // （它才知道越界该怎么说），这里只负责分派。
-        if matches!(self.stack[recv], Value::Bytes(_)) {
-            return Some(self.builtin_type_method(
-                "bytes", frame_base, rel, argc - 1, name, unit, f, ip,
-            ));
-        }
-        // 结构体布局（ADR-072）：`lay.get(buf, "x")` / `lay.size()`。
-        if matches!(self.stack[recv], Value::Layout(_)) {
-            return Some(self.builtin_type_method(
-                "layout", frame_base, rel, argc - 1, name, unit, f, ip,
-            ));
-        }
         if let Value::Int(_) | Value::Float(_) = self.stack[recv] {            let ty = match self.stack[recv] {
                 Value::Int(_) => "int",
                 _ => "float",
@@ -4455,18 +4109,4 @@ impl Default for Vm {
 #[allow(dead_code)]
 fn _kind_is_used(k: Kind) -> u8 {
     k as u8
-}
-/// 外部函数签名里一个类型的名字（诊断用）。
-fn want_name(k: crate::native::CType) -> &'static str {
-    use crate::native::CType;
-    match k {
-        CType::I32 => "c_int",
-        CType::U32 => "c_uint",
-        CType::I64 => "c_long",
-        CType::U64 => "c_size_t",
-        CType::Ptr => "c_ptr",
-        CType::CStr => "cstring",
-        CType::Void => "void",
-        CType::Float => "double",
-    }
 }
