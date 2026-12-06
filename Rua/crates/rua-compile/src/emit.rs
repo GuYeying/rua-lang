@@ -2105,7 +2105,19 @@ impl<'a> FnCompiler<'a> {
                     };
                     self.emit(Instr::unary(Op::Return, s, 0), e.span);
                 }
-                None => self.emit(Instr::new(Op::ReturnNone, 0, 0, 0, 0), e.span),
+                // `async fn` 里裸 `return;` 也要给 Future<None>，不能漏成裸 None ——
+                // 漏了的那条路径下游 await 会拿到一个"不是句柄"的值。
+                None => {
+                    if self.in_async {
+                        let n = self.alloc()?;
+                        self.emit(Instr::unary(Op::LoadNone, n, 0), e.span);
+                        let h = self.alloc()?;
+                        self.emit(Instr::new(Op::MakeFuture, h, n, 0, 0), e.span);
+                        self.emit(Instr::unary(Op::Return, h, 0), e.span);
+                    } else {
+                        self.emit(Instr::new(Op::ReturnNone, 0, 0, 0, 0), e.span);
+                    }
+                }
             },
             ExprKind::Break(v) => {
                 if let Some(v) = v {
