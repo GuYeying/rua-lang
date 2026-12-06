@@ -31,7 +31,7 @@ use rua_bytecode::builtin::Builtin;
 use rua_bytecode::op::Op;
 use rua_bytecode::unit::Unit;
 use rua_core::error::{ErrorKind, RuaError};
-use rua_core::span::Span;
+use rua_core::span::{Span, SymbolId};
 use rua_core::value::Value;
 
 use crate::{Vm, decode_callee, host_index, is_host};
@@ -440,6 +440,532 @@ extern "C" fn h_call_dyn(
     }
 }
 
+// ---------------------------------------------------------------------------
+// 容器 / 对象 / 字符串：语义全在 `Vm::op_*`，这里只是"能被 C ABI 调到的门"
+// ---------------------------------------------------------------------------
+
+#[unsafe(export_name = "rua_h_new_array")]
+extern "C" fn h_new_array(
+    p: u64,
+    base: u64,
+    _: u64,
+    _: u64,
+    a: u64,
+    cap: u64,
+    _: u64,
+    _: u64,
+) -> u64 {
+    let vm = unsafe { vm_of(p) };
+    vm.op_new_array((base + a) as usize, cap as usize);
+    OK
+}
+
+#[unsafe(export_name = "rua_h_array_push")]
+extern "C" fn h_array_push(
+    p: u64,
+    base: u64,
+    ip: u64,
+    func: u64,
+    a: u64,
+    b: u64,
+    _: u64,
+    _: u64,
+) -> u64 {
+    let vm = unsafe { vm_of(p) };
+    let unit = unsafe { unit_of(vm) };
+    let f = &unit.functions[func as usize];
+    match vm.op_array_push((base + a) as usize, (base + b) as usize, f, ip as usize) {
+        Ok(()) => OK,
+        Err(e) => thrown!(vm, e),
+    }
+}
+
+#[unsafe(export_name = "rua_h_array_len")]
+extern "C" fn h_array_len(
+    p: u64,
+    base: u64,
+    ip: u64,
+    func: u64,
+    a: u64,
+    b: u64,
+    _: u64,
+    _: u64,
+) -> u64 {
+    let vm = unsafe { vm_of(p) };
+    let unit = unsafe { unit_of(vm) };
+    let f = &unit.functions[func as usize];
+    match vm.op_array_len((base + a) as usize, (base + b) as usize, f, ip as usize) {
+        Ok(()) => OK,
+        Err(e) => thrown!(vm, e),
+    }
+}
+
+#[unsafe(export_name = "rua_h_array_get")]
+extern "C" fn h_array_get(
+    p: u64,
+    base: u64,
+    ip: u64,
+    func: u64,
+    a: u64,
+    b: u64,
+    c: u64,
+    _: u64,
+) -> u64 {
+    let vm = unsafe { vm_of(p) };
+    let unit = unsafe { unit_of(vm) };
+    let f = &unit.functions[func as usize];
+    match vm.op_array_get(
+        (base + a) as usize,
+        (base + b) as usize,
+        (base + c) as usize,
+        f,
+        ip as usize,
+    ) {
+        Ok(()) => OK,
+        Err(e) => thrown!(vm, e),
+    }
+}
+
+#[unsafe(export_name = "rua_h_array_set")]
+extern "C" fn h_array_set(
+    p: u64,
+    base: u64,
+    ip: u64,
+    func: u64,
+    a: u64,
+    b: u64,
+    c: u64,
+    _: u64,
+) -> u64 {
+    let vm = unsafe { vm_of(p) };
+    let unit = unsafe { unit_of(vm) };
+    let f = &unit.functions[func as usize];
+    match vm.op_array_set(
+        (base + a) as usize,
+        (base + b) as usize,
+        (base + c) as usize,
+        f,
+        ip as usize,
+    ) {
+        Ok(()) => OK,
+        Err(e) => thrown!(vm, e),
+    }
+}
+
+#[unsafe(export_name = "rua_h_new_dict")]
+extern "C" fn h_new_dict(
+    p: u64,
+    base: u64,
+    _: u64,
+    _: u64,
+    a: u64,
+    cap: u64,
+    _: u64,
+    _: u64,
+) -> u64 {
+    let vm = unsafe { vm_of(p) };
+    vm.op_new_dict((base + a) as usize, cap as usize);
+    OK
+}
+
+#[unsafe(export_name = "rua_h_dict_len")]
+extern "C" fn h_dict_len(
+    p: u64,
+    base: u64,
+    ip: u64,
+    func: u64,
+    a: u64,
+    b: u64,
+    _: u64,
+    _: u64,
+) -> u64 {
+    let vm = unsafe { vm_of(p) };
+    let unit = unsafe { unit_of(vm) };
+    let f = &unit.functions[func as usize];
+    match vm.op_dict_len((base + a) as usize, (base + b) as usize, f, ip as usize) {
+        Ok(()) => OK,
+        Err(e) => thrown!(vm, e),
+    }
+}
+
+#[unsafe(export_name = "rua_h_dict_get")]
+extern "C" fn h_dict_get(
+    p: u64,
+    base: u64,
+    ip: u64,
+    func: u64,
+    a: u64,
+    b: u64,
+    c: u64,
+    _: u64,
+) -> u64 {
+    let vm = unsafe { vm_of(p) };
+    let unit = unsafe { unit_of(vm) };
+    let f = &unit.functions[func as usize];
+    match vm.op_dict_get(
+        (base + a) as usize,
+        (base + b) as usize,
+        (base + c) as usize,
+        f,
+        ip as usize,
+    ) {
+        Ok(()) => OK,
+        Err(e) => thrown!(vm, e),
+    }
+}
+
+#[unsafe(export_name = "rua_h_dict_set")]
+extern "C" fn h_dict_set(
+    p: u64,
+    base: u64,
+    ip: u64,
+    func: u64,
+    a: u64,
+    b: u64,
+    c: u64,
+    _: u64,
+) -> u64 {
+    let vm = unsafe { vm_of(p) };
+    let unit = unsafe { unit_of(vm) };
+    let f = &unit.functions[func as usize];
+    match vm.op_dict_set(
+        (base + a) as usize,
+        (base + b) as usize,
+        (base + c) as usize,
+        f,
+        ip as usize,
+    ) {
+        Ok(()) => OK,
+        Err(e) => thrown!(vm, e),
+    }
+}
+
+#[unsafe(export_name = "rua_h_dict_entry")]
+extern "C" fn h_dict_entry(
+    p: u64,
+    base: u64,
+    ip: u64,
+    func: u64,
+    a: u64,
+    b: u64,
+    c: u64,
+    aux: u64,
+) -> u64 {
+    let vm = unsafe { vm_of(p) };
+    let unit = unsafe { unit_of(vm) };
+    let f = &unit.functions[func as usize];
+    match vm.op_dict_entry(
+        (base + a) as usize,
+        (base + b) as usize,
+        (base + c) as usize,
+        aux as u32,
+        f,
+        ip as usize,
+    ) {
+        Ok(()) => OK,
+        Err(e) => thrown!(vm, e),
+    }
+}
+
+#[unsafe(export_name = "rua_h_new_object")]
+extern "C" fn h_new_object(
+    p: u64,
+    base: u64,
+    ip: u64,
+    func: u64,
+    a: u64,
+    _: u64,
+    _: u64,
+    aux: u64,
+) -> u64 {
+    let vm = unsafe { vm_of(p) };
+    let unit = unsafe { unit_of(vm) };
+    let f = &unit.functions[func as usize];
+    match vm.op_new_object(unit, (base + a) as usize, aux as u32, f, ip as usize) {
+        Ok(()) => OK,
+        Err(e) => thrown!(vm, e),
+    }
+}
+
+#[unsafe(export_name = "rua_h_init_field")]
+extern "C" fn h_init_field(
+    p: u64,
+    base: u64,
+    ip: u64,
+    func: u64,
+    a: u64,
+    b: u64,
+    _: u64,
+    aux: u64,
+) -> u64 {
+    let vm = unsafe { vm_of(p) };
+    let unit = unsafe { unit_of(vm) };
+    let f = &unit.functions[func as usize];
+    match vm.op_init_field(
+        unit,
+        (base + a) as usize,
+        (base + b) as usize,
+        aux as u32,
+        f,
+        ip as usize,
+    ) {
+        Ok(()) => OK,
+        Err(e) => thrown!(vm, e),
+    }
+}
+
+#[unsafe(export_name = "rua_h_get_field")]
+extern "C" fn h_get_field(
+    p: u64,
+    base: u64,
+    ip: u64,
+    func: u64,
+    a: u64,
+    b: u64,
+    _: u64,
+    aux: u64,
+) -> u64 {
+    let vm = unsafe { vm_of(p) };
+    let unit = unsafe { unit_of(vm) };
+    let f = &unit.functions[func as usize];
+    match vm.op_get_field(
+        unit,
+        (base + a) as usize,
+        (base + b) as usize,
+        aux as u32,
+        f,
+        ip as usize,
+    ) {
+        Ok(()) => OK,
+        Err(e) => thrown!(vm, e),
+    }
+}
+
+#[unsafe(export_name = "rua_h_set_field")]
+extern "C" fn h_set_field(
+    p: u64,
+    base: u64,
+    ip: u64,
+    func: u64,
+    a: u64,
+    b: u64,
+    _: u64,
+    aux: u64,
+) -> u64 {
+    let vm = unsafe { vm_of(p) };
+    let unit = unsafe { unit_of(vm) };
+    let f = &unit.functions[func as usize];
+    match vm.op_set_field(
+        unit,
+        (base + a) as usize,
+        (base + b) as usize,
+        aux as u32,
+        f,
+        ip as usize,
+    ) {
+        Ok(()) => OK,
+        Err(e) => thrown!(vm, e),
+    }
+}
+
+#[unsafe(export_name = "rua_h_to_string")]
+extern "C" fn h_to_string(
+    p: u64,
+    base: u64,
+    _: u64,
+    _: u64,
+    a: u64,
+    b: u64,
+    _: u64,
+    _: u64,
+) -> u64 {
+    let vm = unsafe { vm_of(p) };
+    let unit = unsafe { unit_of(vm) };
+    vm.op_to_string(unit, (base + a) as usize, (base + b) as usize);
+    OK
+}
+
+#[unsafe(export_name = "rua_h_to_int")]
+extern "C" fn h_to_int(
+    p: u64,
+    base: u64,
+    ip: u64,
+    func: u64,
+    a: u64,
+    b: u64,
+    _: u64,
+    _: u64,
+) -> u64 {
+    let vm = unsafe { vm_of(p) };
+    let unit = unsafe { unit_of(vm) };
+    let f = &unit.functions[func as usize];
+    match vm.to_int((base + b) as usize, f, ip as usize) {
+        Ok(v) => {
+            vm.stack[(base + a) as usize] = v;
+            OK
+        }
+        Err(e) => thrown!(vm, e),
+    }
+}
+
+#[unsafe(export_name = "rua_h_to_float")]
+extern "C" fn h_to_float(
+    p: u64,
+    base: u64,
+    ip: u64,
+    func: u64,
+    a: u64,
+    b: u64,
+    _: u64,
+    _: u64,
+) -> u64 {
+    let vm = unsafe { vm_of(p) };
+    let unit = unsafe { unit_of(vm) };
+    let f = &unit.functions[func as usize];
+    match vm.to_float((base + b) as usize, f, ip as usize) {
+        Ok(v) => {
+            vm.stack[(base + a) as usize] = v;
+            OK
+        }
+        Err(e) => thrown!(vm, e),
+    }
+}
+
+#[unsafe(export_name = "rua_h_is_type")]
+extern "C" fn h_is_type(
+    p: u64,
+    base: u64,
+    _: u64,
+    _: u64,
+    a: u64,
+    b: u64,
+    _: u64,
+    aux: u64,
+) -> u64 {
+    let vm = unsafe { vm_of(p) };
+    vm.op_is_type((base + a) as usize, (base + b) as usize, aux as u32);
+    OK
+}
+
+#[unsafe(export_name = "rua_h_check_not_none")]
+extern "C" fn h_check_not_none(
+    p: u64,
+    base: u64,
+    ip: u64,
+    func: u64,
+    a: u64,
+    _: u64,
+    _: u64,
+    _: u64,
+) -> u64 {
+    let vm = unsafe { vm_of(p) };
+    let unit = unsafe { unit_of(vm) };
+    let f = &unit.functions[func as usize];
+    match vm.op_check_not_none((base + a) as usize, f, ip as usize) {
+        Ok(()) => OK,
+        Err(e) => thrown!(vm, e),
+    }
+}
+
+#[unsafe(export_name = "rua_h_concat_n")]
+extern "C" fn h_concat_n(p: u64, base: u64, _: u64, _: u64, a: u64, b: u64, c: u64, _: u64) -> u64 {
+    let vm = unsafe { vm_of(p) };
+    let unit = unsafe { unit_of(vm) };
+    vm.op_concat_n(unit, (base + a) as usize, (base + b) as usize, c as usize);
+    OK
+}
+
+#[unsafe(export_name = "rua_h_panic")]
+extern "C" fn h_panic(
+    p: u64,
+    base: u64,
+    ip: u64,
+    func: u64,
+    a: u64,
+    _: u64,
+    _: u64,
+    _: u64,
+) -> u64 {
+    let vm = unsafe { vm_of(p) };
+    let unit = unsafe { unit_of(vm) };
+    let f = &unit.functions[func as usize];
+    let e = vm.op_panic((base + a) as usize, f, ip as usize);
+    thrown!(vm, e)
+}
+
+/// `CallMethodDyn`：内建接收者就地算，对象走"解析 + 直调/解释"。
+#[unsafe(export_name = "rua_h_call_method")]
+extern "C" fn h_call_method(
+    p: u64,
+    base: u64,
+    ip: u64,
+    func: u64,
+    a: u64,
+    argc: u64,
+    _: u64,
+    aux: u64,
+) -> u64 {
+    let vm = unsafe { vm_of(p) };
+    let unit = unsafe { unit_of(vm) };
+    let f = &unit.functions[func as usize];
+    let frame_base = base as usize;
+    let av = (base + a) as usize;
+    let name = SymbolId(aux as u32);
+
+    if let Some(v) = vm.method_fast(unit, frame_base, av, argc as usize, name, f, ip as usize) {
+        return match v {
+            Ok(v) => {
+                vm.stack[av] = v;
+                OK
+            }
+            Err(e) => thrown!(vm, e),
+        };
+    }
+    let idx = match vm.resolve_method(unit, av, argc as usize, name, f, ip as usize) {
+        Ok(i) => i,
+        Err(e) => thrown!(vm, e),
+    };
+    match vm.call_rua_direct_or_interpret(unit, idx, frame_base, a as usize, argc as usize) {
+        Ok(v) => {
+            vm.stack[av] = v;
+            OK
+        }
+        Err(e) => thrown!(vm, e),
+    }
+}
+
+/// `?`：0 = 继续、2 = 已把返回值放进 `jit_ret`（调用方立刻 ret）。
+#[unsafe(export_name = "rua_h_try_propagate")]
+extern "C" fn h_try_propagate(
+    p: u64,
+    base: u64,
+    ip: u64,
+    func: u64,
+    a: u64,
+    b: u64,
+    _: u64,
+    _: u64,
+) -> u64 {
+    let vm = unsafe { vm_of(p) };
+    let unit = unsafe { unit_of(vm) };
+    let mut f = std::sync::Arc::clone(&unit.functions[func as usize]);
+    let mut ipv = ip as usize;
+    match vm.try_propagate(
+        unit,
+        (base + a) as usize,
+        (base + b) as usize,
+        &mut f,
+        &mut ipv,
+    ) {
+        Ok(None) => OK,
+        Ok(Some(v)) => {
+            vm.jit_ret = v;
+            2
+        }
+        Err(e) => thrown!(vm, e),
+    }
+}
+
 /// 所有 helper 的注册表。名字必须和 IR 里声明的一字不差。
 #[cfg(feature = "jit")]
 const HELPERS: &[(&str, Helper)] = &[
@@ -459,6 +985,29 @@ const HELPERS: &[(&str, Helper)] = &[
     ("rua_h_ret_none", h_ret_none),
     ("rua_h_call", h_call),
     ("rua_h_call_dyn", h_call_dyn),
+    ("rua_h_new_array", h_new_array),
+    ("rua_h_array_push", h_array_push),
+    ("rua_h_array_len", h_array_len),
+    ("rua_h_array_get", h_array_get),
+    ("rua_h_array_set", h_array_set),
+    ("rua_h_new_dict", h_new_dict),
+    ("rua_h_dict_len", h_dict_len),
+    ("rua_h_dict_get", h_dict_get),
+    ("rua_h_dict_set", h_dict_set),
+    ("rua_h_dict_entry", h_dict_entry),
+    ("rua_h_new_object", h_new_object),
+    ("rua_h_init_field", h_init_field),
+    ("rua_h_get_field", h_get_field),
+    ("rua_h_set_field", h_set_field),
+    ("rua_h_to_string", h_to_string),
+    ("rua_h_to_int", h_to_int),
+    ("rua_h_to_float", h_to_float),
+    ("rua_h_is_type", h_is_type),
+    ("rua_h_check_not_none", h_check_not_none),
+    ("rua_h_concat_n", h_concat_n),
+    ("rua_h_panic", h_panic),
+    ("rua_h_call_method", h_call_method),
+    ("rua_h_try_propagate", h_try_propagate),
 ];
 
 // ---------------------------------------------------------------------------

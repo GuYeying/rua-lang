@@ -47,6 +47,29 @@ pub const HELPERS: &[&str] = &[
     "rua_h_ret_none",
     "rua_h_call",
     "rua_h_call_dyn",
+    "rua_h_new_array",
+    "rua_h_array_push",
+    "rua_h_array_len",
+    "rua_h_array_get",
+    "rua_h_array_set",
+    "rua_h_new_dict",
+    "rua_h_dict_len",
+    "rua_h_dict_get",
+    "rua_h_dict_set",
+    "rua_h_dict_entry",
+    "rua_h_new_object",
+    "rua_h_init_field",
+    "rua_h_get_field",
+    "rua_h_set_field",
+    "rua_h_to_string",
+    "rua_h_to_int",
+    "rua_h_to_float",
+    "rua_h_is_type",
+    "rua_h_check_not_none",
+    "rua_h_concat_n",
+    "rua_h_panic",
+    "rua_h_call_method",
+    "rua_h_try_propagate",
 ];
 
 // ---------------------------------------------------------------------------
@@ -56,8 +79,9 @@ pub const HELPERS: &[&str] = &[
 /// 这条指令能不能编。
 ///
 /// 判据不是"难不难"，而是"**能不能只用 helper 表达、不碰 frames**"。
-/// 数组 / 对象 / 字典 / 闭包 / 字符串拼接一律不进第一版：它们的 arm 里要读
-/// `unit` 的 descriptor、要推帧、要抛带跨度的错，收益却不在热路径上。
+/// 容器 / 对象 / 字符串都符合这条：语义抽在 `Vm::op_*` 里，helper 只是门。
+/// 唯一真有帧问题的是对象方法调用 —— 它走 `resolve_method` + 直调，和 `Call`
+/// 同一条路。
 pub fn supported(op: Op) -> bool {
     matches!(
         op,
@@ -90,9 +114,32 @@ pub fn supported(op: Op) -> bool {
             | Op::JumpIfNot
             | Op::Call
             | Op::CallDyn
+            | Op::CallMethodDyn
             | Op::CheckType
+            | Op::CheckNotNone
+            | Op::IsType
+            | Op::ToInt
+            | Op::ToFloat
+            | Op::ToString
             | Op::Return
             | Op::ReturnNone
+            | Op::TryPropagate
+            | Op::NewObject
+            | Op::InitField
+            | Op::GetFieldDyn
+            | Op::SetFieldDyn
+            | Op::NewArray
+            | Op::ArrayGet
+            | Op::ArraySet
+            | Op::ArrayPush
+            | Op::ArrayLen
+            | Op::NewDict
+            | Op::DictGet
+            | Op::DictSet
+            | Op::DictLen
+            | Op::DictEntry
+            | Op::ConcatN
+            | Op::Panic
     )
 }
 

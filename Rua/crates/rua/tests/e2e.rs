@@ -4472,7 +4472,10 @@ fn main() -> int { boom(0) }
     let ea = a.expect_err("除零要在运行期炸");
     let eb = b.expect_err("除零要在运行期炸");
     assert_eq!(ea, eb, "同一份产物，报错文案必须逐字相同");
-    assert!(ea.contains("2:") || ea.contains(":2"), "文案里要有行号：{ea}");
+    assert!(
+        ea.contains("2:") || ea.contains(":2"),
+        "文案里要有行号：{ea}"
+    );
 }
 
 #[test]
@@ -4487,7 +4490,9 @@ fn image_refuses_a_byte_it_does_not_know() {
         Err(e) => e,
     };
     assert!(
-        err.message.contains("校验和") || err.message.contains("不认识") || err.message.contains("断了"),
+        err.message.contains("校验和")
+            || err.message.contains("不认识")
+            || err.message.contains("断了"),
         "报错要说清是文件的问题：{}",
         err.message
     );
@@ -4525,7 +4530,8 @@ fn main() -> int {
         counts[rua::Op::Add as usize]
     );
     assert_eq!(
-        counts[rua::Op::Lt as usize], 11,
+        counts[rua::Op::Lt as usize],
+        11,
         "`i < 10` 跑 10 次真 + 1 次假"
     );
     // 没跑过的指令必须是 0：直方图不能靠"静态扫一遍"凑数。
@@ -4609,6 +4615,15 @@ fn jit_matches_the_interpreter() {
         "fn main() -> int { let a = 1; let b = 0; let i = 0; while i < 2 { if a > 0 { if b > 0 { print(1); } else { print(2); } } else { print(3); } i = i + 1; } return 0; }",
         // 一次都不进循环：回边一次都不走，出口仍要对
         "fn main() -> int { let s = 0; let i = 10; while i < 3 { s = s + 1; i = i + 1; } print(s); return 0; }",
+        // 数组：字面量、`push`（CallMethodDyn 的 array 分支）、下标读写、`len`
+        "fn main() -> int { let a: array<int> = []; let i = 0; while i < 40 { a.push(i); i = i + 1; } let s = 0; i = 0; while i < 40 { s = s + a[i]; a[i] = s % 7; i = i + 1; } print(s); print(a.len()); print(a[39]); return 0; }",
+        // 对象：字面量构造、字段读写（InitField / GetFieldDyn / SetFieldDyn）
+        "struct P { x: int, y: int }
+         fn main() -> int { let p = P { x: 0, y: 1 }; let i = 0; while i < 40 { p.x = p.x + 2; p.y = p.y + p.x; i = i + 1; } print(p.x); print(p.y); return 0; }",
+        // 字典：字面量、下标读写（ArrayGet/ArraySet 的 dict 分支）、`len`
+        "fn main() -> int { let d: dict<int, int> = #{ 0: 0 }; let i = 0; while i < 40 { d[i] = i * 3; i = i + 1; } let s = 0; i = 0; while i < 40 { s = s + d[i]; i = i + 1; } print(s); print(d.len()); print(d[999]); return 0; }",
+        // 字符串：拼接、`len`、`to_string` 与格式化（ConcatN / ToString）
+        "fn main() -> int { let s = \"\"; let i = 0; while i < 20 { s = s + \"ab\"; i = i + 1; } print(s.len()); print(\"n=\" + s.len().to_string()); return 0; }",
     ];
     for src in programs {
         let unit = graph_std_unit(src);
@@ -4646,6 +4661,3 @@ fn jit_reports_the_same_runtime_error() {
     assert_eq!(a, b, "错误文案必须逐字相同");
     assert!(jitted.2 > 0, "函数没编，这条错误不是从机器码里抛的");
 }
-
-
-

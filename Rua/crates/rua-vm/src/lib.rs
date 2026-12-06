@@ -808,10 +808,7 @@ impl Vm {
                 //
                 // 取消息这一步抽成 `#[inline(never)]`：主循环的代码体积是性能项，
                 // 而这条指令在正常路径上一次都不执行。
-                Op::Panic => {
-                    let msg = self.panic_message(r!(a));
-                    return Err(self.err(&func, ip, ErrorKind::UserError, msg));
-                }
+                Op::Panic => return Err(self.op_panic(r!(a), &func, ip)),
 
                 Op::LoadConst => {
                     let v = self.const_value(&func, aux)?;
@@ -891,21 +888,12 @@ impl Vm {
                     self.stack[r!(a)] = self.to_float(r!(b), &func, ip)?;
                 }
 
-                Op::ToString => {
-                    let v = self.stack[r!(b)].clone();
-                    let text = self.display_fmt(unit, &v);
-                    let r = self.alloc_owned(text);
-                    self.stack[r!(a)] = Value::Str(r);
-                }
+                Op::ToString => self.op_to_string(unit, r!(a), r!(b)),
 
                 Op::IsType => {
                     self.op_is_type(r!(a), r!(b), aux);
                 }
-                Op::CheckNotNone => {
-                    if matches!(self.stack[r!(a)], Value::None) {
-                        return Err(self.null_access(&func, ip));
-                    }
-                }
+                Op::CheckNotNone => self.op_check_not_none(r!(a), &func, ip)?,
                 Op::CheckType => {
                     self.op_check_type(r!(a), aux, unit, &func, ip)?;
                 }
@@ -1033,116 +1021,16 @@ impl Vm {
                     // 编译期就该拦住，到这里说明是动态值。
                     let argc = b;
                     let name = SymbolId(aux);
-                    // 数组没有 descriptor，方法按名字查 VM 里的内建表。
-                    // 这条分支只认 array；其他类型接着走对象路径。
-                    if matches!(self.stack[r!(a + 1)], Value::Array(_)) {
-                        // std 挂在 array 上的方法（`parts.join("-")`）优先。
-                        // 没挂就走 VM 内建的数组方法 —— `len` / `push` 这些是
-                        // 语言运行时本体，不经过注册表。
-                        let hooked = self
-                            .type_methods
-                            .get("array")
-                            .is_some_and(|m| m.contains_key(unit.symbol(name)));
-                        let v = if hooked {
-                            self.builtin_type_method(
-                                "array",
-                                frame_base,
-                                a,
-                                argc - 1,
-                                name,
-                                unit,
-                                &func,
-                                ip,
-                            )?
-                        } else {
-                            // `argc` 含接收者，传给方法表的是"显式参数个数"
-                            self.array_method(frame_base, a, argc - 1, name, unit, &func, ip)?
-                        };
-                        self.stack[r!(a)] = v;
+                    // 内建接收者（array / dict / string / int / float）就地算完，
+                    // 只有对象才真的要开帧。
+                    if let Some(v) =
+                        self.method_fast(unit, frame_base, r!(a), argc, name, &func, ip)
+                    {
+                        self.stack[r!(a)] = v?;
                         continue;
                     }
-                    if matches!(self.stack[r!(a + 1)], Value::Dict(_)) {
-                        let v = self.dict_method(frame_base, a, argc - 1, name, unit, &func, ip)?;
-                        self.stack[r!(a)] = v;
-                        continue;
-                    }
-                    // 内建类型的可注册方法（`string` 由 `rua-std` 挂，`int`
-                    // 上的 `abs` / `clamp` 之类也是，ADR-043）。
-                    // 放在对象路径之前：字符串和数字都没有 descriptor，走不到下面。
-                    if matches!(self.stack[r!(a + 1)], Value::Str(_)) {
-                        let v = self.builtin_type_method(
-                            "string",
-                            frame_base,
-                            a,
-                            argc - 1,
-                            name,
-                            unit,
-                            &func,
-                            ip,
-                        )?;
-                        self.stack[r!(a)] = v;
-                        continue;
-                    }
-                    // 数字按**运行期**的值类型分桶，不按静态标注：`number` 标注
-                    // 的变量可能装着 int 也可能装着 float，`abs` 两边不是同一份实现。
-                    if let Value::Int(_) | Value::Float(_) = self.stack[r!(a + 1)] {
-                        let ty = match self.stack[r!(a + 1)] {
-                            Value::Int(_) => "int",
-                            _ => "float",
-                        };
-                        let v = self.builtin_type_method(
-                            ty,
-                            frame_base,
-                            a,
-                            argc - 1,
-                            name,
-                            unit,
-                            &func,
-                            ip,
-                        )?;
-                        self.stack[r!(a)] = v;
-                        continue;
-                    }
-                    let Value::Object(r) = self.stack[r!(a + 1)].clone() else {
-                        return Err(self.err(
-                            &func,
-                            ip,
-                            ErrorKind::TypeMismatch,
-                            format!(
-                                "`{}` 不能在 `{}` 上调用：动态分派只认 struct 实例",
-                                unit.symbol(name),
-                                format!("{:?}", self.stack[r!(a + 1)].kind()).to_lowercase()
-                            ),
-                        ));
-                    };
-                    let Some(obj) = self.objects.get(r) else {
-                        return Err(self.err(&func, ip, ErrorKind::HostError, "对象引用已失效"));
-                    };
-                    let (owner, target) = (obj.name, obj.desc);
-                    let found = target.methods.iter().find(|m| m.name == name && m.has_self);
-                    let Some(md) = found else {
-                        return Err(self.err(
-                            &func,
-                            ip,
-                            ErrorKind::FieldNotFound,
-                            format!("`{owner}` 没有方法 `{}`", unit.symbol(name)),
-                        ));
-                    };
-                    let idx = md.func.0;
-                    let Some(callee) = unit.functions.get(idx as usize) else {
-                        return Err(self.err(&func, ip, ErrorKind::Arity, "方法目标不在函数表里"));
-                    };
-                    if argc as usize != callee.params as usize {
-                        return Err(self.err(
-                            &func,
-                            ip,
-                            ErrorKind::Arity,
-                            format!(
-                                "`{}::{}(..)` 需要 {argc} 个参数，实际 {} 个",
-                                owner, callee.name, callee.params
-                            ),
-                        ));
-                    }
+                    let idx = self.resolve_method(unit, r!(a), argc, name, &func, ip)?;
+                    let callee = Arc::clone(&unit.functions[idx]);
                     let new_base = (frame_base + a + 1) as u32;
                     self.ensure(new_base as usize + callee.frame_slots as usize);
                     for slot in (new_base as usize + argc)
@@ -1150,9 +1038,8 @@ impl Vm {
                     {
                         self.stack[slot] = Value::None;
                     }
-                    let callee = Arc::clone(callee);
                     self.frames.push(Frame {
-                        func: idx as usize,
+                        func: idx,
                         base: new_base,
                         ret_ip: ip as u32,
                         ret_slot: (frame_base + a) as u32,
@@ -1161,407 +1048,23 @@ impl Vm {
                     ip = 0;
                 }
 
-                Op::NewArray => {
-                    let cap = b;
-                    let r = self.alloc_array(Vec::with_capacity(cap));
-                    self.stack[r!(a)] = Value::Array(r);
-                }
-                Op::ArrayPush => {
-                    let arr = self.stack[r!(a)].clone();
-                    let v = self.stack[r!(b)].clone();
-                    let Value::Array(r) = arr else {
-                        return Err(self.err(&func, ip, ErrorKind::TypeMismatch, "取值需要 array"));
-                    };
-                    match self.arrays.get_mut(r) {
-                        Some(vec) => vec.push(v),
-                        None => {
-                            return Err(self.err(
-                                &func,
-                                ip,
-                                ErrorKind::HostError,
-                                "array 引用已失效",
-                            ));
-                        }
-                    }
-                }
-                Op::ArrayLen => {
-                    let n = match self.stack[r!(b)] {
-                        Value::Array(r) => self.arrays.get(r).map(|v| v.len()).unwrap_or(0),
-                        _ => {
-                            return Err(self.err(
-                                &func,
-                                ip,
-                                ErrorKind::TypeMismatch,
-                                "`len` 需要 array",
-                            ));
-                        }
-                    };
-                    self.stack[r!(a)] = Value::Int(n as i64);
-                }
-                Op::ConcatN => {
-                    // 主体挪出主循环：这段有格式化和分配，留在 `match` 里
-                    // 会把分派热区推过缓存行（数值循环实测被拖慢 13%）。
-                    self.op_concat_n(unit, r!(a), r!(b), c as usize);
-                }
-                Op::NewDict => {
-                    let cap = b as usize;
-                    let r = self.alloc_dict(Dict::with_capacity(cap));
-                    self.stack[r!(a)] = Value::Dict(r);
-                }
-                Op::DictLen => {
-                    let n = match self.stack[r!(b)] {
-                        Value::Dict(r) => self.dicts.get(r).map(|d| d.len()).unwrap_or(0),
-                        _ => {
-                            return Err(self.err(
-                                &func,
-                                ip,
-                                ErrorKind::TypeMismatch,
-                                "`len` 需要 dict",
-                            ));
-                        }
-                    };
-                    self.stack[r!(a)] = Value::Int(n as i64);
-                }
-                Op::DictGet => {
-                    let d = self.stack[r!(b)].clone();
-                    let k = self.stack[r!(c)].clone();
-                    let Value::Dict(r) = d else {
-                        return Err(self.err(
-                            &func,
-                            ip,
-                            ErrorKind::TypeMismatch,
-                            "下标取值需要 dict",
-                        ));
-                    };
-                    let st = Strings(&self.strings);
-                    let got = match self.dicts.get(r) {
-                        Some(dict) => dict.get(&st, &k).cloned(),
-                        None => {
-                            return Err(self.err(
-                                &func,
-                                ip,
-                                ErrorKind::HostError,
-                                "dict 引用已失效",
-                            ));
-                        }
-                    };
-                    // 缺键读返回 `None`，不报错（§5.4）；要区分"没有"和"存了 None"
-                    // 用 `dict.has(k)`。
-                    self.stack[r!(a)] = got.unwrap_or(Value::None);
-                }
-                Op::DictEntry => {
-                    let d = self.stack[r!(b)].clone();
-                    let Value::Dict(r) = d else {
-                        return Err(self.err(
-                            &func,
-                            ip,
-                            ErrorKind::TypeMismatch,
-                            "键值遍历需要 dict",
-                        ));
-                    };
-                    // `c` 是**槽号**，槽里放着循环变量（int）—— 和 `ArrayGet`
-                    // 一样从寄存器取值，不是把槽号当下标用。
-                    let idx = match self.stack[r!(c)] {
-                        Value::Int(n) if n >= 0 => n as usize,
-                        ref other => {
-                            return Err(self.err(
-                                &func,
-                                ip,
-                                ErrorKind::TypeMismatch,
-                                format!("键值遍历的下标需要非负 int，实际是 {:?}", other.kind()),
-                            ));
-                        }
-                    };
-                    // 下标是 emit 侧循环变量，越界只可能是编译器算错 ——
-                    // 静默给 `None` 会让 `as dict<K, V>` 假通过，所以报错。
-                    let picked = match self.dicts.get(r) {
-                        Some(dict) => match dict.nth(idx) {
-                            Some((k, v)) => Some(if aux == 0 { k.clone() } else { v.clone() }),
-                            None => {
-                                return Err(self.err(
-                                    &func,
-                                    ip,
-                                    ErrorKind::IndexOutOfBounds,
-                                    format!("dict 键值遍历下标 {idx} 越界（编译器内部错误）"),
-                                ));
-                            }
-                        },
-                        None => {
-                            return Err(self.err(
-                                &func,
-                                ip,
-                                ErrorKind::HostError,
-                                "dict 引用已失效",
-                            ));
-                        }
-                    };
-                    self.stack[r!(a)] = picked.expect("上面两个分支已覆盖");
-                }
-                Op::DictSet => {
-                    let d = self.stack[r!(a)].clone();
-                    let k = self.stack[r!(b)].clone();
-                    let v = self.stack[r!(c)].clone();
-                    let Value::Dict(r) = d else {
-                        return Err(self.err(
-                            &func,
-                            ip,
-                            ErrorKind::TypeMismatch,
-                            "下标赋值需要 dict",
-                        ));
-                    };
-                    // 借用必须先结束再调 `self.err`：`st` 借 `strings`，
-                    // `get_mut` 借 `dicts`，两个不同字段可以同时借。
-                    let res = {
-                        let st = Strings(&self.strings);
-                        match self.dicts.get_mut(r) {
-                            Some(dict) => Some(dict.insert(&st, k, v)),
-                            None => None,
-                        }
-                    };
-                    match res {
-                        None => {
-                            return Err(self.err(
-                                &func,
-                                ip,
-                                ErrorKind::HostError,
-                                "dict 引用已失效",
-                            ));
-                        }
-                        Some(Ok(_)) => {}
-                        Some(Err(_)) => {
-                            return Err(self.err(
-                                &func,
-                                ip,
-                                ErrorKind::TypeMismatch,
-                                "字典的键只能是 None / bool / int / string（§5.4）",
-                            ));
-                        }
-                    }
-                }
-                // 名字是 `ArrayGet`，语义是"下标取"：array 和 dict 共用。
-                // 分成两条指令只会让主循环多一个分支，而这里本来就要 match 一次 tag。
-                Op::ArrayGet => {
-                    let container = self.stack[r!(b)].clone();
-                    let idx = self.stack[r!(c)].clone();
-                    match container {
-                        Value::Array(r) => {
-                            let Value::Int(i) = idx else {
-                                return Err(self.err(
-                                    &func,
-                                    ip,
-                                    ErrorKind::TypeMismatch,
-                                    "数组下标必须是 int",
-                                ));
-                            };
-                            let Some(vec) = self.arrays.get(r) else {
-                                return Err(self.err(
-                                    &func,
-                                    ip,
-                                    ErrorKind::HostError,
-                                    "array 引用已失效",
-                                ));
-                            };
-                            if i < 0 || i as usize >= vec.len() {
-                                return Err(self.err(
-                                    &func,
-                                    ip,
-                                    ErrorKind::IndexOutOfBounds,
-                                    format!("下标 {i} 越界（长度 {}）", vec.len()),
-                                ));
-                            }
-                            self.stack[r!(a)] = vec[i as usize].clone();
-                        }
-                        Value::Dict(r) => {
-                            let st = Strings(&self.strings);
-                            let got = match self.dicts.get(r) {
-                                Some(d) => d.get(&st, &idx).cloned(),
-                                None => {
-                                    return Err(self.err(
-                                        &func,
-                                        ip,
-                                        ErrorKind::HostError,
-                                        "dict 引用已失效",
-                                    ));
-                                }
-                            };
-                            self.stack[r!(a)] = got.unwrap_or(Value::None);
-                        }
-                        _ => {
-                            return Err(self.err(
-                                &func,
-                                ip,
-                                ErrorKind::TypeMismatch,
-                                "下标取值需要 array 或 dict",
-                            ));
-                        }
-                    }
-                }
-                Op::ArraySet => {
-                    let container = self.stack[r!(a)].clone();
-                    let idx = self.stack[r!(b)].clone();
-                    let v = self.stack[r!(c)].clone();
-                    match container {
-                        Value::Array(r) => {
-                            let Value::Int(i) = idx else {
-                                return Err(self.err(
-                                    &func,
-                                    ip,
-                                    ErrorKind::TypeMismatch,
-                                    "数组下标必须是 int",
-                                ));
-                            };
-                            let len = self.arrays.get(r).map(|v| v.len()).unwrap_or(0);
-                            if i < 0 || i as usize >= len {
-                                return Err(self.err(
-                                    &func,
-                                    ip,
-                                    ErrorKind::IndexOutOfBounds,
-                                    format!("下标 {i} 越界（长度 {len}）"),
-                                ));
-                            }
-                            if let Some(vec) = self.arrays.get_mut(r) {
-                                vec[i as usize] = v;
-                            }
-                        }
-                        Value::Dict(r) => {
-                            let res = {
-                                let st = Strings(&self.strings);
-                                match self.dicts.get_mut(r) {
-                                    Some(d) => Some(d.insert(&st, idx, v)),
-                                    None => None,
-                                }
-                            };
-                            match res {
-                                None => {
-                                    return Err(self.err(
-                                        &func,
-                                        ip,
-                                        ErrorKind::HostError,
-                                        "dict 引用已失效",
-                                    ));
-                                }
-                                Some(Ok(_)) => {}
-                                Some(Err(_)) => {
-                                    return Err(self.err(
-                                        &func,
-                                        ip,
-                                        ErrorKind::TypeMismatch,
-                                        "字典的键只能是 None / bool / int / string（§5.4）",
-                                    ));
-                                }
-                            }
-                        }
-                        _ => {
-                            return Err(self.err(
-                                &func,
-                                ip,
-                                ErrorKind::TypeMismatch,
-                                "下标赋值需要 array 或 dict",
-                            ));
-                        }
-                    }
-                }
-
-                Op::NewObject => {
-                    let Some(desc) = unit.type_at(aux) else {
-                        return Err(self.err(
-                            &func,
-                            ip,
-                            ErrorKind::HostError,
-                            "类型下标不在类型表里（Unit 与字节码不匹配）",
-                        ));
-                    };
-                    let obj = Object {
-                        desc,
-                        name: unit.symbol(desc.name),
-                        fields: vec![Value::None; desc.fields.len()],
-                    };
-                    let r = self.alloc_object(obj);
-                    self.stack[r!(a)] = Value::Object(r);
-                }
-                Op::InitField => {
-                    let (slot, value) = (r!(a), self.stack[r!(b)].clone());
-                    let Value::Object(r) = self.stack[slot].clone() else {
-                        return Err(self.err(
-                            &func,
-                            ip,
-                            ErrorKind::TypeMismatch,
-                            "字面量构造需要对象",
-                        ));
-                    };
-                    let sym = SymbolId(aux);
-                    let Some(obj) = self.objects.get_mut(r) else {
-                        return Err(self.err(&func, ip, ErrorKind::HostError, "对象引用已失效"));
-                    };
-                    match obj.desc.fields.iter().position(|f| f.name == sym) {
-                        Some(i) => obj.fields[i] = value,
-                        None => {
-                            let owner = obj.name;
-                            return Err(self.err(
-                                &func,
-                                ip,
-                                ErrorKind::FieldNotFound,
-                                format!("`{owner}` 没有字段 `{}`", unit.symbol(sym)),
-                            ));
-                        }
-                    }
-                }
-                Op::GetFieldDyn => {
-                    let Value::Object(r) = self.stack[r!(b)].clone() else {
-                        return Err(self.err(
-                            &func,
-                            ip,
-                            ErrorKind::TypeMismatch,
-                            "字段访问需要对象",
-                        ));
-                    };
-                    let sym = SymbolId(aux);
-                    let Some(obj) = self.objects.get(r) else {
-                        return Err(self.err(&func, ip, ErrorKind::HostError, "对象引用已失效"));
-                    };
-                    match obj.desc.fields.iter().position(|f| f.name == sym) {
-                        Some(i) => {
-                            let v = obj.fields[i].clone();
-                            self.stack[r!(a)] = v;
-                        }
-                        None => {
-                            let owner = obj.name;
-                            return Err(self.err(
-                                &func,
-                                ip,
-                                ErrorKind::FieldNotFound,
-                                format!("`{owner}` 没有字段 `{}`", unit.symbol(sym)),
-                            ));
-                        }
-                    }
-                }
-                Op::SetFieldDyn => {
-                    let Value::Object(r) = self.stack[r!(a)].clone() else {
-                        return Err(self.err(
-                            &func,
-                            ip,
-                            ErrorKind::TypeMismatch,
-                            "字段赋值需要对象",
-                        ));
-                    };
-                    let value = self.stack[r!(b)].clone();
-                    let sym = SymbolId(aux);
-                    let Some(obj) = self.objects.get_mut(r) else {
-                        return Err(self.err(&func, ip, ErrorKind::HostError, "对象引用已失效"));
-                    };
-                    match obj.desc.fields.iter().position(|f| f.name == sym) {
-                        Some(i) => obj.fields[i] = value,
-                        None => {
-                            let owner = obj.name;
-                            return Err(self.err(
-                                &func,
-                                ip,
-                                ErrorKind::FieldNotFound,
-                                format!("`{owner}` 没有字段 `{}`", unit.symbol(sym)),
-                            ));
-                        }
-                    }
-                }
+                // 容器 / 对象：逻辑都在 `Vm::op_*` 里，解释器与 JIT/AOT 的 helper
+                // 共用同一份（ADR-046 的"语义不分叉"）。
+                Op::NewArray => self.op_new_array(r!(a), b),
+                Op::ArrayPush => self.op_array_push(r!(a), r!(b), &func, ip)?,
+                Op::ArrayLen => self.op_array_len(r!(a), r!(b), &func, ip)?,
+                Op::ArrayGet => self.op_array_get(r!(a), r!(b), r!(c), &func, ip)?,
+                Op::ArraySet => self.op_array_set(r!(a), r!(b), r!(c), &func, ip)?,
+                Op::NewDict => self.op_new_dict(r!(a), b),
+                Op::DictLen => self.op_dict_len(r!(a), r!(b), &func, ip)?,
+                Op::DictGet => self.op_dict_get(r!(a), r!(b), r!(c), &func, ip)?,
+                Op::DictSet => self.op_dict_set(r!(a), r!(b), r!(c), &func, ip)?,
+                Op::DictEntry => self.op_dict_entry(r!(a), r!(b), r!(c), aux, &func, ip)?,
+                Op::ConcatN => self.op_concat_n(unit, r!(a), r!(b), c as usize),
+                Op::NewObject => self.op_new_object(unit, r!(a), aux, &func, ip)?,
+                Op::InitField => self.op_init_field(unit, r!(a), r!(b), aux, &func, ip)?,
+                Op::GetFieldDyn => self.op_get_field(unit, r!(a), r!(b), aux, &func, ip)?,
+                Op::SetFieldDyn => self.op_set_field(unit, r!(a), r!(b), aux, &func, ip)?,
 
                 other => {
                     return Err(self.err(
@@ -3253,6 +2756,545 @@ fn arith_symbol(op: Op) -> &'static str {
         Op::Shl => "<<",
         Op::Shr => ">>",
         _ => "?",
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 容器 / 对象 / 字符串指令的落地
+//
+// 解释器与 JIT/AOT 的 helper **共用同一份**：helper 只是把这些方法包一层
+// `extern "C"` 门。指令级语义只有这里一份，编与不编不会分叉（ADR-046）。
+//
+// 抽出来的只有"冷"指令：数值算术、跳转、移动仍在解释器主循环里就地写，
+// 那些每挪一行都可能动到分派热区的布局。
+// ---------------------------------------------------------------------------
+impl Vm {
+    fn op_new_array(&mut self, a: usize, cap: usize) {
+        let r = self.alloc_array(Vec::with_capacity(cap));
+        self.stack[a] = Value::Array(r);
+    }
+
+    fn op_array_push(
+        &mut self,
+        a: usize,
+        b: usize,
+        f: &Function,
+        ip: usize,
+    ) -> Result<(), RuaError> {
+        let arr = self.stack[a].clone();
+        let v = self.stack[b].clone();
+        let Value::Array(r) = arr else {
+            return Err(self.err(f, ip, ErrorKind::TypeMismatch, "取值需要 array"));
+        };
+        match self.arrays.get_mut(r) {
+            Some(vec) => vec.push(v),
+            None => {
+                return Err(self.err(f, ip, ErrorKind::HostError, "array 引用已失效"));
+            }
+        }
+        Ok(())
+    }
+
+    fn op_array_len(
+        &mut self,
+        a: usize,
+        b: usize,
+        f: &Function,
+        ip: usize,
+    ) -> Result<(), RuaError> {
+        let n = match self.stack[b] {
+            Value::Array(r) => self.arrays.get(r).map(|v| v.len()).unwrap_or(0),
+            _ => {
+                return Err(self.err(f, ip, ErrorKind::TypeMismatch, "`len` 需要 array"));
+            }
+        };
+        self.stack[a] = Value::Int(n as i64);
+        Ok(())
+    }
+
+    fn op_array_get(
+        &mut self,
+        a: usize,
+        b: usize,
+        c: usize,
+        f: &Function,
+        ip: usize,
+    ) -> Result<(), RuaError> {
+        let container = self.stack[b].clone();
+        let idx = self.stack[c].clone();
+        match container {
+            Value::Array(r) => {
+                let Value::Int(i) = idx else {
+                    return Err(self.err(f, ip, ErrorKind::TypeMismatch, "数组下标必须是 int"));
+                };
+                let Some(vec) = self.arrays.get(r) else {
+                    return Err(self.err(f, ip, ErrorKind::HostError, "array 引用已失效"));
+                };
+                if i < 0 || i as usize >= vec.len() {
+                    return Err(self.err(
+                        f,
+                        ip,
+                        ErrorKind::IndexOutOfBounds,
+                        format!("下标 {i} 越界（长度 {}）", vec.len()),
+                    ));
+                }
+                self.stack[a] = vec[i as usize].clone();
+            }
+            Value::Dict(r) => {
+                let st = Strings(&self.strings);
+                let got = match self.dicts.get(r) {
+                    Some(d) => d.get(&st, &idx).cloned(),
+                    None => {
+                        return Err(self.err(f, ip, ErrorKind::HostError, "dict 引用已失效"));
+                    }
+                };
+                self.stack[a] = got.unwrap_or(Value::None);
+            }
+            _ => {
+                return Err(self.err(f, ip, ErrorKind::TypeMismatch, "下标取值需要 array 或 dict"));
+            }
+        }
+        Ok(())
+    }
+
+    fn op_array_set(
+        &mut self,
+        a: usize,
+        b: usize,
+        c: usize,
+        f: &Function,
+        ip: usize,
+    ) -> Result<(), RuaError> {
+        let container = self.stack[a].clone();
+        let idx = self.stack[b].clone();
+        let v = self.stack[c].clone();
+        match container {
+            Value::Array(r) => {
+                let Value::Int(i) = idx else {
+                    return Err(self.err(f, ip, ErrorKind::TypeMismatch, "数组下标必须是 int"));
+                };
+                let len = self.arrays.get(r).map(|v| v.len()).unwrap_or(0);
+                if i < 0 || i as usize >= len {
+                    return Err(self.err(
+                        f,
+                        ip,
+                        ErrorKind::IndexOutOfBounds,
+                        format!("下标 {i} 越界（长度 {len}）"),
+                    ));
+                }
+                if let Some(vec) = self.arrays.get_mut(r) {
+                    vec[i as usize] = v;
+                }
+            }
+            Value::Dict(r) => {
+                let res = {
+                    let st = Strings(&self.strings);
+                    self.dicts.get_mut(r).map(|d| d.insert(&st, idx, v))
+                };
+                match res {
+                    None => {
+                        return Err(self.err(f, ip, ErrorKind::HostError, "dict 引用已失效"));
+                    }
+                    Some(Ok(_)) => {}
+                    Some(Err(_)) => {
+                        return Err(self.err(
+                            f,
+                            ip,
+                            ErrorKind::TypeMismatch,
+                            "字典的键只能是 None / bool / int / string（§5.4）",
+                        ));
+                    }
+                }
+            }
+            _ => {
+                return Err(self.err(f, ip, ErrorKind::TypeMismatch, "下标赋值需要 array 或 dict"));
+            }
+        }
+        Ok(())
+    }
+
+    fn op_new_dict(&mut self, a: usize, cap: usize) {
+        let r = self.alloc_dict(Dict::with_capacity(cap));
+        self.stack[a] = Value::Dict(r);
+    }
+
+    fn op_dict_len(&mut self, a: usize, b: usize, f: &Function, ip: usize) -> Result<(), RuaError> {
+        let n = match self.stack[b] {
+            Value::Dict(r) => self.dicts.get(r).map(|d| d.len()).unwrap_or(0),
+            _ => {
+                return Err(self.err(f, ip, ErrorKind::TypeMismatch, "`len` 需要 dict"));
+            }
+        };
+        self.stack[a] = Value::Int(n as i64);
+        Ok(())
+    }
+
+    fn op_dict_get(
+        &mut self,
+        a: usize,
+        b: usize,
+        c: usize,
+        f: &Function,
+        ip: usize,
+    ) -> Result<(), RuaError> {
+        let d = self.stack[b].clone();
+        let k = self.stack[c].clone();
+        let Value::Dict(r) = d else {
+            return Err(self.err(f, ip, ErrorKind::TypeMismatch, "下标取值需要 dict"));
+        };
+        let st = Strings(&self.strings);
+        let got = match self.dicts.get(r) {
+            Some(dict) => dict.get(&st, &k).cloned(),
+            None => {
+                return Err(self.err(f, ip, ErrorKind::HostError, "dict 引用已失效"));
+            }
+        };
+        // 缺键读返回 `None`，不报错（§5.4）。
+        self.stack[a] = got.unwrap_or(Value::None);
+        Ok(())
+    }
+
+    fn op_dict_set(
+        &mut self,
+        a: usize,
+        b: usize,
+        c: usize,
+        f: &Function,
+        ip: usize,
+    ) -> Result<(), RuaError> {
+        let d = self.stack[a].clone();
+        let k = self.stack[b].clone();
+        let v = self.stack[c].clone();
+        let Value::Dict(r) = d else {
+            return Err(self.err(f, ip, ErrorKind::TypeMismatch, "下标赋值需要 dict"));
+        };
+        let res = {
+            let st = Strings(&self.strings);
+            self.dicts
+                .get_mut(r)
+                .map(|dict| dict.insert(&st, k, v))
+        };
+        match res {
+            None => {
+                return Err(self.err(f, ip, ErrorKind::HostError, "dict 引用已失效"));
+            }
+            Some(Ok(_)) => {}
+            Some(Err(_)) => {
+                return Err(self.err(
+                    f,
+                    ip,
+                    ErrorKind::TypeMismatch,
+                    "字典的键只能是 None / bool / int / string（§5.4）",
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    fn op_dict_entry(
+        &mut self,
+        a: usize,
+        b: usize,
+        c: usize,
+        aux: u32,
+        f: &Function,
+        ip: usize,
+    ) -> Result<(), RuaError> {
+        let d = self.stack[b].clone();
+        let Value::Dict(r) = d else {
+            return Err(self.err(f, ip, ErrorKind::TypeMismatch, "键值遍历需要 dict"));
+        };
+        let idx = match self.stack[c] {
+            Value::Int(n) if n >= 0 => n as usize,
+            ref other => {
+                return Err(self.err(
+                    f,
+                    ip,
+                    ErrorKind::TypeMismatch,
+                    format!("键值遍历的下标需要非负 int，实际是 {:?}", other.kind()),
+                ));
+            }
+        };
+        let picked = match self.dicts.get(r) {
+            Some(dict) => match dict.nth(idx) {
+                Some((k, v)) => Some(if aux == 0 { k.clone() } else { v.clone() }),
+                None => {
+                    return Err(self.err(
+                        f,
+                        ip,
+                        ErrorKind::IndexOutOfBounds,
+                        format!("dict 键值遍历下标 {idx} 越界（编译器内部错误）"),
+                    ));
+                }
+            },
+            None => {
+                return Err(self.err(f, ip, ErrorKind::HostError, "dict 引用已失效"));
+            }
+        };
+        self.stack[a] = picked.expect("上面两个分支已覆盖");
+        Ok(())
+    }
+
+    fn op_new_object(
+        &mut self,
+        unit: &Unit,
+        a: usize,
+        type_idx: u32,
+        f: &Function,
+        ip: usize,
+    ) -> Result<(), RuaError> {
+        let Some(desc) = unit.type_at(type_idx) else {
+            return Err(self.err(
+                f,
+                ip,
+                ErrorKind::HostError,
+                "类型下标不在类型表里（Unit 与字节码不匹配）",
+            ));
+        };
+        let obj = Object {
+            desc,
+            name: unit.symbol(desc.name),
+            fields: vec![Value::None; desc.fields.len()],
+        };
+        let r = self.alloc_object(obj);
+        self.stack[a] = Value::Object(r);
+        Ok(())
+    }
+
+    fn op_init_field(
+        &mut self,
+        unit: &Unit,
+        a: usize,
+        b: usize,
+        sym: u32,
+        f: &Function,
+        ip: usize,
+    ) -> Result<(), RuaError> {
+        let value = self.stack[b].clone();
+        let Value::Object(r) = self.stack[a].clone() else {
+            return Err(self.err(f, ip, ErrorKind::TypeMismatch, "字面量构造需要对象"));
+        };
+        let sym = SymbolId(sym);
+        let Some(obj) = self.objects.get_mut(r) else {
+            return Err(self.err(f, ip, ErrorKind::HostError, "对象引用已失效"));
+        };
+        match obj.desc.fields.iter().position(|x| x.name == sym) {
+            Some(i) => obj.fields[i] = value,
+            None => {
+                let owner = obj.name;
+                return Err(self.err(
+                    f,
+                    ip,
+                    ErrorKind::FieldNotFound,
+                    format!("`{owner}` 没有字段 `{}`", unit.symbol(sym)),
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    fn op_get_field(
+        &mut self,
+        unit: &Unit,
+        a: usize,
+        b: usize,
+        sym: u32,
+        f: &Function,
+        ip: usize,
+    ) -> Result<(), RuaError> {
+        let Value::Object(r) = self.stack[b].clone() else {
+            return Err(self.err(f, ip, ErrorKind::TypeMismatch, "字段访问需要对象"));
+        };
+        let sym = SymbolId(sym);
+        let Some(obj) = self.objects.get(r) else {
+            return Err(self.err(f, ip, ErrorKind::HostError, "对象引用已失效"));
+        };
+        match obj.desc.fields.iter().position(|x| x.name == sym) {
+            Some(i) => {
+                let v = obj.fields[i].clone();
+                self.stack[a] = v;
+            }
+            None => {
+                let owner = obj.name;
+                return Err(self.err(
+                    f,
+                    ip,
+                    ErrorKind::FieldNotFound,
+                    format!("`{owner}` 没有字段 `{}`", unit.symbol(sym)),
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    fn op_set_field(
+        &mut self,
+        unit: &Unit,
+        a: usize,
+        b: usize,
+        sym: u32,
+        f: &Function,
+        ip: usize,
+    ) -> Result<(), RuaError> {
+        let Value::Object(r) = self.stack[a].clone() else {
+            return Err(self.err(f, ip, ErrorKind::TypeMismatch, "字段赋值需要对象"));
+        };
+        let value = self.stack[b].clone();
+        let sym = SymbolId(sym);
+        let Some(obj) = self.objects.get_mut(r) else {
+            return Err(self.err(f, ip, ErrorKind::HostError, "对象引用已失效"));
+        };
+        match obj.desc.fields.iter().position(|x| x.name == sym) {
+            Some(i) => obj.fields[i] = value,
+            None => {
+                let owner = obj.name;
+                return Err(self.err(
+                    f,
+                    ip,
+                    ErrorKind::FieldNotFound,
+                    format!("`{owner}` 没有字段 `{}`", unit.symbol(sym)),
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    fn op_to_string(&mut self, unit: &Unit, a: usize, b: usize) {
+        let v = self.stack[b].clone();
+        let text = self.display_fmt(unit, &v);
+        let r = self.alloc_owned(text);
+        self.stack[a] = Value::Str(r);
+    }
+
+    fn op_check_not_none(&self, a: usize, f: &Function, ip: usize) -> Result<(), RuaError> {
+        if matches!(self.stack[a], Value::None) {
+            return Err(self.null_access(f, ip));
+        }
+        Ok(())
+    }
+
+    fn op_panic(&self, a: usize, f: &Function, ip: usize) -> RuaError {
+        let msg = self.panic_message(a);
+        self.err(f, ip, ErrorKind::UserError, msg)
+    }
+
+    /// 内建接收者上的方法调用（array / dict / string / int / float）。
+    ///
+    /// `None` 表示接收者不是这几种，交给 [`Vm::resolve_method`] 走对象路径 ——
+    /// 那一条要真的开帧，只有解释器主循环和 helper 各自去接。
+    #[allow(clippy::too_many_arguments)]
+    fn method_fast(
+        &mut self,
+        unit: &Unit,
+        frame_base: usize,
+        a: usize,
+        argc: usize,
+        name: SymbolId,
+        f: &Function,
+        ip: usize,
+    ) -> Option<Result<Value, RuaError>> {
+        // `a` 是**绝对**槽号（`self.stack` 的下标）；`*_method` 那一族要的是
+        // 相对槽号 —— 它们自己会加 `frame_base`。两种约定在同一段代码里碰面，
+        // 这里显式换一次，别让调用方猜。
+        let recv = a + 1;
+        let rel = a - frame_base;
+        if matches!(self.stack[recv], Value::Array(_)) {
+            let hooked = self
+                .type_methods
+                .get("array")
+                .is_some_and(|m| m.contains_key(unit.symbol(name)));
+            return Some(if hooked {
+                self.builtin_type_method("array", frame_base, rel, argc - 1, name, unit, f, ip)
+            } else {
+                self.array_method(frame_base, rel, argc - 1, name, unit, f, ip)
+            });
+        }
+        if matches!(self.stack[recv], Value::Dict(_)) {
+            return Some(self.dict_method(frame_base, rel, argc - 1, name, unit, f, ip));
+        }
+        if matches!(self.stack[recv], Value::Str(_)) {
+            return Some(self.builtin_type_method(
+                "string",
+                frame_base,
+                rel,
+                argc - 1,
+                name,
+                unit,
+                f,
+                ip,
+            ));
+        }
+        if let Value::Int(_) | Value::Float(_) = self.stack[recv] {
+            let ty = match self.stack[recv] {
+                Value::Int(_) => "int",
+                _ => "float",
+            };
+            return Some(self.builtin_type_method(
+                ty,
+                frame_base,
+                rel,
+                argc - 1,
+                name,
+                unit,
+                f,
+                ip,
+            ));
+        }
+        None
+    }
+
+    /// 对象方法的目标函数下标。找不到 / 参数个数不对就抛。
+    fn resolve_method(
+        &self,
+        unit: &Unit,
+        a: usize,
+        argc: usize,
+        name: SymbolId,
+        f: &Function,
+        ip: usize,
+    ) -> Result<usize, RuaError> {
+        let recv = a + 1;
+        let Value::Object(r) = self.stack[recv].clone() else {
+            return Err(self.err(
+                f,
+                ip,
+                ErrorKind::TypeMismatch,
+                format!(
+                    "`{}` 不能在 `{}` 上调用：动态分派只认 struct 实例",
+                    unit.symbol(name),
+                    format!("{:?}", self.stack[recv].kind()).to_lowercase()
+                ),
+            ));
+        };
+        let Some(obj) = self.objects.get(r) else {
+            return Err(self.err(f, ip, ErrorKind::HostError, "对象引用已失效"));
+        };
+        let (owner, target) = (obj.name, obj.desc);
+        let found = target.methods.iter().find(|m| m.name == name && m.has_self);
+        let Some(md) = found else {
+            return Err(self.err(
+                f,
+                ip,
+                ErrorKind::FieldNotFound,
+                format!("`{owner}` 没有方法 `{}`", unit.symbol(name)),
+            ));
+        };
+        let idx = md.func.0;
+        let Some(callee) = unit.functions.get(idx as usize) else {
+            return Err(self.err(f, ip, ErrorKind::Arity, "方法目标不在函数表里"));
+        };
+        if argc != callee.params as usize {
+            return Err(self.err(
+                f,
+                ip,
+                ErrorKind::Arity,
+                format!(
+                    "`{}::{}(..)` 需要 {argc} 个参数，实际 {} 个",
+                    owner, callee.name, callee.params
+                ),
+            ));
+        }
+        Ok(idx as usize)
     }
 }
 

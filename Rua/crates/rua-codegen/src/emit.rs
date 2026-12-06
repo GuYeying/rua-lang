@@ -13,10 +13,8 @@
 use std::collections::HashMap;
 
 use cranelift_codegen::ir::condcodes::{FloatCC, IntCC};
-use cranelift_codegen::ir::{
-    AbiParam, FuncRef, InstBuilder, MemFlags, StackSlotData, StackSlotKind, Value as Clv, types,
-};
-use cranelift_frontend::{FunctionBuilder, FunctionBuilderContext};
+use cranelift_codegen::ir::{AbiParam, FuncRef, InstBuilder, MemFlags, types};
+use cranelift_frontend::{FunctionBuilder, FunctionBuilderContext, Variable};
 use cranelift_module::{FuncId, Linkage, Module};
 
 use rua_bytecode::op::Op;
@@ -93,11 +91,13 @@ pub fn emit<M: Module>(
         let base = b.block_params(entry)[1];
         let funcarg = b.block_params(entry)[2];
 
-        // 执行过的字节码条数。放栈槽而不是块参数：每条边都去改块参数不值当，
-        // 而"一指令一块"意味着它每块都要 +1。
-        let cnt = b.create_sized_stack_slot(StackSlotData::new(StackSlotKind::ExplicitSlot, 8, 3));
+        // 执行过的字节码条数。**放 SSA 变量，不放栈槽**：一指令一块的形状下
+        // 它每块都要 +1，放栈槽就成了一条"存了马上取"的串行依赖（store
+        // forwarding 每次 5 个周期），实测比机器码本身还贵。
+        let cnt_var = Variable::from_u32(1);
+        b.declare_var(cnt_var, types::I64);
         let zero = b.ins().iconst(types::I64, 0);
-        b.ins().stack_store(zero, cnt, 0);
+        b.def_var(cnt_var, zero);
 
         let mut blocks = Vec::with_capacity(n);
         for _ in 0..n {
@@ -116,84 +116,80 @@ pub fn emit<M: Module>(
             };
         }
 
-        /// `sp + (base + slot) * 16 + off`
-        macro_rules! addr {
-            ($sp:expr, $slot:expr, $off:expr) => {{
-                let s = b.ins().iadd_imm(base, $slot);
-                let o = b.ins().imul_imm(s, SLOT);
-                let q = b.ins().iadd($sp, o);
-                b.ins().iadd_imm(q, $off)
+        // 值栈基址：`stack.as_ptr() + base * 16`，一个 SSA 变量。
+        //
+        // 关键在于**槽号是编译期常量**：`slot * 16 + 字段偏移` 可以整个当成
+        // load/store 的位移，地址计算一条指令都不剩。旧写法每访问一次都做
+        // `base + slot`、`*16`、`+ sp`、`+ 偏移` 四条算术 —— 一条 `Move` 要算
+        // 四个地址、十六条 ALU，直译出来的东西大半在算地址。
+        //
+        // 只有 `ensure()` 会 realloc，而它只在调用类 helper 里发生；那时重算一次。
+        let sb_var = Variable::from_u32(0);
+        b.declare_var(sb_var, types::I64);
+        let base16 = b.ins().imul_imm(base, SLOT);
+        macro_rules! sb_fresh {
+            () => {{
+                let fr = hrefs["rua_h_stack_ptr"];
+                let call = b
+                    .ins()
+                    .call(fr, &[p, base, base, funcarg, base, base, base, base]);
+                let sp = b.inst_results(call)[0];
+                b.ins().iadd(sp, base16)
             }};
+        }
+        let sb0 = sb_fresh!();
+        b.def_var(sb_var, sb0);
+        macro_rules! sb {
+            () => {
+                b.use_var(sb_var)
+            };
+        }
+
+        /// 槽号 → 常量字节位移。
+        macro_rules! off {
+            ($slot:expr, $o:expr) => {
+                ($slot * SLOT + $o) as i32
+            };
         }
 
         macro_rules! tag_of {
-            ($sp:expr, $slot:expr) => {{
-                let at = addr!($sp, $slot, OFF_TAG);
-                let t8 = b.ins().load(types::I8, flags, at, 0);
+            ($sb:expr, $slot:expr) => {{
+                let t8 = b.ins().load(types::I8, flags, $sb, off!($slot, OFF_TAG));
                 b.ins().uextend(types::I64, t8)
             }};
         }
 
         macro_rules! pay_of {
-            ($sp:expr, $slot:expr) => {{
-                let ap = addr!($sp, $slot, OFF_PAY);
-                b.ins().load(types::I64, flags, ap, 0)
-            }};
+            ($sb:expr, $slot:expr) => {{ b.ins().load(types::I64, flags, $sb, off!($slot, OFF_PAY)) }};
         }
 
-        /// 清 16 字节 → 写标签字节 →（可选）写载荷。
+        /// 写一个值：标签那 8 字节（含 7 字节填充）一次写掉，再写载荷。
         ///
-        /// 先清零是为了不把上一帧的 `GcRef` 留在"标签说 Int"的槽里：
-        /// GC 只看标签，不会误扫，但调试输出会骗人。
+        /// 旧写法是"清零 16 字节 + 写标签 + 写载荷"四条 store。标签值本身是
+        /// 高 7 字节为 0 的 i64，一次 8 字节 store 就把标签与填充一起摆平了 ——
+        /// 每个值定义省两条 store，而值定义是这种直译里最密的东西。
         macro_rules! put {
-            ($sp:expr, $slot:expr, $tag:expr, $pay:expr) => {{
-                let a0 = addr!($sp, $slot, 0);
-                let z = iconst!(0i64);
-                b.ins().store(flags, z, a0, 0);
-                b.ins().store(flags, z, a0, 8);
-                let at = addr!($sp, $slot, OFF_TAG);
+            ($sb:expr, $slot:expr, $tag:expr, $pay:expr) => {{
                 let t = $tag;
-                let t8 = b.ins().ireduce(types::I8, t);
-                b.ins().store(flags, t8, at, 0);
-                if let Some(pv) = $pay {
-                    let ap = addr!($sp, $slot, OFF_PAY);
-                    b.ins().store(flags, pv, ap, 0);
+                b.ins().store(flags, t, $sb, off!($slot, OFF_TAG));
+                match $pay {
+                    Some(pv) => {
+                        b.ins().store(flags, pv, $sb, off!($slot, OFF_PAY));
+                    }
+                    None => {
+                        let z = iconst!(0i64);
+                        b.ins().store(flags, z, $sb, off!($slot, OFF_PAY));
+                    }
                 }
             }};
         }
 
-        /// 浮点版本：标签写 `Float`，载荷按 `f64` 存。与 `put!` 同一套清零顺序，
-        /// 只是载荷不是 I64 而是 F64 —— 存宽度由值的类型决定。
+        /// 浮点版本：标签写 `Float`，载荷按 `f64` 存。
         macro_rules! put_f64 {
-            ($sp:expr, $slot:expr, $val:expr) => {{
-                let a0 = addr!($sp, $slot, 0);
-                let z = iconst!(0i64);
-                b.ins().store(flags, z, a0, 0);
-                b.ins().store(flags, z, a0, 8);
-                let at = addr!($sp, $slot, OFF_TAG);
+            ($sb:expr, $slot:expr, $val:expr) => {{
                 let tf = iconst!(TAG_FLOAT);
-                let t8 = b.ins().ireduce(types::I8, tf);
-                b.ins().store(flags, t8, at, 0);
-                let ap = addr!($sp, $slot, OFF_PAY);
-                b.ins().store(flags, $val, ap, 0);
-            }};
-        }
-        let mut sp: Option<Clv> = None;
-        macro_rules! sp {
-            () => {{
-                let s = match sp {
-                    Some(v) => v,
-                    None => {
-                        let fr = hrefs["rua_h_stack_ptr"];
-                        let call = b
-                            .ins()
-                            .call(fr, &[p, base, base, funcarg, base, base, base, base]);
-                        let v = b.inst_results(call)[0];
-                        sp = Some(v);
-                        v
-                    }
-                };
-                s
+                b.ins().store(flags, tf, $sb, off!($slot, OFF_TAG));
+                b.ins().store(flags, $val, $sb, off!($slot, OFF_PAY));
             }};
         }
 
@@ -206,8 +202,18 @@ pub fn emit<M: Module>(
                 let auxv = iconst!($aux);
                 let fr = hrefs[$name];
                 let call = b.ins().call(fr, &[p, base, ipv, funcarg, av, bv, cv, auxv]);
-                sp = None;
                 b.inst_results(call)[0]
+            }};
+        }
+
+        /// 会进 `ensure()` 的 helper（调用族）：返回后值栈可能被 realloc 过，
+        /// 必须重新取一次栈头，并写回那个 SSA 变量。
+        macro_rules! hcall_alloc {
+            ($name:literal, $ip:expr, $a:expr, $bb:expr, $c:expr, $aux:expr) => {{
+                let st = hcall!($name, $ip, $a, $bb, $c, $aux);
+                let fresh = sb_fresh!();
+                b.def_var(sb_var, fresh);
+                st
             }};
         }
 
@@ -221,22 +227,57 @@ pub fn emit<M: Module>(
         /// 把累计条数交给 VM。函数一次调用只有一次，摊到每条指令上可以忽略。
         macro_rules! flush_steps {
             () => {{
-                let c = b.ins().stack_load(types::I64, cnt, 0);
+                let c = b.use_var(cnt_var);
                 let fr = hrefs["rua_h_steps"];
                 let call = b.ins().call(fr, &[p, c, c, c, c, c, c, c]);
                 let _ = b.inst_results(call);
             }};
         }
 
+        // 可达性：不可达的块只放一条 `jump tail` 收尾。
+        //
+        // 为什么需要它：`sp` 现在是块参数（SSA 变量），而"在没有前驱的块里
+        // 用变量"是 Cranelift 明确拒绝的形状。不可达块里的指令本来一条都不会
+        // 执行（与解释器一致：控制流到不了），所以给个终止符就行。
+        let mut reach = vec![false; n];
+        if n > 0 {
+            reach[0] = true;
+            let mut work: Vec<usize> = vec![0];
+            while let Some(ip) = work.pop() {
+                let instr = f.code[ip];
+                let mut go = |t: i64| {
+                    if t >= 0 && (t as usize) < n && !reach[t as usize] {
+                        reach[t as usize] = true;
+                        work.push(t as usize);
+                    }
+                };
+                match instr.op {
+                    Op::Jump => go(ip as i64 + 1 + instr.rel() as i64),
+                    Op::JumpIf | Op::JumpIfNot => {
+                        go(ip as i64 + 1 + instr.rel() as i64);
+                        go(ip as i64 + 1);
+                    }
+                    Op::Return | Op::ReturnNone | Op::Panic => {}
+                    _ => go(ip as i64 + 1),
+                }
+            }
+        }
+
         b.ins().jump(blocks[0], &[]);
 
         for (ip, instr) in f.code.iter().enumerate() {
             b.switch_to_block(blocks[ip]);
-            sp = None;
+            if !reach[ip] {
+                // 不可达块：给它一个终止符，但不碰任何变量 —— "在没有前驱的块
+                // 里用变量"会被 Cranelift 拒掉。这条 `return` 永远不会执行到。
+                let one = b.ins().iconst(types::I64, 1);
+                b.ins().return_(&[one]);
+                continue;
+            }
             // 进块即计数：抛错的指令也算执行过，与解释器 `steps += 1` 对齐。
-            let c = b.ins().stack_load(types::I64, cnt, 0);
+            let c = b.use_var(cnt_var);
             let c = b.ins().iadd_imm(c, 1);
-            b.ins().stack_store(c, cnt, 0);
+            b.def_var(cnt_var, c);
 
             let next = if ip + 1 < n { blocks[ip + 1] } else { tail };
             let ip_after = (ip + 1) as i64;
@@ -268,28 +309,35 @@ pub fn emit<M: Module>(
                 }
 
                 Op::Move => {
-                    let s = sp!();
-                    let sa = addr!(s, bb, 0);
-                    let da = addr!(s, a, 0);
-                    let lo = b.ins().load(types::I64, flags, sa, 0);
-                    let hi = b.ins().load(types::I64, flags, sa, 8);
-                    b.ins().store(flags, lo, da, 0);
-                    b.ins().store(flags, hi, da, 8);
+                    let s = sb!();
+                    let lo = b.ins().load(types::I64, flags, s, off!(bb, 0));
+                    let hi = b.ins().load(types::I64, flags, s, off!(bb, 8));
+                    b.ins().store(flags, lo, s, off!(a, 0));
+                    b.ins().store(flags, hi, s, off!(a, 8));
                     b.ins().jump(next, &[]);
                 }
 
                 Op::LoadConst => match f.consts.at(instr.aux) {
                     // 常量池里是什么编的时候就知道了 —— 直接展开。
                     Const::Int(v) => {
-                        let s = sp!();
+                        let s = sb!();
                         let pv = iconst!(v);
                         put!(s, a, iconst!(TAG_INT), Some(pv));
                         b.ins().jump(next, &[]);
                     }
                     Const::Bool(v) => {
-                        let s = sp!();
+                        let s = sb!();
                         let pv = iconst!(if v { 1i64 } else { 0i64 });
                         put!(s, a, iconst!(TAG_BOOL), Some(pv));
+                        b.ins().jump(next, &[]);
+                    }
+                    // 浮点常量也直接展开：它在池子里就是 `f64`，没有任何理由
+                    // 为它回一次 Rust。浮点循环每轮两条 `LoadConst`，这是那
+                    // 两个 helper 调用的来源。
+                    Const::Float(v) => {
+                        let s = sb!();
+                        let pv = b.ins().f64const(v);
+                        put_f64!(s, a, pv);
                         b.ins().jump(next, &[]);
                     }
                     // `Str` / `Func` / `Type` 与 `None` 都交给 helper：
@@ -312,7 +360,7 @@ pub fn emit<M: Module>(
                 Op::Add | Op::Sub | Op::Mul => {
                     // 两条快路径：int 配 int、float 配 float 都在机器码里算。
                     // 溢出或类型不配对回 helper —— 那里抛的是与解释器一字不差的那条错。
-                    let s = sp!();
+                    let s = sb!();
                     let tb = tag_of!(s, bb);
                     let tc = tag_of!(s, cslot);
                     let i1 = b.ins().icmp_imm(IntCC::Equal, tb, TAG_INT);
@@ -347,10 +395,8 @@ pub fn emit<M: Module>(
                     let f_blk = b.create_block();
                     b.ins().brif(both_f, f_blk, &[], slow, &[]);
                     b.switch_to_block(f_blk);
-                    let ap1 = addr!(s, bb, OFF_PAY);
-                    let ap2 = addr!(s, cslot, OFF_PAY);
-                    let fx = b.ins().load(types::F64, flags, ap1, 0);
-                    let fy = b.ins().load(types::F64, flags, ap2, 0);
+                    let fx = b.ins().load(types::F64, flags, s, off!(bb, OFF_PAY));
+                    let fy = b.ins().load(types::F64, flags, s, off!(cslot, OFF_PAY));
                     let fz = match instr.op {
                         Op::Add => b.ins().fadd(fx, fy),
                         Op::Sub => b.ins().fsub(fx, fy),
@@ -360,13 +406,12 @@ pub fn emit<M: Module>(
                     b.ins().jump(next, &[]);
 
                     b.switch_to_block(slow);
-                    sp = None;
                     let st = hcall!("rua_h_arith", ip_after, a, bb, cslot, instr.op as i64);
                     check!(st, next);
                 }
 
                 Op::Lt | Op::Le | Op::Gt | Op::Ge | Op::Eq | Op::Ne => {
-                    let s = sp!();
+                    let s = sb!();
                     let tb = tag_of!(s, bb);
                     let tc = tag_of!(s, cslot);
                     let i1 = b.ins().icmp_imm(IntCC::Equal, tb, TAG_INT);
@@ -402,10 +447,8 @@ pub fn emit<M: Module>(
                     let f_blk = b.create_block();
                     b.ins().brif(both_f, f_blk, &[], slow, &[]);
                     b.switch_to_block(f_blk);
-                    let ap1 = addr!(s, bb, OFF_PAY);
-                    let ap2 = addr!(s, cslot, OFF_PAY);
-                    let fx = b.ins().load(types::F64, flags, ap1, 0);
-                    let fy = b.ins().load(types::F64, flags, ap2, 0);
+                    let fx = b.ins().load(types::F64, flags, s, off!(bb, OFF_PAY));
+                    let fy = b.ins().load(types::F64, flags, s, off!(cslot, OFF_PAY));
                     let fcc = match instr.op {
                         Op::Lt => FloatCC::LessThan,
                         Op::Le => FloatCC::LessThanOrEqual,
@@ -420,7 +463,6 @@ pub fn emit<M: Module>(
                     b.ins().jump(next, &[]);
 
                     b.switch_to_block(slow);
-                    sp = None;
                     let st = hcall!("rua_h_compare", ip_after, a, bb, cslot, instr.op as i64);
                     check!(st, next);
                 }
@@ -443,15 +485,26 @@ pub fn emit<M: Module>(
                 Op::Jump => {
                     // 回边是 GC 安全点：分配只会发生在调用里，而所有分配点
                     // 都夹在两条 `GcCheck`/回边之间。
+                    //
+                    // 落点本身就是 `GcCheck` 时不再补一次 —— 跳过去第一件事
+                    // 就是同一个检查，白花一次调用。
                     if instr.rel() <= 0 {
-                        let _ = hcall!("rua_h_gccheck", ip_after, 0, 0, 0, 0);
+                        let t = ip_after + instr.rel() as i64;
+                        // 前端把安全点插在回边**前一条**（`GcCheck` 紧跟 `Jump`），
+                        // 落点也可能本身就是 `GcCheck`。两种都算已经检查过。
+                        let before = ip > 0 && f.code[ip - 1].op == Op::GcCheck;
+                        let at_target =
+                            t >= 0 && (t as usize) < n && f.code[t as usize].op == Op::GcCheck;
+                        if !before && !at_target {
+                            let _ = hcall!("rua_h_gccheck", ip_after, 0, 0, 0, 0);
+                        }
                     }
                     let t = target_block!(instr.rel());
                     b.ins().jump(t, &[]);
                 }
 
                 Op::JumpIf | Op::JumpIfNot => {
-                    let s = sp!();
+                    let s = sb!();
                     let tv = tag_of!(s, a);
                     let is_bool = b.ins().icmp_imm(IntCC::Equal, tv, TAG_BOOL);
                     let fast = b.create_block();
@@ -459,8 +512,7 @@ pub fn emit<M: Module>(
                     b.ins().brif(is_bool, fast, &[], slow, &[]);
 
                     b.switch_to_block(fast);
-                    let pay = addr!(s, a, OFF_PAY);
-                    let p8 = b.ins().load(types::I8, flags, pay, 0);
+                    let p8 = b.ins().load(types::I8, flags, s, off!(a, OFF_PAY));
                     let truthy = b.ins().icmp_imm(IntCC::NotEqual, p8, 0);
                     let go = if instr.op == Op::JumpIf {
                         truthy
@@ -471,7 +523,6 @@ pub fn emit<M: Module>(
                     b.ins().brif(go, t, &[], next, &[]);
 
                     b.switch_to_block(slow);
-                    sp = None;
                     let st = hcall!("rua_h_jumpif", ip_after, a, 0, 0, 0);
                     let bad = b.ins().icmp_imm(IntCC::Equal, st, 2);
                     let take = b.create_block();
@@ -490,11 +541,122 @@ pub fn emit<M: Module>(
                     // 调用会分配、也可能跑脚本 → 先摸一次安全点。
                     let _ = hcall!("rua_h_gccheck", ip_after, 0, 0, 0, 0);
                     let st = if instr.op == Op::Call {
-                        hcall!("rua_h_call", ip_after, a, bb, 0, aux)
+                        hcall_alloc!("rua_h_call", ip_after, a, bb, 0, aux)
                     } else {
-                        hcall!("rua_h_call_dyn", ip_after, a, bb, cslot, 0)
+                        hcall_alloc!("rua_h_call_dyn", ip_after, a, bb, cslot, 0)
                     };
                     check!(st, next);
+                }
+
+                // 容器 / 对象 / 字符串：语义在 `Vm::op_*`，这里只是把参数摆好。
+                // 这些指令不进内联集合 —— 一条 helper 调用和解释器一次分派等价，
+                // 收益来自"同函数里其余指令变成机器码"。
+                Op::NewArray => {
+                    let st = hcall!("rua_h_new_array", ip_after, a, bb, 0, 0);
+                    check!(st, next);
+                }
+                Op::ArrayPush => {
+                    let st = hcall!("rua_h_array_push", ip_after, a, bb, 0, 0);
+                    check!(st, next);
+                }
+                Op::ArrayLen => {
+                    let st = hcall!("rua_h_array_len", ip_after, a, bb, 0, 0);
+                    check!(st, next);
+                }
+                Op::ArrayGet => {
+                    let st = hcall!("rua_h_array_get", ip_after, a, bb, cslot, 0);
+                    check!(st, next);
+                }
+                Op::ArraySet => {
+                    let st = hcall!("rua_h_array_set", ip_after, a, bb, cslot, 0);
+                    check!(st, next);
+                }
+                Op::NewDict => {
+                    let st = hcall!("rua_h_new_dict", ip_after, a, bb, 0, 0);
+                    check!(st, next);
+                }
+                Op::DictLen => {
+                    let st = hcall!("rua_h_dict_len", ip_after, a, bb, 0, 0);
+                    check!(st, next);
+                }
+                Op::DictGet => {
+                    let st = hcall!("rua_h_dict_get", ip_after, a, bb, cslot, 0);
+                    check!(st, next);
+                }
+                Op::DictSet => {
+                    let st = hcall!("rua_h_dict_set", ip_after, a, bb, cslot, 0);
+                    check!(st, next);
+                }
+                Op::DictEntry => {
+                    let st = hcall!("rua_h_dict_entry", ip_after, a, bb, cslot, aux);
+                    check!(st, next);
+                }
+                Op::NewObject => {
+                    let st = hcall!("rua_h_new_object", ip_after, a, 0, 0, aux);
+                    check!(st, next);
+                }
+                Op::InitField => {
+                    let st = hcall!("rua_h_init_field", ip_after, a, bb, 0, aux);
+                    check!(st, next);
+                }
+                Op::GetFieldDyn => {
+                    let st = hcall!("rua_h_get_field", ip_after, a, bb, 0, aux);
+                    check!(st, next);
+                }
+                Op::SetFieldDyn => {
+                    let st = hcall!("rua_h_set_field", ip_after, a, bb, 0, aux);
+                    check!(st, next);
+                }
+                Op::ToString => {
+                    let st = hcall!("rua_h_to_string", ip_after, a, bb, 0, 0);
+                    check!(st, next);
+                }
+                Op::ToInt => {
+                    let st = hcall!("rua_h_to_int", ip_after, a, bb, 0, 0);
+                    check!(st, next);
+                }
+                Op::ToFloat => {
+                    let st = hcall!("rua_h_to_float", ip_after, a, bb, 0, 0);
+                    check!(st, next);
+                }
+                Op::IsType => {
+                    let st = hcall!("rua_h_is_type", ip_after, a, bb, 0, aux);
+                    check!(st, next);
+                }
+                Op::CheckNotNone => {
+                    let st = hcall!("rua_h_check_not_none", ip_after, a, 0, 0, 0);
+                    check!(st, next);
+                }
+                Op::ConcatN => {
+                    let st = hcall!("rua_h_concat_n", ip_after, a, bb, cslot, 0);
+                    check!(st, next);
+                }
+                Op::CallMethodDyn => {
+                    let _ = hcall!("rua_h_gccheck", ip_after, 0, 0, 0, 0);
+                    let st = hcall_alloc!("rua_h_call_method", ip_after, a, bb, 0, aux);
+                    check!(st, next);
+                }
+                Op::Panic => {
+                    let _ = hcall!("rua_h_panic", ip_after, a, 0, 0, 0);
+                    b.ins().jump(err, &[]);
+                }
+                // `?`：0 继续、1 抛错、2 已把返回值放进 `jit_ret` —— 立刻出函数。
+                Op::TryPropagate => {
+                    let st = hcall_alloc!("rua_h_try_propagate", ip_after, a, bb, 0, 0);
+                    let is_err = b.ins().icmp_imm(IntCC::Equal, st, 1);
+                    let probe = b.create_block();
+                    b.ins().brif(is_err, err, &[], probe, &[]);
+                    b.switch_to_block(probe);
+                    let is_prop = b.ins().icmp_imm(IntCC::Equal, st, 2);
+                    let cont = b.create_block();
+                    let out = b.create_block();
+                    b.ins().brif(is_prop, out, &[], cont, &[]);
+                    b.switch_to_block(out);
+                    flush_steps!();
+                    let z = iconst!(0i64);
+                    b.ins().return_(&[z]);
+                    b.switch_to_block(cont);
+                    b.ins().jump(next, &[]);
                 }
 
                 Op::Return => {
