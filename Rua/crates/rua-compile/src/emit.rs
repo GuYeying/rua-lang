@@ -333,6 +333,8 @@ fn ty_of_kind(k: rua_core::Kind) -> Option<rua_analysis::Ty> {
         Kind::Layout => Ty::Layout,
         // `c_ptr`（ADR-074）：字段能存它，反查时也就得认得回来。
         Kind::CPtr => Ty::CPtr(None),
+        // 外部地址（ADR-076）：静态类型仍是 `c_ptr`，只是值的来源不同。
+        Kind::ExtPtr => Ty::CPtr(None),
         // `Future` / `c_function` 是运行期才定形状的东西，不猜（ADR-067 / ADR-069）。
         Kind::Future | Kind::CFunc => return None,
     })

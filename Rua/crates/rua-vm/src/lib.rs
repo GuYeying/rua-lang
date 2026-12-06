@@ -2198,11 +2198,13 @@ impl Vm {
         // 或 `Float`，所以这里特判一次，下面那条公式不再适用。
         // 内建段的静态号只有它和 `c_ptr` 两个有联合判定。
         (type_id == 0x105 && matches!(v, Value::Int(_) | Value::Float(_)))
-            // `c_ptr`（ADR-074）：一个类型、两种值。数据指针（`CPtr`，带缓冲和
-            // 偏移）与代码指针（`CFunc`，带登记表下标）都是"指针"，`as c_ptr`
-            // 问的就是这件事。这是唯一需要联合的地方 —— 有形状的
-            // `c_function(...)` 落在 `0x10d`，走下面那条公式，数据指针过不去。
-            || (type_id == 0x110 && matches!(v, Value::CPtr(_) | Value::CFunc(_)))
+            // `c_ptr`（ADR-074 / 076）：一个类型、三种值。数据指针（`CPtr`，带
+            // 缓冲和偏移）、代码指针（`CFunc`，带登记表下标）、外部地址
+            // （`ExtPtr`，带 C 给的 64 位地址）都是"指针"，`as c_ptr` 问的就是
+            // 这件事。这是唯一需要联合的地方 —— 有形状的 `c_function(...)` 落在
+            // `0x10d`，走下面那条公式，数据指针与外部地址都过不去。
+            || (type_id == 0x110
+                && matches!(v, Value::CPtr(_) | Value::CFunc(_) | Value::ExtPtr(_)))
             // 内建类型的编号住在 `0x100` 段：`0x101 + Kind`，与 `Ty::type_id()`
             // 同一套。
             || 0x101 + v.kind() as u32 == type_id
@@ -2317,6 +2319,12 @@ impl Vm {
                     }
                     raw.push(base as usize as u64 + off as u64);
                 }
+                // 外部地址（ADR-076）：C 给我们的指针，原样递回去。`fopen` 的
+                // `FILE*` 交给 `fclose`、`sqlite3_open` 的句柄交给 `prepare`，
+                // 走的就是这一行。
+                (CType::Ptr | CType::CStr, Value::ExtPtr(a)) => {
+                    raw.push(*a);
+                }
                 // 代码指针站到指针位置上（ADR-075）：A 库要回调、B 库给实现，
                 // Rua 只把地址从一张登记表搬到另一个参数位 —— 执行流全程在 C
                 // 里，不回到这里，所以不需要蹦床、不会重入、没有跨栈 panic。
@@ -2399,7 +2407,11 @@ impl Vm {
             // 当 `i32` 读回来必须是 -1，按无符号读就成了 42 亿。
             CType::I32 => Value::Int(i64::from(out as u32 as i32)),
             CType::U32 => Value::Int(i64::from(out as u32)),
-            CType::I64 | CType::U64 | CType::Ptr => Value::Int(out as i64),
+            CType::I64 | CType::U64 => Value::Int(out as i64),
+            // 指针的返回值（ADR-076）：**必须**给 `ExtPtr`，不能退成 `Int` ——
+            // 退成整数就等于把"这是个地址"说掉了，而 `int` 进不了指针位置。
+            // `fopen` / `sqlite3_open` / `getenv` 全指这条。
+            CType::Ptr => Value::ExtPtr(out),
             CType::CStr => {
                 return Err("返回 cstring 的外部函数 v1 不支持：那块内存归谁释放说不清".into());
             }
@@ -3766,6 +3778,9 @@ impl Vm {
             Value::CFunc(r) => format!("<c_function#{}>", r.0),
             // 指针印偏移，不印地址：地址每次 GC 之后都可能变，印出来对人没用。
             Value::CPtr(p) => format!("<c_ptr+{}>", p.offset()),
+            // 外部地址（ADR-076）：这个地址不归我们管，印出来才有意义
+            // （它是唯一能让人拿着去 C 那边核对的东西）。
+            Value::ExtPtr(a) => format!("<c_ptr 0x{a:x}>"),
             Value::Type(t) => format!("<type#{}>", t.0),
             Value::Object(r) => match self.objects.get(*r) {
                 Some(o) => {

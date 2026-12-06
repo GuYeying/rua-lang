@@ -728,3 +728,87 @@ fn main() {
     assert!(out.iter().any(|l| l.contains("true")), "{out:?}");
     assert!(out.iter().any(|l| l.contains("7")), "{out:?}");
 }
+#[test]
+fn a_pointer_from_c_can_be_passed_back() {
+    // fopen → fputs → fclose：句柄从 C 来、回到 C 去，执行流全程在 C 里。
+    // 这是 ADR-076 的全部意义 —— 之前 `fopen` 的返回值只能退成 `int`，
+    // 而 `int` 进不了指针位置。
+    let path = std::env::temp_dir().join("rua_fopen_test.txt");
+    let _ = std::fs::remove_file(&path);
+    let p = path.to_string_lossy().replace('\\', "/");
+    let src = format!(
+        r#"
+use std::ctypes;
+
+fn main() {{
+    let h = ctypes::load("{lib}") as int;
+    let fopen: c_function(c_string, c_string) -> c_ptr
+        = ctypes::symbol(h, "fopen", "ptr(cstring,cstring)");
+    let fputs: c_function(c_string, c_ptr) -> c_int
+        = ctypes::symbol(h, "fputs", "i32(cstring,ptr)");
+    let fclose: c_function(c_ptr) -> c_int
+        = ctypes::symbol(h, "fclose", "i32(ptr)");
+    let f = fopen("{p}", "w");
+    print(f);
+    print(f as c_ptr);
+    fputs("hello", f);
+    print(fclose(f));
+    return;
+}}
+"#,
+        lib = libc_name(),
+        p = p
+    );
+    let out = run(&src).expect("fopen 链路失败");
+    assert!(out.iter().any(|l| l.contains("<c_ptr 0x")), "{out:?}");
+    assert_eq!(
+        std::fs::read_to_string(&path).unwrap_or_default().trim(),
+        "hello"
+    );
+    let _ = std::fs::remove_file(&path);
+}
+
+#[test]
+fn an_external_pointer_is_not_a_number() {
+    // 外部地址也不能反悔成整数：那正是 ADR-074 关掉的口子。
+    let e = diagnostics(&format!(
+        r#"
+use std::ctypes;
+
+fn main() {{
+    let h = ctypes::load("{lib}") as int;
+    let getenv: c_function(c_string) -> c_ptr = ctypes::symbol(h, "getenv", "ptr(cstring)");
+    let p = getenv("PATH");
+    let n = p as int;
+}}
+"#,
+        lib = libc_name()
+    ));
+    assert!(e.iter().any(|m| m.contains("`as` 一定失败")), "{e:?}");
+}
+
+#[test]
+fn an_external_pointer_survives_a_gc() {
+    // 外部地址不是我们的堆：GC 扫到它既不能标（没有 `GcRef`）、也不该崩。
+    let src = format!(
+        r#"
+use std::ctypes;
+
+fn main() {{
+    let h = ctypes::load("{lib}") as int;
+    let getenv: c_function(c_string) -> c_ptr = ctypes::symbol(h, "getenv", "ptr(cstring)");
+    let p = getenv("PATH");
+    let i = 0;
+    while i < 200 {{
+        let junk = ctypes::buffer(32);
+        i = i + 1;
+    }}
+    print(p as c_ptr);
+    return;
+}}
+"#,
+        lib = libc_name()
+    );
+    let out = run(&src).expect("外部指针过 GC 失败");
+    assert!(out.iter().any(|l| l.contains("<c_ptr 0x")), "{out:?}");
+}

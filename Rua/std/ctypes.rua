@@ -43,12 +43,16 @@ pub fn load(path: string) -> int? { return __std_ctypes_load(path); }
 // | `u32` / `c_uint` | 32 位无符号 |
 // | `i64` / `long` / `c_long` | 64 位有符号 |
 // | `u64` / `size_t` / `c_size_t` | 64 位无符号 |
-// | `ptr` / `c_ptr` | 指针（脚本侧只有 `buf.at(off)` 一个来源，ADR-074） |
+// | `ptr` / `c_ptr` | 指针（`buf.at(off)`，或 C 自己的返回值，ADR-074 / 076） |
 // | `cstring` / `c_string` | `const char*`（脚本侧递 `string`） |
 //
 // `ptr` 参数位置也收另一个 `symbol()` 的结果：A 库要回调、B 库给实现时，
 // 把 B 的地址递进 A 的参数位就行，执行流全程在 C 里（ADR-075）。反过来
 // 不行 —— 不能让 C 回调一个 Rua 函数。
+//
+// 返回 `ptr` 的函数**要声明成 `-> c_ptr`**，别写 `-> int`：`int` 进不了
+// 指针位置，句柄就传不回去了（`fopen` → `fputs` → `fclose` 就是这么串的）。
+// 写成 `i32(...)` 更糟 —— 地址会被静默截成 32 位（ADR-076 §3）。
 //
 // 返回 `any`：调用点那句 `c_function(...)` 注释才给它静态类型。
 pub fn symbol(lib: int, name: string, sig: string) -> any {

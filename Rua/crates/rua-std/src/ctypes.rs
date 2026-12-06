@@ -433,6 +433,8 @@ pub(crate) fn install(vm: &mut Vm) {
                         .ok_or_else(|| bad(format!("字段 `{path}` 的指针越界或缓冲已失效")))?
                         as i64,
                 ),
+                // 外部地址（ADR-076）：它本来就是地址，直接写。
+                Value::ExtPtr(a) if is_ptr => Value::Int(*a as i64),
                 other => other.clone(),
             };
             let buf = vm

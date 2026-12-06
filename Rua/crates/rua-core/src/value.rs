@@ -90,6 +90,12 @@ pub enum Kind {
     /// 载荷是 `(缓冲的 GcRef, 偏移)`，**不是地址**。地址由宿主在封送时算出来，
     /// 脚本永远拿不到；GC 顺着 `GcRef` 标那块缓冲，所以指针活着，内存就活着。
     CPtr = 15,
+    /// 外部地址（ADR-076）：C 返回给我们的指针，不在本进程的 `Arena` 里。
+    ///
+    /// 载荷**就是**那个 64 位地址。它是 `CPtr` 的第二种运行期形态 —— 同一个
+    /// 静态类型 `c_ptr`，两种来源：`buf.at(off)`（`CPtr`，GC 认）与 C 的返回值
+    /// （这里，GC 不管）。
+    ExtPtr = 16,
 }
 
 impl Kind {
@@ -111,6 +117,8 @@ impl Kind {
             12 => Kind::CFunc,
             13 => Kind::Bytes,
             14 => Kind::Layout,
+            15 => Kind::CPtr,
+            16 => Kind::ExtPtr,
             _ => return None,
         })
     }
@@ -162,6 +170,17 @@ pub enum Value {
     /// GC 回收，那个整数就悬垂了。存缓冲引用的话，指针自己就是一条根 —— 它
     /// 活着，那块内存就收不走。
     CPtr(CPtrRef),
+    /// 外部地址（ADR-076）：C 返回的指针，载荷就是那个 64 位地址。
+    ///
+    /// 和 `CPtr` 是**同一个静态类型**（`c_ptr`）的两种运行期形态：
+    ///
+    /// - `CPtr`：指向我们 `Arena` 里的缓冲，GC 顺着它标内存，指针活着内存就活着；
+    /// - `ExtPtr`：指向别人的内存（`fopen` 的 `FILE*`、`sqlite3*`、`getenv` 的
+    ///   `char*`）。GC 不管它 —— 那块内存的生死在 C 那边，我们只有个地址。
+    ///
+    /// 不能过 `Wire`：地址只在当前进程有意义。也不能用 `bytes` 的读写方法：
+    /// 我们不知道它有多长。
+    ExtPtr(u64),
 }
 
 /// 指针载荷（ADR-074）：把 `(缓冲, 偏移)` 压进一个 `u64`。
@@ -219,6 +238,7 @@ impl Value {
             Value::Bytes(_) => Kind::Bytes,
             Value::Layout(_) => Kind::Layout,
             Value::CPtr(_) => Kind::CPtr,
+            Value::ExtPtr(_) => Kind::ExtPtr,
         }
     }
 
