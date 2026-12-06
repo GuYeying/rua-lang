@@ -44,6 +44,9 @@ pub enum Op {
     /// `a = dst(bool), b = src, aux = type_id`：对象类型是它吗。不匹配写 `false`，不抛错。
     /// `match` 的 struct 解构靠它做"不命中"判定（`CheckType` 是抛错的，不能用于模式匹配）。
     IsType = 0x36,
+    /// `a = dst, b = src`：`await`（ADR-067）。取 Future 的值。
+    /// 已完成的直接取；未完成的在单线程 executor 落地前报错，不阻塞。
+    Await = 0x37,
 
     // ── 0x40–0x4F 控制流 ──
     Jump = 0x40,
@@ -142,6 +145,7 @@ impl Op {
             Op::ToString => "ToString",
             Op::TypeOf => "TypeOf",
             Op::IsType => "IsType",
+            Op::Await => "Await",
             Op::Jump => "Jump",
             Op::JumpIf => "JumpIf",
             Op::JumpIfNot => "JumpIfNot",
@@ -241,6 +245,7 @@ pub fn from_u8(b: u8) -> Option<Op> {
         0x34 => Some(Op::ToString),
         0x35 => Some(Op::TypeOf),
         0x36 => Some(Op::IsType),
+        0x37 => Some(Op::Await),
         0x40 => Some(Op::Jump),
         0x41 => Some(Op::JumpIf),
         0x42 => Some(Op::JumpIfNot),
@@ -302,6 +307,6 @@ mod tests {
                 assert_eq!(op as u8, b as u8, "编号必须回到原处");
             }
         }
-        assert_eq!(seen, 62, "操作码总数变了就要一起改这个数");
+        assert_eq!(seen, 63, "操作码总数变了就要一起改这个数");
     }
 }
