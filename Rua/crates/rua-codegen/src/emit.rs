@@ -17,6 +17,7 @@ use cranelift_codegen::ir::{AbiParam, FuncRef, InstBuilder, MemFlags, types};
 use cranelift_frontend::{FunctionBuilder, FunctionBuilderContext, Variable};
 use cranelift_module::{FuncId, Linkage, Module};
 
+use rua_bytecode::builtin::{decode_callee, is_host};
 use rua_bytecode::op::Op;
 use rua_bytecode::pool::Const;
 use rua_bytecode::unit::Unit;
@@ -39,18 +40,22 @@ const OFF_PAY: i64 = Value::PAYLOAD_OFFSET as i64;
 /// **后端无关**：JIT 传 `JITModule` + `Linkage::Local`，AOT 传 `ObjectModule` +
 /// `Linkage::Export`（ADR-047）。`finalize` 与"取入口地址"是调用方的事 ——
 /// 那是两种后端唯一不能共用的两行。
-#[allow(unused_assignments)]
+///
+/// `direct`：允许发"生成码直接调生成码"（ADR-063）。只该在 AOT 置真 —— 那里所有
+/// 函数编进同一个 `ObjectModule`、符号 `rua_aot_fn_{idx}` 稳定，且"谁编了"在构建期
+/// 全知；JIT 是逐函数 `JITModule` + `Linkage::Local`，拿不到同样保证。
 pub fn emit<M: Module>(
     module: &mut M,
     unit: &Unit,
     idx: usize,
     linkage: Linkage,
     name: &str,
+    direct: bool,
 ) -> Result<FuncId, String> {
     let f = &unit.functions[idx];
     let n = f.code.len();
 
-    // `(vm, base, func, sp) -> 状态`
+    // `(vm, base, func, sp) -> 栈根指针`（0 = 出错）
     let mut sig = module.make_signature();
     for _ in 0..4 {
         sig.params.push(AbiParam::new(types::I64));
@@ -129,6 +134,11 @@ pub fn emit<M: Module>(
         // 只有 `ensure()` 会 realloc，而它只在调用类 helper 里发生；那时重算一次。
         let sb_var = Variable::from_u32(0);
         b.declare_var(sb_var, types::I64);
+        // `stack.as_ptr()`（栈根）。出口要把它交给调用方：调用链上任何一层都可能
+        // 触发 `ensure()` 扩容，只有最新那个根指针是有效的（ADR-063）。
+        // 它是 `sb - base*16` 的等价物，单独留一个变量是为了出口处不必再算减法。
+        let root_var = Variable::from_u32(2);
+        b.declare_var(root_var, types::I64);
         let base16 = b.ins().imul_imm(base, SLOT);
         macro_rules! sb_fresh {
             () => {{
@@ -137,10 +147,12 @@ pub fn emit<M: Module>(
                     .ins()
                     .call(fr, &[p, base, base, funcarg, base, base, base, base]);
                 let sp = b.inst_results(call)[0];
+                b.def_var(root_var, sp);
                 b.ins().iadd(sp, base16)
             }};
         }
         let sb0 = b.ins().iadd(sparg, base16);
+        b.def_var(root_var, sparg);
         b.def_var(sb_var, sb0);
         macro_rules! sb {
             () => {
@@ -219,6 +231,7 @@ pub fn emit<M: Module>(
             ($name:literal, $ip:expr, $a:expr, $bb:expr, $c:expr, $aux:expr) => {{
                 let ptr = hcall!($name, $ip, $a, $bb, $c, $aux);
                 let sb = b.ins().iadd(ptr, base16);
+                b.def_var(root_var, ptr);
                 b.def_var(sb_var, sb);
                 ptr
             }};
@@ -787,12 +800,64 @@ pub fn emit<M: Module>(
                     // 调用会分配、也可能跑脚本 —— 安全点由 helper 自己摸（`h_call`
                     // 进门第一件事就是处理 `gc_pending`）。以前这里先单独调一次
                     // `rua_h_gccheck`，等于每次调用多穿一道 Rust 门，而保证完全相同。
-                    let ptr = if instr.op == Op::Call {
-                        hcall_alloc!("rua_h_call", ip_after, a, bb, 0, aux)
-                    } else {
-                        hcall_alloc!("rua_h_call_dyn", ip_after, a, bb, cslot, 0)
-                    };
-                    check_ptr!(ptr, next);
+                    //
+                    // AOT 且被调方**构建期可判**为"纯脚本函数 + 参数个数对得上 +
+                    // 在支持面里"时，直接 `call rua_aot_fn_{idx}`（ADR-063）：
+                    // `h_call` 的解码/分派、`jit_lookup`、`jit_call` 的 Rust 进出全部
+                    // 消失，只剩一次准备帧（`h_ensure`）+ 一次直接调用。
+                    //
+                    // 其余一切情况（动态调用、内建/宿主、支持面外、参数个数不符）
+                    // 照旧走 `h_call` —— 这条退路必须保留，否则"支持面"会变成
+                    // "能编就得能调"的硬约束。
+                    let mut direct_done = false;
+                    let is_script = !decode_callee(aux as u32).0 && !is_host(aux as u32);
+                    if instr.op == Op::Call && direct && is_script {
+                        let t = aux as usize;
+                        let ok = unit.functions.get(t).is_some_and(|cf| {
+                            cf.params as i64 == bb && crate::can_compile(unit, t)
+                        });
+                        if ok {
+                            let cf = &unit.functions[t];
+                            let cname = format!("rua_aot_fn_{t}");
+                            let cid = module
+                                .declare_function(&cname, Linkage::Export, &sig)
+                                .map_err(|e| e.to_string())?;
+                            let fr = module.declare_func_in_func(cid, b.func);
+
+                            // 被调方帧：基址 `base + a + 1`，`h_ensure` 一次把
+                            // GC 安全点、扩容、清帧槽做掉。
+                            let nb = b.ins().iadd_imm(base, (a + 1) as i64);
+                            let argc_v = iconst!(bb);
+                            let slots_v = iconst!(cf.frame_slots as i64);
+                            let ef = hrefs["rua_h_ensure"];
+                            let c0 = b.ins().call(
+                                ef,
+                                &[p, nb, argc_v, slots_v, slots_v, slots_v, slots_v, slots_v],
+                            );
+                            let sp0 = b.inst_results(c0)[0];
+                            let prep = b.create_block();
+                            check_ptr!(sp0, prep);
+                            b.switch_to_block(prep);
+
+                            let tv = iconst!(t as i64);
+                            let c1 = b.ins().call(fr, &[p, nb, tv, sp0]);
+                            // 被调方可能扩容，回来的是**新的栈根**：必须消费。
+                            let sp1 = b.inst_results(c1)[0];
+                            b.def_var(root_var, sp1);
+                            let sb1 = b.ins().iadd(sp1, base16);
+                            b.def_var(sb_var, sb1);
+                            check_ptr!(sp1, next);
+                            direct_done = true;
+                        }
+                    }
+                    if !direct_done {
+                        let ptr = if instr.op == Op::Call {
+                            hcall_alloc!("rua_h_call", ip_after, a, bb, 0, aux)
+                        } else {
+                            hcall_alloc!("rua_h_call_dyn", ip_after, a, bb, cslot, 0)
+                        };
+                        check_ptr!(ptr, next);
+                    }
                 }
 
                 // 容器 / 对象 / 字符串：语义在 `Vm::op_*`，这里只是把参数摆好。
@@ -905,8 +970,8 @@ pub fn emit<M: Module>(
                     b.ins().brif(is_prop, out, &[], cont, &[]);
                     b.switch_to_block(out);
                     flush_steps!();
-                    let z = iconst!(0i64);
-                    b.ins().return_(&[z]);
+                    let r = b.use_var(root_var);
+                    b.ins().return_(&[r]);
                     b.switch_to_block(cont);
                     b.ins().jump(next, &[]);
                 }
@@ -918,14 +983,14 @@ pub fn emit<M: Module>(
                     b.ins().brif(bad, err, &[], ok, &[]);
                     b.switch_to_block(ok);
                     flush_steps!();
-                    let z = iconst!(0i64);
-                    b.ins().return_(&[z]);
+                    let r = b.use_var(root_var);
+                    b.ins().return_(&[r]);
                 }
                 Op::ReturnNone => {
                     let _ = hcall!("rua_h_ret_none", ip_after, 0, 0, 0, 0);
                     flush_steps!();
-                    let z = iconst!(0i64);
-                    b.ins().return_(&[z]);
+                    let r = b.use_var(root_var);
+                    b.ins().return_(&[r]);
                 }
 
                 other => {
@@ -938,13 +1003,14 @@ pub fn emit<M: Module>(
         b.switch_to_block(tail);
         let _ = hcall!("rua_h_ret_none", n as i64, 0, 0, 0, 0);
         flush_steps!();
-        let z = iconst!(0i64);
-        b.ins().return_(&[z]);
+        let r = b.use_var(root_var);
+        b.ins().return_(&[r]);
 
         b.switch_to_block(err);
         flush_steps!();
-        let one = iconst!(1i64);
-        b.ins().return_(&[one]);
+        // 0 = 出错（`jit_err` 已由 helper 写好）。栈指针不可能是 0，哨兵不会误判。
+        let z = iconst!(0i64);
+        b.ins().return_(&[z]);
 
         b.seal_all_blocks();
         b.finalize();

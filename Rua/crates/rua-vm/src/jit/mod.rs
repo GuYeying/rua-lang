@@ -106,6 +106,34 @@ macro_rules! thrown_ptr {
     }};
 }
 
+/// 直接调用前的准备：GC 安全点 + 扩容 + 清被调方帧槽，**一次 Rust 门做完**。
+///
+/// 这三件事原来散在 `h_call -> jit_lookup -> jit_call` 里，一个都省不掉：
+/// - 不跑 `gccheck` 就没有调用边界上的安全点；
+/// - 不 `ensure` 被调方帧就写到 `Vec` 容量外面（`h_call` 一直替它做）；
+/// - 不清帧槽，被调方读到的是上一次调用留下的值 —— 语义是"未初始化槽为 None"。
+///
+/// 参数：`p` = vm，`a` = `new_base`（被调方帧基址），`b` = `argc`（已由调用方写好的
+/// 参数个数，这几个槽不能清），`c` = 被调方 `frame_slots`（编译期常量）。
+/// 返回 `stack.as_ptr()`，0 表示出错。
+///
+/// 清槽从 `new_base + argc` 起：调用方摆参数时已经覆盖了前 `argc` 个槽。
+#[unsafe(export_name = "rua_h_ensure")]
+extern "C" fn h_ensure(p: u64, a: u64, b: u64, c: u64, _: u64, _: u64, _: u64, _: u64) -> u64 {
+    let vm = unsafe { vm_of(p) };
+    if vm.gc_pending {
+        vm.collect();
+    }
+    let new_base = a as usize;
+    let argc = b as usize;
+    let slots = c as usize;
+    vm.ensure(new_base + slots);
+    for slot in (new_base + argc)..(new_base + slots) {
+        vm.stack[slot] = Value::None;
+    }
+    okptr!(vm)
+}
+
 #[unsafe(export_name = "rua_h_gccheck")]
 extern "C" fn h_gccheck(p: u64, _: u64, _: u64, _: u64, _: u64, _: u64, _: u64, _: u64) -> u64 {
     let vm = unsafe { vm_of(p) };
@@ -358,17 +386,36 @@ extern "C" fn h_jumpif(
     }
 }
 
+/// 返回：把结果写进**调用方的结果槽**，不是 `vm.jit_ret`（ADR-063）。
+///
+/// 结果槽就是 `base - 1` —— 这不是巧合，是帧布局：调用方那句 `Call a` 让
+/// 被调方帧从 `frame_base + a + 1` 开始，所以 `base - 1` 正是它的结果槽。
+///
+/// 为什么不能再用 `jit_ret`：走了 `h_call` 时，Rust 侧 `jit_call` 会读 `jit_ret`
+/// 再写回槽里；而生成码直接调用没有那个 Rust 侧了，值必须在被调方自己手里落地，
+/// 否则调用方拿到的是槽里的旧值。
 #[unsafe(export_name = "rua_h_ret")]
 extern "C" fn h_ret(p: u64, base: u64, _: u64, _: u64, a: u64, _: u64, _: u64, _: u64) -> u64 {
     let vm = unsafe { vm_of(p) };
-    vm.jit_ret = vm.stack[(base + a) as usize].clone();
+    let v = vm.stack[(base + a) as usize].clone();
+    // `base == 0` 只有一种情况：`Vm::call` 的顶层入口（帧从槽 0 开始，脚底下
+    // 没有结果槽可用）。那一层仍旧走 `jit_ret`；其余所有帧都写 `base - 1`。
+    if base > 0 {
+        vm.stack[(base - 1) as usize] = v;
+    } else {
+        vm.jit_ret = v;
+    }
     OK
 }
 
 #[unsafe(export_name = "rua_h_ret_none")]
-extern "C" fn h_ret_none(p: u64, _: u64, _: u64, _: u64, _: u64, _: u64, _: u64, _: u64) -> u64 {
+extern "C" fn h_ret_none(p: u64, base: u64, _: u64, _: u64, _: u64, _: u64, _: u64, _: u64) -> u64 {
     let vm = unsafe { vm_of(p) };
-    vm.jit_ret = Value::None;
+    if base > 0 {
+        vm.stack[(base - 1) as usize] = Value::None;
+    } else {
+        vm.jit_ret = Value::None;
+    }
     OK
 }
 
@@ -1016,7 +1063,13 @@ extern "C" fn h_try_propagate(
     ) {
         Ok(None) => OK,
         Ok(Some(v)) => {
-            vm.jit_ret = v;
+            // 同 `h_ret`：结果落进调用方的结果槽（`base - 1`），`base == 0` 的
+            // 顶层入口仍走 `jit_ret`。
+            if base > 0 {
+                vm.stack[(base - 1) as usize] = v;
+            } else {
+                vm.jit_ret = v;
+            }
             2
         }
         Err(e) => thrown!(vm, e),
@@ -1065,6 +1118,7 @@ const HELPERS: &[(&str, Helper)] = &[
     ("rua_h_panic", h_panic),
     ("rua_h_call_method", h_call_method),
     ("rua_h_try_propagate", h_try_propagate),
+    ("rua_h_ensure", h_ensure),
 ];
 
 // ---------------------------------------------------------------------------
@@ -1174,7 +1228,9 @@ impl Jit {
         }
         // 判据与代码生成都在 `rua-codegen`；这里只负责"什么时候编、编完记哪儿"。
         let name = format!("rua_jit_{idx}");
-        let fid = match rua_codegen::emit(&mut self.module, unit, idx, Linkage::Local, &name) {
+        // `direct = false`：JIT 是逐函数 `JITModule` + `Linkage::Local`，既没有
+        // "谁编了"的构建期全知，也没有稳定符号可跨函数引用（ADR-063）。
+        let fid = match rua_codegen::emit(&mut self.module, unit, idx, Linkage::Local, &name, false) {
             Ok(f) => f,
             Err(_) => {
                 self.refused[idx] = true;
@@ -1289,15 +1345,17 @@ impl Vm {
         self.jit_unit = unit as *const Unit;
         self.jit_ret = Value::None;
         self.jit_err = None;
-        // 生成函数的入口约定：0 = 成功，1 = 出错（返回值走 `jit_ret`）。
-        // 第 4 个参数把栈基址递下去（ADR-062），被调方不必自己再取一次。
-        let status = native(
+        // 生成函数的入口/出口约定（ADR-063）：**返回当前的栈根指针，0 表示出错**
+        // （返回值走 `jit_ret`）。之所以返回指针而不是状态码：`ensure()` 扩容能让
+        // `Vec<Value>` 搬家，调用方手里那个 `sp` 会变成野指针，而"返回值必须被
+        // 消费才能算出值栈基址"这件事能在编译期逼着每一处调用刷新。
+        let sp = native(
             self as *mut Vm as u64,
             new_base as u64,
             idx as u64,
             self.stack.as_ptr() as u64,
         );
-        if status != OK {
+        if sp == 0 {
             if self.jit_err.is_none() {
                 self.jit_err = Some(RuaError::new(
                     ErrorKind::HostError,
@@ -1307,7 +1365,14 @@ impl Vm {
             }
             return None;
         }
-        Some(self.jit_ret.clone())
+        // 结果在被调方自己手里落进 `stack[new_base - 1]`（就是调用方的结果槽），
+        // 这里只取值 —— 不再经过 `jit_ret` 这个中转字段（ADR-063）。
+        // `new_base == 0` 是 `Vm::call` 的顶层入口，脚底下没有结果槽，走 `jit_ret`。
+        if new_base == 0 {
+            Some(self.jit_ret.clone())
+        } else {
+            Some(self.stack[new_base - 1].clone())
+        }
     }
 
     /// 编过的函数直接调；没编过的走解释器。

@@ -20,6 +20,48 @@ pub mod emit;
 pub use emit::emit;
 
 // ---------------------------------------------------------------------------
+// 直接调用的记账
+// ---------------------------------------------------------------------------
+
+/// 统计"会发成直接调用"和"只能退回 `h_call`"的调用点，`rua-aot stats` 用。
+///
+/// 记这个数不是为了好看：直接调用是**构建期静态判断**，某个函数一旦掉出支持面，
+/// 调用它的地方会**静默退回 `h_call`** —— 行为对、速度回退、没有任何提示。
+/// 所以这两个数字要能随时看到。
+///
+/// 判据与 `emit` 里那段必须一致：脚本函数 + 参数个数正好对上 + 被调方在支持面里。
+pub fn count_call_sites(unit: &Unit) -> (usize, usize) {
+    use rua_bytecode::builtin::{decode_callee, is_host};
+    let (mut direct, mut fallback) = (0, 0);
+    for idx in 0..unit.functions.len() {
+        // 编不出来的函数根本不发码，里面的调用点也就无所谓了。
+        if !can_compile(unit, idx) {
+            continue;
+        }
+        for i in &unit.functions[idx].code {
+            if i.op != Op::Call {
+                continue;
+            }
+            let aux = i.aux;
+            if decode_callee(aux).0 || is_host(aux) {
+                continue; // 内建 / 宿主：没有生成码可直调
+            }
+            let t = aux as usize;
+            let ok = unit
+                .functions
+                .get(t)
+                .is_some_and(|cf| cf.params == i.b as u8 && can_compile(unit, t));
+            if ok {
+                direct += 1;
+            } else {
+                fallback += 1;
+            }
+        }
+    }
+    (direct, fallback)
+}
+
+// ---------------------------------------------------------------------------
 // helper 的符号名
 // ---------------------------------------------------------------------------
 
@@ -70,6 +112,7 @@ pub const HELPERS: &[&str] = &[
     "rua_h_panic",
     "rua_h_call_method",
     "rua_h_try_propagate",
+    "rua_h_ensure",
 ];
 
 // ---------------------------------------------------------------------------

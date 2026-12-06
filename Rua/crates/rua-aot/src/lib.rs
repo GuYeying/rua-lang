@@ -80,7 +80,9 @@ pub fn compile(unit: &Unit) -> Result<Compiled, String> {
             continue;
         }
         let name = format!("rua_aot_fn_{idx}");
-        let fid = rua_codegen::emit(&mut module, unit, idx, Linkage::Export, &name)
+        // 直接调用：所有函数编进同一个 `ObjectModule`、符号名按下标固定、谁编了
+        // 在这里就已经定下来 —— 这三个条件 JIT 一个都不满足（ADR-063）。
+        let fid = rua_codegen::emit(&mut module, unit, idx, Linkage::Export, &name, true)
             .map_err(|e| format!("函数 `{}` 编不出来：{e}", f.name))?;
         compiled.push((idx, fid));
     }

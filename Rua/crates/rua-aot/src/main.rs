@@ -178,5 +178,9 @@ fn stats(args: &[String]) -> ExitCode {
         total,
         if total == 0 { 0 } else { n * 100 / total }
     );
+    // 直接调用是构建期的静态判断：这里能看到"有几个调用点真发成了直接 call"。
+    // 数字掉下来 = 某个被调方掉出了支持面，那些调用点会静默退回 `h_call`。
+    let (direct, fallback) = rua_codegen::count_call_sites(&unit);
+    println!("调用点：{direct} 个直接调用 / {fallback} 个退回 h_call");
     ExitCode::SUCCESS
 }
