@@ -87,6 +87,15 @@ pub struct FnTy {
     /// `async fn`（ADR-067）：调用点给的是 `Future<ret>`，不是 `ret`。
     /// 函数体里 `return` 仍按 `ret` 查 —— 这一位只作用于调用点。
     pub is_async: bool,
+    /// `cfunction(...)`（ADR-069）：这是个 C 函数指针，按外部调用约定进。
+    ///
+    /// 与 Rua 函数值的差别不在"能不能调"（调用语法一样），而在三处：
+    ///
+    /// 1. 不给"一边没形状就放行"开后门 —— `f: function` 可能被交给
+    ///    `thread::spawn`，而 C 指针过不了 `Wire`；
+    /// 2. 不能 `await`：`await` 要的是 `Future`，C 调用是同步进同步出；
+    /// 3. 参数类型名按 C 的宽度解释（`c_int` 是 32 位，`c_long` 随平台）。
+    pub is_extern: bool,
 }
 
 impl FnTy {
@@ -95,7 +104,10 @@ impl FnTy {
         sig: &crate::FnSig,
         aliases: &HashMap<String, crate::TypeAliasInfo>,
     ) -> FnTy {
-        FnTy { is_async: sig.is_async,
+        FnTy {
+            is_async: sig.is_async,
+            // 声明出来的函数都是 Rua 函数：C 指针只能从 `ctypes::symbol` 拿到。
+            is_extern: false,
             params: sig
                 .params
                 .iter()
@@ -136,6 +148,16 @@ impl Ty {
             "dict" => Ty::Dict,
             "object" => Ty::Object,
             "function" => Ty::Func(None),
+            // 只写了 `cfunction` 没写形状：只知道"这是个 C 函数指针"。
+            "cfunction" => Ty::Func(None),
+            // C 标量名（ADR-069）：只该出现在 `cfunction(...)` 的参数/返回位置，
+            // 静态检查时塌到 Rua 自己的标量上 —— 宽度由名字本身表达，运行期
+            // 按名字取值（`c_int` 取低 32 位并查越界）。
+            "c_int" | "c_uint" | "c_long" | "c_ulong" | "c_size_t" | "c_char" => Ty::Int,
+            "c_float" | "c_double" => Ty::Float,
+            "c_string" => Ty::Str,
+            "c_ptr" => Ty::Int,
+            "c_void" => Ty::None,
             _ => Ty::Named(name.to_string()),
         }
     }
@@ -172,11 +194,12 @@ impl Ty {
             Ty::Func(None) => "function".into(),
             Ty::Func(Some(s)) => {
                 let ps: Vec<String> = s.params.iter().map(|t| t.display()).collect();
+                let head = if s.is_extern { "cfunction" } else { "function" };
                 // 返回类型没标注就不写 `->`，免得诊断里出现 "-> 动态"
                 if *s.ret == Ty::Dynamic {
-                    format!("function({})", ps.join(", "))
+                    format!("{head}({})", ps.join(", "))
                 } else {
-                    format!("function({}) -> {}", ps.join(", "), s.ret.display())
+                    format!("{head}({}) -> {}", ps.join(", "), s.ret.display())
                 }
             }
             Ty::Type => "type".into(),
@@ -276,9 +299,17 @@ impl Ty {
             }
             // 函数：一边没写形状就放行（`f: function` 只要求"是函数"）。
             // 两边都有形状就按位置比 —— 参数少一个、类型不对都算不兼容。
+            // C 函数指针不给"一边没形状就放行"开后门（ADR-069）：`f: function`
+            // 可能被交给 `thread::spawn`，C 指针过不了 `Wire`。
+            (Ty::Func(Some(s)), Ty::Func(None)) | (Ty::Func(None), Ty::Func(Some(s)))
+                if s.is_extern =>
+            {
+                false
+            }
             (Ty::Func(_), Ty::Func(None)) | (Ty::Func(None), Ty::Func(_)) => true,
             (Ty::Func(Some(a)), Ty::Func(Some(b))) => {
-                a.params.len() == b.params.len()
+                a.is_extern == b.is_extern
+                    && a.params.len() == b.params.len()
                     && a.params.iter().zip(&b.params).all(|(x, y)| x.compatible(y))
                     && a.ret.compatible(&b.ret)
             }
@@ -327,8 +358,11 @@ impl TyRef {
 
     pub fn from_ref(r: &TypeRef) -> Self {
         let ty = if let Some(sig) = &r.fn_sig {
-            // `function(int) -> int` 的形状是真契约（ADR-020）
-            Ty::Func(Some(Box::new(FnTy { is_async: false,
+            // `function(int) -> int` 的形状是真契约（ADR-020）；
+            // `cfunction(...)` 同一套形状，只是进出方式不同（ADR-069）。
+            Ty::Func(Some(Box::new(FnTy {
+                is_async: false,
+                is_extern: r.name == "cfunction",
                 params: sig.params.iter().map(|p| TyRef::from_ref(p).ty).collect(),
                 ret: Box::new(match &sig.ret {
                     Some(t) => TyRef::from_ref(t).ty,
@@ -387,7 +421,9 @@ impl TyRef {
             }
         }
         let ty = if let Some(sig) = &r.fn_sig {
-            Ty::Func(Some(Box::new(FnTy { is_async: false,
+            Ty::Func(Some(Box::new(FnTy {
+                is_async: false,
+                is_extern: r.name == "cfunction",
                 params: sig
                     .params
                     .iter()
@@ -2216,7 +2252,9 @@ impl FnScope<'_, '_> {
                 let ret = self.expr(body);
                 self.pop();
                 // 形状能给出参数，返回类型取函数体的推导结果
-                let ft = FnTy { is_async: false,
+                let ft = FnTy {
+                    is_async: false,
+                    is_extern: false,
                     params: params
                         .iter()
                         .map(|p| self.resolve_opt(&p.ty).ty)

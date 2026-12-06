@@ -50,6 +50,9 @@ struct Job {
 /// 一个闭包，worker 在池线程上把它跑掉、结果按 `Wire` 送回主线程 —— 和
 /// `thread::spawn` 走同一条投递路（`crefs` + `Completions`），所以 `await`
 /// 那边一行都不用改。
+// `Blocking` 只有 `io` 那条线用；只开 `thread` 时它就是死代码，
+// 但留着比按 feature 拆枚举干净 —— 池的投递路径只有一条。
+#[cfg_attr(not(feature = "io"), allow(dead_code))]
 enum Task {
     /// 脚本函数：worker 自己开一个 `Vm` 跑。
     Rua {
@@ -296,6 +299,7 @@ fn mismatch(name: &str, want: &str, v: &Value) -> RuaError {
 ///
 /// 闭包里**不能碰 `Value`**：它会在池线程上跑，那里的堆不是这边的堆。
 /// 所以签名要求它自己产一个 `Wire`（与堆无关）。
+#[cfg_attr(not(feature = "io"), allow(dead_code))]
 pub(crate) fn spawn_blocking(
     vm: &mut Vm,
     pool: &Arc<Pool>,

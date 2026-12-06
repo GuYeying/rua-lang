@@ -1638,6 +1638,20 @@ pub(crate) fn check_type_ref(k: &KnownTypes, r: &TypeRef, out: &mut Vec<Diagnost
         );
         return;
     }
+    // 函数类型的名字也是关键字：查形状里的每个参数和返回类型。
+    // `cfunction(...)` 走同一条 —— 里面的 `c_int` 这类 C 标量名照样要认
+    // （认不出的名字在这里就报，别等到调用点才发现写错了）。
+    if r.name == "function" || r.name == "cfunction" {
+        if let Some(sig) = &r.fn_sig {
+            for p in &sig.params {
+                check_type_ref(k, p, out);
+            }
+            if let Some(t) = &sig.ret {
+                check_type_ref(k, t, out);
+            }
+        }
+        return;
+    }
     // 容器的名字是关键字，不是符号：只检查实参
     if r.name == "array" || r.name == "dict" {
         for a in &r.args {
@@ -1693,6 +1707,20 @@ pub fn is_builtin_type(name: &str) -> bool {
             | "dict"
             | "object"
             | "function"
+            // `cfunction` 与 C 标量名（ADR-069）：语言认这几个名字，
+            // 静态检查时它们塌到 Rua 自己的标量上（见 `Ty::from_name`）。
+            | "cfunction"
+            | "c_int"
+            | "c_uint"
+            | "c_long"
+            | "c_ulong"
+            | "c_size_t"
+            | "c_char"
+            | "c_float"
+            | "c_double"
+            | "c_string"
+            | "c_ptr"
+            | "c_void"
     )
 }
 
@@ -1702,8 +1730,12 @@ pub fn is_builtin_type(name: &str) -> bool {
 /// 没有关联函数形态。
 /// 把 `"array<int>"` 这类类型串解析成 `TypeRef`（ADR-034）。
 ///
-/// 只认值类型该有的形状：名字 + 可选 `?` + 可选 `<...>`。函数类型
-/// （`fn(int) -> int`）不解析 —— 宿主函数的参数里出现函数值也调不动。
+/// 认两种形状：值类型（名字 + 可选 `?` + 可选 `<...>`），以及函数类型
+/// `function(...) -> T` / `cfunction(...) -> T`（ADR-020 / ADR-069）。
+///
+/// 函数类型这一支是给 `ctypes` 用的：`ctypes::symbol` 的返回类型就是
+/// `cfunction(...)`，写清楚之后调用点的实参个数与类型才查得到。以前一律不解析，
+/// 那意味着这类宿主函数只能写 `any`，等于放弃检查。
 ///
 /// 解析不出来返回 `None`，调用方按"未标注"处理：那是嵌入方写错了类型串，
 /// 报错位置不在脚本里，静默退化比让程序起不来更合适。
@@ -1713,6 +1745,39 @@ fn type_ref_from_str(s: &str) -> Option<rua_syntax::ast::TypeRef> {
         Some(t) => (t.trim_end(), true),
         None => (s, false),
     };
+    // 函数类型：`cfunction(c_int, c_string) -> c_int`
+    if let Some(open) = body.find('(') {
+        let close = body.rfind(')')?;
+        if close < open {
+            return None;
+        }
+        let head = body[..open].trim();
+        if head != "function" && head != "cfunction" {
+            return None;
+        }
+        let inner = &body[open + 1..close];
+        let mut params = Vec::new();
+        if !inner.trim().is_empty() {
+            for p in split_top_level(inner)? {
+                params.push(type_ref_from_str(p)?);
+            }
+        }
+        let tail = body[close + 1..].trim();
+        let ret = if tail.is_empty() {
+            None
+        } else {
+            let r = tail.strip_prefix("->")?.trim();
+            Some(type_ref_from_str(r)?)
+        };
+        return Some(rua_syntax::ast::TypeRef {
+            name: head.into(),
+            nullable,
+            is_dyn: false,
+            args: Vec::new(),
+            fn_sig: Some(Box::new(rua_syntax::ast::FnTypeRef { params, ret })),
+            span: Span::empty(),
+        });
+    }
     let (name, args) = match body.find('<') {
         Some(open) => {
             let inner = body[open + 1..].strip_suffix('>')?;

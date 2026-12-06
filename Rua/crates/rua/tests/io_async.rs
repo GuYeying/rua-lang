@@ -148,10 +148,13 @@ async fn main() {{
 #[test]
 fn awaiting_io_does_not_stop_other_coroutines() {
     let p = temp_path("ticker");
-    let body = "x".repeat(4 * 1024 * 1024);
+    // 48 MB：ticker 五跳合计约 5 ms，这个量的读（哪怕全在系统缓存里）要十几
+    // 毫秒，才留得住"读还没完、ticker 已经在动"的窗口。4 MB 太小 —— 读跑得比
+    // 第一跳还快，测试会 flaky。
+    let body = "x".repeat(48 * 1024 * 1024);
     std::fs::write(&p, &body).unwrap();
 
-    // 读 4 MB 的同时，另一个协程要能推进若干次。次数取 `>= 1` 而不是精确值：
+    // 读 48 MB 的同时，另一个协程要能推进若干次。次数取 `>= 1` 而不是精确值：
     // 池线程快慢取决于盘，写死数字就会 flaky。
     let src = format!(
         r#"

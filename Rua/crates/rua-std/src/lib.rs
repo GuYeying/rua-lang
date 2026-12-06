@@ -32,8 +32,8 @@ use rua_core::{
 };
 use rua_vm::{HostFn, Vm};
 use std::rc::Rc;
-// 池与异步 io 要用（`std.thread` / `std.io` 任一开着就有）。
-#[cfg(any(feature = "thread", feature = "io"))]
+// 异步 io 的 installer 要给每个宿主函数留一份池的 `Arc`（只开 `thread` 时用不到）。
+#[cfg(feature = "io")]
 use std::sync::Arc;
 #[cfg(feature = "io")]
 use rua_core::wire::Wire;

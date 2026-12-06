@@ -117,6 +117,7 @@
 | 066 | [显式线程池（`std.thread`）](Rua-ADR-066-显式线程池.md) |
 | 067 | [异步 —— `async fn` / `await expr` 的语义与分期](Rua-ADR-067-异步与协程.md) |
 | 068 | [`std.io` 的异步版 —— 阻塞活丢给池（不是 epoll）](Rua-ADR-068-异步文件IO.md) |
+| 069 | [`cfunction(...)` 注释类型 —— C 函数指针怎么进类型系统](Rua-ADR-069-cfunction注释类型.md) |
 
 ---
 
