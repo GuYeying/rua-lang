@@ -246,26 +246,124 @@ impl Gen<'_> {
              return facc;\n}}\n"
         )
     }
+    /// 数组探针。`flavor` 决定踩哪一格：
+    /// 0 追加+读回、1 原地写、2 两个数组交错、3 越界读（错误路径，放最后）。
+    fn array_probe(&mut self, name: &str, flavor: usize) -> String {
+        let k = self.rng.pick(&["2", "3", "7"]);
+        let c = self.rng.pick(&["1", "5", "9"]);
+        match flavor {
+            0 => format!(
+                "fn {name}(n: int) -> int {{\n    let a: array<int> = [];\n    let i = 0;\n    \
+                 while i < n {{\n        a.push(i * {k} + {c});\n        i += 1;\n    }}\n    \
+                 let s = 0;\n    i = 0;\n    while i < n {{\n        s += a[i];\n        \
+                 i += 1;\n    }}\n    return s;\n}}\n"
+            ),
+            1 => format!(
+                "fn {name}(n: int) -> int {{\n    let a: array<int> = [0, 0, 0, 0];\n    let i = 0;\n    \
+                 while i < n {{\n        a[i] = a[i] + {k};\n        i += 1;\n    }}\n    \
+                 let s = 0;\n    i = 0;\n    while i < n {{\n        s += a[i] * {c};\n        \
+                 i += 1;\n    }}\n    return s;\n}}\n"
+            ),
+            2 => format!(
+                "fn {name}(n: int) -> int {{\n    let a: array<int> = [];\n    let b: array<int> = [];\n    \
+                 let i = 0;\n    while i < n {{\n        a.push(i);\n        b.push(i * {k});\n        \
+                 i += 1;\n    }}\n    let s = 0;\n    i = 0;\n    while i < n {{\n        \
+                 s += a[i] + b[i] - a[i];\n        i += 1;\n    }}\n    return s;\n}}\n"
+            ),
+            _ => format!(
+                "fn {name}(n: int) -> int {{\n    let a: array<int> = [{c}, {k}];\n    let i = 0;\n    \
+                 let s = 0;\n    while i < n {{\n        s += a[i];\n        i += 1;\n    }}\n    \
+                 return s;\n}}\n"
+            ),
+        }
+    }
+
+    /// 对象探针。`flavor`：0 自增字段、1 两个对象交错、2 字段参与算术后写回、
+    /// 3 字段里存数组再读（混合）。
+    fn object_probe(&mut self, name: &str, flavor: usize) -> String {
+        let k = self.rng.pick(&["1", "2", "3", "7"]);
+        match flavor {
+            0 => format!(
+                "fn {name}(n: int) -> int {{\n    let p = P {{ x: 0, y: 0 }};\n    let i = 0;\n    \
+                 while i < n {{\n        p.x = p.x + {k};\n        p.y = p.y + p.x - p.x + 2;\n        \
+                 i += 1;\n    }}\n    return p.x + p.y;\n}}\n"
+            ),
+            1 => {
+                let c = self.rng.pick(&["1", "4"]);
+                format!(
+                    "fn {name}(n: int) -> int {{\n    let p = P {{ x: 0, y: 0 }};\n    \
+                     let q = P {{ x: {c}, y: 0 }};\n    let i = 0;\n    while i < n {{\n        \
+                     p.x = p.x + 1;\n        q.y = q.y + p.x;\n        i += 1;\n    }}\n    \
+                     return p.x + q.x + q.y;\n}}\n"
+                )
+            }
+            2 => format!(
+                "fn {name}(n: int) -> int {{\n    let p = P {{ x: {k}, y: 1 }};\n    let i = 0;\n    \
+                 while i < n {{\n        p.y = p.x * 2 + p.y - p.x;\n        p.x = p.x + 0;\n        \
+                 i += 1;\n    }}\n    return p.x - p.y;\n}}\n"
+            ),
+            _ => format!(
+                "fn {name}(n: int) -> int {{\n    let p = P {{ x: 0, y: 0 }};\n    let a: array<int> = [];\n    \
+                 let i = 0;\n    while i < n {{\n        a.push(p.x);\n        p.x = p.x + {k};\n        \
+                 i += 1;\n    }}\n    let s = 0;\n    i = 0;\n    while i < n {{\n        \
+                 s += a[i] + p.y;\n        i += 1;\n    }}\n    return s;\n}}\n"
+            ),
+        }
+    }
+
+    /// 字典探针。`flavor`：0 写满再读、1 同一个键反复写、2 先读后写、3 缺键读（错误路径）。
+    fn dict_probe(&mut self, name: &str, flavor: usize) -> String {
+        let k = self.rng.pick(&["2", "3", "5"]);
+        let c = self.rng.pick(&["1", "6"]);
+        match flavor {
+            0 => format!(
+                "fn {name}(n: int) -> int {{\n    let d: dict<int, int> = #{{}};\n    let i = 0;\n    \
+                 while i < n {{\n        d[i] = i * {k} + {c};\n        i += 1;\n    }}\n    \
+                 let s = 0;\n    i = 0;\n    while i < n {{\n        s += d[i];\n        i += 1;\n    }}\n    \
+                 return s;\n}}\n"
+            ),
+            1 => format!(
+                "fn {name}(n: int) -> int {{\n    let d: dict<int, int> = #{{}};\n    \
+                 let i = 0;\n    while i < n {{\n        d[0] = d[0] + {k};\n        i += 1;\n    }}\n    \
+                 return d[0] * {c};\n}}\n"
+            ),
+            2 => format!(
+                "fn {name}(n: int) -> int {{\n    let d: dict<int, int> = #{{}};\n    d[0] = 0;\n    \
+                 let i = 0;\n    while i < n {{\n        d[i] = d[0] + {k};\n        \
+                 d[0] = d[i] + {c};\n        i += 1;\n    }}\n    return d[0];\n}}\n"
+            ),
+            _ => format!(
+                "fn {name}(n: int) -> int {{\n    let d: dict<int, int> = #{{}};\n    let i = 0;\n    \
+                 while i < n {{\n        d[i] = i;\n        i += 1;\n    }}\n    return d[n + {k}];\n}}\n"
+            ),
+        }
+    }
 }
 
 struct Program {
     src: String,
-    probes: usize,
 }
 
-/// 生成第 `idx` 个程序。奇数号是 "NaN / -0.0 专属"，条数少但专门踩浮点边界。
+/// 生成第 `idx` 个程序，五种形态轮换：
+/// 0 标量算术、1 数组、2 对象、3 字典、4 NaN / -0.0 专属（条数少但专门踩浮点边界）。
+///
+/// 前四种的第 `count-1` 条探针都故意踩一次错误路径（越界 / 缺键 / NaN 排序），
+/// 放在最后：前面的输出先比掉，最后一条比的是"两侧抛的错文案例是否一致"。
 fn generate(seed: u64, idx: usize) -> Program {
-    let nan_flavored = idx % 4 == 3;
+    let kind = idx % 5;
+    let nan_flavored = kind == 4;
     let mut src = String::new();
-    let mut probes = 0usize;
 
     // 一个被调用的函数：让循环里出现"生成码直接调生成码"。
-    let helper: Option<&'static str> = if idx % 3 == 0 {
+    let helper: Option<&'static str> = if kind == 0 {
         src.push_str("fn helper(a: int) -> int {\n    return a + 3;\n}\n");
         Some("helper")
     } else {
         None
     };
+    if kind == 2 {
+        src.push_str("struct P {\n    x: int,\n    y: int,\n}\n");
+    }
 
     let mut g = Gen {
         rng: Rng::new(seed),
@@ -277,15 +375,17 @@ fn generate(seed: u64, idx: usize) -> Program {
     for k in 0..count {
         let name = format!("probe_{k}");
         if nan_flavored && k == count - 1 {
-            // NaN 只放最后一条：前面那几条的输出先比掉，最后一条大概率两侧同时
-            // 抛"无法比较"，也算一条覆盖（错误文案一致）。
             src.push_str(&g.float_probe(&name, true));
-        } else if k % 2 == 0 {
-            src.push_str(&g.int_probe(&name, helper));
         } else {
-            src.push_str(&g.float_probe(&name, false));
+            match kind {
+                0 if k % 2 == 0 => src.push_str(&g.int_probe(&name, helper)),
+                0 => src.push_str(&g.float_probe(&name, false)),
+                1 => src.push_str(&g.array_probe(&name, k)),
+                2 => src.push_str(&g.object_probe(&name, k)),
+                3 => src.push_str(&g.dict_probe(&name, k)),
+                _ => src.push_str(&g.float_probe(&name, false)),
+            }
         }
-        probes += 1;
     }
 
     src.push_str("fn main() {\n");
@@ -293,7 +393,7 @@ fn generate(seed: u64, idx: usize) -> Program {
         src.push_str(&format!("    print(probe_{k}(3));\n"));
     }
     src.push_str("}\n");
-    Program { src, probes }
+    Program { src }
 }
 
 // ---------------------------------------------------------------------------
