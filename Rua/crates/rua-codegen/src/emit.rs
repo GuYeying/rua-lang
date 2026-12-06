@@ -698,6 +698,14 @@ pub fn emit<M: Module>(
         b.finalize();
     }
 
+    // 看 CLIF：`RUA_AOT_CLIF=1` 把每个函数的中间表示打出来。
+    // 判断"某条字节码到底变成几条机器指令"只能看这一层 —— 字节码条数
+    // 和最终指令条数是两回事（典型：`LoadConst int` 会被折进 `iadd` 的立即数）。
+    if std::env::var_os("RUA_AOT_CLIF").is_some() {
+        eprintln!(";; ---------------- {} ----------------", f.name);
+        eprintln!("{}", ctx.func.display());
+    }
+
     module
         .define_function(fid, &mut ctx)
         .map_err(|e| e.to_string())?;
