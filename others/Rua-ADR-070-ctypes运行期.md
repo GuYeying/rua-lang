@@ -1,6 +1,6 @@
 # Rua ADR-070：`std.ctypes` 的运行期 —— 指针值、调用桩、封送
 
-> 状态：已实现（`load` / `symbol` / 调用；`buffer` 由 ADR-071 补上）
+> 状态：⚠️ 已废弃 —— ADR-077 删除了整个运行期 C ABI（`std.ctypes` 已移除）
 > 日期：2026-12-06
 > 关联：ADR-069（`c_function` 注释类型）、ADR-065（`Wire`）、`ctypes-model.md`
 

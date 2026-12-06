@@ -1,6 +1,6 @@
 # Rua ADR-069：`c_function(...)` 注释类型 —— C 函数指针怎么进类型系统
 
-> 状态：已实现（类型层；运行期见 ADR-070，缓冲区见 ADR-071）
+> 状态：⚠️ 已废弃 —— ADR-077 删除了整个运行期 C ABI（`c_function` 类型随之消失，`function(...)` 保留）
 > 修订：类型层由 [ADR-073](Rua-ADR-073-断言与真类型.md) 改形 —— `c_function(...)` 独立成
 > `Ty::CFunc`，号 `0x10d`，`FnTy.is_extern` 已删除（原因见 073 §2：它让
 > `f as function` 为真，与本文 §4 的"互不相容"冲突）。

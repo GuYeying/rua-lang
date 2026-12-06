@@ -1,6 +1,6 @@
 # ADR-074：指针只有一个类型 —— `c_ptr` 与 `c_function(...)` 是同一个东西的两个拼写
 
-- 状态：已落地
+- 状态：⚠️ 已废弃 —— ADR-077 删除了整个运行期 C ABI
 - 日期：2026-12-06
 - 关联：[ADR-069](Rua-ADR-069-c_function注释类型.md)、[ADR-070](Rua-ADR-070-ctypes运行期.md)、[ADR-071](Rua-ADR-071-字节缓冲.md)、[ADR-072](Rua-ADR-072-结构体布局.md)、[ADR-073](Rua-ADR-073-断言与真类型.md)
 

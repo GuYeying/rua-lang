@@ -23,7 +23,7 @@
 | L1 | `std.math` | Rust 绑定 | 做 |
 | L1 | `std.time` | Rust 绑定 | 做（最小） |
 | L2 | `std.io` / `std.log` / `std.net` | 宿主注入 | 不做 |
-| 可选 | `std.ffi`（ctypes） | Rust 绑定，默认关闭 | 可暂不做 |
+| 可选 | `std.ffi`（ctypes） | ~~Rust 绑定，默认关闭~~ 已废弃，见 ADR-077 | 不做 |
 
 ---
 
@@ -129,6 +129,10 @@ reflection 需要 `TypeId` 是一等值，因此 ADR-002 的 `Value` 加了 `Typ
 ---
 
 ## 5. 可选模块：`std.ffi`（ctypes）
+
+> ⚠️ **已废弃**（[ADR-077](Rua-ADR-077-删除运行期C-ABI.md)）：运行期 C ABI 整体删除，本节不实现。
+> 脚本侧没有 `ffi.open` / `lib.get`；能力入口只剩宿主注册（`declare_host_fn_full` + `install`）。
+> 下面保留的是当初的设计，作为历史。
 
 ### 5.1 `std.ffi`（= Python 的 ctypes）：脚本直接调动态链接库
 

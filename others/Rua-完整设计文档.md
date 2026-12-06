@@ -1384,7 +1384,7 @@ pub trait JitBackend {
 | L1 | `std.time` | Rust 绑定 | 做（最小） | 已做（feature `std-time`） |
 | L2 | `std.io` | 宿主注入（Rust，feature `io`） | 后加 | 已做：默认关，CLI 打开；无 `remove` / `rename` |
 | L2 | `std.log` / `std.net` / `std.fs` | 宿主注入 | 不做 | 不做；`use` 报"模块未找到" |
-| 可选 | `std.ffi`（ctypes） | Rust 绑定，默认关闭 | 只留接口 | 只留 feature `ffi` |
+| 可选 | ~~`std.ffi`（ctypes）~~ | ~~Rust 绑定，默认关闭~~ 已废弃，见 ADR-077 | 不做 | — |
 
 **`std` 只是搜索根，不是模块**：`use std;` 能过（放行），但 `use std::io;` 在
 `std.io` 没编进来时**在 `use` 那一行报错**，不等到调用点。这条是 `no_std` 语义的
@@ -1445,6 +1445,10 @@ reflect::get(v, name) -> Value       // 缺字段 → None；v 不是对象 → 
 成本几乎为零：`FieldDesc` 本来就存字段名，`get` 就是一次线性扫 + 字符串比较（字段数个位数）。但它是**慢路径**，别放主循环 —— 和 §5.3 的判断一致：不为它加哈希缓存，因为个位数线性扫比哈希快。
 
 ### 12.6 `std.ffi`（ctypes，可选）
+
+> ⚠️ **已废弃**（[ADR-077](Rua-ADR-077-删除运行期C-ABI.md)）：运行期 C ABI 整体删除，本节不实现。
+> 脚本侧没有 `ffi.open` / `lib.get`；要接一个库，由宿主写 `extern "C"` 包装并注册函数。
+> 下面保留的是当初的设计，作为历史。
 
 ```
 ffi.open(path) -> lib?

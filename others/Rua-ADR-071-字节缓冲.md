@@ -1,6 +1,6 @@
 # ADR-071：`bytes` —— 交给 C 的一块内存
 
-> 状态：已采纳（2026-12-06）
+> 状态：⚠️ 已废弃 —— ADR-077 删除了整个运行期 C ABI（`bytes` 类型已移除）
 > 关联：ADR-070（`std.ctypes` 运行期）、ADR-069（`c_function` 注释类型）、
 > ADR-065（`Wire`）、ADR-067（GC 根）、`ctypes-model.md` §5
 
