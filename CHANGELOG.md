@@ -67,6 +67,25 @@
 - 新增 `.github/workflows/ci.yml`：Windows / Linux / macOS 各跑
   全 feature 测试、最小面测试、release 构建。
 
+### 性能
+
+首次系统的三档实测（解释器 / JIT / AOT / CPython），数据落在
+`Rua/bench/README.md`「2026-12-07 三档实测」，结论：
+
+- 解释器合计 **1.12×** CPython（算术、调用、列表反超，字符串 0.55×）；
+  AOT 几何 **3.8×** CPython，其中数值循环 5.9–13.8×、容器 2.0–3.1×。
+- JIT 只对数值循环有效（10× 以上），调用/容器/字符串 0.9–2.1×；且**带 `jit` feature
+  构建后解释器慢约 50%**，所以它现在不是免费档。
+- 真实工具负载（`wc.rua` 过 20 MB）比 CPython 慢约 5×，瓶颈是
+  `string::split` 的 50 万次分配，不是执行引擎。
+
+同时修掉一处"标注反而更慢"的编译缺陷：
+
+- `emit` 的数组快速路径只认 `Ty::Array`，没认 `Ty::ArrayOf(_)`。于是
+  `let a: array<int> = []` 的 `a.push(i)` 掉进 `CallMethodDyn`，比不标注还慢 22%
+  （32.2 ms vs 26.3 ms）。修完之后标注版 23.7 ms，**比不标注快 11%** ——
+  静态标注才真正"只赚不亏"。
+
 ### 例子
 
 - `doc/examples/wc.rua`：数行、数字节；给文件名就读文件，没给就读 stdin，

@@ -3516,7 +3516,13 @@ impl<'a> FnCompiler<'a> {
             if let ExprKind::Path(p) = &recv.kind {
                 if p.segments.len() == 1 {
                     if let Some(slot) = self.lookup(p.last()) {
-                        if matches!(self.slot_ty(slot), Some(rua_analysis::Ty::Array)) {
+                        // `array` 与 `array<T>` 都是数组。只认 `Ty::Array` 的话，
+                        // 写了 `let xs: array<int> = []` 反而掉进动态方法分派 ——
+                        // 标注元素类型本该让代码更快，不能反过来更慢。
+                        if matches!(
+                            self.slot_ty(slot),
+                            Some(rua_analysis::Ty::Array) | Some(rua_analysis::Ty::ArrayOf(_))
+                        ) {
                             let v = if pure_operand(&args[0]) {
                                 self.operand(&args[0])?
                             } else {
@@ -3536,7 +3542,10 @@ impl<'a> FnCompiler<'a> {
         // 静态已知接收者是 array 时，`len` / `push` 直接落到专有指令：
         // 省掉接收者与实参的两次 `Move`，也省掉运行期按名字查表。
         // `push` 只在值没人要时才这么做 —— `ArrayPush` 不写返回值。
-        if matches!(self.slot_ty(r), Some(rua_analysis::Ty::Array)) {
+        if matches!(
+            self.slot_ty(r),
+            Some(rua_analysis::Ty::Array) | Some(rua_analysis::Ty::ArrayOf(_))
+        ) {
             if name == "len" && args.is_empty() {
                 self.emit(Instr::three(Op::ArrayLen, dst, r, 0), span);
                 return Ok(());
