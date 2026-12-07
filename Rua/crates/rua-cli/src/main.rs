@@ -60,7 +60,7 @@ fn main() -> ExitCode {
             );
             println!("`.ruab` 是编译产物镜像：跑它不需要源码，也不需要编译器");
             println!(
-                "`run` 里脚本路径之后的参数原样给脚本（`std.env.args()`）；`--` 之后的一律算脚本参数"
+                "`run` 里脚本路径之后的位置参数归脚本（`std.env.args()`）；要以 `-` 开头的参数给脚本，写在 `--` 之后"
             );
             println!(
                 "退出码：`fn main() -> int` 的返回值，或 `std.process.exit(n)`；运行时错误给 1"
@@ -639,6 +639,13 @@ fn run(args: &[String]) -> ExitCode {
     // 脚本参数要在这里交底（ADR-083）：VM 不自己读 `std::env::args` ——
     // 它看到的是 `rua run a.rua x y` 全部，分不出哪段是自己的。
     vm.set_args(inv.script_args.clone());
+    // 脚本自己的位置也交底：`std.env.script_path()` 靠它，"按脚本目录找资源"
+    // 才写得出来（ADR-083）。给绝对路径 —— 相对路径在脚本 `chdir` 之后就错了，
+    // 而"资源跟着脚本走"恰恰是换个工作目录调它时才需要的。
+    let script_abs = std::path::absolute(&inv.path)
+        .map(|p| p.to_string_lossy().into_owned())
+        .unwrap_or_else(|_| inv.path.clone());
+    vm.set_script_path(script_abs);
     let out = vm.call(&unit, &entry_fn);
     // `process.exit(n)` 会把 `call` 折成 `Ok`，所以这里先看退出码。
     if let Some(code) = vm.exit_code() {

@@ -20,7 +20,8 @@
 
 ### 标准库
 
-- **新增 `std.env`**：`args()` / `var(name)` / `cwd()`。不挂 feature。
+- **新增 `std.env`**：`args()` / `var(name)` / `cwd()` / `script_path()`（脚本自己的
+  绝对路径 —— "按脚本目录找资源"靠它）。不挂 feature。
 - **新增 `std.process`**：`exit(code)`。不杀进程，只落一个码沿错误通道展开，
   `Vm::call` 折回 `Ok(None)`；码截到 `0..=255`。
 - **新增 `std.path`**：`join` / `file_name` / `parent` / `extension` / `stem` /

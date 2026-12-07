@@ -5411,3 +5411,34 @@ fn main() -> int {
     assert!(matches!(v, Value::Int(0)), "正常跑完要给回返回值：{v:?}");
     assert_eq!(vm.exit_code(), None, "新一轮跑完不该带着上一轮的码");
 }
+
+#[test]
+fn std_env_script_path_is_whatever_the_host_told_it() {
+    // 宿主交底就是那句路径（CLI 给绝对路径，AOT 给 exe），不交底就是 `None`。
+    // "按脚本目录找资源"全靠这一条，别让它悄悄变成空串。
+    let unit = graph_std_unit(
+        r#"
+use std::env;
+
+fn main() -> int {
+    match env::script_path() {
+        None => return 1,
+        p => {
+            if p == "C:/x/main.rua" { return 42; }
+            return 2;
+        }
+    }
+}"#,
+    );
+
+    let mut vm = Vm::new();
+    rua::std::install(&mut vm);
+    vm.set_script_path("C:/x/main.rua");
+    let v = vm.call(&unit, "main::main").expect("运行时不该报错");
+    assert!(matches!(v, Value::Int(42)), "交底了就该读到：{v:?}");
+
+    let mut bare = Vm::new();
+    rua::std::install(&mut bare);
+    let v = bare.call(&unit, "main::main").expect("运行时不该报错");
+    assert!(matches!(v, Value::Int(1)), "没交底要给 None：{v:?}");
+}

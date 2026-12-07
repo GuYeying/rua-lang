@@ -314,6 +314,14 @@ fn main() {
     // 所以只跳过它（ADR-083）。少了这一句，`std.env.args()` 在 AOT 里
     // 会把产物路径当成第一个业务参数 —— 解释器能跑、编出来跑不对。
     vm.set_args(std::env::args().skip(1).collect());
+    // 产物自己的路径就是"脚本的位置"：`env::script_path()` 在 AOT 里指向 exe，
+    // 这也正是"资源跟着产物走"该有的答案。取绝对路径，理由同 CLI 那边。
+    if let Some(exe) = std::env::args().next() {
+        let exe = std::path::absolute(&exe)
+            .map(|p| p.to_string_lossy().into_owned())
+            .unwrap_or(exe);
+        vm.set_script_path(exe);
+    }
     // 只量"脚本执行"这一段（不含进程启动与镜像解码），才和 `rua bench` 同一口径。
     let t0 = std::time::Instant::now();
     let out = vm.call(&unit, &entry);

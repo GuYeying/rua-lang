@@ -319,6 +319,9 @@ const CORE_HOSTS: &[HostDecl] = &[
     HostDecl { name: "__std_env_args", params: &[], ret: Some("array<string>") },
     HostDecl { name: "__std_env_var", params: &["string"], ret: Some("string?") },
     HostDecl { name: "__std_env_cwd", params: &[], ret: Some("string") },
+    // 脚本自己的位置：宿主交底就给它，没交底给 `None`（不是空串 —— 空串是
+    // 一个看起来合法、用起来必错的路径）。
+    HostDecl { name: "__std_env_script_path", params: &[], ret: Some("string?") },
     HostDecl { name: "__std_process_exit", params: &["int"], ret: Some("None") },
 ];
 
@@ -726,6 +729,15 @@ fn install_env(vm: &mut Vm) {
             )
         })?;
         Ok(vm.host_string(&d.to_string_lossy()))
+    });
+
+    vm.register("__std_env_script_path", |vm: &mut Vm, _args: &[Value]| {
+        // 先拷出来：`host_string` 要 `&mut vm`，而 `script_path()` 借的是 `&vm`
+        let path = vm.script_path().map(str::to_string);
+        match path {
+            Some(p) => Ok(vm.host_string(&p)),
+            None => Ok(Value::None),
+        }
     });
 
     vm.register("__std_process_exit", |vm: &mut Vm, args: &[Value]| {

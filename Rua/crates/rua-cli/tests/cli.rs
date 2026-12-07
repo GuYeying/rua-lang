@@ -137,6 +137,61 @@ fn main() -> int {
 }
 
 #[test]
+fn a_cli_lookalike_name_goes_to_the_script_only_after_the_separator() {
+    // `--time` 是 CLI 自己的开关；要把它交给脚本，必须写在 `--` 之后。
+    // 这条口径写进了 `--help` / README / ADR-083，锁一下免得以后漂。
+    let path = script(
+        "lookalike",
+        r#"
+use std::env;
+use std::string;
+
+fn main() -> int {
+    print(string::join(env::args(), ","));
+    return 0;
+}"#,
+    );
+    let out = rua(&["run", path.to_str().unwrap(), "--", "--time"]);
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(stdout.contains("--time"), "`--` 之后要归脚本：{stdout:?}");
+}
+
+#[test]
+fn script_path_is_absolute_so_resources_follow_the_script() {
+    // 从任何目录调用，`env::script_path()` 都要指到那个 .rua 的绝对路径 ——
+    // 脚本靠它找自己旁边的数据文件。
+    let path = script(
+        "spath",
+        r#"
+use std::env;
+
+fn main() -> int {
+    match env::script_path() {
+        None => {
+            print("none");
+            return 1;
+        }
+        p => {
+            print(p);
+            return 0;
+        }
+    }
+}"#,
+    );
+    let out = rua(&["run", path.to_str().unwrap()]);
+    let printed = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    assert_eq!(code(&out), 0, "不该走 None 分支：{printed:?}");
+    assert!(
+        std::path::Path::new(&printed).is_absolute(),
+        "要给绝对路径：{printed:?}"
+    );
+    assert!(
+        printed.replace('\\', "/").ends_with("main.rua"),
+        "要指到脚本本身：{printed:?}"
+    );
+}
+
+#[test]
 fn check_still_refuses_extra_positional_args() {
     // `check` / `disasm` / `export` 是"处理一个文件"的命令，多给一个是打错字。
     let path = script(

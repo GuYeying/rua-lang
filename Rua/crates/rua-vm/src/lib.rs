@@ -204,6 +204,12 @@ pub struct Vm {
     /// 的 `x y` 是给脚本的，而 `std::env::args` 看到的是 `rua run a.rua x y`
     /// 全部 —— VM 分不出哪段是自己的。AOT 产物则反过来，整条 argv 都是脚本的。
     args: Vec<String>,
+    /// 脚本自己的位置（`std.env.script_path()`，ADR-083）。
+    ///
+    /// 有了它，脚本才能"按自己所在目录找资源"：`path::join(parent(script_path()), "data.csv")`。
+    /// 宿主给什么就是什么 —— CLI 给输入的 `.rua` 路径，AOT 产物给 `argv[0]`；
+    /// 嵌进来的宿主可以给 `None`（那就只有 `env::cwd()` 可用）。
+    script_path: Option<String>,
     /// `std.process.exit(n)` 记下的退出码（ADR-083）。
     ///
     /// 不直接 `std::process::exit`：宿主里嵌一个 VM，库不该替宿主杀进程。
@@ -346,6 +352,7 @@ impl Vm {
             owner: crate::handle::next_owner(),
             unit: None,
             args: Vec::new(),
+            script_path: None,
             exit_code: None,
             alloc_since_gc: 0,
             gc_threshold: DEFAULT_GC_THRESHOLD,
@@ -489,6 +496,19 @@ impl Vm {
     /// 脚本能看见的参数（不含 `rua run` 和脚本路径本身）。
     pub fn argv(&self) -> &[String] {
         &self.args
+    }
+
+    /// 告诉 VM"脚本文件在哪儿"（`std.env.script_path()`，ADR-083）。
+    ///
+    /// 必须在 `Vm::call` 之前调。给 `None` 也是合法状态：嵌入宿主可以整份不给，
+    /// 脚本那边读到 `None` 就只按 `env::cwd()` 走。
+    pub fn set_script_path(&mut self, path: impl Into<String>) {
+        self.script_path = Some(path.into());
+    }
+
+    /// 脚本自己的位置，没交底就是 `None`。
+    pub fn script_path(&self) -> Option<&str> {
+        self.script_path.as_deref()
     }
 
     /// `std.process.exit(n)` 请求的退出码，没调过就是 `None`（ADR-083）。

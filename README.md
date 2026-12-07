@@ -55,8 +55,8 @@ cargo build --release
 export PATH="$PWD/target/release:$PATH"
 ```
 
-没有安装脚本，也没有预编译包：**这就是从源码构建**。产物是单个静态链接的
-`rua`（约 3 MB），拷到同平台的别的机器上能直接跑。
+没有安装脚本，也没有预编译包：**这就是从源码构建**。产物是单个 `rua`
+（release 约 1.9 MB，只依赖系统自带运行时），拷到同平台的别的机器上能直接跑。
 
 写一个脚本：
 
@@ -187,7 +187,8 @@ rua run doc\examples\wc.rua nope.txt; echo $LASTEXITCODE   # 1
 
 口径写死在这三条里：
 
-- **参数**：脚本路径之后的都归脚本；`--` 之后的也算（即使名字像 `--jit`）。
+- **参数**：脚本路径之后的位置参数归脚本；以 `-` 开头的参数里，CLI 认得的
+  （`--time` / `--cache` …）归 CLI，其余归脚本。要保证一定归脚本，写在 `--` 之后。
   `check` / `disasm` / `export` 不接受多余位置参数。
 - **退出码**：`fn main() -> int` 的返回值，或 `std.process.exit(n)`（优先，
   截到 `0..=255`）。运行时错误给 1。`process.exit` **不杀进程**，只落码后
