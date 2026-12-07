@@ -2195,8 +2195,12 @@ impl<'a> FnCompiler<'a> {
                 }
             },
             ExprKind::Break(v) => {
-                if let Some(v) = v {
-                    self.expr(v)?;
+                // 循环不产生值（静态侧同一条规则）：`break v` 的 `v` 求值完就没了。
+                // 编译期就该拦住，不能让静态以为 `loop { break 5 }` 是 `int`。
+                if v.is_some() {
+                    return Err(CompileError::new(
+                        "循环不产生值：`break` 不带值（`for` / `while` / `loop` 都只能跳出）",
+                    ));
                 }
                 let at = self.jump(Op::Jump, 0, e.span);
                 self.loops

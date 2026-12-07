@@ -828,6 +828,24 @@ impl<'a> Infer<'a> {
             if tail.ty != Ty::None {
                 let want = ret.clone();
                 fns.check_value(&tail, &want, last.span, "函数返回值");
+            } else if matches!(last.kind, ExprKind::Lit(rua_syntax::lexer::Lit::None)) {
+                // 尾表达式**就是 `None`**，而返回类型不是 `None` —— 这是写错了。
+                //
+                // 上面那个 `tail.ty != Ty::None` 是为了不重复报"末尾表达式后面有 `;`"，
+                // 但它把 `fn f() -> int { None }` 也一起放过了：静态通过，运行期
+                // 撞"标注是 `int`，实际是 `None`"。循环当尾表达式
+                // （`loop { return 3 }`）也走这一支，那种是真不落空的，不能报。
+                if !ret.nullable
+                    && !matches!(ret.ty, Ty::None | Ty::Dynamic | Ty::Never)
+                {
+                    fns.owner.error(
+                        format!(
+                            "函数返回值类型不匹配：期望 {}（非空），实际是 `None`",
+                            ret.ty.display()
+                        ),
+                        last.span,
+                    );
+                }
             }
         }
         let locals = std::mem::take(&mut fns.locals);
@@ -2303,10 +2321,23 @@ impl FnScope<'_, '_> {
                 TyRef::new(Ty::Never)
             }
             ExprKind::Break(v) => {
+                // 循环**不产生值**：`break v` 里的 `v` 会被求值，然后被丢掉。
+                //
+                // 以前这里给 `v` 推类型、整个 `break` 记成 `None`，于是
+                // `let r = loop { break 5 }` 检查全过（静态说 `r` 是 `int`）、
+                // 运行期 `r` 是 `None`，撞"标注是 int，实际是 None"——静默错，
+                // 比误报严重。语言里没有带值跳出，就别让它看起来有。
                 if let Some(v) = v {
                     self.expr(v);
+                    self.owner.error(
+                        "循环不产生值：`break` 不带值（`for` / `while` / `loop` 都只能跳出）"
+                            .to_string(),
+                        v.span,
+                    );
                 }
-                TyRef::new(Ty::None)
+                // 跳出之后这一句不再往下走，值是 `never` —— 这样
+                // `match x { 1 => break, _ => 5 }` 不会被判成"分支类型不一致"。
+                TyRef::new(Ty::Never)
             }
             ExprKind::Continue => TyRef::new(Ty::None),
 

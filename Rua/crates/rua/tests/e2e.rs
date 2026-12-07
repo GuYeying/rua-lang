@@ -4906,6 +4906,42 @@ fn main() -> int { match p(3) { Ok(n) => n, Err(_) => 0 } }";
     assert_eq!(run_int(src), 3);
 }
 
+#[test]
+fn break_with_a_value_is_rejected() {
+    // 循环不产生值。`break 5` 的 5 求值完就没了，运行期 `r` 是 `None`，
+    // 而静态按 5 的类型推 —— 静默错。当场拒掉，而不是让它看起来能带值跳出。
+    let e = compile_err("fn main() -> int { loop { break 5 } }");
+    assert!(e.contains("循环不产生值"), "{e}");
+    let e = compile_err("fn main() -> int { let i = 0; while i < 3 { break i; } 0 }");
+    assert!(e.contains("循环不产生值"), "{e}");
+
+    // 裸 `break` 当 `match` 分支时值是 `never`，不会被判成"分支类型不一致"
+    let src = "\
+fn f(x: int) -> int { loop { match x { 1 => break, _ => return 9 } } return 0 }
+fn main() -> int { f(1) }";
+    assert_eq!(run_int(src), 0);
+    let src = "\
+fn f(x: int) -> int { loop { match x { 1 => break, _ => return 9 } } return 0 }
+fn main() -> int { f(2) }";
+    assert_eq!(run_int(src), 9);
+}
+
+#[test]
+fn a_none_tail_is_not_a_value_for_a_typed_return() {
+    // 尾表达式是 `None`、返回类型却是具体类型：以前整条尾检查在
+    // `tail.ty == Ty::None` 时跳过，于是静态通过、运行期才撞
+    // "标注是 int，实际是 None"。这条诊断来自模块图的类型推导，所以走 `graph_err`。
+    let e = graph_err("fn f() -> int { None }\nfn main() -> int { 0 }");
+    assert!(e.contains("实际是 `None`"), "{e}");
+
+    // 可空返回型收 `None`；`loop { return … }` 不落空，不能误报
+    assert!(graph_err("fn f() -> int? { None }\nfn main() -> int { 0 }").is_empty());
+    assert_eq!(
+        run_int("fn f() -> int { loop { return 3 } } fn main() -> int { f() }"),
+        3
+    );
+}
+
 ///
 /// 除零放在**热循环里面**：这样它一定是从机器码里那个 `h_arith` 抛的，
 /// 而不是"函数没编、错误其实来自解释器"。
