@@ -247,6 +247,92 @@ fn unpack_expr(m: &Map, tr: &syn::Ident, mn: &syn::Ident) -> Ts {
 }
 
 // ---------------------------------------------------------------------------
+// module：把一组 `#[rua::func]` 聚成一对 declare / install
+// ---------------------------------------------------------------------------
+
+#[proc_macro_attribute]
+pub fn module(attr: TokenStream, item: TokenStream) -> TokenStream {
+    let m = syn::parse_macro_input!(item as syn::ItemMod);
+    let mut tag: Option<String> = None;
+    let parser = syn::meta::parser(|meta| {
+        if meta.path.is_ident("name") {
+            tag = Some(meta.value()?.parse::<syn::LitStr>()?.value());
+            Ok(())
+        } else {
+            Err(meta.error("未知选项（支持 name）"))
+        }
+    });
+    if let Err(e) = syn::parse::Parser::parse(parser, attr) {
+        return e.into_compile_error().into();
+    }
+    match expand_module(&m, tag.as_deref()) {
+        Ok(ts) => ts.into(),
+        Err(e) => e.to_compile_error().into(),
+    }
+}
+
+/// `mod demo { #[rua::func] fn twice(...) }` →
+/// `__rua_demo_declare(ext)` + `__rua_demo_install(vm)`。
+///
+/// 不解析成员函数，只按命名约定引用 `#[rua::func]` 生成的三件套
+/// （`__RUA_DECL_X` / `__rua_install_x`）—— 内层属性会在本宏之后展开。
+/// 成员的 `#[cfg]` 原样带到调用点，`feature` 关掉时那一行跟着消失。
+fn expand_module(m: &syn::ItemMod, tag: Option<&str>) -> syn::Result<Ts> {
+    let mod_ident = &m.ident;
+    let tag = tag.map(str::to_string).unwrap_or_else(|| mod_ident.to_string());
+    let declare = format_ident!("__rua_{}_declare", tag);
+    let install = format_ident!("__rua_{}_install", tag);
+
+    let Some((_, items)) = &m.content else {
+        return Err(syn::Error::new(
+            m.span(),
+            "`#[rua::module]` 要跟内联 `mod x { ... }`：`mod x;` 的内容在别的文件里，宏看不到成员",
+        ));
+    };
+
+    let mut decls = Vec::new();
+    let mut calls = Vec::new();
+    for it in items {
+        let syn::Item::Fn(f) = it else { continue };
+        let fid = &f.sig.ident;
+        let cfg: Vec<&syn::Attribute> = f
+            .attrs
+            .iter()
+            .filter(|a| a.path().is_ident("cfg"))
+            .collect();
+        let decl = format_ident!("__RUA_DECL_{}", fid.to_string().to_uppercase());
+        let inst = format_ident!("__rua_install_{}", fid);
+        decls.push(quote! {
+            #(#cfg)*
+            {
+                let (n, p, r) = #mod_ident::#decl;
+                ext.declare_host_fn_full(n, p, r);
+            }
+        });
+        calls.push(quote! {
+            #(#cfg)*
+            #mod_ident::#inst(vm);
+        });
+    }
+
+    Ok(quote! {
+        #m
+
+        #[doc(hidden)]
+        #[allow(non_snake_case, unused_variables)]
+        pub fn #declare(ext: &mut ::rua::ExternalSymbols) {
+            #(#decls)*
+        }
+
+        #[doc(hidden)]
+        #[allow(unused_variables)]
+        pub fn #install(vm: &mut ::rua::Vm) {
+            #(#calls)*
+        }
+    })
+}
+
+// ---------------------------------------------------------------------------
 // func：函数导出
 // ---------------------------------------------------------------------------
 

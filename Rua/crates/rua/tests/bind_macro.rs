@@ -71,6 +71,23 @@ fn midpoint(a: Point, b: Point) -> Point {
 }
 
 // ---------------------------------------------------------------------------
+// module：一次 declare / 一次 install
+// ---------------------------------------------------------------------------
+
+#[rua::module(name = "demo")]
+mod demo {
+    #[rua::func]
+    pub fn twice(x: i64) -> i64 {
+        x * 2
+    }
+
+    #[rua::func]
+    pub fn name_len(s: &str) -> i64 {
+        s.chars().count() as i64
+    }
+}
+
+// ---------------------------------------------------------------------------
 // 跑一遍脚本
 // ---------------------------------------------------------------------------
 
@@ -271,6 +288,45 @@ fn ty_stub_matches_the_handwritten_struct() {
         norm(__RUA_STUB_POINT),
         norm("pub struct Point { x: int, y: int, tag: string }")
     );
+}
+
+#[test]
+fn module_macro_aggregates_declare_and_install() {
+    let src = r#"
+fn main() -> int {
+    return __host_twice(21) + __host_name_len("rua!");
+}
+"#;
+    let inner = MemoryLoader::new(vec![("main".to_string(), src.to_string())]);
+    let loader = rua::StdLoader::new(Box::new(inner));
+    let mut ext = rua::ExternalSymbols::default();
+    rua::std::declare(&mut ext);
+    // 一条语句代替逐函数的 `declare_host_fn_full`。
+    __rua_demo_declare(&mut ext);
+    let graph = rua::load_module_graph_with("main", &loader, &ext);
+    let diags: Vec<String> = graph
+        .modules
+        .iter()
+        .flat_map(|m| m.diagnostics.iter().map(|d| d.message.clone()))
+        .collect();
+    assert!(diags.is_empty(), "分析阶段不该有错：{diags:?}");
+
+    let mut cc = Compiler::new(Box::new(loader));
+    for h in rua::std::hosts() {
+        cc = cc.with_host(h.name, h.params.len());
+    }
+    cc = cc
+        .with_host("__host_twice", 1)
+        .with_host("__host_name_len", 1);
+    let unit = cc.compile_graph(&graph).expect("编译不该失败");
+
+    let mut vm = rua::Vm::new();
+    rua::std::install(&mut vm);
+    // 一条语句代替逐函数的 `__rua_install_*`。
+    __rua_demo_install(&mut vm);
+    vm.attach_unit(Arc::clone(&unit));
+    let v = vm.call(&unit, "main::main").expect("运行时不该报错");
+    assert_eq!(vm.display_value(&v), "46");
 }
 
 #[test]
