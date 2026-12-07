@@ -1821,17 +1821,27 @@ pub(crate) fn check_type_ref(k: &KnownTypes, r: &TypeRef, out: &mut Vec<Diagnost
     // 就是写错了。以前这里静默忽略 —— `Result<int, string>` 能过检查，
     // 两个参数一个都没验，`p: P<int>` 也一样。
     if !r.args.is_empty() {
+        // `Result<T>` 是唯一带参数的非容器类型：参数是 `Ok` 的载荷类型，
+        // 纯静态信息（运行期就是普通 enum 对象）。`Err` 的载荷不参数化 ——
+        // `Err("msg")` 的错因可以是字符串也可以是对象，收窄没有收益。
         if short_name(&r.name) == "Result" {
-            out.push(
-                Diagnostic::error("`Result` 不接受类型参数".to_string(), r.span)
-                    .with_note("它就是普通字典（`#{ \"ok\": true, \"value\": ... }`）；取值要 `as`"),
-            );
-        } else {
-            out.push(
-                Diagnostic::error(format!("`{}` 不接受类型参数", r.name), r.span)
-                    .with_note("Rua 没有泛型；容器只有 `array<T>` 和 `dict<K, V>`"),
-            );
+            if r.args.len() == 1 {
+                check_type_ref(k, &r.args[0], out);
+            } else {
+                out.push(
+                    Diagnostic::error(
+                        format!("`Result` 只接一个类型参数，这里写了 {} 个", r.args.len()),
+                        r.span,
+                    )
+                    .with_note("写 `Result<int>`：参数是 `Ok` 的载荷类型；`Err` 的载荷仍是 `any`"),
+                );
+            }
+            return;
         }
+        out.push(
+            Diagnostic::error(format!("`{}` 不接受类型参数", r.name), r.span)
+                .with_note("Rua 没有泛型；带参数的类型只有 `array<T>` / `dict<K, V>` / `Result<T>`"),
+        );
         return;
     }
     if !k.has(&r.name) {

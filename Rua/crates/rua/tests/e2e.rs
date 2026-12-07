@@ -4795,7 +4795,87 @@ fn jit_matches_the_interpreter() {
     }
 }
 
-/// 抛错的路径也要一致：除零在 JIT 里必须报同一句。
+/// `Result<T>`：`Ok` 的载荷是静态事实，不是运行期新类型。
+///
+/// 三件事一起验：`Ok(3)` 自己就能推成 `Result<int>`（不用标注）、
+/// `match` 的 `Ok(v)` 里 `v` 直接是 `int`（不用 `as`）、
+/// 标注错了要当场报。
+#[test]
+fn result_payload_type_flows_through_match() {
+    let n = run_int(
+        "\
+fn half(a: int) -> Result<int> {
+    if a % 2 == 0 { Ok(a / 2) } else { Err(\"odd\") }
+}
+
+fn main() -> int {
+    // 没有标注，载荷从 `Ok(3)` 推
+    let a = Ok(3);
+    let n = match a { Ok(v) => v + 1, Err(_) => 0 };
+    // 标注了，载荷从注解来；`Err` 那半边的载荷仍是 any，也放行
+    let b: Result<int> = half(10);
+    let m = match b { Ok(v) => v * 10, Err(_) => 0 };
+    // 没标注也没注解，从函数返回类型来
+    let c = half(7);
+    let k = match c { Ok(v) => v, Err(_) => 3 };
+    n + m + k
+}
+",
+    );
+    // 4 + 50 + 3
+    assert_eq!(n, 57);
+}
+
+/// `for i in a..b`：区间当循环语法用，不物化成值。
+///
+/// 顺带钉住"元素类型是 `int`"：`t = t + i` 以前把 `t` 拖成 `any`，
+/// 报错点跑到函数返回处（"函数返回值类型未知"）。
+#[test]
+fn for_over_a_range_counts_from_start_to_end() {
+    let n = run_int(
+        "\
+fn sum_to(n: int) -> int {
+    let t = 0;
+    for i in 0..n { t = t + i; }
+    t
+}
+
+fn main() -> int {
+    let a = 0;
+    for i in 1..=3 { a = a + i; }      // 含终点
+    let b = 0;
+    for i in 3..1 { b = b + i; }       // 起点大于终点：一轮都不进
+    let c = 0;
+    for i in 0..10 {                    // break / continue 照旧
+        if i == 2 { continue; }
+        if i == 5 { break; }
+        c = c + i;
+    }
+    sum_to(4) * 1000 + sum_to(0) * 100 + a * 10 + b + c
+}
+",
+    );
+    // 6*1000 + 0 + 6*10 + 0 + 8
+    assert_eq!(n, 6068);
+}
+
+#[test]
+fn a_range_as_a_value_is_still_rejected() {
+    let e = compile_err("fn main() -> int { let r = 0..3; 0 }");
+    assert!(e.contains("只能出现在 `for` 里"), "{e}");
+}
+
+#[test]
+fn result_payload_type_is_checked() {
+    // 标注是契约：`Ok` 的载荷类型不符要当场报，而不是等运行期
+    let e = compile_err("fn main() -> int { let r: Result<int> = Ok(\"s\"); 0 }");
+    assert!(e.contains("Result<int>") && e.contains("Result<string>"), "{e}");
+
+    // 只有一个参数：`Result<int, string>` 是拒的（`Err` 那半边没参数化）
+    let e = compile_err("fn f() -> Result<int, string> { Ok(1) }");
+    assert!(e.contains("只接一个类型参数"), "{e}");
+}
+
 ///
 /// 除零放在**热循环里面**：这样它一定是从机器码里那个 `h_arith` 抛的，
 /// 而不是"函数没编、错误其实来自解释器"。

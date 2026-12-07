@@ -55,6 +55,16 @@ pub enum Ty {
     ArrayOf(Box<Ty>),
     /// `dict<K, V>`。**运行期就是 `dict`**，键类型仅为静态信息。
     DictOf(Box<Ty>, Box<Ty>),
+    /// `Result<T>`：**`Ok` 的载荷类型**（`Err` 的载荷仍是 `any`）。
+    ///
+    /// 与 `ArrayOf` / `DictOf` 同一条口径：运行期就是普通的 enum 对象
+    /// （`Object { $tag, $0 }`），这里只多带一个静态事实 —— 所以
+    /// `match r { Ok(v) => v + 1 }` 不用 `as`，`let r: Result<int> = Ok(3)`
+    /// 也能当场核对。
+    ///
+    /// 内层 `Dynamic` 表示"不知道载荷是什么"（裸 `Result`、或 `Err(e)`）：
+    /// 那种情况退化成老行为，`match` 绑出来还是 `any`。
+    ResultOf(Box<Ty>),
     /// `Future<T>`（ADR-067）：`async fn f() -> int` 的**调用**结果，
     /// `await` 之后才是 `int`。脚本里不写它 —— 写在签名上的永远是 `await`
     /// 之后的值类型，这一层是调用点推出来的。
@@ -178,6 +188,8 @@ impl Ty {
             Ty::Array => "array".into(),
             Ty::Dict => "dict".into(),
             Ty::ArrayOf(t) => format!("array<{}>", t.display()),
+            Ty::ResultOf(t) if t.is_dynamic() => "Result".into(),
+            Ty::ResultOf(t) => format!("Result<{}>", t.display()),
             Ty::Future(t) => format!("Future<{}>", t.display()),
             Ty::DictOf(k, v) => format!("dict<{}, {}>", k.display(), v.display()),
             Ty::Object => "object".into(),
@@ -247,6 +259,18 @@ impl Ty {
         }
         if self == other {
             return true;
+        }
+        // `Result<T>` 与裸 `Result` / `Named("Result")` 是同一个运行期类型，
+        // 只是静态上多（少）一个载荷事实 —— 两个方向都放行，否则
+        // `fn f() -> Result` 的返回值就装不进 `Result<int>` 变量。
+        match (self, other) {
+            (Ty::ResultOf(a), Ty::ResultOf(b)) => return a.compatible(b),
+            (Ty::ResultOf(_), Ty::Named(n)) | (Ty::Named(n), Ty::ResultOf(_))
+                if short_name(n) == "Result" =>
+            {
+                return true
+            }
+            _ => {}
         }
         // 具名类型的身份（`Vec2` 和 `geo::Vec2` 是不是一个）要模块上下文，
         // 这里只管"两边都是具名就交给 `check_value` 用 `same_named` 判"；
@@ -417,6 +441,11 @@ impl TyRef {
             Ty::Named(r.name.clone())
         } else if r.name == "array" && r.args.len() == 1 {
             Ty::ArrayOf(Box::new(
+                Self::resolve_depth(&r.args[0], aliases, depth + 1).ty,
+            ))
+        } else if short_name(&r.name) == "Result" && r.args.len() == 1 {
+            // `Result<int>`：只带 `Ok` 的载荷类型，运行期还是那个 enum
+            Ty::ResultOf(Box::new(
                 Self::resolve_depth(&r.args[0], aliases, depth + 1).ty,
             ))
         } else if r.name == "dict" && r.args.len() == 2 {
@@ -1844,6 +1873,21 @@ impl FnScope<'_, '_> {
                             e.span,
                         ),
                     }
+                    // 返回类型带上载荷：`Ok(3)` 静态就是 `Result<int>`，
+                    // 于是 `match` 绑出来的 `v` 是 `int`，不用 `as`。
+                    // `Err(e)` 不知道 Ok 侧是什么，退成裸 `Result`。
+                    if short_name(&full) == "Result" {
+                        return if name == "Ok" {
+                            match arg_tys.first() {
+                                Some(t) if !t.ty.is_dynamic() => {
+                                    TyRef::new(Ty::ResultOf(Box::new(t.ty.clone())))
+                                }
+                                _ => TyRef::new(Ty::ResultOf(Box::new(Ty::Dynamic))),
+                            }
+                        } else {
+                            TyRef::new(Ty::ResultOf(Box::new(Ty::Dynamic)))
+                        };
+                    }
                     return TyRef::new(Ty::Named(full));
                 }
                 if let Some(t) = builtin_call_ret(name) {
@@ -1914,33 +1958,44 @@ impl FnScope<'_, '_> {
                 //
                 // 实参这一半是补上的：以前只取返回类型，`a.add("x")`（`add` 要 `int`）
                 // 一声不响地过。trait 声明里明明写了参数类型，就是契约。
-                if let Ty::Named(target) = &r.ty {
-                    if let Some(sig) = self.owner.method_sig(target, name) {
-                        if arg_tys.len() != sig.arity {
-                            let span = args.last().map(|a| a.span).unwrap_or(recv.span);
-                            self.owner.error(
-                                format!(
-                                    "`{name}` 需要 {} 个参数，实际传了 {} 个",
-                                    sig.arity,
-                                    arg_tys.len()
-                                ),
-                                span,
-                            );
-                        } else {
-                            for (i, got) in arg_tys.iter().enumerate() {
-                                let Some(pt) = &sig.params[i] else { continue };
-                                if pt.is_dyn {
-                                    self.impl_bound(&pt.name, got, args[i].span);
-                                } else {
-                                    let al = self.owner.aliases;
-                                    let want = TyRef::resolve(pt, al);
-                                    let got = self.adopt_empty_literal(got, &args[i], &want);
-                                    self.check_value(&got, &want, args[i].span, "参数");
-                                }
+                // `Result<T>` 的方法（`Display` 的 `fmt`、`to_string`）挂在
+                // `Result` 那个 enum 上，载荷参数不参与查表。
+                let target_owned;
+                let target: Option<&str> = match &r.ty {
+                    Ty::Named(t) => Some(t),
+                    Ty::ResultOf(_) => {
+                        target_owned = "Result".to_string();
+                        Some(&target_owned)
+                    }
+                    _ => None,
+                };
+                if let Some(target) = target
+                    && let Some(sig) = self.owner.method_sig(target, name)
+                {
+                    if arg_tys.len() != sig.arity {
+                        let span = args.last().map(|a| a.span).unwrap_or(recv.span);
+                        self.owner.error(
+                            format!(
+                                "`{name}` 需要 {} 个参数，实际传了 {} 个",
+                                sig.arity,
+                                arg_tys.len()
+                            ),
+                            span,
+                        );
+                    } else {
+                        for (i, got) in arg_tys.iter().enumerate() {
+                            let Some(pt) = &sig.params[i] else { continue };
+                            if pt.is_dyn {
+                                self.impl_bound(&pt.name, got, args[i].span);
+                            } else {
+                                let al = self.owner.aliases;
+                                let want = TyRef::resolve(pt, al);
+                                let got = self.adopt_empty_literal(got, &args[i], &want);
+                                self.check_value(&got, &want, args[i].span, "参数");
                             }
                         }
-                        return self.owner.resolve_opt(&sig.ret);
                     }
+                    return self.owner.resolve_opt(&sig.ret);
                 }
                 TyRef::new(Ty::Dynamic)
             }
@@ -2091,6 +2146,13 @@ impl FnScope<'_, '_> {
                                 e.variants.iter().map(|v| (v.name.clone(), v.tag)).collect();
                             (n.clone(), vs)
                         }),
+                        // `Result<T>` 的运行期就是那个 enum：变体集合照旧是 `Ok`/`Err`，
+                        // 载荷参数不影响穷尽性。
+                        (Ty::ResultOf(_), false) => self.owner.enum_info("Result").map(|e| {
+                            let vs: Vec<(String, u32)> =
+                                e.variants.iter().map(|v| (v.name.clone(), v.tag)).collect();
+                            ("Result".to_string(), vs)
+                        }),
                         _ => None,
                     };
                     match target {
@@ -2157,6 +2219,13 @@ impl FnScope<'_, '_> {
                 // 报"`len` 需要 array"），这里不给类型，免得静态显得比实际更强。
                 let bind_ty = match &it.ty {
                     Ty::ArrayOf(e) => TyRef::new(e.as_ref().clone()),
+                    // `for i in 0..n`：区间只装下标，元素类型就是 `int`。
+                    // 以前这里退成 `any`，于是 `t = t + i` 把 `t` 也拖成 `any`，
+                    // 报错点跑到函数返回处（"函数返回值类型未知"），离真正的
+                    // 源头十几行远 —— 纯粹是静态信息缺了一块，不是功能缺。
+                    Ty::Dynamic if matches!(iter.kind, ExprKind::Range { .. }) => {
+                        TyRef::new(Ty::Int)
+                    }
                     // 迭代器协议（ADR-027）：`fn next(self) -> T?`，`None` 表示结束。
                     // 循环变量是 `T`（去掉可空）—— 进到循环体时一定不是 None。
                     Ty::Named(n) => match self.owner.method_sig(n, "next") {
@@ -2464,11 +2533,20 @@ impl FnScope<'_, '_> {
                         p.span,
                     );
                 }
+                // `Result<T>` 的 `Ok(v)`：载荷按 T 绑，不用 `as`。
+                // `Err(_)` 不参与 —— 错误载荷本来就没参数化。
+                let ok_payload = match (&scrutinee.ty, vname.as_str()) {
+                    (Ty::ResultOf(t), "Ok") => Some(t.as_ref().clone()),
+                    _ => None,
+                };
                 for (i, sub) in items.iter().enumerate() {
-                    let ty = tys
-                        .get(i)
-                        .map(|t| TyRef::resolve(t, self.owner.aliases))
-                        .unwrap_or_else(|| TyRef::new(Ty::Dynamic));
+                    let ty = match (&ok_payload, i) {
+                        (Some(t), 0) => TyRef::new(t.clone()),
+                        _ => tys
+                            .get(i)
+                            .map(|t| TyRef::resolve(t, self.owner.aliases))
+                            .unwrap_or_else(|| TyRef::new(Ty::Dynamic)),
+                    };
                     self.pattern(sub, &ty, None);
                 }
                 self.narrow(&TyRef::new(Ty::Named(en_full)), src, p.span);

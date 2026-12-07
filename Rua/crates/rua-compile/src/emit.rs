@@ -1120,6 +1120,11 @@ impl<'a> FnCompiler<'a> {
         if want.is_dynamic() || want.nullable || want.ty == rua_analysis::Ty::None {
             return;
         }
+        // `Result<T>` 载荷是纯静态事实：运行期只有 `$tag`，查不出内层是什么，
+        // 发一条 `CheckType` 只会拿 `type_id()=0` 去比 —— 白费一次检查。
+        if matches!(want.ty, rua_analysis::Ty::ResultOf(_)) {
+            return;
+        }
         if matches!(&value_ty, Some(t) if !t.is_dynamic() && t.compatible(&want.ty)) {
             return;
         }
@@ -2111,6 +2116,14 @@ impl<'a> FnCompiler<'a> {
             }
 
             ExprKind::For { bind, iter, body } => {
+                // `for i in a..b`：区间不进寄存器，直接发计数循环。
+                // 区间**当值用**（`let r = 0..3`）仍然不支持（`..` 没有运行期表示），
+                // 但 `for` 是唯一真正需要它的地方 —— 在这里配对，`i` 就是 `int`。
+                if let ExprKind::Range { .. } = &iter.kind {
+                    self.for_range(dst, iter, bind, body, e.span)?;
+                    self.free_to(mark);
+                    return Ok(dst);
+                }
                 let it = self.expr(iter)?;
                 let it_ty = self
                     .expr_tys
@@ -2202,7 +2215,10 @@ impl<'a> FnCompiler<'a> {
             }
 
             ExprKind::Range { .. } => {
-                return Err(CompileError::new("`..` 区间暂未接入指令（M3）"));
+                return Err(CompileError::new(
+                    "`..` 区间只能出现在 `for` 里：`for i in 0..n` 会编成计数循环，\
+                     但区间本身当值用（`let r = 0..3`）还没有运行期表示",
+                ));
             }
             ExprKind::Field { obj, name, .. } => {
                 // 读字段只读一次接收者，**视图和算术操作数一样可以直接用变量的槽**：
@@ -2483,6 +2499,92 @@ impl<'a> FnCompiler<'a> {
         self.emit(Instr::three(Op::Add, idx, idx, one), sp);
         let back = self.jump(Op::Jump, 0, sp);
         self.code[back].aux = (start as i32 - (back as i32 + 1)) as u32;
+        self.patch(to_end);
+        for at in ctx.breaks {
+            self.patch(at);
+        }
+        self.emit(Instr::unary(Op::LoadNone, dst, 0), sp);
+        Ok(())
+    }
+
+    /// `for i in a..b` / `a..=b`：区间不物化成值，直接发"计数 + 比较"的循环。
+    ///
+    /// 为什么不在 VM 里加一个 `Range` 值：区间唯一的用途就是 `for`，做成值之后
+    /// 还要为它定义比较、相等、`len`、序列化 —— 全是为了支持 `let r = 0..3`
+    /// 这种没人写的东西。放在 emit 里配对，区间就是**零成本**的循环语法糖：
+    ///
+    /// ```text
+    /// cur = a        ; 起点只求值一次
+    /// lim = b        ; 终点只求值一次（`b` 里有函数调用也不会每轮重算）
+    /// top: Lt c, cur, lim
+    ///      JumpIfNot c -> end
+    ///      <循环体，`i` 就是 cur 的拷贝>
+    ///      Add cur, cur, 1
+    ///      Jump -> top
+    /// end: LoadNone
+    /// ```
+    ///
+    /// 起点大于终点时一轮都不进（和 Rust 一致）。`break` / `continue` 复用
+    /// 现成的 `LoopCtx`：`continue` 补到自增那条上，语义就是"跳过这一轮"。
+    fn for_range(
+        &mut self,
+        dst: u8,
+        iter: &Expr,
+        bind: &str,
+        body: &rua_syntax::ast::Block,
+        sp: Span,
+    ) -> Result<(), CompileError> {
+        let ExprKind::Range { start, end, inclusive } = &iter.kind else {
+            return Err(CompileError::new("`for_range` 只认区间"));
+        };
+        let inclusive = *inclusive;
+        // 开放区间没有终点，`for` 不知道停在哪 —— 与其静默死循环，不如当场报
+        let Some(end) = end else {
+            return Err(CompileError::new(
+                "`for` 的区间要写终点：`0..n` 或 `0..=n`（`0..` 不知道停在哪）",
+            ));
+        };
+        let cur = self.alloc()?;
+        match start {
+            Some(s) => {
+                let v = self.expr(s)?;
+                self.emit(Instr::three(Op::Move, cur, v, 0), s.span);
+            }
+            None => self.load_const(cur, Const::Int(0), sp),
+        }
+        let lim = self.alloc()?;
+        let v = self.expr(end)?;
+        self.emit(Instr::three(Op::Move, lim, v, 0), end.span);
+        let one = self.alloc()?;
+        self.load_const(one, Const::Int(1), sp);
+
+        let top = self.here();
+        let cond = self.alloc()?;
+        let test = if inclusive { Op::Le } else { Op::Lt };
+        self.emit(Instr::three(test, cond, cur, lim), sp);
+        let to_end = self.jump(Op::JumpIfNot, cond, sp);
+
+        self.loops.push(LoopCtx {
+            breaks: Vec::new(),
+            continues: Vec::new(),
+        });
+        self.scope();
+        let b = self.alloc()?;
+        self.emit(Instr::three(Op::Move, b, cur, 0), sp);
+        self.bind(bind.to_string(), b);
+        self.slot_types
+            .push((b, bind.to_string(), TyRef::new(rua_analysis::Ty::Int)));
+        self.block_void(body)?;
+        self.drop_scope();
+        let ctx = self.loops.pop().expect("刚 push");
+        for at in ctx.continues {
+            self.patch(at);
+        }
+
+        self.emit(Instr::unary(Op::GcCheck, 0, 0), sp);
+        self.emit(Instr::three(Op::Add, cur, cur, one), sp);
+        let back = self.jump(Op::Jump, 0, sp);
+        self.code[back].aux = (top as i32 - (back as i32 + 1)) as u32;
         self.patch(to_end);
         for at in ctx.breaks {
             self.patch(at);
