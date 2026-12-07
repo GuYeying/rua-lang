@@ -42,8 +42,9 @@ io::remove("out/b.txt");               // 文件或空目录
 - `remove` **不存在也抛错**。路径拼错时静默成功，是最难查的一类 bug。
 - `rename` 目标已存在时按平台语义报错（Windows 上不覆盖）。
   ⚠️ **这一条是错的，已被 ADR-084 修正**：Rust 的 `fs::rename` 在 Windows 上走
-  `MoveFileExW(MOVEFILE_REPLACE_EXISTING)`，**文件也是覆盖的**；只有"目标是个目录"
-  才报错，而且两个平台一致。实测见 ADR-084 §2.3。
+  `MoveFileExW(MOVEFILE_REPLACE_EXISTING)`，**文件也是覆盖的**。只有"目标是个
+  目录"才报错 —— 而且这一致是靠 `rua-std` 先 `stat` 一下换来的：`rename(2)` 会把
+  目标的**空目录**顶掉，Windows 不会。实测见 ADR-084 §2.3。
 
 每个都配一个 `_async` 版（`remove_async` / `rename_async` / `mkdir_async`），
 走同一套池线程投递（ADR-068），语义逐条对齐。

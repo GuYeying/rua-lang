@@ -9,13 +9,20 @@
 //
 // 这里的函数**不做** `..` / `.` 的消解：那是"把一个路径变成另一个路径"，
 // 得先决定"相对于谁"，而这一层不知道当前工作目录。
+//
+// 盘符按"带分隔符的根"处理（ADR-084）：`parent("C:\a")` 给 `"C:\"`，
+// `file_name("C:\")` 给 `None`。不带分隔符的 `"C:"` 在 Windows 上意味着
+// "盘符相对"（相当于"当前目录"），拿它去 `join` 会得到 `C:x` 这种指向别处的路径。
 
+/// `"C:"` 这种纯盘符后面补 `\`；`b` 是绝对路径就顶掉 `a`。
 pub fn join(a: string, b: string) -> string { __std_path_join(a, b) }
 
-/// 最后一段。`"a/b/c.txt"` → `"c.txt"`；`"a/b/"` → `None`（末尾是分隔符）。
+/// 最后一段。`"a/b/c.txt"` → `"c.txt"`；`"a/b/"` → `"b"`（末尾分隔符忽略）；
+/// `"C:\"` / `"/"` 这种根 → `None`（根不是文件名）。
 pub fn file_name(p: string) -> string? { __std_path_file_name(p) }
 
-/// 去掉最后一段。`"a/b/c.txt"` → `"a/b"`；没有分隔符 → `None`。
+/// 去掉最后一段。`"a/b/c.txt"` → `"a/b"`；根给自己（`"/"` → `"/"`、
+/// `"C:\a"` → `"C:\"`）；一个分隔符都没有 → `None`。
 pub fn parent(p: string) -> string? { __std_path_parent(p) }
 
 /// 扩展名，**不带点**。`"a/b/c.tar.gz"` → `"gz"`；没有 → `None`；
@@ -26,6 +33,7 @@ pub fn ext(p: string) -> string? { __std_path_ext(p) }
 pub fn stem(p: string) -> string? { __std_path_stem(p) }
 
 /// 是不是绝对路径：`/` 或 `\` 开头，或者是 `C:` 这样的盘符开头。
+/// `"C:foo"` 也算绝对 —— 它确实不在当前目录下。
 pub fn is_absolute(p: string) -> bool { __std_path_is_absolute(p) }
 
 /// 本平台的原生分隔符（`"\\"` 或 `"/"`）。只在"要交给别的程序"时用得上。

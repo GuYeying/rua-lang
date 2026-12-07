@@ -169,6 +169,27 @@ fn main() {{
 }
 
 #[test]
+fn rename_refuses_an_existing_directory_target() {
+    // 这条不判就会**随平台走**：`rename(2)` 允许把目标的空目录顶掉，
+    // `MoveFileExW` 不允许。同一条脚本换个系统就少了一个目录 —— ADR-084 里
+    // 让它一律报错，三平台给同一个答案。
+    let base = temp_dir("rendir");
+    let src = format!(
+        r#"
+use std::io;
+fn main() {{
+    io::mkdir("{base}/src/sub");
+    io::mkdir("{base}/dst");
+    io::rename("{base}/src", "{base}/dst");
+}}
+"#
+    );
+    let e = run_err(&src);
+    assert!(e.contains("已经是一个目录"), "{e}");
+    assert!(std::path::Path::new(&format!("{base}/src/sub")).is_dir());
+}
+
+#[test]
 fn read_text_drops_a_leading_utf8_bom() {
     // 记事本 / Excel 导出 / PowerShell `-Encoding utf8` 都会写 BOM。
     // 留着它，`starts_with("a")` 就是 false —— 而且只在 Windows 上出错。

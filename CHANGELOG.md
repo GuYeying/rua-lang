@@ -62,7 +62,8 @@
   `join("C:", "a")` = `C:\a`。
 - `rename` 的口径改正：**文件**目标存在就覆盖（Rust 在 Windows 上也走
   `MOVEFILE_REPLACE_EXISTING`，以前文档写"Windows 不覆盖"是错的）；
-  **目录**目标存在就报错，两平台一致。
+  **目录**目标存在就报错 —— 这条现在由代码先判，不靠 OS：`rename(2)` 会把目标的
+  空目录顶掉，Windows 不会，不判的话同一条脚本换个系统就少一个目录。
 - 新增 `.github/workflows/ci.yml`：Windows / Linux / macOS 各跑
   全 feature 测试、最小面测试、release 构建。
 

@@ -16,7 +16,7 @@
 | 1 | `io.read_text` | 记事本 / Excel 导出的文件开头有 UTF-8 BOM，脚本读到的第一个字符是 `U+FEFF`：`starts_with("a")` 是 false、第一列字段名对不上 | 真 bug（只在 Windows 上发作） |
 | 2 | `path.parent("C:\\a")` | 给 `"C:"`，下一次 `join` 得到 `C:x` —— "盘符相对路径"，语义完全变了 | 真 bug |
 | 3 | `path.file_name("C:\\")` | 给 `"C:"` —— 把盘符当成文件名 | 真 bug |
-| 4 | `io.rename` | 文档说"Windows 上不覆盖"，实测**是覆盖的** | 文档错 |
+| 4 | `io.rename` | 文档说"Windows 上不覆盖"，实测**是覆盖的**；反过来目录目标在 Unix 上会被顶掉 | 文档错 + 代码补一处检查 |
 | 5 | `path.join("C:", "a")` | 给 `C:/a`（Windows 上等于根下的 a），但和盘符相对的 `C:a` 只差一个字符 | 取值含糊 |
 | 6 | `io.read_text` 编码 | Windows 上大量文本是 GBK；读不到时静默给 `None` | 需要写明，不需要改 |
 
@@ -54,13 +54,18 @@ is_absolute("C:foo") = true  （刻意：宁可当绝对，也别让脚本以为
 ### 2.3 `rename`：文件覆盖、目录不覆盖，三平台一致
 
 实测（Rust `std::fs::rename`）：
-- Unix → `rename(2)`，覆盖已存在的文件。
-- Windows → `MoveFileExW(..., MOVEFILE_REPLACE_EXISTING)`，**也覆盖**已存在的文件。
-- 目录：目标存在（哪怕空）两边都失败。Windows 报 `os error 145`（目录不是空的），
-  Linux 在目标为空目录时会成功 —— 这一条不统一，因为"合并目录"不该由 `rename`
-  顺手决定，而脚本想合并应该自己写。
 
-所以代码**没有改**，改的是文档：之前写的"Windows 上不覆盖"是错的。
+- Unix → `rename(2)`，覆盖已存在的**文件**。
+- Windows → `MoveFileExW(..., MOVEFILE_REPLACE_EXISTING)`，**也覆盖**已存在的文件。
+- **目录**：目标不存在时两边都能改名成功；目标存在时 **Windows 一律失败**
+  （空目录也是），**Unix 在目标是空目录时成功** —— 它会把这个空目录顶掉。
+  这是真正要处理的一条：同一条脚本在 Linux 上删掉了一个目录，在 Windows 上
+  报错，脚本作者不可能想到自己的结果取决于操作系统。
+
+所以：文件的覆盖**不改代码**（那是想要的行为），目录的目标存在**先自己判一下**
+（`Path::is_dir` 是就抛错），把 Unix 的"顶掉空目录"堵掉。代价是一次 `stat`，
+收益是 `rename` 的结果不再依赖平台。之前文档写的"Windows 上不覆盖"是错的，
+一并改正。
 
 ### 2.4 三平台 CI 是"保证"的唯一形式
 
@@ -92,8 +97,10 @@ diff，一上来就红，红着的 CI 等于没有 CI。要开就先单独提交
   "脚本拷到别的机器上还能跑"成立。
 - 新增测试：`io_ops` 里 `read_text_drops_a_leading_utf8_bom`、
   `rename_overwrites_an_existing_file`、
-  `path_handles_windows_drive_roots_the_same_everywhere`。这三条在 Linux / macOS
-  上给同样的期望值 —— 它们测的正是"跨平台一致"本身。
+  `rename_refuses_an_existing_directory_target`、
+  `path_handles_windows_drive_roots_the_same_everywhere`。这四条在 Linux / macOS
+  上给同样的期望值 —— 它们测的正是"跨平台一致"本身；`rename` 那条在 Linux 上
+  是唯一能挂住"顶掉空目录"回归的测试。
 - 仍然随平台走、只写进文档的：路径分隔符（`env::cwd` / `script_path` 给原生形式）、
   文件系统大小写敏感、只读文件在 Windows 上删不掉、`print` 输出是 UTF-8
   （`cmd.exe` 需要 `chcp 65001`）。

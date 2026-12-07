@@ -1395,6 +1395,9 @@ fn install_io_async(vm: &mut Vm, pool: &Arc<thread::Pool>) {
         let from = need_str(vm, "io.rename_async", &args[0])?;
         let to = need_str(vm, "io.rename_async", &args[1])?;
         Ok(thread::spawn_blocking(vm, &p, move || {
+            if let Some(msg) = rename_refuses_dir_target(&to) {
+                return Err(msg);
+            }
             fs::rename(&from, &to)
                 .map(|()| Wire::None)
                 .map_err(|e| format!("`io.rename` 失败：{from} → {to}：{e}"))
@@ -1413,6 +1416,20 @@ fn install_io_async(vm: &mut Vm, pool: &Arc<thread::Pool>) {
 }
 
 /// 池线程上的错误只能给一句话（`RuaError` 带 `Span`，那是这边的坐标系）。
+/// `rename` 的目标如果是**已存在的目录**，一律报错（ADR-084）。
+///
+/// 不判的话这条会随平台走：`rename(2)` 允许把目标**空目录**顶掉，
+/// `MoveFileExW` 不允许。脚本不该因为换了系统就删掉一个目录。
+/// 文件不检查 —— 三个平台都覆盖，那是想要的行为。
+#[cfg(feature = "io")]
+fn rename_refuses_dir_target(to: &str) -> Option<String> {
+    if std::path::Path::new(to).is_dir() {
+        Some(format!("`io.rename` 失败：{to} 已经是一个目录，不覆盖目录"))
+    } else {
+        None
+    }
+}
+
 #[cfg(feature = "io")]
 fn write_error(op: &str, path: &str, e: &std::io::Error) -> String {
     format!("`io.{op}` 失败：{path}：{e}")
@@ -1555,14 +1572,18 @@ fn install_io(vm: &mut Vm) {
         Ok(Value::None)
     });
 
-    // 改名 / 移动。**文件的目标存在就覆盖**，三平台一致（ADR-084）：
+    // 改名 / 移动（ADR-084）。**文件**的目标存在就覆盖，三平台一致：
     // `fs::rename` 在 Unix 是 `rename(2)`、在 Windows 是
     // `MoveFileExW(MOVEFILE_REPLACE_EXISTING)`，两者都覆盖已存在的文件。
-    // 目录不同：目标目录存在（哪怕空的）两个平台都会失败 —— 那是"合并目录"
-    // 语义，不该由 rename 顺手决定。
+    // **目录**的目标存在就报错 —— 这里要先自己判一下：`rename(2)` 在目标是
+    // 空目录时会成功地把目录顶掉，Windows 则失败。同一条脚本在两边结果不同，
+    // 而"合并目录"本来就不该由 rename 顺手决定。
     vm.register("__std_io_rename", |vm: &mut Vm, args: &[Value]| {
         let from = need_str(vm, "io.rename", &args[0])?;
         let to = need_str(vm, "io.rename", &args[1])?;
+        if let Some(msg) = rename_refuses_dir_target(&to) {
+            return Err(RuaError::new(ErrorKind::HostError, msg, Span::empty()));
+        }
         fs::rename(&from, &to).map_err(|e| {
             RuaError::new(
                 ErrorKind::HostError,
