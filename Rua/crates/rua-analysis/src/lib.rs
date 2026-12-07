@@ -1903,6 +1903,11 @@ fn type_ref_from_str(s: &str) -> Option<rua_syntax::ast::TypeRef> {
         Some(t) => (t.trim_end(), true),
         None => (s, false),
     };
+    // `dyn Trait`：`#[rua::interface]` 生成的签名串里，trait 参数就是这么写的。
+    let (body, is_dyn) = match body.strip_prefix("dyn ") {
+        Some(t) => (t.trim_start(), true),
+        None => (body, false),
+    };
     // 函数类型：`function(int) -> int`
     if let Some(open) = body.find('(') {
         let close = body.rfind(')')?;
@@ -1953,7 +1958,7 @@ fn type_ref_from_str(s: &str) -> Option<rua_syntax::ast::TypeRef> {
     Some(rua_syntax::ast::TypeRef {
         name: name.into(),
         nullable,
-        is_dyn: false,
+        is_dyn,
         args,
         fn_sig: None,
         span: Span::empty(),

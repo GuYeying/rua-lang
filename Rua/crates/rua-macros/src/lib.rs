@@ -1,28 +1,535 @@
-//! 过程宏：把 Rust 函数导出成脚本可调用的绑定。
+//! 过程宏：把 Rust 函数与 trait 导出成脚本可调用的绑定。
 //!
-//! 存在的唯一理由（设计文档 §5.2 / ADR-001 §5.2）：注册时声明的签名与运行时打标签
-//! 必须由同一份声明生成，避免"声明与实现脱节"。
+//! 两个入口（原型）：
+//! - `#[rua::interface]`：一个自定义 trait → Rua 的 `trait` 声明（`.ruai` 文本）
+//!   + `impl Trait for RuaObj`（让脚本对象能当 Rust 侧的 `T: Trait` 用）。
+//! - `#[rua::func]`：一个函数 → 宿主函数包装 + 声明（名字/参数类型/返回类型）
+//!   + `install(vm)`。参数写成 `impl Trait` 或 `C: Trait` 时，包装里换成
+//!   `RuaObj`，由 `interface` 生成的 impl 接住。
 //!
-//! v1 只支持 `#[rua::function]`；M4 前保持空实现（属性原样返回，不产生错误）。
-
-//! Rua 的过程宏：把 Rust 函数导出成脚本可调用的函数。
-//!
-//! 现状（M1）：crate 已就位、属性宏已导出，但 `#[rua::function]` 是**原样返回 item** 的空实现。
-//! 它的作用是先占住边界 —— 宿主可以提前写这个属性，等 M4 换成真实现时调用方不用改。
-//!
-//! M4 要生成三件套（来自同一份声明，见 ADR-001 §5.2）：
-//! 1. 注册项：`(名字, 签名)` 进模块注册表；
-//! 2. 类型标签：参数的 `TypeId`，供编译期检查与入口处校验；
-//! 3. 包装函数：把 `&[Value]` 拆成 Rust 参数、调用原函数、把返回值装回 `Value`。
+//! 类型映射（原型只覆盖这几个）：
+//! `i64 → int`、`f64 → float`、`bool → bool`、`&str / String → string`、
+//! `Option<T> → T?`（返回值）、`Value → any`、`() → 无返回值`。
+//! **返回值不支持 `Result`**：Rua 的错误通道就是 panic，`Err` 没有可恢复的地方。
 
 // Windows MSVC 下 proc-macro crate 会往 stderr 打链接器信息，噪音，屏蔽掉。
 #![allow(linker_messages)]
 
 use proc_macro::TokenStream;
+use proc_macro2::TokenStream as Ts;
+use quote::{format_ident, quote};
+use syn::{
+    spanned::Spanned, FnArg, GenericArgument, ItemFn, ItemTrait, Pat, PathArguments, ReturnType,
+    TraitItem, Type,
+};
 
-/// `#[rua::function]`：注册一个宿主函数，脚本通过 `use` 调用。
+// ---------------------------------------------------------------------------
+// interface：trait 导出
+// ---------------------------------------------------------------------------
+
 #[proc_macro_attribute]
-pub fn function(_attr: TokenStream, item: TokenStream) -> TokenStream {
-    // M4：解析签名 → 生成注册项 + 包装函数。
-    item
+pub fn interface(_attr: TokenStream, item: TokenStream) -> TokenStream {
+    let tr = syn::parse_macro_input!(item as ItemTrait);
+    match expand_interface(&tr) {
+        Ok(ts) => ts.into(),
+        Err(e) => e.to_compile_error().into(),
+    }
+}
+
+fn expand_interface(tr: &ItemTrait) -> syn::Result<Ts> {
+    let name = &tr.ident;
+    let stub_name = format_ident!("__RUA_STUB_{}", name.to_string().to_uppercase());
+
+    let mut stub = format!("pub trait {name} {{\n");
+    let mut impl_methods = Vec::new();
+
+    for item in &tr.items {
+        let TraitItem::Fn(m) = item else {
+            return Err(syn::Error::new(
+                item.span(),
+                "`#[rua::interface]` 只支持方法，不支持常量 / 类型项",
+            ));
+        };
+        if m.default.is_some() {
+            return Err(syn::Error::new(
+                m.span(),
+                "`#[rua::interface]` 暂不支持默认方法（Rua 侧的 trait 还没有默认实现语义）",
+            ));
+        }
+        let mname = &m.sig.ident;
+
+        let mut params = Vec::new();
+        let mut ok_self = false;
+        for (i, arg) in m.sig.inputs.iter().enumerate() {
+            match arg {
+                FnArg::Receiver(r) => {
+                    if i != 0 {
+                        return Err(syn::Error::new(r.span(), "`self` 必须是第一个参数"));
+                    }
+                    if r.mutability.is_some() || r.reference.is_none() {
+                        return Err(syn::Error::new(
+                            r.span(),
+                            "`#[rua::interface]` 只支持 `&self`：Rua 的对象是共享可变，没有 `&mut` 这层借用",
+                        ));
+                    }
+                    ok_self = true;
+                }
+                FnArg::Typed(t) => {
+                    let Pat::Ident(id) = &*t.pat else {
+                        return Err(syn::Error::new(
+                            t.pat.span(),
+                            "参数要写成 `名字: 类型`（不支持模式解构）",
+                        ));
+                    };
+                    params.push((id.ident.clone(), (*t.ty).clone()));
+                }
+            }
+        }
+        if !ok_self {
+            return Err(syn::Error::new(
+                m.sig.span(),
+                "`#[rua::interface]` 只支持实例方法（第一个参数 `&self`）",
+            ));
+        }
+
+        // Rua 侧声明
+        stub.push_str(&format!("    fn {mname}(self"));
+        for (id, ty) in &params {
+            let m = map_ty(ty)?;
+            stub.push_str(&format!(", {}: {}", id, rua_ty(&m)));
+        }
+        stub.push(')');
+        if let Some(r) = ret_ty(&m.sig.output)? {
+            stub.push_str(&format!(" -> {}", rua_ty(&r)));
+        }
+        stub.push('\n');
+
+        impl_methods.push(impl_method(name, mname, &params, &m.sig.output)?);
+    }
+    stub.push_str("}\n");
+
+    Ok(quote! {
+        #tr
+
+        #[doc(hidden)]
+        #[allow(non_upper_case_globals)]
+        pub const #stub_name: &str = #stub;
+
+        impl #name for ::rua::bridge::RuaObj {
+            #(#impl_methods)*
+        }
+    })
+}
+
+fn impl_method(
+    tr: &syn::Ident,
+    mname: &syn::Ident,
+    params: &[(syn::Ident, Type)],
+    output: &ReturnType,
+) -> syn::Result<Ts> {
+    let mut sig_inputs: Vec<Ts> = vec![quote!(&self)];
+    let mut pack = Vec::new();
+    for (id, ty) in params {
+        sig_inputs.push(quote!(#id: #ty));
+        let m = map_ty(ty)?;
+        pack.push(pack_arg(&m, id));
+    }
+    // 返回类型照抄 trait 声明 —— impl 的签名必须和 trait 逐字一致。
+    let out_ty: Ts = match output {
+        ReturnType::Default => quote!(()),
+        ReturnType::Type(_, t) => quote!(#t),
+    };
+    let ret_m = ret_ty(output)?;
+    let unpack = match &ret_m {
+        None => quote!(let _ = __out;),
+        Some(m) => unpack_expr(m, tr, mname),
+    };
+    let mname_s = mname.to_string();
+    let tr_s = tr.to_string();
+
+    Ok(quote! {
+        fn #mname(#(#sig_inputs),*) -> #out_ty {
+            let __args: ::std::vec::Vec<::rua::Value> = ::std::vec![#(#pack),*];
+            let __out = self.call(#mname_s, __args)
+                .unwrap_or_else(|e| panic!("{}::{}{}", #tr_s, #mname_s, format!(" 在脚本里失败：{e}")));
+            #unpack
+        }
+    })
+}
+
+/// `Value` → trait 方法声明的 Rust 返回类型。
+fn unpack_expr(m: &Map, tr: &syn::Ident, mn: &syn::Ident) -> Ts {
+    let msg = format!("{tr}::{mn} 的返回值");
+    match m {
+        Map::Int => quote!(match &__out {
+            ::rua::Value::Int(i) => *i,
+            other => panic!("{}不是 int，拿到 {:?}", #msg, other.kind()),
+        }),
+        Map::Float => quote!(match &__out {
+            ::rua::Value::Float(f) => *f,
+            other => panic!("{}不是 float，拿到 {:?}", #msg, other.kind()),
+        }),
+        Map::Bool => quote!(match &__out {
+            ::rua::Value::Bool(b) => *b,
+            other => panic!("{}不是 bool，拿到 {:?}", #msg, other.kind()),
+        }),
+        Map::OwnedStr | Map::Str => quote!(
+            self.expect_text(&__out)
+                .unwrap_or_else(|| panic!("{}不是 string", #msg))
+        ),
+        Map::Value => quote!(__out),
+        Map::Opt(t) => {
+            let want = rua_ty(t);
+            let arm = match &**t {
+                Map::Int => quote!(::rua::Value::Int(i) => Some(*i)),
+                Map::Float => quote!(::rua::Value::Float(f) => Some(*f)),
+                Map::Bool => quote!(::rua::Value::Bool(b) => Some(*b)),
+                Map::OwnedStr | Map::Str => {
+                    quote!(::rua::Value::Str(_) => Some(self.expect_text(&__out).unwrap()))
+                }
+                Map::Value => quote!(v => Some(v.clone())),
+                _ => quote!(v => panic!("trait 方法的嵌套 Option 暂不支持")),
+            };
+            quote!(match &__out {
+                ::rua::Value::None => None,
+                #arm,
+                other => panic!("{}不是 {}?，拿到 {:?}", #msg, #want, other.kind()),
+            })
+        }
+        Map::Res(_) => quote!(panic!("trait 方法返回 Result 暂不支持（错误即 panic）")),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// func：函数导出
+// ---------------------------------------------------------------------------
+
+#[proc_macro_attribute]
+pub fn func(attr: TokenStream, item: TokenStream) -> TokenStream {
+    let f = syn::parse_macro_input!(item as ItemFn);
+    let mut module: Option<String> = None;
+    let mut rename: Option<String> = None;
+    let parser = syn::meta::parser(|meta| {
+        if meta.path.is_ident("module") {
+            module = Some(meta.value()?.parse::<syn::LitStr>()?.value());
+            Ok(())
+        } else if meta.path.is_ident("name") {
+            rename = Some(meta.value()?.parse::<syn::LitStr>()?.value());
+            Ok(())
+        } else {
+            Err(meta.error("未知选项（支持 module / name）"))
+        }
+    });
+    if let Err(e) = syn::parse::Parser::parse(parser, attr) {
+        return e.to_compile_error().into();
+    }
+    match expand_func(&f, module.as_deref(), rename.as_deref()) {
+        Ok(ts) => ts.into(),
+        Err(e) => e.to_compile_error().into(),
+    }
+}
+
+fn expand_func(f: &ItemFn, module: Option<&str>, rename: Option<&str>) -> syn::Result<Ts> {
+    let fname = &f.sig.ident;
+    let script_name = rename.map(str::to_string).unwrap_or_else(|| fname.to_string());
+    let host_name = match module {
+        Some(m) => format!("__host_{m}_{script_name}"),
+        None => format!("__host_{script_name}"),
+    };
+
+    let wrapper = format_ident!("__rua_{}", fname);
+    let install = format_ident!("__rua_install_{}", fname);
+    let decl = format_ident!("__RUA_DECL_{}", fname.to_string().to_uppercase());
+
+    // 泛型参数名 → trait 名（`C: Codec`）
+    let mut bounds: Vec<(syn::Ident, syn::Ident)> = Vec::new();
+    for p in f.sig.generics.type_params() {
+        for b in &p.bounds {
+            if let syn::TypeParamBound::Trait(tb) = b
+                && let Some(seg) = tb.path.segments.last()
+            {
+                bounds.push((p.ident.clone(), seg.ident.clone()));
+                break;
+            }
+        }
+    }
+
+    let mut rua_params: Vec<String> = Vec::new();
+    let mut unpack: Vec<Ts> = Vec::new();
+    let mut call_args: Vec<Ts> = Vec::new();
+
+    for (i, arg) in f.sig.inputs.iter().enumerate() {
+        let FnArg::Typed(t) = arg else {
+            return Err(syn::Error::new(arg.span(), "不支持 `self` 参数"));
+        };
+        let Pat::Ident(id) = &*t.pat else {
+            return Err(syn::Error::new(t.pat.span(), "参数要写成 `名字: 类型`"));
+        };
+        let id = &id.ident;
+        let slot = syn::Index::from(i);
+        let at = quote!(&args[#slot]);
+
+        // `impl Trait` 或泛型 `C: Trait` → RuaObj
+        let trait_name = match &*t.ty {
+            Type::ImplTrait(it) => it.bounds.iter().find_map(|b| match b {
+                syn::TypeParamBound::Trait(tb) => tb.path.segments.last().map(|s| s.ident.clone()),
+                _ => None,
+            }),
+            Type::Path(p) => p
+                .path
+                .segments
+                .last()
+                .map(|s| s.ident.clone())
+                .and_then(|n| bounds.iter().find(|(g, _)| *g == n).map(|(_, tr)| tr.clone())),
+            _ => None,
+        };
+        if let Some(tr) = trait_name {
+            rua_params.push(format!("dyn {tr}"));
+            unpack.push(quote! {
+                let #id = ::rua::bridge::RuaObj::new(vm, args[#slot].clone())?;
+            });
+            call_args.push(quote!(#id));
+            continue;
+        }
+
+        let m = map_ty(&t.ty)?;
+        rua_params.push(rua_ty(&m));
+        unpack.push(unpack_arg(&m, id, &at)?);
+        // `&str` 形参：拆出来是 `String`，传的时候借一层。
+        call_args.push(if let Map::Str = m {
+            quote!(&#id)
+        } else {
+            quote!(#id)
+        });
+    }
+
+    let ret_m = ret_ty(&f.sig.output)?;
+    let ret_decl = match &ret_m {
+        None => quote!(None),
+        Some(m) => {
+            let r = rua_ty(m);
+            quote!(Some(#r))
+        }
+    };
+    let finish = match &ret_m {
+        None => quote! {
+            #fname(#(#call_args),*);
+            Ok(::rua::Value::None)
+        },
+        Some(m) => {
+            let packed = pack_ret(m, &quote!(__out));
+            quote! {
+                let __out = #fname(#(#call_args),*);
+                Ok(#packed)
+            }
+        }
+    };
+
+    let params_slice = rua_params.iter().map(|p| quote!(#p)).collect::<Vec<_>>();
+
+    Ok(quote! {
+        #f
+
+        #[doc(hidden)]
+        #[allow(non_upper_case_globals)]
+        pub const #decl: (&'static str, &'static [&'static str], Option<&'static str>) =
+            (#host_name, &[#(#params_slice),*], #ret_decl);
+
+        #[doc(hidden)]
+        #[allow(non_snake_case, unused_mut)]
+        pub fn #wrapper(
+            vm: &mut ::rua::Vm,
+            args: &[::rua::Value],
+        ) -> ::std::result::Result<::rua::Value, ::rua::RuaError> {
+            #(#unpack)*
+            #finish
+        }
+
+        #[doc(hidden)]
+        pub fn #install(vm: &mut ::rua::Vm) {
+            vm.register(#host_name, #wrapper);
+        }
+    })
+}
+
+// ---------------------------------------------------------------------------
+// 类型映射
+// ---------------------------------------------------------------------------
+
+#[derive(Clone)]
+enum Map {
+    Int,
+    Float,
+    Bool,
+    /// `&str`：只在参数位置出现。
+    Str,
+    /// `String`。
+    OwnedStr,
+    /// `Value`：原样透传。
+    Value,
+    /// `Option<T>`：只在返回值上支持。
+    Opt(Box<Map>),
+    /// `Result<T, E>`：`Err` 即 panic。
+    Res(Box<Map>),
+}
+
+fn map_ty(ty: &Type) -> syn::Result<Map> {
+    match ty {
+        Type::Reference(r) => {
+            if let Type::Path(p) = &*r.elem
+                && p.path.is_ident("str")
+            {
+                return Ok(Map::Str);
+            }
+            Err(syn::Error::new(
+                r.span(),
+                "不支持的引用类型（原型只支持 `&str`）",
+            ))
+        }
+        Type::Path(p) => {
+            let seg = p
+                .path
+                .segments
+                .last()
+                .ok_or_else(|| syn::Error::new(p.span(), "空类型路径"))?;
+            match seg.ident.to_string().as_str() {
+                "i64" => Ok(Map::Int),
+                "f64" => Ok(Map::Float),
+                "bool" => Ok(Map::Bool),
+                "String" => Ok(Map::OwnedStr),
+                "Value" => Ok(Map::Value),
+                "Option" => Ok(Map::Opt(Box::new(map_ty(first_generic(
+                    &seg.arguments,
+                    seg.span(),
+                )?)?))),
+                "Result" => Ok(Map::Res(Box::new(map_ty(first_generic(
+                    &seg.arguments,
+                    seg.span(),
+                )?)?))),
+                other => Err(syn::Error::new(
+                    seg.span(),
+                    format!(
+                        "不支持的参数类型 `{other}`（原型支持 i64/f64/bool/&str/String/Value/Option/Result/impl Trait）"
+                    ),
+                )),
+            }
+        }
+        _ => Err(syn::Error::new(ty.span(), "不支持的类型")),
+    }
+}
+
+fn first_generic(args: &PathArguments, span: proc_macro2::Span) -> syn::Result<&Type> {
+    let PathArguments::AngleBracketed(ab) = args else {
+        return Err(syn::Error::new(span, "缺少类型参数"));
+    };
+    ab.args
+        .iter()
+        .find_map(|a| match a {
+            GenericArgument::Type(t) => Some(t),
+            _ => None,
+        })
+        .ok_or_else(|| syn::Error::new(span, "缺少类型参数"))
+}
+
+fn rua_ty(m: &Map) -> String {
+    match m {
+        Map::Int => "int".into(),
+        Map::Float => "float".into(),
+        Map::Bool => "bool".into(),
+        Map::Str | Map::OwnedStr => "string".into(),
+        Map::Value => "any".into(),
+        Map::Opt(t) => format!("{}?", rua_ty(t)),
+        Map::Res(t) => rua_ty(t),
+    }
+}
+
+/// Rust 实参 → `Value`（trait impl 里用，`self` 是 `RuaObj`）。
+fn pack_arg(m: &Map, id: &syn::Ident) -> Ts {
+    match m {
+        Map::Int => quote!(::rua::Value::Int(#id)),
+        Map::Float => quote!(::rua::Value::Float(#id)),
+        Map::Bool => quote!(::rua::Value::Bool(#id)),
+        Map::Str => quote!(self.str_value(#id)),
+        Map::OwnedStr => quote!(self.str_value(&#id)),
+        Map::Value => quote!(#id.clone()),
+        Map::Opt(_) | Map::Res(_) => quote!(panic!("trait 方法的 Option/Result 参数暂不支持")),
+    }
+}
+
+/// 包装函数里，`Value` → Rust 实参。
+fn unpack_arg(m: &Map, id: &syn::Ident, at: &Ts) -> syn::Result<Ts> {
+    if let Map::Str | Map::OwnedStr = m {
+        return Ok(quote! {
+            let #id: ::std::string::String = vm
+                .host_text(#at)
+                .ok_or_else(|| ::rua::RuaError::new(
+                    ::rua::ErrorKind::TypeMismatch,
+                    ::std::format!("参数 `{}` 需要 string", ::std::stringify!(#id)),
+                    ::rua::Span::empty(),
+                ))?
+                .to_string();
+        });
+    }
+    if let Map::Value = m {
+        return Ok(quote! { let #id = #at.clone(); });
+    }
+    let (pat, want) = match m {
+        Map::Int => (quote!(::rua::Value::Int), "int"),
+        Map::Float => (quote!(::rua::Value::Float), "float"),
+        Map::Bool => (quote!(::rua::Value::Bool), "bool"),
+        _ => {
+            return Err(syn::Error::new(
+                proc_macro2::Span::call_site(),
+                "参数暂不支持 Option / Result（原型只支持返回值）",
+            ));
+        }
+    };
+    Ok(quote! {
+        let #id = match #at {
+            #pat(v) => *v,
+            other => return Err(::rua::RuaError::new(
+                ::rua::ErrorKind::TypeMismatch,
+                ::std::format!("参数 `{}` 需要 {}，拿到 {:?}", ::std::stringify!(#id), #want, other.kind()),
+                ::rua::Span::empty(),
+            )),
+        };
+    })
+}
+
+fn ret_ty(out: &ReturnType) -> syn::Result<Option<Map>> {
+    match out {
+        ReturnType::Default => Ok(None),
+        ReturnType::Type(_, t) => {
+            let m = map_ty(t)?;
+            if let Map::Str = m {
+                return Err(syn::Error::new(
+                    t.span(),
+                    "返回值请用 `String`（`&str` 借不出 GC 堆里的字符串）",
+                ));
+            }
+            Ok(Some(m))
+        }
+    }
+}
+
+/// 函数返回值 → `Value`。
+fn pack_ret(m: &Map, v: &Ts) -> Ts {
+    match m {
+        Map::Int => quote!(::rua::Value::Int(#v)),
+        Map::Float => quote!(::rua::Value::Float(#v)),
+        Map::Bool => quote!(::rua::Value::Bool(#v)),
+        Map::Str | Map::OwnedStr => quote!(vm.host_string(&#v)),
+        Map::Value => quote!(#v),
+        Map::Opt(t) => {
+            let inner = pack_ret(t, &quote!(x));
+            quote!(match #v { ::std::option::Option::Some(x) => #inner, ::std::option::Option::None => ::rua::Value::None })
+        }
+        Map::Res(t) => {
+            let inner = pack_ret(t, &quote!(x));
+            quote!(match #v {
+                ::std::result::Result::Ok(x) => #inner,
+                ::std::result::Result::Err(e) => panic!("宿主函数失败：{e}"),
+            })
+        }
+    }
 }

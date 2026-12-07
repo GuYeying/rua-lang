@@ -23,6 +23,14 @@ pub use rua_core::{ErrorKind, ModuleLoader, RuaError, Span, TypeId, Value};
 pub use rua_syntax::{parse_source, Diagnostic, Module, Severity};
 pub use rua_vm::{HostFn, JobState, Vm};
 
+/// 绑定宏：`#[rua::func]` / `#[rua::interface]`。
+///
+/// 和 `rua::bridge::RuaObj` 配套：`interface` 为 trait 生成 `impl ... for RuaObj`，
+/// `func` 把 `impl Trait` / `C: Trait` 参数换成一个 `RuaObj`。
+pub use rua_macros::{func, interface};
+/// 脚本对象 → Rust trait 的桥。
+pub use rua_vm::bridge;
+
 mod std_lib;
 pub use std_lib::StdLoader;
 /// 标准库的声明与实现（`std.math` / `std.string` / `std.time`，ADR-037）。

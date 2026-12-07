@@ -18,6 +18,7 @@ mod jit;
 mod coroutine;
 mod handle;
 mod wire;
+pub mod bridge;
 /// 线程池任务完成后往这里投递结果的那条道（ADR-067 C 阶段的地基）。
 ///
 /// `(handle, 结果)`：`GcRef` 可以直接跨线程传（就是个 `u64` 下标），
@@ -1516,6 +1517,28 @@ impl Vm {
                 "宿主调用的函数里不能 `await` 一个没准备好的东西",
                 Span::empty(),
             )),
+        }
+    }
+
+    /// 宿主回调脚本函数（绑定宏的 trait 桥）：在当前执行流之上跑一个函数。
+    ///
+    /// 和 [`Vm::run`] 的区别见 [`Vm::run_nested`] —— 不清栈、不清帧，所以外层
+    /// 帧的局部变量仍在 GC 根集合里。这是"Rust 里回调脚本"唯一安全的入口。
+    pub fn call_nested(
+        &mut self,
+        unit: &Unit,
+        func: usize,
+        args: Vec<Value>,
+    ) -> Result<Value, RuaError> {
+        self.run_nested(unit, func, &[], args)
+    }
+
+    /// 值的对象描述符；不是对象给 `None`。绑定宏按它查方法表
+    /// （`desc.methods`，和解释器的动态派发同一条路）。
+    pub fn object_descriptor(&self, v: &Value) -> Option<&'static ClassDescriptor> {
+        match v {
+            Value::Object(r) => self.objects.get(*r).map(|o| o.desc),
+            _ => None,
         }
     }
 
