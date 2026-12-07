@@ -4883,6 +4883,29 @@ fn result_payload_type_is_checked() {
     assert!(e.contains("要写两个类型参数"), "{e}");
 }
 
+#[test]
+fn an_early_return_branch_is_not_a_none_value() {
+    // `return` 的值类型是 `never`。以前它是 `None`，于是在 `match` 里"某分支
+    // 提前 return"会被当成一个 `None` 值参与分支合并，和另一分支的 `int`
+    // 不兼容，报"`match` 分支类型不一致：None / int"——正好把 `Result` 风格
+    // （`None => return Err(..)`）逼回 `if` + `as`。
+    let n = run_int("fn t(x: int) -> int { match x { 1 => return 99, _ => 5 } } fn main() -> int { t(1) }");
+    assert_eq!(n, 99);
+    let n = run_int("fn t(x: int) -> int { match x { 1 => return 99, _ => 5 } } fn main() -> int { t(2) }");
+    assert_eq!(n, 5);
+
+    // 提前 return 的那句是 `never`，`Result` 的载荷仍按另一分支推成 `int`
+    let src = "\
+fn p(n: int) -> Result<int, string> {
+    match n {
+        0 => return Err(\"零\"),
+        x => Ok(x),
+    }
+}
+fn main() -> int { match p(3) { Ok(n) => n, Err(_) => 0 } }";
+    assert_eq!(run_int(src), 3);
+}
+
 ///
 /// 除零放在**热循环里面**：这样它一定是从机器码里那个 `h_arith` 抛的，
 /// 而不是"函数没编、错误其实来自解释器"。

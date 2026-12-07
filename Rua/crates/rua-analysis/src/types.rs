@@ -2292,7 +2292,15 @@ impl FnScope<'_, '_> {
                     None => ty,
                 };
                 self.check_value(&ty, &want, e.span, "返回值");
-                TyRef::new(Ty::None)
+                // `return` 的值类型是 **never**，不是 `None`。
+                //
+                // 以前这里是 `Ty::None`，于是 `match` 里"某分支 `return`"被当成
+                // 一个 `None` 值参与分支合并 —— 与另一分支的 `int` 不兼容，
+                // 报"`match` 分支类型不一致：None / int"。而"提前 return 错误"
+                // 正是 `Result` 风格的惯用写法，这条误报把人逼回 `if` + `as`。
+                // `Ty::Never` 与任何类型兼容（`compatible` 里已放行），分支合并
+                // 也早就认得它（见 `Match` 的 `prev == Ty::Never` 那一支）。
+                TyRef::new(Ty::Never)
             }
             ExprKind::Break(v) => {
                 if let Some(v) = v {
