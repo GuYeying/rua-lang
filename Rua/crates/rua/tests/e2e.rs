@@ -4815,8 +4815,8 @@ fn main() -> int {
     // 标注两个参数：两侧都有类型，`Err(e)` 的 `e` 是 string
     let b: Result<int, string> = half(10);
     let m = match b { Ok(v) => v * 10, Err(e) => e.len() };
-    // 只标一个参数：`Err` 侧不约束
-    let c: Result<int> = Ok(7);
+    // `Err` 侧不约束就写 `any`（不能只写一个参数）
+    let c: Result<int, any> = Ok(7);
     let k = match c { Ok(v) => v, Err(_) => 0 };
     // 没标注也没注解，从函数返回类型来
     let d = half(3);
@@ -4874,11 +4874,13 @@ fn result_payload_type_is_checked() {
     let e = compile_err("fn main() -> int { let r: Result<int, string> = Ok(\"s\"); 0 }");
     assert!(e.contains("Result<int, string>") && e.contains("Result<string"), "{e}");
     let e = compile_err("fn f() -> Result<int, string> { Err(1) }");
-    assert!(e.contains("Result<int, string>") && e.contains("Result<动态, int>"), "{e}");
+    assert!(e.contains("Result<int, string>") && e.contains("Result<any, int>"), "{e}");
 
-    // 第三个参数没有对应物 —— 要拒，不能静默接受
+    // 两个参数都得写：少一个、多一个都拒，不能静默接受
+    let e = compile_err("fn f() -> Result<int> { Ok(1) }");
+    assert!(e.contains("要写两个类型参数"), "{e}");
     let e = compile_err("fn f() -> Result<int, string, bool> { Ok(1) }");
-    assert!(e.contains("最多两个类型参数"), "{e}");
+    assert!(e.contains("要写两个类型参数"), "{e}");
 }
 
 ///

@@ -189,9 +189,18 @@ impl Ty {
             Ty::Dict => "dict".into(),
             Ty::ArrayOf(t) => format!("array<{}>", t.display()),
             Ty::ResultOf(t, e) if t.is_dynamic() && e.is_dynamic() => "Result".into(),
-            // `Err` 侧未知就只写一个参数：`Result<int>` 读起来比 `Result<int, any>` 干净
-            Ty::ResultOf(t, e) if e.is_dynamic() => format!("Result<{}>", t.display()),
-            Ty::ResultOf(t, e) => format!("Result<{}, {}>", t.display(), e.display()),
+            // 两侧都打出来，而且把"不约束"打成 `any` —— 用户**必须**写两个参数，
+            // 诊断里的写法要能原样抄回去（`动态` 不是能写的东西）。
+            Ty::ResultOf(t, e) => {
+                let side = |x: &Ty| {
+                    if x.is_dynamic() {
+                        "any".to_string()
+                    } else {
+                        x.display()
+                    }
+                };
+                format!("Result<{}, {}>", side(t), side(e))
+            }
             Ty::Future(t) => format!("Future<{}>", t.display()),
             Ty::DictOf(k, v) => format!("dict<{}, {}>", k.display(), v.display()),
             Ty::Object => "object".into(),
@@ -449,7 +458,8 @@ impl TyRef {
             ))
         } else if short_name(&r.name) == "Result" && (1..=2).contains(&r.args.len()) {
             // `Result<int, string>`：`Ok` / `Err` 各自的载荷类型，运行期还是
-            // 那个 enum。只写一个参数 = `Err` 侧不约束（`any`）。
+            // 那个 enum。参数**个数**由 `check_type_ref` 把关（必须两个）；这里
+            // 对少写一个宽容处理，只是为了不让一个错引出满屏连带的 `any` 报错。
             let ok = Self::resolve_depth(&r.args[0], aliases, depth + 1).ty;
             let err = match r.args.get(1) {
                 Some(a) => Self::resolve_depth(a, aliases, depth + 1).ty,
