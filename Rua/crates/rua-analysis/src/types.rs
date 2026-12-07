@@ -2810,12 +2810,14 @@ impl FnScope<'_, '_> {
                     "len" | "pop" => (0, 0),
                     // `sort()` 自然序，`sort(cmp)` 自定义比较器（ADR-044）
                     "sort" => (0, 1),
+                    // `sort_by(key)`：按键排（ADR-080）
+                    "sort_by" => (1, 1),
                     "push" | "contains" | "remove" | "map" | "filter" => (1, 1),
                     "insert" => (2, 2),
                     _ => {
                         self.owner.error(
                             format!(
-                                "array 没有方法 `{name}`（有：len / push / pop / contains / insert / remove / map / filter / sort）"
+                                "array 没有方法 `{name}`（有：len / push / pop / contains / insert / remove / map / filter / sort / sort_by）"
                             ),
                             recv.span,
                         );
@@ -2843,8 +2845,8 @@ impl FnScope<'_, '_> {
                         _ => {}
                     }
                 }
-                // `map` / `filter` / `sort(cmp)` 要的是函数，别的一律报
-                if matches!(name, "map" | "filter" | "sort")
+                // `map` / `filter` / `sort(cmp)` / `sort_by(key)` 要的是函数，别的一律报
+                if matches!(name, "map" | "filter" | "sort" | "sort_by")
                     && let Some(g) = got.first()
                     && !matches!(g.ty, Ty::Func(_))
                     && !g.ty.is_dynamic()
@@ -2934,6 +2936,9 @@ impl FnScope<'_, '_> {
                             None => TyRef::new(Ty::Array),
                         }
                     }
+                    // `sort_by(key)` 也是原地改，返回 `None`。键函数的返回类型
+                    // 静态上不管（`int` / `string` 都行，运行期按类比分）。
+                    "sort_by" => TyRef::new(Ty::None),
                     _ => TyRef::new(Ty::Dynamic),
                 }
             }
@@ -2945,10 +2950,12 @@ impl FnScope<'_, '_> {
                 let arity = match name {
                     "len" | "keys" | "values" => 0,
                     "has" | "remove" => 1,
+                    // `get(k, default)`：默认值必须给（ADR-080）
+                    "get" => 2,
                     _ => {
                         self.owner.error(
                             format!(
-                                "dict 没有方法 `{name}`（有：len / has / keys / values / remove）"
+                                "dict 没有方法 `{name}`（有：len / has / keys / values / get / remove）"
                             ),
                             recv.span,
                         );
@@ -2965,10 +2972,19 @@ impl FnScope<'_, '_> {
                     );
                     return TyRef::new(Ty::Dynamic);
                 }
-                if name == "has" || name == "remove" {
+                if name == "has" || name == "remove" || name == "get" {
                     if let Some(k) = &k {
                         self.check_value(&got[0], &TyRef::new(k.clone()), at(0), "参数");
                     }
+                }
+                // 默认值要和值类型同一条线：`dict<string, float>` 里给 `"x"`
+                // 是写错了，不是"运行期再说"。`None` 单独放行 —— 那就是
+                // 想要 `float?` 的写法。
+                if name == "get"
+                    && let (Some(vt), Some(d)) = (&v, got.get(1))
+                    && d.ty != Ty::None
+                {
+                    self.check_value(d, &TyRef::new(vt.clone()), at(1), "默认值");
                 }
                 let arr_of = |t: &Option<Ty>| match t {
                     Some(t) => Ty::ArrayOf(Box::new(t.clone())),
@@ -2988,6 +3004,16 @@ impl FnScope<'_, '_> {
                     // `keys` / `values` 返回按插入顺序的数组
                     "keys" => TyRef::new(arr_of(&k)),
                     "values" => TyRef::new(arr_of(&v)),
+                    // `get(k, default)`：键在给值、不在给默认值，**不插入**。
+                    // 默认值是 `None` 时结果可空 —— 那正是"没有就算了"的写法。
+                    "get" => match (&v, got.get(1)) {
+                        (Some(vt), Some(d)) if d.ty == Ty::None => TyRef {
+                            ty: vt.clone(),
+                            nullable: true,
+                        },
+                        (Some(vt), _) => TyRef::new(vt.clone()),
+                        _ => TyRef::new(Ty::Dynamic),
+                    },
                     _ => TyRef::new(Ty::Dynamic),
                 }
             }

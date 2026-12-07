@@ -4978,6 +4978,54 @@ fn main() -> int {
     assert_eq!(run_graph_int(src), 1);
 }
 
+#[test]
+fn dict_get_takes_a_default_and_does_not_insert() {
+    // `get(k, default)`：键在给值、不在给默认值，**不插入**键。
+    // 以前只能 `if d.has(k) { .. } else { .. }` 两头写一遍。
+    let src = "\
+fn main() -> int {
+    let d: dict<string, int> = #{};
+    d[\"a\"] = 3;
+    let hit = d.get(\"a\", 0);
+    let miss = d.get(\"b\", 7);
+    hit * 10 + miss + d.len() * 100
+}";
+    assert_eq!(run_int(src), 137);
+
+    // 强制带默认值；默认值要和值类型同一条线
+    let e = compile_err("fn main() -> int { let d: dict<string, int> = #{}; d.get(\"k\"); 0 }");
+    assert!(e.contains("需要 2 个参数"), "{e}");
+    let e = compile_err("fn main() -> int { let d: dict<string, float> = #{}; d.get(\"k\", \"x\"); 0 }");
+    assert!(e.contains("默认值类型不匹配"), "{e}");
+}
+
+#[test]
+fn sort_by_sorts_on_a_key() {
+    // `sort_by(key)`：键函数返回值，再按键的自然序**稳定**排。
+    // 这比 `sort(cmp)` 少写一层"两个元素谁大"的翻来覆去。
+    let src = "\
+use std::string;
+fn main() -> int {
+    let xs = [\"bb\", \"a\", \"ccc\", \"d\"];
+    xs.sort_by(|w| w.len());
+    let ok = xs[0] == \"a\" && xs[1] == \"d\" && xs[2] == \"bb\" && xs[3] == \"ccc\";
+    if ok { 1 } else { 0 }
+}";
+    assert_eq!(run_graph_int(src), 1);
+
+    // 降序：键取负即可，不用写比较器
+    let src = "\
+fn main() -> int {
+    let ns = [3, 1, 2];
+    ns.sort_by(|x| 0 - x);
+    ns[0] * 100 + ns[1] * 10 + ns[2]
+}";
+    assert_eq!(run_int(src), 321);
+
+    let e = compile_err("fn main() -> int { let xs = [1]; xs.sort_by(3); 0 }");
+    assert!(e.contains("需要函数"), "{e}");
+}
+
 ///
 /// 除零放在**热循环里面**：这样它一定是从机器码里那个 `h_arith` 抛的，
 /// 而不是"函数没编、错误其实来自解释器"。

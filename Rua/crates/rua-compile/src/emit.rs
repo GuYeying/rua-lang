@@ -255,6 +255,8 @@ const BUILTIN_METHODS: &[&str] = &[
     "has",
     "keys",
     "values",
+    // `d.get(k, default)`（ADR-080）：键不在给默认值，不插入
+    "get",
     "next",
     // `std.string` 的方法形式（ADR-037）：`"a,b".split(",")`。
     // 名字在这里登记一次，`rua-std` 的 `install` 负责挂实现 —— 两边缺一边
@@ -293,6 +295,8 @@ const BUILTIN_METHODS: &[&str] = &[
     "map",
     "filter",
     "sort",
+    // `xs.sort_by(key)`（ADR-080）
+    "sort_by",
     // `"a\nb".split_lines()`（ADR-044）
     "split_lines",
 ];

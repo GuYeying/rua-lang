@@ -3009,6 +3009,8 @@ impl Vm {
             "len" | "pop" => (0, 0),
             // `sort()` 自然序，`sort(cmp)` 自定义比较器（ADR-044）
             "sort" => (0, 1),
+            // `sort_by(key)`：给每个元素算一个排序键，再按键自然序排（ADR-080）
+            "sort_by" => (1, 1),
             "push" | "contains" | "remove" | "map" | "filter" => (1, 1),
             "insert" => (2, 2),
             other => {
@@ -3017,7 +3019,7 @@ impl Vm {
                     ip,
                     ErrorKind::FieldNotFound,
                     format!(
-                        "array 没有方法 `{other}`（有：len / push / pop / contains / insert / remove / map / filter / sort）"
+                        "array 没有方法 `{other}`（有：len / push / pop / contains / insert / remove / map / filter / sort / sort_by）"
                     ),
                 ));
             }
@@ -3209,92 +3211,142 @@ impl Vm {
                     None => Err(self.err(f, ip, ErrorKind::HostError, "array 引用已失效")),
                 }
             }
+            // `sort_by(key)`（ADR-080）：给每个元素算一个键，再按键的自然序排。
+            //
+            // 和 `sort(cmp)` 的分工：`sort` 让脚本自己判两个元素的大小，
+            // `sort_by` 只需要"这个元素排第几类"。**键算完、验完才动数组** ——
+            // 半途报错时原数组保持原样。
+            "sort_by" => {
+                let items: Vec<Value> = self.arrays.get(r).map(|v| v.to_vec()).unwrap_or_default();
+                let fv = self.stack[base + 1].clone();
+                let Value::Func(FuncRef(idx)) = fv else {
+                    return Err(self.err(
+                        f,
+                        ip,
+                        ErrorKind::TypeMismatch,
+                        format!(
+                            "`array.sort_by(key)` 需要函数，这里是 {}",
+                            Self::value_type_name(&fv)
+                        ),
+                    ));
+                };
+                let mut keyed: Vec<(SortKey, Value)> = Vec::with_capacity(items.len());
+                for it in items {
+                    let kv = self.run_nested(unit, idx as usize, vec![it.clone()])?;
+                    let k = self.sort_key(&kv, f, ip, "`array.sort_by(key)` 的键函数")?;
+                    keyed.push((k, it));
+                }
+                let keys: Vec<SortKey> = keyed.iter().map(|(k, _)| k.clone()).collect();
+                self.check_one_class(&keys, f, ip, "`array.sort_by(key)`")?;
+                // 稳定排序：键相同的元素保持原来的先后
+                keyed.sort_by(|(a, _), (b, _)| Self::cmp_sort_key(a, b));
+                let sorted: Vec<Value> = keyed.into_iter().map(|(_, v)| v).collect();
+                match self.arrays.get_mut(r) {
+                    Some(vec) => {
+                        *vec = sorted;
+                        Ok(Value::None)
+                    }
+                    None => Err(self.err(f, ip, ErrorKind::HostError, "array 引用已失效")),
+                }
+            }
             _ => unreachable!("want 已经穷举过方法名"),
+        }
+    }
+
+    /// 把值折算成排序键（`sort()` 的元素、`sort_by(key)` 的键都走这一条）。
+    ///
+    /// `what` 只进错误文案：调用方要说清楚"是谁的键不对"。
+    fn sort_key(
+        &self,
+        v: &Value,
+        f: &Function,
+        ip: usize,
+        what: &str,
+    ) -> Result<SortKey, RuaError> {
+        match v {
+            Value::Int(i) => Ok(SortKey::I(*i)),
+            Value::Float(x) => {
+                // NaN 和谁都不相等，排不出确定顺序 —— 报错比随便给一个顺序好
+                if x.is_nan() {
+                    return Err(self.err(
+                        f,
+                        ip,
+                        ErrorKind::TypeMismatch,
+                        format!("{what} 遇到 NaN：它和任何数都不相等，没有确定的顺序"),
+                    ));
+                }
+                Ok(SortKey::F(*x))
+            }
+            Value::Str(_) => Ok(SortKey::S(self.host_text(v).unwrap_or("").to_string())),
+            other => Err(self.err(
+                f,
+                ip,
+                ErrorKind::TypeMismatch,
+                format!(
+                    "{what} 排不了 {}：要是数字或字符串，\
+                     要自定义顺序就写 `array.sort(cmp)`",
+                    Self::value_type_name(other)
+                ),
+            )),
+        }
+    }
+
+    /// 键之间**不跨类混排**：数字和字符串各排各的。
+    ///
+    /// `[1, "a"]` 报错，而不是给出一个"先数字后字符串"之类的任意顺序 ——
+    /// 那种顺序没有语义，只会把写错的数据藏起来。
+    fn check_one_class(
+        &self,
+        keys: &[SortKey],
+        f: &Function,
+        ip: usize,
+        what: &str,
+    ) -> Result<(), RuaError> {
+        let nums = keys.iter().any(|k| !matches!(k, SortKey::S(_)));
+        let strs = keys.iter().any(|k| matches!(k, SortKey::S(_)));
+        if nums && strs {
+            return Err(self.err(
+                f,
+                ip,
+                ErrorKind::TypeMismatch,
+                format!("{what} 里既有数字又有字符串：只能排同一类，要自定义顺序就写 `array.sort(cmp)`"),
+            ));
+        }
+        Ok(())
+    }
+
+    /// 两个键比大小。跨类在 [`Self::check_one_class`] 里已经报掉了，
+    /// 走到最后那支是逻辑错误，不是数据错误。
+    fn cmp_sort_key(a: &SortKey, b: &SortKey) -> std::cmp::Ordering {
+        let by_num = |x: f64, y: f64| x.partial_cmp(&y).unwrap_or(std::cmp::Ordering::Equal);
+        match (a, b) {
+            (SortKey::I(x), SortKey::I(y)) => x.cmp(y),
+            (SortKey::S(x), SortKey::S(y)) => x.cmp(y),
+            (SortKey::I(x), SortKey::F(y)) => by_num(*x as f64, *y),
+            (SortKey::F(x), SortKey::I(y)) => by_num(*x, *y as f64),
+            (SortKey::F(x), SortKey::F(y)) => by_num(*x, *y),
+            _ => std::cmp::Ordering::Equal,
         }
     }
 
     /// `array.sort()` 的自然序（ADR-044）。
     ///
-    /// 数字一起排（`int` 与 `float` 按值比），字符串按字典序排；**不跨类混排**
-    /// —— `[1, "a"]` 报错，而不是给出一个"先数字后字符串"之类的任意顺序：
-    /// 那种顺序没有语义，只会把写错的数据藏起来。
-    ///
-    /// 用 `sort_by` 而不是手写：这里没有回调，不需要 `&mut self`。
+    /// 先把每个元素折算成键，键之间才是全序 —— 检查与排序分成两步，
+    /// 排序里就不需要再容错了。
     fn natural_sort(
         &self,
         items: Vec<Value>,
         f: &Function,
         ip: usize,
     ) -> Result<Vec<Value>, RuaError> {
-        /// 排序键。先把每个元素折算成键，键之间才是全序 —— 检查与排序
-        /// 分成两步，排序里就不需要再容错了。
-        enum Key {
-            I(i64),
-            F(f64),
-            S(String),
-        }
-
-        let mut keyed: Vec<(Key, Value)> = Vec::with_capacity(items.len());
-        let mut nums = 0usize;
-        let mut strs = 0usize;
+        let mut keyed: Vec<(SortKey, Value)> = Vec::with_capacity(items.len());
         for v in items {
-            let k = match &v {
-                Value::Int(i) => {
-                    nums += 1;
-                    Key::I(*i)
-                }
-                Value::Float(x) => {
-                    // NaN 和谁都不相等，排不出确定顺序 —— 报错比随便给一个顺序好
-                    if x.is_nan() {
-                        return Err(self.err(
-                            f,
-                            ip,
-                            ErrorKind::TypeMismatch,
-                            "`array.sort()` 遇到 NaN：它和任何数都不相等，没有确定的顺序",
-                        ));
-                    }
-                    nums += 1;
-                    Key::F(*x)
-                }
-                Value::Str(_) => {
-                    strs += 1;
-                    Key::S(self.host_text(&v).unwrap_or("").to_string())
-                }
-                other => {
-                    return Err(self.err(
-                        f,
-                        ip,
-                        ErrorKind::TypeMismatch,
-                        format!(
-                            "`array.sort()` 排不了 {}：元素要是数字或字符串，\
-                             要自定义顺序就写 `array.sort(cmp)`",
-                            Self::value_type_name(other)
-                        ),
-                    ));
-                }
-            };
+            let k = self.sort_key(&v, f, ip, "`array.sort()`")?;
             keyed.push((k, v));
         }
-        if nums > 0 && strs > 0 {
-            return Err(self.err(
-                f,
-                ip,
-                ErrorKind::TypeMismatch,
-                "`array.sort()` 里既有数字又有字符串：只能排同一类，\
-                 要自定义顺序就写 `array.sort(cmp)`",
-            ));
-        }
-
-        let by_num = |a: f64, b: f64| a.partial_cmp(&b).unwrap_or(std::cmp::Ordering::Equal);
-        keyed.sort_by(|(a, _), (b, _)| match (a, b) {
-            (Key::I(x), Key::I(y)) => x.cmp(y),
-            (Key::S(x), Key::S(y)) => x.cmp(y),
-            (Key::I(x), Key::F(y)) => by_num(*x as f64, *y),
-            (Key::F(x), Key::I(y)) => by_num(*x, *y as f64),
-            (Key::F(x), Key::F(y)) => by_num(*x, *y),
-            // 跨类在预检查里已经报掉了；真走到这里是逻辑错误，不是数据错误
-            _ => std::cmp::Ordering::Equal,
-        });
+        let keys: Vec<SortKey> = keyed.iter().map(|(k, _)| k.clone()).collect();
+        self.check_one_class(&keys, f, ip, "`array.sort()`")?;
+        keyed.sort_by(|(a, _), (b, _)| Self::cmp_sort_key(a, b));
         Ok(keyed.into_iter().map(|(_, v)| v).collect())
     }
 
@@ -3346,12 +3398,16 @@ impl Vm {
         let want = match who {
             "len" | "keys" | "values" => 0,
             "has" | "remove" => 1,
+            // `get(k, default)`：键不在就给默认值，**不插入**（ADR-080）
+            "get" => 2,
             other => {
                 return Err(self.err(
                     f,
                     ip,
                     ErrorKind::FieldNotFound,
-                    format!("dict 没有方法 `{other}`（有：len / has / keys / values / remove）"),
+                    format!(
+                        "dict 没有方法 `{other}`（有：len / has / keys / values / get / remove）"
+                    ),
                 ));
             }
         };
@@ -3385,6 +3441,20 @@ impl Vm {
                 let st = Strings(&self.strings);
                 match self.dicts.get_mut(r) {
                     Some(d) => Ok(d.remove(&st, &k).unwrap_or(Value::None)),
+                    None => Err(self.err(f, ip, ErrorKind::HostError, "dict 引用已失效")),
+                }
+            }
+            // `get(k, default)`：键不在就给默认值，**原字典一个键都不加**。
+            //
+            // 为什么强制带默认值（而不是 `get(k)` 给 `T?`）：`T?` 那条路
+            // 调用点还得再判一次空，"没有就取这个"本来就是一个动作。
+            // 要区分"没有"和"存了 None"，用 `has`。
+            "get" => {
+                let k = self.stack[base + 1].clone();
+                let dflt = self.stack[base + 2].clone();
+                let st = Strings(&self.strings);
+                match self.dicts.get(r) {
+                    Some(d) => Ok(d.get(&st, &k).cloned().unwrap_or(dflt)),
                     None => Err(self.err(f, ip, ErrorKind::HostError, "dict 引用已失效")),
                 }
             }
@@ -4124,4 +4194,14 @@ impl Default for Vm {
 #[allow(dead_code)]
 fn _kind_is_used(k: Kind) -> u8 {
     k as u8
+}
+/// 排序键（ADR-044 / ADR-080）：数字按值比，字符串按字典序比。
+///
+/// `int` 与 `float` 放在同一个数值序里（`1 < 1.5`），所以是三个变体而不是
+/// 按 `Value` 直接比 —— 键之间必须有全序，这是排序的前提。
+#[derive(Clone)]
+enum SortKey {
+    I(i64),
+    F(f64),
+    S(String),
 }
