@@ -147,6 +147,76 @@ async fn main() {{
 }
 
 #[test]
+fn rename_overwrites_an_existing_file() {
+    // 三平台一致（ADR-084）：Unix 的 `rename(2)` 与 Windows 的
+    // `MoveFileExW(MOVEFILE_REPLACE_EXISTING)` 都覆盖已存在的**文件**。
+    // 这条曾经在文档里写成"Windows 不覆盖"，实测是错的。
+    let base = temp_dir("overwrite");
+    std::fs::create_dir_all(&base).expect("建临时目录");
+    let src = format!(
+        r#"
+use std::io;
+fn main() {{
+    io::write_text("{base}/a.txt", "A");
+    io::write_text("{base}/b.txt", "B");
+    io::rename("{base}/a.txt", "{base}/b.txt");
+    print(io::read_text("{base}/b.txt"));
+    print(io::exists("{base}/a.txt"));
+}}
+"#
+    );
+    assert_eq!(run(&src), vec!["A", "false"]);
+}
+
+#[test]
+fn read_text_drops_a_leading_utf8_bom() {
+    // 记事本 / Excel 导出 / PowerShell `-Encoding utf8` 都会写 BOM。
+    // 留着它，`starts_with("a")` 就是 false —— 而且只在 Windows 上出错。
+    let base = temp_dir("bom");
+    std::fs::create_dir_all(&base).expect("建临时目录");
+    let p = format!("{base}/bom.txt");
+    let mut bytes = vec![0xEF, 0xBB, 0xBF];
+    bytes.extend_from_slice("abc\n".as_bytes());
+    std::fs::write(&p, bytes).expect("写 BOM 文件");
+
+    let src = format!(
+        r#"
+use std::io;
+fn main() {{
+    let t = io::read_text("{p}") as string;
+    print(to_string(t.len()));
+    print(to_string(t.starts_with("a")));
+    print(t.split_lines()[0]);
+}}
+"#
+    );
+    assert_eq!(run(&src), vec!["4", "true", "abc"]);
+}
+
+#[test]
+fn path_handles_windows_drive_roots_the_same_everywhere() {
+    // `path` 是纯字符串实现，所以这几条在三个平台上给**同一个**答案。
+    // 以前 `parent("C:/a")` 给 `"C:"`，再 `join` 就成了 `C:x`（盘符相对路径）。
+    let src = r#"
+use std::path;
+
+fn main() {
+    print(path::parent("C:/a"));
+    print(path::parent("C:/a/b"));
+    print(path::file_name("C:/"));
+    print(path::join("C:", "a"));
+    print(path::join("C:/", "a"));
+    print(path::is_absolute("C:/a"));
+    print(path::is_absolute("C:foo"));
+}
+"#;
+    assert_eq!(
+        run(src),
+        vec!["C:/", "C:/a", "None", "C:\\a", "C:/a", "true", "true"]
+    );
+}
+
+#[test]
 fn path_helpers_are_pure_string_ops() {
     let src = r#"
 use std::path;

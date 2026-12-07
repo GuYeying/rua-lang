@@ -1,0 +1,60 @@
+# 三平台跑同一套测试。
+#
+# 存在的理由很直接：**"跨平台"不能靠读代码判断**。标准库里那几条最容易分叉的
+# 地方（路径分隔符、换行、BOM、rename 覆盖、只读文件）都只在真机上才暴露 ——
+# 而开发机只有一台。所以这里把 Windows / Linux / macOS 全跑一遍，
+# 全部绿灯才算"标准库是跨平台最小一致的"（ADR-084）。
+#
+# 刻意不做的事：
+#   * 不跑 `cargo fmt --check` / `clippy -D warnings` —— 仓库里既有代码有大量
+#     格式 diff，一上来就红，红着的 CI 等于没有 CI。
+#   * 不跑 AOT 的 `#[ignore]` 测试 —— 每个案例要链接一次运行时，几分钟起步；
+#     手上有空再单独跑（`cargo test -p rua-aot --features aot -- --ignored`）。
+name: ci
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+jobs:
+  test:
+    name: test (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-latest, ubuntu-latest, macos-latest]
+    defaults:
+      run:
+        # Cargo workspace 在 Rua/ 下，仓库根是文档与 LICENSE
+        working-directory: Rua
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - name: 缓存 cargo 与 target
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            Rua/target
+          key: ${{ runner.os }}-cargo-${{ hashFiles('Rua/Cargo.lock') }}
+          restore-keys: ${{ runner.os }}-cargo-
+
+      # 全开：io / thread / std-time / math / string 全在，覆盖到所有模块。
+      - name: 全 feature 测试
+        run: cargo test --workspace --all-features
+
+      # 最小面：什么都不开。这一档守两件事 ——
+      #   1. 没编进来的模块要在 `use` 那一行就报"未找到"；
+      #   2. 每条 host 声明都得有对应模块包装（这条以前是坏的）。
+      - name: 最小面测试（无默认 feature）
+        run: cargo test --workspace --no-default-features
+
+      # README 让用户 `cargo build --release`，那就得证明 release 编得出来。
+      - name: release 构建
+        run: cargo build --release --workspace

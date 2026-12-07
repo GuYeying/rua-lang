@@ -761,11 +761,23 @@ fn install_env(vm: &mut Vm) {
 /// 分隔符 `/` 和 `\` **都认**；返回的路径跟着输入的风格走（`a` 里用 `\`
 /// 就用 `\`，否则用 `/`）。不消解 `..` / `.` —— 那要先知道"相对于谁"。
 fn path_sep_of(s: &str) -> &'static str {
+    // 纯盘符（`C:`）补 `\`：`join("C:", "a")` 该给 `C:\a`（盘符根下的 a），
+    // 而不是 `C:/a`。后者在 Windows 上虽然也指根，但和"盘符相对路径"（`C:a`）
+    // 只差一个字符，脚本作者读不出区别 —— 收敛到 `C:\` 这一种写法（ADR-084）。
+    if is_drive_prefix(s) {
+        return "\\";
+    }
     if s.contains('\\') && !s.contains('/') {
         "\\"
     } else {
         "/"
     }
+}
+
+/// `"C:"` / `"c:"` —— 盘符前缀（两个 ASCII 字符，不含分隔符）。
+fn is_drive_prefix(s: &str) -> bool {
+    let b = s.as_bytes();
+    b.len() == 2 && b[0].is_ascii_alphabetic() && b[1] == b':'
 }
 
 /// 去掉末尾的分隔符（根 `/` 除外）。`"a/b/"` → `"a/b"`。
@@ -778,7 +790,14 @@ fn path_file_name(p: &str) -> Option<&str> {
     let t = trim_tail(p);
     let cut = t.rfind(['/', '\\']).map(|i| i + 1).unwrap_or(0);
     let name = &t[cut..];
-    if name.is_empty() { None } else { Some(name) }
+    // `"C:\\"` 去尾分隔符之后只剩 `"C:"` —— 那是**根**，不是文件名。
+    // 不特判的话 `file_name("C:\\")` 会给出 `"C:"`，脚本拿它当文件名去拼路径
+    // 就得到 `C:x` 这种"盘符相对路径"（ADR-084）。
+    if name.is_empty() || is_drive_prefix(name) {
+        None
+    } else {
+        Some(name)
+    }
 }
 
 fn path_parent(p: &str) -> Option<&str> {
@@ -786,6 +805,9 @@ fn path_parent(p: &str) -> Option<&str> {
     match t.rfind(['/', '\\']) {
         // 根：`"/a"` 的父目录是 `"/"`
         Some(0) => Some(&t[..1]),
+        // 盘符根：`"C:\\a"` 的父目录是 `"C:\\"`，**必须带分隔符**。
+        // 给 `"C:"` 的话，下一次 `join("C:", "b")` 的语义就变了（ADR-084）。
+        Some(2) if is_drive_prefix(&t[..2]) => Some(&t[..3]),
         Some(i) => Some(&t[..i]),
         None => None,
     }
@@ -1276,7 +1298,8 @@ fn install_io_async(vm: &mut Vm, pool: &Arc<thread::Pool>) {
         let path = need_str(vm, "io.read_text_async", &args[0])?;
         Ok(thread::spawn_blocking(vm, &p, move || {
             Ok(match fs::read_to_string(&path) {
-                Ok(s) => Wire::Str(s),
+                // 和同步版同一条：BOM 不算内容（ADR-084）
+                Ok(s) => Wire::Str(strip_utf8_bom(&s).to_string()),
                 Err(_) => Wire::None,
             })
         }))
@@ -1404,6 +1427,19 @@ fn io_err(op: &str, path: &str, e: &std::io::Error) -> RuaError {
 }
 
 #[cfg(feature = "io")]
+// ---------------------------------------------------------------- std.io
+
+/// 去掉开头的 UTF-8 BOM（`U+FEFF`）。
+///
+/// Windows 记事本、Excel 导出的 CSV、PowerShell 的 `-Encoding utf8` 都会写
+/// BOM。BOM 是**编码标记**不是内容 —— 留着它，`starts_with("a")` 就是 false、
+/// 第一行字段名带一个看不见的字符，而且只在 Windows 上出错（ADR-084）。
+///
+/// 只去**开头**一个：中间的 `U+FEFF` 是零宽不换行空格的正常用法，不该动。
+fn strip_utf8_bom(s: &str) -> &str {
+    s.strip_prefix('\u{feff}').unwrap_or(s)
+}
+
 fn install_io(vm: &mut Vm) {
     use std::fs;
     use std::io::{Read as _, Write};
@@ -1417,6 +1453,8 @@ fn install_io(vm: &mut Vm) {
         std::io::stdin()
             .read_to_string(&mut s)
             .map_err(|e| io_err("read_all", "<stdin>", &e))?;
+        // 重定向进来的文件可能带 BOM（`rua run a.rua < in.txt`）
+        let s = strip_utf8_bom(&s).to_string();
         Ok(vm.host_string(&s))
     });
 
@@ -1431,7 +1469,9 @@ fn install_io(vm: &mut Vm) {
                     .strip_suffix("\r\n")
                     .or_else(|| buf.strip_suffix('\n'))
                     .unwrap_or(&buf);
-                Ok(vm.host_string(line))
+                // 第一行可能带 BOM（`rua run a.rua < in.txt`）
+                let line = strip_utf8_bom(line).to_string();
+                Ok(vm.host_string(&line))
             }
             Err(e) => Err(io_err("read_line", "<stdin>", &e)),
         }
@@ -1441,7 +1481,11 @@ fn install_io(vm: &mut Vm) {
     vm.register("__std_io_read_text", |vm: &mut Vm, args: &[Value]| {
         let path = need_str(vm, "io.read_text", &args[0])?;
         Ok(match fs::read_to_string(&path) {
-            Ok(s) => vm.host_string(&s),
+            // BOM 在这一层去掉（ADR-084）：脚本拿到的第一个字符就是内容
+            Ok(s) => {
+                let s = strip_utf8_bom(&s).to_string();
+                vm.host_string(&s)
+            }
             Err(_) => Value::None,
         })
     });
@@ -1511,7 +1555,11 @@ fn install_io(vm: &mut Vm) {
         Ok(Value::None)
     });
 
-    // 改名 / 移动。目标已存在时按平台语义报错（Windows 上不覆盖）
+    // 改名 / 移动。**文件的目标存在就覆盖**，三平台一致（ADR-084）：
+    // `fs::rename` 在 Unix 是 `rename(2)`、在 Windows 是
+    // `MoveFileExW(MOVEFILE_REPLACE_EXISTING)`，两者都覆盖已存在的文件。
+    // 目录不同：目标目录存在（哪怕空的）两个平台都会失败 —— 那是"合并目录"
+    // 语义，不该由 rename 顺手决定。
     vm.register("__std_io_rename", |vm: &mut Vm, args: &[Value]| {
         let from = need_str(vm, "io.rename", &args[0])?;
         let to = need_str(vm, "io.rename", &args[1])?;

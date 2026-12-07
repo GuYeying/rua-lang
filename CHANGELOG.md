@@ -51,6 +51,21 @@
 - `Vm::call` 入口先清上一轮的退出码，否则复用同一个 `Vm` 时，本轮的运行时
   错误会被"提前退出折 `Ok`"吞成成功。
 
+### 跨平台（ADR-084）
+
+标准库不是"在 Windows 上碰巧能用"，而是**三个系统给同一个答案**，由三平台 CI 守着。
+
+- 读取去掉开头的 UTF-8 BOM（`read_text` / `read_all` / `read_line` / 异步版）：
+  记事本 / Excel 导出的文件第一次不会把 `U+FEFF` 算进第一个字符。
+- `std.path` 修盘符根：`parent("C:\a")` = `C:\`（以前是 `C:`，下游 `join` 会变成
+  `C:x` 这种"盘符相对路径"）、`file_name("C:\")` = `None`（以前是 `C:`）、
+  `join("C:", "a")` = `C:\a`。
+- `rename` 的口径改正：**文件**目标存在就覆盖（Rust 在 Windows 上也走
+  `MOVEFILE_REPLACE_EXISTING`，以前文档写"Windows 不覆盖"是错的）；
+  **目录**目标存在就报错，两平台一致。
+- 新增 `.github/workflows/ci.yml`：Windows / Linux / macOS 各跑
+  全 feature 测试、最小面测试、release 构建。
+
 ### 例子
 
 - `doc/examples/wc.rua`：数行、数字节；给文件名就读文件，没给就读 stdin，
