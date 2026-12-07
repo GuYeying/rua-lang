@@ -310,6 +310,10 @@ fn main() {
     }
 
     let entry = format!("{}::main", unit.name);
+    // 脚本参数：AOT 产物没有 `rua run` 那一层，`argv[0]` 是产物自己，
+    // 所以只跳过它（ADR-083）。少了这一句，`std.env.args()` 在 AOT 里
+    // 会把产物路径当成第一个业务参数 —— 解释器能跑、编出来跑不对。
+    vm.set_args(std::env::args().skip(1).collect());
     // 只量"脚本执行"这一段（不含进程启动与镜像解码），才和 `rua bench` 同一口径。
     let t0 = std::time::Instant::now();
     let out = vm.call(&unit, &entry);
@@ -317,7 +321,13 @@ fn main() {
     if std::env::var_os("RUA_AOT_TIME").is_some() {
         eprintln!("time: {:.3}ms", dt.as_secs_f64() * 1000.0);
     }
+    // `process.exit(n)` 把 `call` 折成 `Ok`，先看它；否则看 `main` 的返回值。
+    if let Some(code) = vm.exit_code() {
+        std::process::exit(code);
+    }
     match out {
+        Ok(rua::Value::None) => {}
+        Ok(rua::Value::Int(code)) => std::process::exit(code.clamp(0, 255) as i32),
         Ok(_) => {}
         Err(e) => {
             eprintln!("运行时错误：{e}");

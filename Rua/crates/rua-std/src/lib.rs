@@ -65,6 +65,16 @@ pub const SOURCES: &[StdModule] = &[
         path: "std.path",
         body: include_str!("../../../std/path.rua"),
     },
+    // `std.env` / `std.process` 也不挂 feature：读参数和交退出码不碰文件系统，
+    // 它们是"脚本当命令行工具用"的最小条件（ADR-083）
+    StdModule {
+        path: "std.env",
+        body: include_str!("../../../std/env.rua"),
+    },
+    StdModule {
+        path: "std.process",
+        body: include_str!("../../../std/process.rua"),
+    },
     #[cfg(feature = "math")]
     StdModule {
         path: "std.math",
@@ -195,6 +205,10 @@ const TIME_HOSTS: &[HostDecl] = &[
 
 #[cfg(feature = "io")]
 const IO_HOSTS: &[HostDecl] = &[
+    // stdin（ADR-083）：管道用。**没有异步版** —— 从 stdin 读一次就结束的
+    // 脚本不需要池线程；而有阻塞风险的是"等待输入"，投到池线程也省不掉。
+    HostDecl { name: "__std_io_read_all", params: &[], ret: Some("string") },
+    HostDecl { name: "__std_io_read_line", params: &[], ret: Some("string?") },
     HostDecl { name: "__std_io_read_text", params: &["string"], ret: Some("string?") },
     HostDecl { name: "__std_io_write_text", params: &["string", "string"], ret: Some("None") },
     HostDecl { name: "__std_io_append_text", params: &["string", "string"], ret: Some("None") },
@@ -300,6 +314,12 @@ const CORE_HOSTS: &[HostDecl] = &[
     HostDecl { name: "__std_path_stem", params: &["string"], ret: Some("string?") },
     HostDecl { name: "__std_path_is_absolute", params: &["string"], ret: Some("bool") },
     HostDecl { name: "__std_path_separator", params: &[], ret: Some("string") },
+    // `std.env` / `std.process`（ADR-083）：脚本当命令行工具用的最小条件。
+    // 和 `path` 一样不碰文件系统，进 `CORE_HOSTS`。
+    HostDecl { name: "__std_env_args", params: &[], ret: Some("array<string>") },
+    HostDecl { name: "__std_env_var", params: &["string"], ret: Some("string?") },
+    HostDecl { name: "__std_env_cwd", params: &[], ret: Some("string") },
+    HostDecl { name: "__std_process_exit", params: &["int"], ret: Some("None") },
 ];
 
 /// `__std_int_abs` → `("int", "abs")`，`__std_array_slice` → `("array", "slice")`。
@@ -668,6 +688,58 @@ fn install_core(vm: &mut Vm) {
     );
 
     install_path(vm);
+    install_env(vm);
+}
+
+// ---------------------------------------------------------------- std.env / std.process
+
+/// `std.env` 与 `std.process`（ADR-083）：**脚本当命令行工具用**的最小条件。
+///
+/// 没有这两个模块的时候，脚本只能靠写死的绝对路径干活、也无法向 shell
+/// 表达失败 —— 一个拿不到参数、返回不了退出码的语言只能算演示。
+///
+/// 三者都不碰文件系统，所以进 `install_core`（和 `std.path` 一起）。
+fn install_env(vm: &mut Vm) {
+    vm.register("__std_env_args", |vm: &mut Vm, _args: &[Value]| {
+        // 先拷一份 `argv`：要一边读 VM、一边往它堆上分配
+        let argv: Vec<String> = vm.argv().to_vec();
+        let items: Vec<Value> = argv.iter().map(|s| vm.host_string(s)).collect();
+        Ok(vm.host_array(items))
+    });
+
+    // 环境变量不存在给 `None`，不当错误："没配就用默认值"是正常分支。
+    vm.register("__std_env_var", |vm: &mut Vm, args: &[Value]| {
+        let name = need_str(vm, "env.var", &args[0])?;
+        Ok(match std::env::var(&name) {
+            Ok(v) => vm.host_string(&v),
+            Err(_) => Value::None,
+        })
+    });
+
+    vm.register("__std_env_cwd", |vm: &mut Vm, _args: &[Value]| {
+        // 取不到当前目录（比如目录已被删）就报错：返回一个假路径更糟
+        let d = std::env::current_dir().map_err(|e| {
+            RuaError::new(
+                ErrorKind::HostError,
+                format!("`env.cwd` 失败：{e}"),
+                Span::empty(),
+            )
+        })?;
+        Ok(vm.host_string(&d.to_string_lossy()))
+    });
+
+    vm.register("__std_process_exit", |vm: &mut Vm, args: &[Value]| {
+        let code = need_int("process.exit", &args[0])?;
+        // 先落到 VM 上（不杀进程，见 Vm::exit_code 的说明），再用一个错误把
+        // 整个调用栈展开掉 —— 没有 `try`，错误就是这个语言里唯一能"往上一路
+        // 弹到底"的通道。`Vm::call` 到顶层会把它折成正常返回。
+        vm.request_exit(code.clamp(0, 255) as i32);
+        Err(RuaError::new(
+            ErrorKind::HostError,
+            "`process.exit`：提前结束".to_string(),
+            Span::empty(),
+        ))
+    });
 }
 
 // ---------------------------------------------------------------- std.path
@@ -1322,8 +1394,36 @@ fn io_err(op: &str, path: &str, e: &std::io::Error) -> RuaError {
 #[cfg(feature = "io")]
 fn install_io(vm: &mut Vm) {
     use std::fs;
-    use std::io::Write;
+    use std::io::{Read as _, Write};
     use std::path::Path;
+
+    // stdin（ADR-083）：`rua run a.rua < in.txt` / `cat x | rua run a.rua`。
+    // 一次读到底，失败抛错 —— 读 stdin 失败只有"管道断了/编码不是 UTF-8"
+    // 这两种，都不是脚本能补救的分支。
+    vm.register("__std_io_read_all", |vm: &mut Vm, _args: &[Value]| {
+        let mut s = String::new();
+        std::io::stdin()
+            .read_to_string(&mut s)
+            .map_err(|e| io_err("read_all", "<stdin>", &e))?;
+        Ok(vm.host_string(&s))
+    });
+
+    // 逐行读：EOF 给 `None`（`while let` 的天然写法），行尾的 `\r\n` 去掉。
+    // 没有缓冲句柄也能用：`Stdin` 内部自带锁与缓冲，`read_line` 是它的常规用法。
+    vm.register("__std_io_read_line", |vm: &mut Vm, _args: &[Value]| {
+        let mut buf = String::new();
+        match std::io::stdin().read_line(&mut buf) {
+            Ok(0) => Ok(Value::None),
+            Ok(_) => {
+                let line = buf
+                    .strip_suffix("\r\n")
+                    .or_else(|| buf.strip_suffix('\n'))
+                    .unwrap_or(&buf);
+                Ok(vm.host_string(line))
+            }
+            Err(e) => Err(io_err("read_line", "<stdin>", &e)),
+        }
+    });
 
     // 读失败给 `None`：文件不存在是正常分支（"先读配置，没有就用默认值"）。
     vm.register("__std_io_read_text", |vm: &mut Vm, args: &[Value]| {

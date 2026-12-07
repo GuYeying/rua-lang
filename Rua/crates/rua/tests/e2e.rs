@@ -5282,3 +5282,132 @@ fn main() -> int {
     assert_eq!(format!("{a:?}"), format!("{b:?}"), "返回值必须一致");
     assert!(jitted.2 > 0, "`run` 没编，这条测试没测到接缝");
 }
+
+// ── 命令行三件套（ADR-083）────────────────────────────────────
+//
+// 这三条是"能不能当命令行工具"的分界线：参数进得来、退出码出得去、
+// stdin 读得着。它们只在 `rua run` 那一层看得见，所以测试也照宿主那样
+// 铺一遍：`set_args` → `call` → 读 `exit_code`。
+
+fn run_graph_with_args(src: &str, args: &[&str]) -> (Vm, Value) {
+    let unit = graph_std_unit(src);
+    let mut vm = Vm::new();
+    rua::std::install(&mut vm);
+    vm.set_args(args.iter().map(|s| s.to_string()).collect());
+    let v = vm.call(&unit, "main::main").expect("运行时不该报错");
+    (vm, v)
+}
+
+#[test]
+fn script_args_reach_std_env_args() {
+    let (_, v) = run_graph_with_args(
+        r#"
+use std::env;
+
+fn main() -> int {
+    let argv = env::args();
+    if argv.len() != 2 { return 1; }
+    if (argv[0] as string) != "alpha" { return 2; }
+    if (argv[1] as string) != "beta" { return 3; }
+    return 42;
+}"#,
+        &["alpha", "beta"],
+    );
+    assert!(matches!(v, Value::Int(42)), "参数的个数和内容都要按顺序到脚本手里：{v:?}");
+}
+
+#[test]
+fn env_args_is_a_copy_not_the_live_list() {
+    // 脚本改自己的那份不该影响下一轮：`args()` 每次都给新的数组。
+    let (_, v) = run_graph_with_args(
+        r#"
+use std::env;
+
+fn main() -> int {
+    let a = env::args();
+    a.push("injected");
+    let b = env::args();
+    if b.len() != 1 { return 1; }
+    return 0;
+}"#,
+        &["only"],
+    );
+    assert!(matches!(v, Value::Int(0)), "第二次 `args()` 不该看见脚本改进去的那一项：{v:?}");
+}
+
+#[test]
+fn std_env_var_gives_none_when_unset() {
+    let (_, v) = run_graph_with_args(
+        r#"
+use std::env;
+
+fn main() -> int {
+    if env::var("RUA_TEST_DEFINITELY_NOT_SET_12345") != None { return 1; }
+    return 0;
+}"#,
+        &[],
+    );
+    assert!(matches!(v, Value::Int(0)), "没定义给 None，不是空串：{v:?}");
+}
+
+#[test]
+fn process_exit_records_the_code_and_stops_the_script() {
+    let (vm, v) = run_graph_with_args(
+        r#"
+use std::process;
+
+fn main() -> int {
+    process::exit(7);
+    return 3;
+}"#,
+        &[],
+    );
+    assert_eq!(vm.exit_code(), Some(7), "码要落到 Vm 上");
+    assert!(matches!(v, Value::None), "`exit` 之后的 `return 3` 不该执行：{v:?}");
+}
+
+#[test]
+fn process_exit_clamps_to_a_byte() {
+    // OS 只认 8 位；越界就近收敛，而不是静默取模。
+    let (vm, _) = run_graph_with_args(
+        r#"
+use std::process;
+
+fn main() -> int {
+    process::exit(300);
+    return 0;
+}"#,
+        &[],
+    );
+    assert_eq!(vm.exit_code(), Some(255));
+
+    let (vm, _) = run_graph_with_args(
+        r#"
+use std::process;
+
+fn main() -> int {
+    process::exit(-3);
+    return 0;
+}"#,
+        &[],
+    );
+    assert_eq!(vm.exit_code(), Some(0));
+}
+
+#[test]
+fn a_leftover_exit_code_does_not_swallow_the_next_error() {
+    // 复用同一个 Vm：上一轮的码必须先清掉，否则本轮的真错误会被
+    // "提前退出折 Ok" 吞成成功 —— 那是查不出来的静默失败。
+    let ok_unit = graph_std_unit(
+        r#"
+fn main() -> int {
+    return 0;
+}"#,
+    );
+    let mut vm = Vm::new();
+    rua::std::install(&mut vm);
+    vm.request_exit(9);
+    let v = vm.call(&ok_unit, "main::main").expect("正常跑完");
+    assert!(matches!(v, Value::Int(0)), "正常跑完要给回返回值：{v:?}");
+    assert_eq!(vm.exit_code(), None, "新一轮跑完不该带着上一轮的码");
+}

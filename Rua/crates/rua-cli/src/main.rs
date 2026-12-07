@@ -41,18 +41,13 @@ fn main() -> ExitCode {
         Some("export") => export(&args[1..]),
         Some("disasm") => disasm(&args[1..]),
         Some("bench") => bench(&args[1..]),
-        Some(cmd) => {
-            eprintln!(
-                "rua: 未知子命令 `{cmd}`（可用：check / parse / run / export / disasm / bench）"
-            );
-            ExitCode::from(2)
-        }
-        None => {
+        // 帮助：`--help` / `-h` / 干脆不给子命令，三种都打同一份。
+        Some("--help") | Some("-h") | None => {
             println!("rua {} — 前端 + 模块图 + 字节码", rua::VERSION);
             println!("用法:");
             println!("  rua check <file.rua> [--stub <file.ruai>] [--cache]");
             println!(
-                "  rua run <file.rua|file.ruab> [--stub <file.ruai>] [--cache] [--no-check] [--time] [--profile]"
+                "  rua run <file.rua|file.ruab> [--stub <file.ruai>] [--cache] [--no-check] [--time] [--profile] [-- <脚本参数>…]"
             );
             println!("  rua export <file.rua> [-o out.ruab] [--cache]");
             println!("  rua disasm <file.rua|file.ruab> [--stub <file.ruai>]");
@@ -64,7 +59,19 @@ fn main() -> ExitCode {
                 "`--no-check` 让静态错误不阻断执行（推导照跑，代码不变）；`--time` 打阶段耗时"
             );
             println!("`.ruab` 是编译产物镜像：跑它不需要源码，也不需要编译器");
+            println!(
+                "`run` 里脚本路径之后的参数原样给脚本（`std.env.args()`）；`--` 之后的一律算脚本参数"
+            );
+            println!(
+                "退出码：`fn main() -> int` 的返回值，或 `std.process.exit(n)`；运行时错误给 1"
+            );
             ExitCode::SUCCESS
+        }
+        Some(cmd) => {
+            eprintln!(
+                "rua: 未知子命令 `{cmd}`（可用：check / parse / run / export / disasm / bench，`--help` 看用法）"
+            );
+            ExitCode::from(2)
         }
     }
 }
@@ -86,6 +93,12 @@ struct Invocation {
     jit: bool,
     /// `--out`：`export` 的落盘路径。缺省是输入同名的 `.ruab`。
     out: Option<String>,
+    /// `run` 里脚本路径之后的参数，原样交给脚本（`std.env.args()`，ADR-083）。
+    ///
+    /// 只有 `run` 收：`check` / `disasm` / `export` 是"处理一个文件"的命令，
+    /// 多给参数是打错字，报错比默默忽略好。`--` 之后的一律算脚本参数，
+    /// 这样脚本自己想读 `--jit` 这类名字也不会被 CLI 抢走。
+    script_args: Vec<String>,
 }
 
 fn parse_args(cmd: &str, args: &[String]) -> Option<Invocation> {
@@ -97,9 +110,15 @@ fn parse_args(cmd: &str, args: &[String]) -> Option<Invocation> {
     let mut profile = false;
     let mut jit = false;
     let mut out: Option<String> = None;
+    let mut script_args: Vec<String> = Vec::new();
     let mut i = 0;
     while i < args.len() {
         match args[i].as_str() {
+            // `--` 之后全部是脚本参数：脚本可能正好有个参数叫 `--jit`
+            "--" => {
+                script_args.extend(args[i + 1..].iter().cloned());
+                break;
+            }
             "--stub" => {
                 i += 1;
                 match args.get(i) {
@@ -126,6 +145,8 @@ fn parse_args(cmd: &str, args: &[String]) -> Option<Invocation> {
                 }
             }
             other if path.is_none() => path = Some(other.to_string()),
+            // `run` 的多余位置参数是**给脚本的**，不是打错字
+            other if cmd == "run" => script_args.push(other.to_string()),
             other => {
                 eprintln!("rua {cmd}: 多余的参数 `{other}`");
                 return None;
@@ -151,6 +172,7 @@ fn parse_args(cmd: &str, args: &[String]) -> Option<Invocation> {
         profile,
         jit,
         out,
+        script_args,
     })
 }
 
@@ -614,8 +636,16 @@ fn run(args: &[String]) -> ExitCode {
     // 函数名带模块前缀：`main.rua` 的入口是 `main::main`。
     // 镜像也走这一条：`Unit::name` 就是编译时的入口模块名，产物不额外记。
     let entry_fn = format!("{}::main", unit.name);
-    match vm.call(&unit, &entry_fn) {
-        Ok(_) => {
+    // 脚本参数要在这里交底（ADR-083）：VM 不自己读 `std::env::args` ——
+    // 它看到的是 `rua run a.rua x y` 全部，分不出哪段是自己的。
+    vm.set_args(inv.script_args.clone());
+    let out = vm.call(&unit, &entry_fn);
+    // `process.exit(n)` 会把 `call` 折成 `Ok`，所以这里先看退出码。
+    if let Some(code) = vm.exit_code() {
+        return ExitCode::from(code.clamp(0, 255) as u8);
+    }
+    match out {
+        Ok(v) => {
             if inv.profile {
                 print_op_stats(&vm);
                 print_profile(&unit, &vm);
@@ -624,11 +654,31 @@ fn run(args: &[String]) -> ExitCode {
             if inv.jit {
                 print_jit_stats(&vm);
             }
-            ExitCode::SUCCESS
+            // `fn main() -> int` 的返回值就是退出码（ADR-083）：这是 shell
+            // 里唯一能表达"成功/失败"的通道，不给它等于把脚本锁在演示里。
+            ExitCode::from(exit_code_of(&v))
         }
         Err(e) => {
             eprintln!("运行时错误：{e}");
             ExitCode::FAILURE
+        }
+    }
+}
+
+/// `main` 的返回值 → 进程退出码。
+///
+/// 只认 `int`（`None` 当 0，其余类型当 0 并留一句提示）：`fn main() -> int`
+/// 是文档里唯一推荐的签名，别的写法不该悄悄改变退出状态。
+fn exit_code_of(v: &rua::Value) -> u8 {
+    match v {
+        rua::Value::None => 0,
+        rua::Value::Int(i) => (*i).clamp(0, 255) as u8,
+        other => {
+            eprintln!(
+                "rua: `main` 返回了 {:?}，只有 `int` 会当退出码（当 0 处理）",
+                other.kind()
+            );
+            0
         }
     }
 }
@@ -774,6 +824,7 @@ fn bench(args: &[String]) -> ExitCode {
         profile,
         jit,
         out: None,
+        script_args: Vec::new(),
     };
     let Some(unit) = build(&inv) else {
         return ExitCode::FAILURE;

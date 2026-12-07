@@ -40,6 +40,19 @@ pub fn exists(path: string) -> bool { __std_io_exists(path) }
 
 pub fn list_dir(path: string) -> array<string> { __std_io_list_dir(path) }
 
+// ── 标准输入（ADR-083）──────────────────────────────────────────
+//
+// `rua run a.rua < input.csv`、`cat x | rua run a.rua`，以及交互式逐行读。
+// 这两个也挂在 `io` 下面：它们碰的是"本进程之外的输入"，和读写文件同一类
+// 授权，宿主关掉 `io` 就不该还能从管道偷数据。
+
+/// 一口气读到底（读完即 EOF）。管道断了或输入不是 UTF-8 就抛错。
+pub fn read_all() -> string { return __std_io_read_all(); }
+
+/// 读一行（含行尾 `\n` 或 `\r\n`，已去掉）。到底给 `None`：
+/// `while let line = io::read_line() { … }` 是它的常规写法。
+pub fn read_line() -> string? { return __std_io_read_line(); }
+
 // ── 破坏性操作（ADR-081）────────────────────────────────────────
 //
 // 三个都**失败即抛错**：写不进去、删不掉、改不了名，脚本都补救不了，

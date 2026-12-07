@@ -198,6 +198,18 @@ pub struct Vm {
     /// 而不是一个借来的 `&Unit`（借的那个在 `run` 返回时就没了）。
     unit: Option<Arc<Unit>>,
 
+    /// 脚本能看见的命令行参数（`std.env.args()`，ADR-083）。
+    ///
+    /// **由宿主塞进来，VM 不自己读 `std::env::args`**：`rua run a.rua x y` 里
+    /// 的 `x y` 是给脚本的，而 `std::env::args` 看到的是 `rua run a.rua x y`
+    /// 全部 —— VM 分不出哪段是自己的。AOT 产物则反过来，整条 argv 都是脚本的。
+    args: Vec<String>,
+    /// `std.process.exit(n)` 记下的退出码（ADR-083）。
+    ///
+    /// 不直接 `std::process::exit`：宿主里嵌一个 VM，库不该替宿主杀进程。
+    /// `exit` 只把码放下、把这个调用栈展开掉，`Vm::call` 看到它就当正常结束。
+    exit_code: Option<i32>,
+
     // ── GC（M3：标记-清除）──
     /// 上次回收之后又分配了多少个对象。
     alloc_since_gc: usize,
@@ -333,6 +345,8 @@ impl Vm {
         coros: Vec::new(),
             owner: crate::handle::next_owner(),
             unit: None,
+            args: Vec::new(),
+            exit_code: None,
             alloc_since_gc: 0,
             gc_threshold: DEFAULT_GC_THRESHOLD,
             gc_runs: 0,
@@ -463,6 +477,37 @@ impl Vm {
     /// 本 `Vm` 的产物（宿主没交底就是 `None`）。
     pub fn unit_arc(&self) -> Option<Arc<Unit>> {
         self.unit.clone()
+    }
+
+    /// 告诉脚本"它的命令行参数是什么"（ADR-083）。
+    ///
+    /// 必须在 `Vm::call` 之前调；`std.env.args()` 读的就是这里。
+    pub fn set_args(&mut self, args: Vec<String>) {
+        self.args = args;
+    }
+
+    /// 脚本能看见的参数（不含 `rua run` 和脚本路径本身）。
+    pub fn argv(&self) -> &[String] {
+        &self.args
+    }
+
+    /// `std.process.exit(n)` 请求的退出码，没调过就是 `None`（ADR-083）。
+    ///
+    /// `Vm::call` 见到它会把"提前退出"折算成正常返回，所以宿主**只看这个**：
+    /// 有没有码、码是多少。CLI 把它交给 `ExitCode`，嵌入宿主可以照自己的
+    /// 策略处理（记日志、拒绝、转成异常……）。
+    pub fn exit_code(&self) -> Option<i32> {
+        self.exit_code
+    }
+
+    /// 清掉退出码，让同一个 `Vm` 能接着跑下一段（AOT 的时间回放要用）。
+    pub fn clear_exit_code(&mut self) {
+        self.exit_code = None;
+    }
+
+    /// 把 `std.process.exit` 的效果记下来：只落一个码，不杀进程。
+    pub fn request_exit(&mut self, code: i32) {
+        self.exit_code = Some(code);
     }
 
     /// 往这个 `Vm` 的输出通道写一行（不带换行符）。
@@ -855,7 +900,18 @@ impl Vm {
                 Span::empty(),
             )
         })?;
-        self.run(unit, idx, Vec::new())
+        // 上一轮留下的码不能带进来：否则本轮任何一个运行时错误都会被下面
+        // 那句"提前退出"折成 `Ok`，把真错误吃掉。宿主读码要在 `call` 之后
+        // 立刻读（CLI 与 AOT 都是这么用的）。
+        self.exit_code = None;
+        let r = self.run(unit, idx, Vec::new());
+        // `std.process.exit(n)` 是**提前正常结束**，不是错误（ADR-083）。
+        // 它沿途以错误的形式展开，只是为了让所有帧一次退干净 —— 到这儿
+        // 把它折回 `Ok`：用户看到的不该是"运行时错误"，而是一个退出码。
+        if self.exit_code.is_some() && r.is_err() {
+            return Ok(Value::None);
+        }
+        r
     }
 
     /// 探一次 `await`：有值就 `Ready`，没好就 `Blocked`（**不是错误**）。
