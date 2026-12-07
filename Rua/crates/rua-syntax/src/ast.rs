@@ -164,6 +164,12 @@ pub struct UseDecl {
     pub items: Option<Vec<UseItem>>,
     /// `use a::Shape as S;`
     pub alias: Option<String>,
+    /// `use self::*;` / `use super::*;` / `use crate::*;` —— 把祖先模块的名字显式引入。
+    ///
+    /// 只允许**向上**看（`self` / `super` / `crate`）：祖先的项本来就在作用域里，
+    /// 写它是把"我用了父模块的 X"这件事写出来；横向的 `use a::*` 仍然拒绝，
+    /// 那才是"名字从哪来不可追"（ADR-078 补遗）。
+    pub glob: bool,
     pub span: Span,
 }
 

@@ -68,7 +68,7 @@ ModuleNode {
 | `use crate::a::f;` | 显式从 crate 根 |
 | `use self::f;` | 当前模块 |
 | `use super::f;` | 父模块；`super::super::f` 逐级 |
-| `use super::*;` | **本版不做**（需要名字集合并入，与"按路径精确查找"是两套语义） |
+| `use super::*;` | 父模块的名字（**后补的**，见「补遗」；第一版留白） |
 
 `crate` / `super` 作为路径首段是**上下文关键字**（不是保留字）：只有在 `use` / 路径的首段位置才有特殊含义。
 `self` 已是关键字，复用它。
@@ -90,8 +90,8 @@ ModuleNode {
 - `pub` 的项：所有模块可见。
 - 无 `pub` 的项：**当前模块 + 它的后代**可见（子能看父的私有，父看不到子的私有）。
 - `pub mod a` / 无 `pub` 的 `mod a`：控制"这个子模块本身能不能被外部路径穿过"。
-  本版只做"模块节点始终可达，项的可见性按上一条"—— 路径可达性检查留到需要时再加，
-  因为现在的模块表是扁平的，做完项的可见性链已经能挡住实质问题。
+  第一版只做项级可见性，**路径可达性在同日的补遗里补齐**（见「补遗 · `pub mod`」），
+  判定是逐段生效的：`pub mod c` 挂在私有 `mod b` 下面不可达。
 
 判定从"两个模块是否相等"改成"沿 `parent` 链上溯"：`def_module` 是 `use` 方自身或它的祖先 → 可见。
 
@@ -162,17 +162,70 @@ ModuleNode {
 | P4 | 可见性沿祖先链；`pub` 在 mod 内生效 | **变**（收紧） |
 | P5 | 全限定名基准改模块树路径 | **变**（符号名变，需重导出 `.ruab`） |
 
-## 没做的（明确留白，不是遗漏）
+## 补遗（同日）：`super::*` 与 `pub mod`
 
-- `super::*` / `self::*` 这类"导入整个模块"的花括号形态：需要名字集合并入，
-  与现在"按路径精确查找"是两套语义，等有真实需求再加。
-- `pub mod` 的**路径可达性**：现在只做项级可见性，模块节点本身始终可穿过。
-  挡得住实质问题（私有项拿不到），漏的是"外部能写 `a::b::f` 绕过 `pub mod`"。
+第一版把这两件事留成空白，当天补上（留白不是遗漏，见文末）。
+
+### `use self::*;` / `use super::*;` / `use crate::*;`
+
+通配只向**上**看：`self` / `super`（可叠加，`super::super::*`）/ `crate`。
+横向的 `use a::*;` 仍然拒绝 —— 它才是"名字从哪来不可追"；祖先的项本来就在作用域里
+（子可见父私有），写出来是把依赖写明。
+
+三件事，一件都不能少：
+
+1. **项**：目标模块的项登记进 `Symbols.imports`（`glob: true`）。分析侧祖先已裸名可见，
+   这条主要为 emit 的短名表和"声明依赖"；
+2. **子模块名**：目标模块的**直接**子模块绑成别名 —— `use super::*;` 之后 `c::f()`
+   要能落到 `a.c::f`（分析走 `expand_module_alias`，emit 走 `aliases`）；
+3. **子树**：分析时把目标模块的整棵子树（pub 的）并进本模块的外部表，否则
+   `c::four()` 里的 `four` 查不到。
+
+通配是**填空**语义（`Import.glob`）：只补本模块没有的名字，撞上已有声明不报错也不覆盖。
+`use self::*;` 因此是"合法的空操作" —— 不加这条，它会把自己每个项都报一遍冲突。
+
+顺带修掉的两处（都是这条规则暴露出来的真 bug）：
+
+- **emit 看不见祖先的裸名**：子模块裸调父模块的**私有**函数，分析通过、编译报
+  "未知函数"。`visible` 表补上祖先链。
+- **祖先的子树不可见**：`a/b.rua` 写 `super::c::f`（c 是 a 的另一个子模块，没 `pub`）
+  解析不到。祖先链现在除了导出祖先自己的项，也导出祖先的兄弟子树（只 pub）。
+  这是"子可见父私有"的一半，之前漏了。
+
+### `pub mod`：路径可达性
+
+```
+a.rua      mod b;        // 私有
+main.rua   use a::b;     // → error: 模块 `a.b` 是私有的（`mod b` 没有 `pub`）
+```
+
+判定函数 `module_visible(x, from)`：
+
+- 自己与祖先永远可见（你就住在里面）；
+- 否则看声明它的那层 `P`：`P == from` 或 `P` 是 `from` 的祖先 → 可见
+  （`mod b` 的私有只在 `a` 的子树内）；
+- 否则必须自己带 `pub`，再递归问 `P` 可不可见。
+
+所以 `pub mod c` 挂在私有 `mod b` 下面**不**可达 —— 逐段生效，和 Rust 一致。
+
+落地点两处：
+
+- `ExternalSymbols.modules` 只放**可见**的模块，否则单独记进 `private_modules`。
+  `use` 解析因此能说"是私有的"而不是"没有这个名字"（两种错因，改法不同）；
+- `export_subtree` 合并依赖的导出面时按 `module_visible` 过滤 —— 私有模块的项根本
+  不进外部表，表达式里偷写 `a::b::f` 也调不到。
+
+用 `use` 顺带发现、没人声明过的文件模块算 `pub`：没有声明就没有"私有"的出处。
+先被 `use` 加载、父文件里后来才写 `mod a;` 时**认下声明**（补 `parent` / `is_pub`），
+不报"定义了两遍"—— 只有两处声明才算真的重复。
+
+## 仍然没做的
+
 - 入口文件名固定为 `main`（`crate` 根）。将来有包时 `crate` 收紧为包根。
 
 ## 测试
 
-`crates/rua/tests/modules.rs`（模块图语义，9 条）：
+`crates/rua/tests/modules.rs`（模块图语义，17 条）：
 
 | 测试 | 钉住什么 |
 | --- | --- |
@@ -185,6 +238,14 @@ ModuleNode {
 | `mod_decl_nests_file_paths` | `mod b;` 在 `a.rua` 里 → `a/b.rua` |
 | `qualified_name_follows_the_module_tree` | 全限定名 `a::b::deep`（不再是 `a.b::deep`） |
 | `mod_decl_missing_file_is_reported` | `mod b;` 缺文件时诊断指名期望文件 |
+| `super_glob_brings_sibling_module` | `use super::*;` 后 `c::four()` 落到 `a.c::four` |
+| `self_glob_is_accepted_and_does_not_shadow` | `use self::*;` 不和自己打架 |
+| `glob_on_plain_module_is_rejected` | `use a::*;` 仍被拒 |
+| `child_calls_parent_private_fn_by_bare_name` | 子模块裸调父私有（emit 的回归） |
+| `child_sees_parent_sibling_module` | `super::c::f`（祖先子树可见） |
+| `private_mod_is_not_reachable_from_outside` | 私有模块报"是私有的" |
+| `pub_mod_is_reachable_from_outside` | `pub mod b;` 放行 |
+| `pub_mod_needs_every_segment_public` | `pub mod` 逐段生效 |
 
 `crates/rua/tests/e2e.rs` 里 4 条按旧禁令写的测试已改写（`mod_decl_loads_the_file`、
 `inline_mod_pub_fn_is_exported`、`inline_mod_pub_mod_compiles`，
@@ -196,11 +257,13 @@ ModuleNode {
 - 全限定名变化影响：`Unit.symbols`、`by_module` 键、诊断里的名字、`.ruab` 符号表、热重载缓存键。
   所有这些都是"名字字符串"，形状不变，所以 codegen 一行不用改 —— 只换拼名字的基准。
 - `mod` 里的私有项对同文件其他位置不再可见（这是修正，不是回归）。
-- 测试要新增约 25 条：`mod` 内 `use` / `pub` / 嵌套 / 同名冲突 / `crate` / `self` / `super` / 诊断路径。
+- 可见性判定是 O(深度)：每次跨模块引用都要沿 `parent` 链走，模块深度个位数，不值得缓存。
+- 测试：`modules.rs` 17 条（含补遗的 8 条）+ e2e 改写 4 条。
 
 ## 推翻条件
 
 - 如果将来引入"跨包依赖"，`crate` 需要区分"本包根"与"依赖包名"，
   届时 `crate::` 语义收紧为包根，本 ADR 的寻址表不变。
-- 如果 `super::*` 或路径可达性（`pub mod` 链）成为真实需求，在 P4 之上加一层，
-  不需要回退本 ADR。
+- 如果要开放 `use a::*;`（横向通配），得先有一套"名字集合"的表示 —— 现在的
+  `Import` 是逐名字登记的，横向通配会让"这个名字从哪来"彻底不可追，那才是本 ADR
+  拒绝它的理由。

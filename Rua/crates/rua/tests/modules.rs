@@ -178,3 +178,114 @@ fn mod_decl_missing_file_is_reported() {
     let errs = errors(&g);
     assert!(errs.iter().any(|e| e.contains("a.rua")), "{errs:?}");
 }
+
+// ------------------------------------------------------------ 通配与 `pub mod`（补遗）
+
+/// `use super::*;`：父模块以下的子模块名进作用域，`c::f()` 落到 `a.c::f`。
+#[test]
+fn super_glob_brings_sibling_module() {
+    let files: &[(&str, &str)] = &[
+        ("main", "mod a;\nfn main() -> int { a::f() }\n"),
+        (
+            "a",
+            "mod b;\nmod c { pub fn four() -> int { 4 } }\npub fn f() -> int { b::g() }\n",
+        ),
+        ("a.b", "use super::*;\npub fn g() -> int { c::four() }\n"),
+    ];
+    assert_eq!(run_int(files), 4);
+}
+
+/// `use self::*;` 合法：它只填空，不和自己已有的名字打架。
+#[test]
+fn self_glob_is_accepted_and_does_not_shadow() {
+    let src = "\
+mod a {
+    use self::*;
+    pub fn f() -> int { 6 }
+}
+fn main() -> int { a::f() }
+";
+    assert_eq!(run_int(&main_only(src)), 6);
+}
+
+/// 通配只向祖先看；`use a::*;` 仍然被拒。
+#[test]
+fn glob_on_plain_module_is_rejected() {
+    let g = graph_of(
+        "main",
+        &[("main", "mod a;\nuse a::*;\nfn main() -> int { 0 }\n"), ("a", "pub fn f() -> int { 1 }\n")],
+    );
+    assert!(
+        errors(&g).iter().any(|e| e.contains("只支持 `use self::*")),
+        "{:?}",
+        errors(&g)
+    );
+}
+
+/// 子模块裸名就能调父模块的私有函数（`pub` 只管跨出去，不管往里）。
+#[test]
+fn child_calls_parent_private_fn_by_bare_name() {
+    let files: &[(&str, &str)] = &[
+        ("main", "mod a;\nfn main() -> int { a::f() }\n"),
+        ("a", "mod b;\nfn helper() -> int { 7 }\npub fn f() -> int { b::g() }\n"),
+        ("a.b", "pub fn g() -> int { helper() }\n"),
+    ];
+    assert_eq!(run_int(files), 7);
+}
+
+/// 子模块能走 `super::` 到父模块的**兄弟**子模块（`a.b` → `a.c`）。
+#[test]
+fn child_sees_parent_sibling_module() {
+    let files: &[(&str, &str)] = &[
+        ("main", "mod a;\nfn main() -> int { a::f() }\n"),
+        (
+            "a",
+            "mod b;\nmod c { pub fn four() -> int { 4 } }\npub fn f() -> int { b::g() }\n",
+        ),
+        ("a.b", "pub fn g() -> int { super::c::four() }\n"),
+    ];
+    assert_eq!(run_int(files), 4);
+}
+
+/// `mod b`（没有 `pub`）对外不可见：`use a::b;` 报"是私有的"，不是"没有"。
+#[test]
+fn private_mod_is_not_reachable_from_outside() {
+    let files: &[(&str, &str)] = &[
+        ("main", "mod a;\nuse a::b;\nfn main() -> int { 0 }\n"),
+        ("a", "mod b;\npub fn f() -> int { 1 }\n"),
+        ("a.b", "pub fn g() -> int { 2 }\n"),
+    ];
+    let g = graph_of("main", files);
+    let errs = errors(&g);
+    assert!(
+        errs.iter().any(|e| e.contains("`a.b` 是私有的")),
+        "{errs:?}"
+    );
+}
+
+/// 改成 `pub mod b;` 之后同一段代码通过。
+#[test]
+fn pub_mod_is_reachable_from_outside() {
+    let files: &[(&str, &str)] = &[
+        ("main", "mod a;\nuse a::b;\nfn main() -> int { b::g() }\n"),
+        ("a", "pub mod b;\npub fn f() -> int { 1 }\n"),
+        ("a.b", "pub fn g() -> int { 2 }\n"),
+    ];
+    assert_eq!(run_int(files), 2);
+}
+
+/// `pub mod` 是逐段生效的：中间那段私有，后面再 `pub` 也过不去。
+#[test]
+fn pub_mod_needs_every_segment_public() {
+    let files: &[(&str, &str)] = &[
+        ("main", "mod a;\nuse a::b::c;\nfn main() -> int { 0 }\n"),
+        ("a", "mod b;\npub fn f() -> int { 1 }\n"),
+        ("a.b", "pub mod c;\n"),
+        ("a.b.c", "pub fn g() -> int { 3 }\n"),
+    ];
+    let errs = errors(&graph_of("main", files));
+    assert!(
+        errs.iter().any(|e| e.contains("`a.b` 是私有的")),
+        "{errs:?}"
+    );
+}

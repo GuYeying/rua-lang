@@ -558,6 +558,18 @@ pub fn compile_graph_with(
                 visible.insert(name.clone(), idx);
             }
         }
+        // 祖先链：子模块裸名就能调父模块（及祖先）的函数，私有也算 ——
+        // "无 `pub` = 当前模块 + 后代可见"（ADR-078）。本模块自己的名字优先。
+        let mut up = job.module.parent;
+        while let Some(pi) = up {
+            let ancestor = &graph.modules[pi];
+            for name in ancestor.symbols.functions.keys() {
+                if let Some(&idx) = by_module.get(&(ancestor.logical.clone(), name.clone())) {
+                    visible.entry(name.clone()).or_insert(idx);
+                }
+            }
+            up = ancestor.parent;
+        }
         for imp in &job.module.symbols.imports {
             if imp.binds_module {
                 continue; // `use a;` 只绑模块名，裸名不可用
@@ -566,7 +578,12 @@ pub fn compile_graph_with(
             let from = imp.module.join(".");
             for (local, orig) in &imp.names {
                 if let Some(&idx) = by_module.get(&(from.clone(), orig.clone())) {
-                    visible.insert(local.clone(), idx);
+                    if imp.glob {
+                        // `use super::*;` 只填空：本模块自己的名字与祖先链优先
+                        visible.entry(local.clone()).or_insert(idx);
+                    } else {
+                        visible.insert(local.clone(), idx);
+                    }
                 }
             }
         }
@@ -578,7 +595,13 @@ pub fn compile_graph_with(
             if imp.binds_module
                 && let Some(last) = imp.module.last()
             {
-                aliases.insert(last.clone(), imp.module.join("."));
+                if imp.glob {
+                    aliases
+                        .entry(last.clone())
+                        .or_insert_with(|| imp.module.join("."));
+                } else {
+                    aliases.insert(last.clone(), imp.module.join("."));
+                }
             }
         }
 

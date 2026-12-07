@@ -395,6 +395,11 @@ pub struct Import {
     pub names: Vec<(String, String)>,
     /// `use a;` —— 绑定的是模块名本身，模块里的符号**不会**进作用域。
     pub binds_module: bool,
+    /// 来自 `use ...::*;`（ADR-078 补遗）。
+    ///
+    /// 通配是**填空**语义：只补本模块没有的名字，撞上已有声明（或另一条 `use`）
+    /// 不报错也不覆盖 —— 否则 `use self::*;` 会把自己每个项都报一遍冲突。
+    pub glob: bool,
     pub span: Span,
 }
 
@@ -443,8 +448,14 @@ pub struct ExternalSymbols {
     /// 可见性：在里面的是 prelude（预先加载好的声明），不在里面的必须被 `use` 引入。
     pub prelude: HashSet<String>,
     /// 已加载模块的逻辑名（`game.entity`）。`use` 的名字解析要靠它判断
-    /// "这一段是模块还是项"。
+    /// "这一段是模块还是项"。**只放从当前模块看得见的那些**（`pub mod` 链，
+    /// ADR-078 补遗）。
     pub modules: HashSet<String>,
+    /// 存在、但从当前模块**穿不过去**的模块（`mod b` 没写 `pub`）。
+    ///
+    /// 分开记是为了诊断能说"`a.b` 是私有的"而不是"没有 `a.b`" ——
+    /// 一个是漏了 `pub`，一个是写错了名字，改法完全不同。
+    pub private_modules: HashSet<String>,
     /// 入口模块的逻辑名（`main`）。`crate::` / `self::` / `super::` 的路径
     /// 归一化要用它把"根模块"与"crate 根作用域"对应起来（ADR-078）。
     pub root: String,
@@ -818,6 +829,11 @@ impl Analyzer<'_> {
         if self.external.modules.contains(&full) {
             return (segs(&full), Vec::new(), true);
         }
+        // 存在但穿不过去（`mod b` 没写 `pub`）：仍按模块返回，让
+        // `check_module_reachable` 报"是私有的"而不是"模块里没这个名字"。
+        if self.external.private_modules.contains(&full) {
+            return (segs(&full), Vec::new(), true);
+        }
 
         // 叶子是项：模块部分是"去掉最后一段"，没有最后一段就取基线/根
         let module = if rest.len() > 1 {
@@ -831,6 +847,90 @@ impl Analyzer<'_> {
         let leaf = rest.last().cloned().unwrap_or_default();
         let bound = u.alias.clone().unwrap_or_else(|| leaf.clone());
         (segs(&module), vec![(bound, leaf)], false)
+    }
+
+    /// `use self::*;` / `use super::*;` / `use crate::*;`（ADR-078 补遗）。
+    ///
+    /// 祖先的项本来就已经裸名可见（子可见父私有），所以这条**不是**为了导名字，
+    /// 是为了另外两件事：
+    ///
+    /// 1. 把那个模块的**子树**并进来 —— `use super::*;` 之后写 `c::f()` 要能落到
+    ///    `a.c::f`（子树由 `graph` 在合并外部表时负责，这里只管登记依赖）；
+    /// 2. 子模块名本身绑成别名 —— 有了 `c → a.c` 这条，"`c::f` 里的 `c` 是模块"
+    ///    才成立（emit 的 `aliases` 也用同一份）。
+    fn collect_glob(&mut self, u: &rua_syntax::ast::UseDecl) {
+        let root = self.external.root.as_str();
+        let (base, _) = crate::types::split_module_prefix(&u.path, self.logical, root);
+        let logical = if base.is_empty() {
+            root.to_string()
+        } else {
+            base
+        };
+
+        let mut names: Vec<(String, String)> = Vec::new();
+        if let Some(face) = self.external.exports.get(&logical) {
+            for n in face.names.iter().chain(face.private.iter()) {
+                names.push((n.clone(), n.clone()));
+            }
+        }
+        names.sort();
+        names.dedup();
+        self.symbols.imports.push(Import {
+            module: logical.split('.').map(String::from).collect(),
+            names,
+            binds_module: false,
+            glob: true,
+            span: u.span,
+        });
+
+        let depth = logical.split('.').count();
+        let mut kids: Vec<String> = self
+            .external
+            .modules
+            .iter()
+            .filter(|m| {
+                if logical == root {
+                    // 根模块的子模块直接挂在 crate 根下（`a`，不是 `main.a`）
+                    !m.contains('.')
+                } else {
+                    m.starts_with(&format!("{logical}.")) && m.split('.').count() == depth + 1
+                }
+            })
+            .cloned()
+            .collect();
+        kids.sort();
+        for k in kids {
+            self.symbols.imports.push(Import {
+                module: k.split('.').map(String::from).collect(),
+                names: Vec::new(),
+                binds_module: true,
+                glob: true,
+                span: u.span,
+            });
+        }
+    }
+
+    /// 这条 `use` 路径上的每一段模块都"穿得过去"吗（`pub mod` 链，ADR-078 补遗）。
+    ///
+    /// `mod b` 没写 `pub` 时 `a.b` 只在 `a` 的子树里可见；外面 `use a::b::f;`
+    /// 要报"模块私有"而不是"模块里没有 f" —— 一个补 `pub`，一个改拼写。
+    fn check_module_reachable(&mut self, u: &rua_syntax::ast::UseDecl, module: &[String]) -> bool {
+        let mut prefix = String::new();
+        for (i, s) in module.iter().enumerate() {
+            if i > 0 {
+                prefix.push('.');
+            }
+            prefix.push_str(s);
+            if self.external.private_modules.contains(&prefix) {
+                self.error_note(
+                    format!("模块 `{prefix}` 是私有的（`mod {s}` 没有 `pub`）"),
+                    u.span,
+                    "要跨模块使用它，把声明改成 `pub mod`",
+                );
+                return false;
+            }
+        }
+        true
     }
 
     /// `use` 处就把问题说清：名字不存在，还是存在但私有。
@@ -878,6 +978,9 @@ impl Analyzer<'_> {
         let mut seen: HashMap<String, Span> = HashMap::new();
         let mut out: Vec<(String, Span, &'static str)> = Vec::new();
         for imp in &self.symbols.imports {
+            if imp.glob {
+                continue; // 通配是填空，不抢已有名字（见 `Import::glob`）
+            }
             for (local, _) in &imp.names {
                 if let Some(kind) = self.local_kind(local) {
                     out.push((local.clone(), imp.span, kind));
@@ -927,12 +1030,20 @@ impl Analyzer<'_> {
         for item in &module.items {
             match item {
                 Item::Use(u) => {
+                    if u.glob {
+                        self.collect_glob(u);
+                        continue;
+                    }
                     let (module, names, binds_module) = self.resolve_use(u);
+                    if !self.check_module_reachable(u, &module) {
+                        continue;
+                    }
                     self.check_use_exists(u, &module, &names);
                     self.symbols.imports.push(Import {
                         module,
                         names,
                         binds_module,
+                        glob: false,
                         span: u.span,
                     });
                 }

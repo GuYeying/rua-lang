@@ -27,7 +27,11 @@ fn items(list: &mut [Item], logical: &str, root: &str) {
 
 fn item(it: &mut Item, logical: &str, root: &str) {
     match it {
-        Item::Use(u) => segs(&mut u.path, logical, root),
+        // `use super::*;` 的 `path` **只是那个前缀**，它指向哪个模块要由
+        // "谁在用它"决定，所以留到分析阶段再折（`Analyzer::collect_glob`）。
+        // 折成绝对路径会丢掉"这是相对谁说的"这条信息。
+        Item::Use(u) if !u.glob => segs(&mut u.path, logical, root),
+        Item::Use(_) => {}
         Item::Fn(f) => fn_decl(f, logical, root),
         Item::Struct(s) => {
             for f in &mut s.fields {

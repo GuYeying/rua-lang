@@ -337,6 +337,7 @@ impl<'a> Parser<'a> {
         let (first, _) = self.expect_ident("use 路径")?;
         let mut path = vec![first];
         let mut items: Option<Vec<UseItem>> = None;
+        let mut glob = false;
 
         loop {
             if !self.at_punct(P::PathSep) {
@@ -351,10 +352,20 @@ impl<'a> Parser<'a> {
             if self.at_punct(P::Star) {
                 let sp = self.span();
                 self.bump();
-                self.err(
-                    "不支持 `use ...::*`：逐个列出要引入的项，或 `use 模块;` 后写全限定名",
-                    sp,
-                );
+                glob = true;
+                // 通配只向"上"看：`self::*` / `crate::*` / `super::*`（`super` 可以叠加）。
+                // 横向的 `use a::*` 与"显式可见性"冲突（名字从哪来看不出来），
+                // 而祖先的项本来就在作用域里 —— 写出来只是把依赖写明（ADR-078 补遗）。
+                let upward = path.iter().all(|s| s == "super")
+                    || matches!(path.as_slice(), [w] if w == "self" || w == "crate");
+                if !upward {
+                    self.err(
+                        "只支持 `use self::*;` / `use super::*;` / `use crate::*;` —— \
+                         通配只向祖先看；要引入别的模块的项就逐个列出",
+                        sp,
+                    );
+                    glob = false;
+                }
                 break;
             }
             let (seg, _) = self.expect_ident("use 路径")?;
@@ -380,6 +391,7 @@ impl<'a> Parser<'a> {
             path,
             items,
             alias,
+            glob,
             span: start.to(self.prev_span()),
         })
     }

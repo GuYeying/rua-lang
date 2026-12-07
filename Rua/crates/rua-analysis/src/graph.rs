@@ -39,6 +39,17 @@ pub struct LoadedModule {
     /// 这份"包含关系"不能由名字推出来：`a.b` 既可能是 `a.rua` 里的 `mod b`，
     /// 也可能来自 `a/b.rua` —— 前者父是 `a`，后者父是"根"（`None`）。
     pub parent: Option<usize>,
+    /// 这个模块自己是不是 `pub mod`（ADR-078 补遗）。
+    ///
+    /// `false` 时它只在"声明它的那层模块的子树内"可见 —— 外面写 `a::b::f`
+    /// 会被当成"模块 `a.b` 是私有的"。用 `use` 顺带发现的文件模块算 `true`：
+    /// 没人声明过它，就没有"私有"的出处。
+    pub is_pub: bool,
+    /// 是不是由 `mod a` / `mod a;` **显式声明**的。
+    ///
+    /// 区分"先被 `use` 顺带加载、父文件里又写了 `mod a;`"这种情况：那时要
+    /// 认下声明（补 `parent` / `is_pub`），而不是报"定义了两遍"。
+    pub declared: bool,
     pub module: Module,
     pub symbols: Symbols,
     /// 表达式级类型标注（JIT 元数据来源）
@@ -232,6 +243,8 @@ struct UseSpec {
     path: Vec<String>,
     /// 花括号形态：`use a::b::{ X }` 的 `path` 必然是模块。
     brace: bool,
+    /// `use super::*;` 这类"把祖先模块整个拉进来"（ADR-078 补遗）。
+    glob: bool,
     span: Span,
 }
 
@@ -324,6 +337,7 @@ impl Loader<'_> {
                 Item::Use(u) => Some(UseSpec {
                     path: u.path.clone(),
                     brace: u.items.is_some(),
+                    glob: u.glob,
                     span: u.span,
                 }),
                 _ => None,
@@ -344,6 +358,7 @@ impl Loader<'_> {
     }
 
     /// 登记一个模块节点（文件模块与内联模块共用这条路径）。
+    #[allow(clippy::too_many_arguments)]
     fn push_module(
         &mut self,
         logical: String,
@@ -352,6 +367,8 @@ impl Loader<'_> {
         file: String,
         inline: bool,
         parent: Option<usize>,
+        is_pub: bool,
+        declared: bool,
         diagnostics: Vec<Diagnostic>,
     ) -> usize {
         let t = std::time::Instant::now();
@@ -365,6 +382,8 @@ impl Loader<'_> {
             file,
             inline,
             parent,
+            is_pub,
+            declared,
             module,
             symbols,
             types: TypeTable::default(),
@@ -372,6 +391,39 @@ impl Loader<'_> {
         });
         self.index.insert(logical, idx);
         idx
+    }
+
+    /// 模块 `x` 从模块 `from` 里看是不是可见（`pub mod` 链，ADR-078 补遗）。
+    ///
+    /// 三条：
+    /// * 自己与祖先永远可见 —— 你就住在里面；
+    /// * 声明它的那层 `P` 是 `from` 或 `from` 的祖先 → 可见（`mod b` 的私有
+    ///   只在 `a` 的子树内，`a` 的子树包含 `a` 自己也包含 `a.b`）；
+    /// * 其余情况必须自己带 `pub`，再往上递归问 `P` 可不可见。
+    fn module_visible(&self, x: usize, from: usize) -> bool {
+        if x == from || self.is_ancestor(x, from) {
+            return true;
+        }
+        let Some(p) = self.modules[x].parent else {
+            return true; // 根模块
+        };
+        if self.modules[x].is_pub {
+            self.module_visible(p, from)
+        } else {
+            p == from || self.is_ancestor(p, from)
+        }
+    }
+
+    /// `x` 是不是 `m` 的祖先（不含 `m` 自己）。
+    fn is_ancestor(&self, x: usize, m: usize) -> bool {
+        let mut p = self.modules[m].parent;
+        while let Some(pi) = p {
+            if pi == x {
+                return true;
+            }
+            p = self.modules[pi].parent;
+        }
+        false
     }
 
     /// 拓扑序：被依赖的模块排在依赖它的模块前面。
@@ -415,21 +467,34 @@ impl Loader<'_> {
 
         // 先把声明搬出来，避免边遍历边改 AST。父模块保留 `Item::Mod` 节点
         // （它现在是个空壳），子模块拿走 `items` —— 一份源码只解析一次。
-        let mut pending: Vec<(String, bool, Vec<Item>, Span)> = Vec::new();
+        let mut pending: Vec<(String, bool, bool, Vec<Item>, Span)> = Vec::new();
         for it in &mut self.modules[idx].module.items {
             if let Item::Mod(m) = it {
                 pending.push((
                     m.name.clone(),
                     m.semicolon,
+                    m.is_pub,
                     std::mem::take(&mut m.items),
                     m.span,
                 ));
             }
         }
 
-        for (name, semicolon, items, span) in pending {
+        for (name, semicolon, is_pub, items, span) in pending {
             let child = self.child_path(&parent, &name);
-            if self.index.contains_key(&child) {
+            if let Some(&old) = self.index.get(&child) {
+                // 先被 `use` 顺带加载、这里才写声明：认下声明（补父子关系与可见性），
+                // 内容已经在内存里，不再读第二次。**两个声明**才算真的重复。
+                let adoptable = !self.modules[old].declared
+                    && semicolon
+                    && self.modules[old].inline == false;
+                if adoptable {
+                    self.modules[old].declared = true;
+                    self.modules[old].parent = Some(idx);
+                    self.modules[old].is_pub = is_pub;
+                    self.expand_inline(old);
+                    continue;
+                }
                 self.modules[idx].diagnostics.push(Diagnostic::error(
                     format!("模块 `{child}` 定义了两遍：`mod {name}` 与另一处同名模块冲突"),
                     span,
@@ -446,16 +511,17 @@ impl Loader<'_> {
                         self.parse_ns += t.elapsed().as_nanos();
                         rua_syntax::paths::absolutize(&mut m, &child, &self.root);
                         let path = self.loader.display_path(&child);
-                        let cidx =
-                            self.push_module(
-                                child.clone(),
-                                m,
-                                s.text,
-                                path,
-                                false,
-                                Some(idx),
-                                bag.into_items(),
-                            );
+                        let cidx = self.push_module(
+                            child.clone(),
+                            m,
+                            s.text,
+                            path,
+                            false,
+                            Some(idx),
+                            is_pub,
+                            true,
+                            bag.into_items(),
+                        );
                         self.state.insert(child, State::Done);
                         self.expand_inline(cidx);
                     }
@@ -499,6 +565,8 @@ impl Loader<'_> {
                     file.clone(),
                     true,
                     Some(idx),
+                    is_pub,
+                    true,
                     Vec::new(),
                 );
                 self.state.insert(child, State::Done);
@@ -521,9 +589,20 @@ impl Loader<'_> {
     ///
     /// 子树是"包含"关系（`parent` 链），不是名字前缀：`a/b.rua` 与
     /// `a.rua` 里的 `mod b` 同名不同源，只有后者是 `a` 的子树（ADR-078）。
-    fn export_subtree(&self, root: usize, into: &mut ExternalSymbols, bare: bool) {
+    ///
+    /// `from` 是"谁在看"：`mod b`（没写 `pub`）的项只在 `a` 的子树内露面，
+    /// 外面 `use a;` 之后 `a::b::f` 拿不到（ADR-078 补遗）。
+    fn export_subtree(&self, root: usize, from: usize, into: &mut ExternalSymbols, bare: bool) {
         let mut stack = vec![root];
+        let mut seen = vec![false; self.modules.len()];
         while let Some(i) = stack.pop() {
+            if seen[i] {
+                continue;
+            }
+            seen[i] = true;
+            if !self.module_visible(i, from) {
+                continue; // 连这个模块本身都穿不过去，子树更不用说
+            }
             export_into(
                 &self.modules[i].logical,
                 &self.modules[i].symbols,
@@ -541,7 +620,7 @@ impl Loader<'_> {
     /// `mod a { struct Point }` 会顶掉父文件里的 `Point`（同文件不该有这种暗撞）。
     fn export_children(&self, idx: usize, into: &mut ExternalSymbols) {
         for c in self.children_of(idx) {
-            self.export_subtree(c, into, false);
+            self.export_subtree(c, idx, into, false);
         }
     }
 
@@ -720,6 +799,8 @@ impl Loader<'_> {
             file,
             false,
             None,
+            true,
+            false,
             bag.into_items(),
         );
 
@@ -789,9 +870,21 @@ impl Loader<'_> {
             let mut complete = true;
             for dep in &deps {
                 match self.index.get(dep).map(|i| *i) {
-                    Some(dep_idx) => self.export_subtree(dep_idx, &mut ext, true),
+                    Some(dep_idx) => self.export_subtree(dep_idx, idx, &mut ext, true),
                     // 依赖没加载成功：不能断言"外部名字不存在"，退化为 warning 档
                     None => complete = false,
+                }
+            }
+            // `use super::*;` / `use self::*;` / `use crate::*;`：把那个模块的
+            // **整棵子树**（pub 的）并进来。祖先自己的项上面已经并过，这条补的是
+            // "祖先的子树"（`super::*` 之后 `c::f` 才能落到 `a::c::f`）。
+            for u in self.uses_of(idx) {
+                if !u.glob {
+                    continue;
+                }
+                let m = self.probe(&u, &cur);
+                if let Some(&gi) = self.index.get(&m) {
+                    self.export_subtree(gi, idx, &mut ext, true);
                 }
             }
             // 本模块**自己的子树**（`mod a { ... }`）天然在作用域里：
@@ -799,6 +892,9 @@ impl Loader<'_> {
             self.export_children(idx, &mut ext);
             // 祖先链：子模块能看见父模块的私有项（无 `pub` = 当前模块 + 后代可见）。
             // 反过来不成立 —— 父看不见子私有的那一半由"只导出子树里带 `pub` 的"保证。
+            //
+            // 除了祖先自己的项，还要并**祖先的子树**（只 pub）：`a/b.rua` 里写
+            // `super::c::f` 指的是 `a.c::f`，c 从 b 看是可见的（声明处 `a` 是 b 的祖先）。
             let mut p = self.modules[idx].parent;
             while let Some(pi) = p {
                 export_into(
@@ -808,10 +904,28 @@ impl Loader<'_> {
                     false,
                     true,
                 );
+                for c in self.children_of(pi) {
+                    if c != idx {
+                        self.export_subtree(c, idx, &mut ext, false);
+                    }
+                }
                 p = self.modules[pi].parent;
             }
-            // `use` 的名字解析要知道"哪些是模块"：`use a::b;` 的 b 是模块还是项靠它判
-            ext.modules = self.index.keys().cloned().collect();
+            // `use` 的名字解析要知道"哪些是模块"：`use a::b;` 的 b 是模块还是项靠它判。
+            // 只放**可见**的模块：`mod b` 没写 `pub` 时 `a::b` 不算模块（ADR-078 补遗），
+            // 那些名字单独记一份，诊断才能说"是私有的"而不是"没有"。
+            ext.modules = self
+                .index
+                .iter()
+                .filter(|&(_, &i)| self.module_visible(i, idx))
+                .map(|(k, _)| k.clone())
+                .collect();
+            ext.private_modules = self
+                .index
+                .iter()
+                .filter(|&(_, &i)| !self.module_visible(i, idx))
+                .map(|(k, _)| k.clone())
+                .collect();
             ext.root = self.root.clone();
             ext.assume_complete = complete;
             ext.impls = program_impls.clone();
