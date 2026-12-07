@@ -1038,6 +1038,11 @@ impl<'a> Parser<'a> {
             TokenKind::Punct(P::StarEq) => Some(AssignOp::MulAssign),
             TokenKind::Punct(P::SlashEq) => Some(AssignOp::DivAssign),
             TokenKind::Punct(P::PercentEq) => Some(AssignOp::RemAssign),
+            TokenKind::Punct(P::AmpEq) => Some(AssignOp::BitAndAssign),
+            TokenKind::Punct(P::PipeEq) => Some(AssignOp::BitOrAssign),
+            TokenKind::Punct(P::CaretEq) => Some(AssignOp::BitXorAssign),
+            TokenKind::Punct(P::ShlEq) => Some(AssignOp::ShlAssign),
+            TokenKind::Punct(P::ShrEq) => Some(AssignOp::ShrAssign),
             _ => None,
         };
         if let Some(op) = op {

@@ -190,6 +190,12 @@ pub enum Punct {
     StarEq,
     SlashEq,
     PercentEq,
+    /// `&=` / `|=` / `^=` / `<<=` / `>>=` —— 位运算的复合赋值（ADR-042）。
+    AmpEq,
+    PipeEq,
+    CaretEq,
+    ShlEq,
+    ShrEq,
 }
 
 impl Punct {
@@ -235,6 +241,11 @@ impl Punct {
             Self::StarEq => "*=",
             Self::SlashEq => "/=",
             Self::PercentEq => "%=",
+            Self::AmpEq => "&=",
+            Self::PipeEq => "|=",
+            Self::CaretEq => "^=",
+            Self::ShlEq => "<<=",
+            Self::ShrEq => ">>=",
         }
     }
 }
@@ -722,6 +733,9 @@ impl<'a> Lexer<'a> {
         match (c, c1, c2) {
             ('.', Some('.'), Some('=')) => take!(3, Punct::DotDotEq),
             ('.', Some('.'), _) => take!(2, Punct::DotDot),
+            // `<<=` / `>>=` 先于 `<=` / `>=` 匹配：三个字符的规则必须排在两个字符之前
+            ('<', Some('<'), Some('=')) => take!(3, Punct::ShlEq),
+            ('>', Some('>'), Some('=')) => take!(3, Punct::ShrEq),
             ('-', Some('>'), _) => take!(2, Punct::Arrow),
             ('=', Some('='), _) => take!(2, Punct::EqEq),
             ('=', Some('>'), _) => take!(2, Punct::FatArrow),
@@ -735,6 +749,9 @@ impl<'a> Lexer<'a> {
             ('*', Some('='), _) => take!(2, Punct::StarEq),
             ('/', Some('='), _) => take!(2, Punct::SlashEq),
             ('%', Some('='), _) => take!(2, Punct::PercentEq),
+            ('&', Some('='), _) => take!(2, Punct::AmpEq),
+            ('|', Some('='), _) => take!(2, Punct::PipeEq),
+            ('^', Some('='), _) => take!(2, Punct::CaretEq),
             (':', Some(':'), _) => take!(2, Punct::PathSep),
             _ => {}
         }

@@ -3883,6 +3883,11 @@ fn assign_binop(op: rua_syntax::ast::AssignOp) -> Option<BinOp> {
         A::MulAssign => BinOp::Mul,
         A::DivAssign => BinOp::Div,
         A::RemAssign => BinOp::Rem,
+        A::BitAndAssign => BinOp::BitAnd,
+        A::BitOrAssign => BinOp::BitOr,
+        A::BitXorAssign => BinOp::BitXor,
+        A::ShlAssign => BinOp::Shl,
+        A::ShrAssign => BinOp::Shr,
         A::Assign => return None,
     })
 }
@@ -3895,6 +3900,11 @@ fn assign_op(op: rua_syntax::ast::AssignOp) -> Op {
         A::MulAssign => Op::Mul,
         A::DivAssign => Op::Div,
         A::RemAssign => Op::Rem,
+        A::BitAndAssign => Op::BitAnd,
+        A::BitOrAssign => Op::BitOr,
+        A::BitXorAssign => Op::BitXor,
+        A::ShlAssign => Op::Shl,
+        A::ShrAssign => Op::Shr,
         A::Assign => Op::Move,
     }
 }

@@ -640,6 +640,14 @@ pub enum AssignOp {
     MulAssign,
     DivAssign,
     RemAssign,
+    /// 位运算的复合形式（ADR-042）。和算术那五个同构：读 → 算 → 写，
+    /// 左值只求值一次；`x &= y` 等价于 `x = x & y`，但 `a[i()] &= 1` 里
+    /// `i()` 只跑一遍。
+    BitAndAssign,
+    BitOrAssign,
+    BitXorAssign,
+    ShlAssign,
+    ShrAssign,
 }
 
 impl AssignOp {
@@ -651,6 +659,11 @@ impl AssignOp {
             Self::MulAssign => "*=",
             Self::DivAssign => "/=",
             Self::RemAssign => "%=",
+            Self::BitAndAssign => "&=",
+            Self::BitOrAssign => "|=",
+            Self::BitXorAssign => "^=",
+            Self::ShlAssign => "<<=",
+            Self::ShrAssign => ">>=",
         }
     }
 }

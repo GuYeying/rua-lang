@@ -4159,6 +4159,39 @@ fn main() -> int {
 }
 
 #[test]
+fn bitwise_compound_assign_works_on_var_field_and_index() {
+    // 位运算的复合形式（ADR-042）：脱糖成 读 → 算 → 写，左值只求值一次。
+    // 三种左值各走一条 emit 路径（局部槽 / `SetFieldDyn` / `ArraySet`）。
+    let n = run_int(
+        "\
+struct F { bits: int }
+
+fn main() -> int {
+    let x = 0;
+    x |= 1;
+    x |= 4;
+    x &= 5;
+    x ^= 8;
+    x <<= 1;
+    x >>= 2;
+    let o = F { bits: 1 };
+    o.bits <<= 3;
+    let a = [1, 2];
+    a[0] |= 8;
+    x + o.bits + a[0]
+}
+",
+    );
+    assert_eq!(n, 6 + 8 + 9);
+}
+
+#[test]
+fn bitwise_compound_assign_needs_a_lvalue() {
+    let e = compile_err("fn main() -> int { 1 <<= 2; 0 }");
+    assert!(e.contains("只支持给变量赋值"), "{e}");
+}
+
+#[test]
 fn shift_saturates_instead_of_panicking() {
     // 移量 ≥ 64 当全移出：左移得 0，算术右移得符号位
     assert_eq!(
