@@ -3345,13 +3345,13 @@ impl Vm {
 
         let want = match who {
             "len" | "keys" | "values" => 0,
-            "has" => 1,
+            "has" | "remove" => 1,
             other => {
                 return Err(self.err(
                     f,
                     ip,
                     ErrorKind::FieldNotFound,
-                    format!("dict 没有方法 `{other}`（有：len / has / keys / values）"),
+                    format!("dict 没有方法 `{other}`（有：len / has / keys / values / remove）"),
                 ));
             }
         };
@@ -3374,6 +3374,17 @@ impl Vm {
                 let st = Strings(&self.strings);
                 match self.dicts.get(r) {
                     Some(d) => Ok(Value::Bool(d.contains(&st, &k))),
+                    None => Err(self.err(f, ip, ErrorKind::HostError, "dict 引用已失效")),
+                }
+            }
+            // `remove` 返回**被删掉的值**，键不在就是 `None`。
+            // 和 `has` 一样，"没有这个键"与"存了个 None"在语言层分不开 ——
+            // 要区分就先 `has` 再 `remove`（同 §5.4 的口径）。
+            "remove" => {
+                let k = self.stack[base + 1].clone();
+                let st = Strings(&self.strings);
+                match self.dicts.get_mut(r) {
+                    Some(d) => Ok(d.remove(&st, &k).unwrap_or(Value::None)),
                     None => Err(self.err(f, ip, ErrorKind::HostError, "dict 引用已失效")),
                 }
             }
@@ -3533,7 +3544,11 @@ fn push_i64(out: &mut String, v: i64) {
     out.push_str(std::str::from_utf8(&buf[i..]).expect("ASCII digits"));
 }
 
-fn fmt_float(f: f64) -> String {
+/// 浮点的显示口径：整数值得打成 `3` 而不是 `3.0`，其余按 `{}`。
+///
+/// `print` / 插值 / `float.to_string()` 三处必须是同一套 —— 所以它是 `pub` 的，
+/// `rua-std` 挂 `to_string` 方法时直接调这里，而不是自己再写一份格式。
+pub fn fmt_float(f: f64) -> String {
     if f.is_finite() && f.fract() == 0.0 && f.abs() < 1e16 {
         format!("{}", f as i64)
     } else {

@@ -281,6 +281,12 @@ const BUILTIN_METHODS: &[&str] = &[
     "max",
     "to_string",
     "to_float",
+    // `float` 上的方法：同一批名字在两边的类型上各挂一份（`1.5.abs()`）
+    "floor",
+    "ceil",
+    "round",
+    "sqrt",
+    "to_int",
     // `array.slice(1, 2)`（ADR-043）
     "slice",
     // `xs.map(f)` / `xs.filter(f)` / `xs.sort()`（ADR-044）
@@ -2389,7 +2395,7 @@ impl<'a> FnCompiler<'a> {
                 // 后续运算能走整数快路径（AOT/JIT 的入口）。
                 self.expr_tys.insert(dst, target.ty);
             }
-            ExprKind::Closure { params, body } => {
+            ExprKind::Closure { params, ret, body } => {
                 // 匿名函数 = 一个隐藏的具名函数 + 一个 `Func` 常量（ADR-008）。
                 // 无捕获版：函数体只能引用自己的参数与模块级名字，看不见外层局部变量。
                 let k = self.lambdas.len();
@@ -2411,6 +2417,13 @@ impl<'a> FnCompiler<'a> {
                     sub.slot_types.push((slot, p.name.clone(), st));
                 }
                 let r = sub.expr(body)?;
+                // 写了 `-> T` 就和具名函数一样在返回前核一次：标注是契约，
+                // 说错了该在编译期被抓，而不是等到调用方拿到错类型的值。
+                if let Some(t) = ret {
+                    let want = sub.resolve_opt(&Some(t.clone()));
+                    let vty = sub.slot_ty(r).or_else(|| sub.proven_ty(body));
+                    sub.emit_check(r, &want, vty, body.span);
+                }
                 sub.emit(Instr::unary(Op::Return, r, 0), body.span);
                 if !sub.lambdas.is_empty() {
                     return Err(CompileError::new("匿名函数里暂不支持再嵌套匿名函数"));

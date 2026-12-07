@@ -258,6 +258,18 @@ const CORE_HOSTS: &[HostDecl] = &[
     HostDecl { name: "__std_int_max", params: &["int", "int"], ret: Some("int") },
     HostDecl { name: "__std_int_to_string", params: &["int"], ret: Some("string") },
     HostDecl { name: "__std_int_to_float", params: &["int"], ret: Some("float") },
+    // `float` 上的方法。**不挂 math feature**：`1.5.abs()` 和 `x.abs()` 是同一门
+    // 语言的两半，一边开会一边关就变成"同一段代码换个构建就编译不过"。
+    // 这里只有 f64 自带的东西，不需要 libm 之外的支持。
+    HostDecl { name: "__std_float_abs", params: &["float"], ret: Some("float") },
+    HostDecl { name: "__std_float_floor", params: &["float"], ret: Some("float") },
+    HostDecl { name: "__std_float_ceil", params: &["float"], ret: Some("float") },
+    HostDecl { name: "__std_float_round", params: &["float"], ret: Some("float") },
+    HostDecl { name: "__std_float_sqrt", params: &["float"], ret: Some("float") },
+    HostDecl { name: "__std_float_min", params: &["float", "float"], ret: Some("float") },
+    HostDecl { name: "__std_float_max", params: &["float", "float"], ret: Some("float") },
+    HostDecl { name: "__std_float_to_int", params: &["float"], ret: Some("int") },
+    HostDecl { name: "__std_float_to_string", params: &["float"], ret: Some("string") },
     // 切片是**新数组**，不是视图：语言里没有引用语义（`array` 是值语义的
     // 宿主对象），开一个视图会引出"改了切片原数组也变"的意外。
     HostDecl { name: "__std_array_slice", params: &["array", "int", "int"], ret: Some("array") },
@@ -272,6 +284,15 @@ fn core_method_of(host: &str) -> Option<(&'static str, &'static str)> {
         "__std_int_max" => ("int", "max"),
         "__std_int_to_string" => ("int", "to_string"),
         "__std_int_to_float" => ("int", "to_float"),
+        "__std_float_abs" => ("float", "abs"),
+        "__std_float_floor" => ("float", "floor"),
+        "__std_float_ceil" => ("float", "ceil"),
+        "__std_float_round" => ("float", "round"),
+        "__std_float_sqrt" => ("float", "sqrt"),
+        "__std_float_min" => ("float", "min"),
+        "__std_float_max" => ("float", "max"),
+        "__std_float_to_int" => ("float", "to_int"),
+        "__std_float_to_string" => ("float", "to_string"),
         "__std_array_slice" => ("array", "slice"),
         _ => return None,
     })
@@ -363,7 +384,9 @@ fn need_int(name: &str, v: &Value) -> Result<i64, RuaError> {
     }
 }
 
-#[cfg(feature = "math")]
+/// `float` 实参。**不挂 `math` feature**：`float` 的方法形式是语言基本盘，
+/// 和 `int` 的方法同一条线（CORE_HOSTS），不该跟着可选能力开关一起消失 ——
+/// 否则 `1.5.abs()` 会变成"换个构建就编译不过"。
 fn need_float(name: &str, v: &Value) -> Result<f64, RuaError> {
     match v {
         Value::Float(f) => Ok(*f),
@@ -371,7 +394,6 @@ fn need_float(name: &str, v: &Value) -> Result<f64, RuaError> {
     }
 }
 
-/// `number` 实参转成 `f64`，给 `min` / `max` 的混合分支用。
 #[cfg(feature = "math")]
 fn need_number(name: &str, v: &Value) -> Result<f64, RuaError> {
     match v {
@@ -487,6 +509,105 @@ fn install_core(vm: &mut Vm) {
             // 超出 f64 精确表示的范围也不报错：`int → float` 本来就会丢精度，
             // 这和 `float → int` 的截断不同 —— 后者才是"悄悄改值"。
             Ok(Value::Float(x as f64))
+        }),
+    );
+
+    // ---- `float` 上的方法（与 int 的那组同一套机制，见 CORE_HOSTS）
+    //
+    // 为什么要有：`math::abs(x)` 每次都得先 `use std::math`，而 float 是
+    // 语言内建类型 —— "内建类型连一个方法都没有"是明显的凹陷。这里只放
+    // f64 自带的东西，取整口径与 `math::*` 一致（`round` 是"四舍五入远离零"，
+    // 与 Rust 的 `f64::round` 同源，不另立一套）。
+    both(
+        vm,
+        "__std_float_abs",
+        "abs",
+        Rc::new(|_vm: &mut Vm, args: &[Value]| {
+            Ok(Value::Float(need_float("float.abs", &args[0])?.abs()))
+        }),
+    );
+
+    both(
+        vm,
+        "__std_float_floor",
+        "floor",
+        Rc::new(|_vm: &mut Vm, args: &[Value]| {
+            Ok(Value::Float(need_float("float.floor", &args[0])?.floor()))
+        }),
+    );
+
+    both(
+        vm,
+        "__std_float_ceil",
+        "ceil",
+        Rc::new(|_vm: &mut Vm, args: &[Value]| {
+            Ok(Value::Float(need_float("float.ceil", &args[0])?.ceil()))
+        }),
+    );
+
+    both(
+        vm,
+        "__std_float_round",
+        "round",
+        Rc::new(|_vm: &mut Vm, args: &[Value]| {
+            Ok(Value::Float(need_float("float.round", &args[0])?.round()))
+        }),
+    );
+
+    // 负数的 `sqrt` 给 NaN，不报错 —— 与 `math::sqrt` 一个口径：
+    // 这是 IEEE 的取值，不是"用错了接口"。
+    both(
+        vm,
+        "__std_float_sqrt",
+        "sqrt",
+        Rc::new(|_vm: &mut Vm, args: &[Value]| {
+            Ok(Value::Float(need_float("float.sqrt", &args[0])?.sqrt()))
+        }),
+    );
+
+    both(
+        vm,
+        "__std_float_min",
+        "min",
+        Rc::new(|_vm: &mut Vm, args: &[Value]| {
+            let x = need_float("float.min", &args[0])?;
+            let y = need_float("float.min", &args[1])?;
+            Ok(Value::Float(x.min(y)))
+        }),
+    );
+
+    both(
+        vm,
+        "__std_float_max",
+        "max",
+        Rc::new(|_vm: &mut Vm, args: &[Value]| {
+            let x = need_float("float.max", &args[0])?;
+            let y = need_float("float.max", &args[1])?;
+            Ok(Value::Float(x.max(y)))
+        }),
+    );
+
+    // 截断（向零取整），和 `to_int(x)` 一致：`2.7.to_int()` 是 2，`-2.7` 是 -2。
+    // 不做"四舍五入"—— 那是 `round` 的事，两个名字不能干同一件事。
+    both(
+        vm,
+        "__std_float_to_int",
+        "to_int",
+        Rc::new(|_vm: &mut Vm, args: &[Value]| {
+            let x = need_float("float.to_int", &args[0])?;
+            Ok(Value::Int(x as i64))
+        }),
+    );
+
+    // 和 `print` 同一套格式：整数值得打成 `3` 而不是 `3.0`（`fmt_float` 在
+    // `rua-vm` 里，`print` 也走它）—— 两处各写一份迟早会不一致。
+    both(
+        vm,
+        "__std_float_to_string",
+        "to_string",
+        Rc::new(|vm: &mut Vm, args: &[Value]| {
+            let x = need_float("float.to_string", &args[0])?;
+            Ok(vm.host_string(&rua_vm::fmt_float(x)))
         }),
     );
 

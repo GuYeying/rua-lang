@@ -260,11 +260,14 @@ fn expr(e: &mut Expr, logical: &str, root: &str) {
                 expr(v, logical, root);
             }
         }
-        ExprKind::Closure { params, body } => {
+        ExprKind::Closure { params, ret, body } => {
             for p in params {
                 if let Some(t) = &mut p.ty {
                     ty(t, logical, root);
                 }
+            }
+            if let Some(t) = ret {
+                ty(t, logical, root);
             }
             expr(body, logical, root);
         }

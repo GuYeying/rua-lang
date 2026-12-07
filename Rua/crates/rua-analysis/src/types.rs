@@ -2232,23 +2232,46 @@ impl FnScope<'_, '_> {
                 }
             }
 
-            ExprKind::Closure { params, body } => {
+            ExprKind::Closure { params, ret, body } => {
                 // 匿名函数自成作用域，返回类型按函数体推（推不出才是动态）
                 self.push();
                 for p in params {
                     let ty = self.resolve_opt(&p.ty);
                     self.define(p.name.clone(), ty, p.ty.is_some(), p.span);
                 }
-                let ret = self.expr(body);
+                let body_ty = self.expr(body);
                 self.pop();
-                // 形状能给出参数，返回类型取函数体的推导结果
+                // 写了 `-> T` 就以标注为准：这正是"推不出来"时唯一能钉住的地方
+                let ret_ty = match ret {
+                    Some(t) => {
+                        let want = self.resolve_opt(&Some(t.clone())).ty;
+                        // 标注和函数体都具体、又对不上，就是**说错了** —— 当场报，
+                        // 别等到调用方拿到一个和签名不符的值。
+                        if !want.is_dynamic()
+                            && !body_ty.ty.is_dynamic()
+                            && !want.compatible(&body_ty.ty)
+                        {
+                            self.owner.error(
+                                format!(
+                                    "匿名函数标注返回 `{}`，但函数体推出来是 `{}`",
+                                    want.display(),
+                                    body_ty.ty.display()
+                                ),
+                                body.span,
+                            );
+                        }
+                        want
+                    }
+                    None => body_ty.ty.clone(),
+                };
+                // 形状能给出参数，返回类型取标注或函数体的推导结果
                 let ft = FnTy {
                     is_async: false,
                     params: params
                         .iter()
                         .map(|p| self.resolve_opt(&p.ty).ty)
                         .collect(),
-                    ret: Box::new(ret.ty),
+                    ret: Box::new(ret_ty),
                 };
                 TyRef::new(Ty::Func(Some(Box::new(ft))))
             }
@@ -2744,10 +2767,12 @@ impl FnScope<'_, '_> {
                 };
                 let arity = match name {
                     "len" | "keys" | "values" => 0,
-                    "has" => 1,
+                    "has" | "remove" => 1,
                     _ => {
                         self.owner.error(
-                            format!("dict 没有方法 `{name}`（有：len / has / keys / values）"),
+                            format!(
+                                "dict 没有方法 `{name}`（有：len / has / keys / values / remove）"
+                            ),
                             recv.span,
                         );
                         return TyRef::new(Ty::Dynamic);
@@ -2763,7 +2788,7 @@ impl FnScope<'_, '_> {
                     );
                     return TyRef::new(Ty::Dynamic);
                 }
-                if name == "has" {
+                if name == "has" || name == "remove" {
                     if let Some(k) = &k {
                         self.check_value(&got[0], &TyRef::new(k.clone()), at(0), "参数");
                     }
@@ -2775,6 +2800,14 @@ impl FnScope<'_, '_> {
                 match name {
                     "len" => TyRef::new(Ty::Int),
                     "has" => TyRef::new(Ty::Bool),
+                    // `remove` 给被删的值；键不在是 `None`，所以是可空的值类型
+                    "remove" => match &v {
+                        Some(v) => TyRef {
+                            ty: v.clone(),
+                            nullable: true,
+                        },
+                        None => TyRef::new(Ty::Dynamic),
+                    },
                     // `keys` / `values` 返回按插入顺序的数组
                     "keys" => TyRef::new(arr_of(&k)),
                     "values" => TyRef::new(arr_of(&v)),

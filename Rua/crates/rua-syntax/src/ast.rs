@@ -465,6 +465,11 @@ pub enum ExprKind {
     /// 匿名函数，**无捕获**（ADR-001 §2）。
     Closure {
         params: Vec<Param>,
+        /// `|x: int| -> int { .. }` 的返回类型标注。
+        ///
+        /// 不写就按函数体推；写了的用处是把"推不出来"的场合钉死 ——
+        /// 闭包形参不标注时整条链都会退化成 `any`，标注返回类型能把它截住。
+        ret: Option<TypeRef>,
         body: Box<Expr>,
     },
     /// `e?` —— 失败（`Err`）或为空（`None`）时提前返回，否则取出里面的值（ADR-007）。

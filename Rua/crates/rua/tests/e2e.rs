@@ -1221,6 +1221,26 @@ fn main() -> int {
     assert_eq!(run_int(src), 42);
 }
 
+#[test]
+fn lambda_can_annotate_its_return_type() {
+    // `-> T` 的用处：函数体推不出来的场合由标注钉死（典型是链式组合子）
+    let src = "\
+fn main() -> int {
+    let xs = [1, 2, 3];
+    let ys = xs.map(|x: int| -> int { x * 2 });
+    ys[0] + 1
+}
+";
+    assert_eq!(run_int(src), 3);
+}
+
+#[test]
+fn lambda_return_annotation_is_checked() {
+    let e = analyze_errors("fn main() -> int { let f = |x: int| -> string { x * 2 }; 0 }");
+    assert!(e.contains("匿名函数标注返回 `string`"), "{e}");
+    assert!(e.contains("推出来是 `int`"), "{e}");
+}
+
 // ---------------------------------------------------------------- 可调用对象（ADR-008 替代捕获）
 
 #[test]
@@ -4333,7 +4353,7 @@ fn method_on_the_wrong_builtin_type_is_a_check_error() {
             "fn main() { let n = 3; print(n.split(\",\")); }",
             "`int` 没有方法 `split`",
         ),
-        ("fn main() { print(1.5.abs()); }", "`float` 没有方法 `abs`"),
+        ("fn main() { print(1.5.clamp(0, 1)); }", "`float` 没有方法 `clamp`"),
     ] {
         let inner = MemoryLoader::new(vec![("main".to_string(), src.to_string())]);
         let loader = rua::StdLoader::new(Box::new(inner));
@@ -4347,6 +4367,56 @@ fn method_on_the_wrong_builtin_type_is_a_check_error() {
             .collect::<Vec<_>>()
             .join("\n");
         assert!(text.contains(want), "期望 `{want}`，实际：{text}");
+    }
+}
+
+#[test]
+fn float_methods_cover_the_basics() {
+    // `float` 的方法与 `int` 同一条机制（CORE_HOSTS + builtin_methods 签名），
+    // 取整口径与 `math::*` 一致，`to_int` 是截断（向零），`abs` 保留浮点。
+    let (_, v) = run_graph_src(
+        "\
+fn main() -> float {
+    let a = (-2.7).abs();      // 2.7
+    let b = (2.7).floor();     // 2
+    let c = (2.1).ceil();      // 3
+    let d = (9.0).sqrt();      // 3
+    a + b + c + d
+}
+",
+    );
+    match v {
+        Value::Float(f) => assert!((f - (2.7 + 2.0 + 3.0 + 3.0)).abs() < 1e-9, "{f}"),
+        other => panic!("期望 float，实际 {other:?}"),
+    }
+}
+
+#[test]
+fn float_to_int_truncates_toward_zero() {
+    let (_, v) = run_graph_src("fn main() -> int { (2.7).to_int() * 10 + (-2.7).to_int() }");
+    match v {
+        Value::Int(i) => assert_eq!(i, 20 - 2),
+        other => panic!("期望 int，实际 {other:?}"),
+    }
+}
+
+#[test]
+fn dict_remove_returns_the_value_and_drops_the_key() {
+    // 删掉的键不再命中；删不存在的键给 `None`（和 `has` 一样分不开"没有"
+    // 与"存了 None"）。
+    let (_, v) = run_graph_src(
+        "\
+fn main() -> int {
+    let d = #{ \"a\": 1, \"b\": 2 };
+    let x = d.remove(\"a\");
+    let gone = d.remove(\"zz\");
+    d.len() + (x as int) * 10
+}
+",
+    );
+    match v {
+        Value::Int(i) => assert_eq!(i, 1 + 10),
+        other => panic!("期望 int，实际 {other:?}"),
     }
 }
 

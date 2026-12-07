@@ -1718,10 +1718,17 @@ impl<'a> Parser<'a> {
             TokenKind::Punct(P::OrOr) => {
                 // `|| expr` 空参数匿名函数
                 self.bump();
+                let ret = if self.at_punct(P::Arrow) {
+                    self.bump();
+                    Some(self.parse_type()?)
+                } else {
+                    None
+                };
                 let body = self.parse_expr()?;
                 Some(Expr::new(
                     ExprKind::Closure {
                         params: Vec::new(),
+                        ret,
                         body: Box::new(body),
                     },
                     start.to(self.prev_span()),
@@ -1751,10 +1758,18 @@ impl<'a> Parser<'a> {
             }
         }
         self.expect_punct(P::Pipe, "匿名函数参数结尾")?;
+        // `|x: int| -> int { .. }`：返回类型可写可不写，写法和 `fn` 一样
+        let ret = if self.at_punct(P::Arrow) {
+            self.bump();
+            Some(self.parse_type()?)
+        } else {
+            None
+        };
         let body = self.parse_expr()?;
         Some(Expr::new(
             ExprKind::Closure {
                 params,
+                ret,
                 body: Box::new(body),
             },
             start.to(self.prev_span()),
