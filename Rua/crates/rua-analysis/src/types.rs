@@ -55,16 +55,16 @@ pub enum Ty {
     ArrayOf(Box<Ty>),
     /// `dict<K, V>`。**运行期就是 `dict`**，键类型仅为静态信息。
     DictOf(Box<Ty>, Box<Ty>),
-    /// `Result<T>`：**`Ok` 的载荷类型**（`Err` 的载荷仍是 `any`）。
+    /// `Result<T, E>`：`Ok` 与 `Err` 各自的载荷类型。
     ///
     /// 与 `ArrayOf` / `DictOf` 同一条口径：运行期就是普通的 enum 对象
-    /// （`Object { $tag, $0 }`），这里只多带一个静态事实 —— 所以
-    /// `match r { Ok(v) => v + 1 }` 不用 `as`，`let r: Result<int> = Ok(3)`
-    /// 也能当场核对。
+    /// （`Object { $tag, $0 }`），这里只多带两个静态事实 —— 所以
+    /// `match r { Ok(v) => v + 1, Err(e) => e }` 不用 `as`，`Ok(3)` 也能当场
+    /// 核对。
     ///
-    /// 内层 `Dynamic` 表示"不知道载荷是什么"（裸 `Result`、或 `Err(e)`）：
-    /// 那种情况退化成老行为，`match` 绑出来还是 `any`。
-    ResultOf(Box<Ty>),
+    /// 任一侧是 `Dynamic` 就是"不知道那一侧装什么"：`Err(e)` 不知道 `Ok` 侧
+    /// 是什么，于是 `Result<动态, string>`；两侧都动态就退化成裸 `Result`。
+    ResultOf(Box<Ty>, Box<Ty>),
     /// `Future<T>`（ADR-067）：`async fn f() -> int` 的**调用**结果，
     /// `await` 之后才是 `int`。脚本里不写它 —— 写在签名上的永远是 `await`
     /// 之后的值类型，这一层是调用点推出来的。
@@ -188,8 +188,10 @@ impl Ty {
             Ty::Array => "array".into(),
             Ty::Dict => "dict".into(),
             Ty::ArrayOf(t) => format!("array<{}>", t.display()),
-            Ty::ResultOf(t) if t.is_dynamic() => "Result".into(),
-            Ty::ResultOf(t) => format!("Result<{}>", t.display()),
+            Ty::ResultOf(t, e) if t.is_dynamic() && e.is_dynamic() => "Result".into(),
+            // `Err` 侧未知就只写一个参数：`Result<int>` 读起来比 `Result<int, any>` 干净
+            Ty::ResultOf(t, e) if e.is_dynamic() => format!("Result<{}>", t.display()),
+            Ty::ResultOf(t, e) => format!("Result<{}, {}>", t.display(), e.display()),
             Ty::Future(t) => format!("Future<{}>", t.display()),
             Ty::DictOf(k, v) => format!("dict<{}, {}>", k.display(), v.display()),
             Ty::Object => "object".into(),
@@ -260,12 +262,14 @@ impl Ty {
         if self == other {
             return true;
         }
-        // `Result<T>` 与裸 `Result` / `Named("Result")` 是同一个运行期类型，
-        // 只是静态上多（少）一个载荷事实 —— 两个方向都放行，否则
-        // `fn f() -> Result` 的返回值就装不进 `Result<int>` 变量。
+        // `Result<T, E>` 与裸 `Result` / `Named("Result")` 是同一个运行期类型，
+        // 只是静态上多（少）两个载荷事实 —— 两个方向都放行，否则
+        // `fn f() -> Result` 的返回值就装不进 `Result<int, string>` 变量。
         match (self, other) {
-            (Ty::ResultOf(a), Ty::ResultOf(b)) => return a.compatible(b),
-            (Ty::ResultOf(_), Ty::Named(n)) | (Ty::Named(n), Ty::ResultOf(_))
+            (Ty::ResultOf(a, b), Ty::ResultOf(c, d)) => {
+                return a.compatible(c) && b.compatible(d);
+            }
+            (Ty::ResultOf(..), Ty::Named(n)) | (Ty::Named(n), Ty::ResultOf(..))
                 if short_name(n) == "Result" =>
             {
                 return true
@@ -443,11 +447,15 @@ impl TyRef {
             Ty::ArrayOf(Box::new(
                 Self::resolve_depth(&r.args[0], aliases, depth + 1).ty,
             ))
-        } else if short_name(&r.name) == "Result" && r.args.len() == 1 {
-            // `Result<int>`：只带 `Ok` 的载荷类型，运行期还是那个 enum
-            Ty::ResultOf(Box::new(
-                Self::resolve_depth(&r.args[0], aliases, depth + 1).ty,
-            ))
+        } else if short_name(&r.name) == "Result" && (1..=2).contains(&r.args.len()) {
+            // `Result<int, string>`：`Ok` / `Err` 各自的载荷类型，运行期还是
+            // 那个 enum。只写一个参数 = `Err` 侧不约束（`any`）。
+            let ok = Self::resolve_depth(&r.args[0], aliases, depth + 1).ty;
+            let err = match r.args.get(1) {
+                Some(a) => Self::resolve_depth(a, aliases, depth + 1).ty,
+                None => Ty::Dynamic,
+            };
+            Ty::ResultOf(Box::new(ok), Box::new(err))
         } else if r.name == "dict" && r.args.len() == 2 {
             Ty::DictOf(
                 Box::new(Self::resolve_depth(&r.args[0], aliases, depth + 1).ty),
@@ -1873,20 +1881,20 @@ impl FnScope<'_, '_> {
                             e.span,
                         ),
                     }
-                    // 返回类型带上载荷：`Ok(3)` 静态就是 `Result<int>`，
-                    // 于是 `match` 绑出来的 `v` 是 `int`，不用 `as`。
-                    // `Err(e)` 不知道 Ok 侧是什么，退成裸 `Result`。
+                    // 返回类型带上载荷：`Ok(3)` 静态就是 `Result<int>`、
+                    // `Err("x")` 就是 `Result<动态, string>`，于是 `match` 绑出来的
+                    // 载荷不用 `as`。另一侧不知道就留 `动态`。
                     if short_name(&full) == "Result" {
-                        return if name == "Ok" {
-                            match arg_tys.first() {
-                                Some(t) if !t.ty.is_dynamic() => {
-                                    TyRef::new(Ty::ResultOf(Box::new(t.ty.clone())))
-                                }
-                                _ => TyRef::new(Ty::ResultOf(Box::new(Ty::Dynamic))),
-                            }
-                        } else {
-                            TyRef::new(Ty::ResultOf(Box::new(Ty::Dynamic)))
+                        let payload = match arg_tys.first() {
+                            Some(t) if !t.ty.is_dynamic() => t.ty.clone(),
+                            _ => Ty::Dynamic,
                         };
+                        let (ok, err) = if name == "Ok" {
+                            (payload, Ty::Dynamic)
+                        } else {
+                            (Ty::Dynamic, payload)
+                        };
+                        return TyRef::new(Ty::ResultOf(Box::new(ok), Box::new(err)));
                     }
                     return TyRef::new(Ty::Named(full));
                 }
@@ -1958,12 +1966,12 @@ impl FnScope<'_, '_> {
                 //
                 // 实参这一半是补上的：以前只取返回类型，`a.add("x")`（`add` 要 `int`）
                 // 一声不响地过。trait 声明里明明写了参数类型，就是契约。
-                // `Result<T>` 的方法（`Display` 的 `fmt`、`to_string`）挂在
+                // `Result<T, E>` 的方法（`Display` 的 `fmt`、`to_string`）挂在
                 // `Result` 那个 enum 上，载荷参数不参与查表。
                 let target_owned;
                 let target: Option<&str> = match &r.ty {
                     Ty::Named(t) => Some(t),
-                    Ty::ResultOf(_) => {
+                    Ty::ResultOf(..) => {
                         target_owned = "Result".to_string();
                         Some(&target_owned)
                     }
@@ -2148,7 +2156,7 @@ impl FnScope<'_, '_> {
                         }),
                         // `Result<T>` 的运行期就是那个 enum：变体集合照旧是 `Ok`/`Err`，
                         // 载荷参数不影响穷尽性。
-                        (Ty::ResultOf(_), false) => self.owner.enum_info("Result").map(|e| {
+                        (Ty::ResultOf(..), false) => self.owner.enum_info("Result").map(|e| {
                             let vs: Vec<(String, u32)> =
                                 e.variants.iter().map(|v| (v.name.clone(), v.tag)).collect();
                             ("Result".to_string(), vs)
@@ -2533,14 +2541,15 @@ impl FnScope<'_, '_> {
                         p.span,
                     );
                 }
-                // `Result<T>` 的 `Ok(v)`：载荷按 T 绑，不用 `as`。
-                // `Err(_)` 不参与 —— 错误载荷本来就没参数化。
-                let ok_payload = match (&scrutinee.ty, vname.as_str()) {
-                    (Ty::ResultOf(t), "Ok") => Some(t.as_ref().clone()),
+                // `Result<T, E>` 的载荷按参数绑，不用 `as`：
+                // `Ok(v)` 是 `T`，`Err(e)` 是 `E`。
+                let payload = match (&scrutinee.ty, vname.as_str()) {
+                    (Ty::ResultOf(t, _), "Ok") => Some(t.as_ref().clone()),
+                    (Ty::ResultOf(_, e), "Err") => Some(e.as_ref().clone()),
                     _ => None,
                 };
                 for (i, sub) in items.iter().enumerate() {
-                    let ty = match (&ok_payload, i) {
+                    let ty = match (&payload, i) {
                         (Some(t), 0) => TyRef::new(t.clone()),
                         _ => tys
                             .get(i)

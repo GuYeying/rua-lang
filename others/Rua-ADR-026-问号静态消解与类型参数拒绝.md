@@ -82,9 +82,9 @@ error: `Result` 不接受类型参数
 ```
 
 > ⚠️ **本节的两条都被推翻了**（见 ADR-079）：
-> ①"`Result` 不接受类型参数"→ 现在接**一个**（`Result<int>` 是 `Ok` 的载荷类型，
-> `Result<int, string>` 仍拒）；②"它就是普通字典"在 ADR-028 就已经不成立
-> （`Result` 是真的 enum，只是 `Ok` / `Err` 的载荷都是 `any`）。
+> ①"`Result` 不接受类型参数"→ 现在接**一到两个**（`Result<int, string>` 是
+> `Ok` / `Err` 各自的载荷，`Result<int>` 是 `E = any` 的简写）；②"它就是普通字典"
+> 在 ADR-028 就已经不成立（`Result` 是真的 enum，只是 `Ok` / `Err` 的载荷都是 `any`）。
 > 原文保留作历史：当时的结论在当时的实现下是对的。
 
 `function(int) -> int` 不受影响 —— 形参进 `fn_sig`，`args` 是空的。

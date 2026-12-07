@@ -53,7 +53,7 @@ Rua 的语法是"照 Rust 抄的"，所以**看着像、写起来经常不一样
 
 | Rust | Rua |
 | --- | --- |
-| `fn f() -> Result<i32, String>` | `fn f() -> Result` —— **`Result` 没有类型参数** |
+| `fn f() -> Result<i32, String>` | `fn f() -> Result<int, string>` —— 一样两个参数；`E` 可省（`-> Result<int>` 就是 `E = any`），运行期只有一个 enum（ADR-079） |
 | `Ok(1)` / `Err(e)` | 一样 —— `Result` 是标准库 enum，`Ok` / `Err` 是它的变体 |
 | `?` | 不一样：只管 `None`（返回类型要标 `T?` / `any?`），**不碰 `Result`** |
 | `Option<T>` / `Some(x)` | ❌ **没有**：可能为空写 `T?`，值直接返回，不包 `Some` |
@@ -241,7 +241,8 @@ print(f(1.9));       // 输出 1.9，不报错
 3. `i32/u32/usize/f64` → `int/float`。
 4. `&str`/`String` → `string`；`format!` → 字符串插值。
 5. `println!` → `print`。
-6. `Result<T, E>` → `Result`；`Option<T>` → `T?`（没有 `Option` 这个类型）。
+6. `Result<T, E>` → `Result<T, E>`（一样；`E` 可省，运行期不分参数化）；
+   `Option<T>` → `T?`（没有 `Option` 这个类型）。
 7. `enum` 基本能直接用（值变成对象，载荷都是 `any`）；`#[derive]` 没有。
 8. `#[derive(...)]` 全删；需要 `Debug` 就自己写 `fn fmt`。
 9. `mod xxx;` 全删；文件名就是模块名。

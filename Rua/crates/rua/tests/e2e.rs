@@ -4795,16 +4795,16 @@ fn jit_matches_the_interpreter() {
     }
 }
 
-/// `Result<T>`：`Ok` 的载荷是静态事实，不是运行期新类型。
+/// `Result<T, E>`：两个载荷都是静态事实，不是运行期新类型。
 ///
-/// 三件事一起验：`Ok(3)` 自己就能推成 `Result<int>`（不用标注）、
-/// `match` 的 `Ok(v)` 里 `v` 直接是 `int`（不用 `as`）、
-/// 标注错了要当场报。
+/// 一起验：`Ok(3)` / `Err("x")` 自己就能推、`match` 两侧的载荷都直接带类型
+/// （不用 `as`，`Err(e)` 的 `e` 能直接调方法）、只写一个参数等于 `Err` 侧不约束。
 #[test]
 fn result_payload_type_flows_through_match() {
-    let n = run_int(
+    // 走带 std 的图：`e.len()` 是 std 挂在 `string` 上的方法
+    let n = run_graph_int(
         "\
-fn half(a: int) -> Result<int> {
+fn half(a: int) -> Result<int, string> {
     if a % 2 == 0 { Ok(a / 2) } else { Err(\"odd\") }
 }
 
@@ -4812,18 +4812,21 @@ fn main() -> int {
     // 没有标注，载荷从 `Ok(3)` 推
     let a = Ok(3);
     let n = match a { Ok(v) => v + 1, Err(_) => 0 };
-    // 标注了，载荷从注解来；`Err` 那半边的载荷仍是 any，也放行
-    let b: Result<int> = half(10);
-    let m = match b { Ok(v) => v * 10, Err(_) => 0 };
+    // 标注两个参数：两侧都有类型，`Err(e)` 的 `e` 是 string
+    let b: Result<int, string> = half(10);
+    let m = match b { Ok(v) => v * 10, Err(e) => e.len() };
+    // 只标一个参数：`Err` 侧不约束
+    let c: Result<int> = Ok(7);
+    let k = match c { Ok(v) => v, Err(_) => 0 };
     // 没标注也没注解，从函数返回类型来
-    let c = half(7);
-    let k = match c { Ok(v) => v, Err(_) => 3 };
-    n + m + k
+    let d = half(3);
+    let j = match d { Ok(v) => v, Err(e) => e.len() };
+    n + m + k + j
 }
 ",
     );
-    // 4 + 50 + 3
-    assert_eq!(n, 57);
+    // 4 + 50 + 7 + 3（"odd" 的长度）
+    assert_eq!(n, 64);
 }
 
 /// `for i in a..b`：区间当循环语法用，不物化成值。
@@ -4867,13 +4870,15 @@ fn a_range_as_a_value_is_still_rejected() {
 
 #[test]
 fn result_payload_type_is_checked() {
-    // 标注是契约：`Ok` 的载荷类型不符要当场报，而不是等运行期
-    let e = compile_err("fn main() -> int { let r: Result<int> = Ok(\"s\"); 0 }");
-    assert!(e.contains("Result<int>") && e.contains("Result<string>"), "{e}");
+    // 标注是契约：两侧的载荷类型不符都要当场报，而不是等运行期
+    let e = compile_err("fn main() -> int { let r: Result<int, string> = Ok(\"s\"); 0 }");
+    assert!(e.contains("Result<int, string>") && e.contains("Result<string"), "{e}");
+    let e = compile_err("fn f() -> Result<int, string> { Err(1) }");
+    assert!(e.contains("Result<int, string>") && e.contains("Result<动态, int>"), "{e}");
 
-    // 只有一个参数：`Result<int, string>` 是拒的（`Err` 那半边没参数化）
-    let e = compile_err("fn f() -> Result<int, string> { Ok(1) }");
-    assert!(e.contains("只接一个类型参数"), "{e}");
+    // 第三个参数没有对应物 —— 要拒，不能静默接受
+    let e = compile_err("fn f() -> Result<int, string, bool> { Ok(1) }");
+    assert!(e.contains("最多两个类型参数"), "{e}");
 }
 
 ///

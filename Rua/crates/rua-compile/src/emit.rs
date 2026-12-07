@@ -1122,7 +1122,7 @@ impl<'a> FnCompiler<'a> {
         }
         // `Result<T>` 载荷是纯静态事实：运行期只有 `$tag`，查不出内层是什么，
         // 发一条 `CheckType` 只会拿 `type_id()=0` 去比 —— 白费一次检查。
-        if matches!(want.ty, rua_analysis::Ty::ResultOf(_)) {
+        if matches!(want.ty, rua_analysis::Ty::ResultOf(..)) {
             return;
         }
         if matches!(&value_ty, Some(t) if !t.is_dynamic() && t.compatible(&want.ty)) {

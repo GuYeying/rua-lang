@@ -1817,30 +1817,39 @@ pub(crate) fn check_type_ref(k: &KnownTypes, r: &TypeRef, out: &mut Vec<Diagnost
         );
         return;
     }
-    // Rua 没有泛型（ADR-001）：只有 `array` / `dict` 能带实参，其余名字带了
-    // 就是写错了。以前这里静默忽略 —— `Result<int, string>` 能过检查，
+    // Rua 没有泛型（ADR-001）：只有 `array` / `dict` / `Result` 能带实参，其余
+    // 名字带了就是写错了。以前这里静默忽略 —— `Result<int, string>` 能过检查，
     // 两个参数一个都没验，`p: P<int>` 也一样。
     if !r.args.is_empty() {
-        // `Result<T>` 是唯一带参数的非容器类型：参数是 `Ok` 的载荷类型，
-        // 纯静态信息（运行期就是普通 enum 对象）。`Err` 的载荷不参数化 ——
-        // `Err("msg")` 的错因可以是字符串也可以是对象，收窄没有收益。
+        // `Result<T, E>` 是唯一带参数的非容器类型：`T` 是 `Ok` 的载荷、`E` 是
+        // `Err` 的载荷，纯静态信息（运行期就是普通 enum 对象）。只写一个参数
+        // 等于"`Err` 侧不约束"（`any`），省得每个函数都写 `Result<int, any>`。
         if short_name(&r.name) == "Result" {
-            if r.args.len() == 1 {
-                check_type_ref(k, &r.args[0], out);
-            } else {
+            if r.args.len() > 2 {
                 out.push(
                     Diagnostic::error(
-                        format!("`Result` 只接一个类型参数，这里写了 {} 个", r.args.len()),
+                        format!(
+                            "`Result` 最多两个类型参数，这里写了 {} 个",
+                            r.args.len()
+                        ),
                         r.span,
                     )
-                    .with_note("写 `Result<int>`：参数是 `Ok` 的载荷类型；`Err` 的载荷仍是 `any`"),
+                    .with_note(
+                        "写 `Result<int, string>`：第一个是 `Ok` 的载荷，第二个是 `Err` 的载荷",
+                    ),
                 );
+                return;
+            }
+            for a in &r.args {
+                check_type_ref(k, a, out);
             }
             return;
         }
         out.push(
             Diagnostic::error(format!("`{}` 不接受类型参数", r.name), r.span)
-                .with_note("Rua 没有泛型；带参数的类型只有 `array<T>` / `dict<K, V>` / `Result<T>`"),
+                .with_note(
+                    "Rua 没有泛型；带参数的类型只有 `array<T>` / `dict<K, V>` / `Result<T, E>`",
+                ),
         );
         return;
     }

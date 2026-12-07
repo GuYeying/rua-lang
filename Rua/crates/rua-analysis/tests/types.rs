@@ -585,14 +585,17 @@ fn outer(n: int) -> any? {
 }
 
 #[test]
-fn result_takes_exactly_one_type_arg() {
-    // `Result<T>`：只接 `Ok` 的载荷。两个参数（`Result<int, string>`）要当场拒，
-    // 否则 `Err` 那半边的参数一个都没验，等于骗人。
-    let e = errors("fn f() -> Result<int, string> { return Ok(1); }\n");
-    assert!(e.iter().any(|m| m.contains("`Result` 只接一个类型参数")), "{e:?}");
-    // 一个参数照收
-    let ok = errors("fn f() -> Result<int> { return Ok(1); }\n");
-    assert!(ok.is_empty(), "{ok:?}");
+fn result_takes_at_most_two_type_args() {
+    // `Result<T, E>`：`Ok` / `Err` 各自的载荷。第三个参数没有对应物，要当场拒
+    // —— 否则多写的那个等于骗人（一个都没验）。
+    let e = errors("fn f() -> Result<int, string, bool> { return Ok(1); }\n");
+    assert!(e.iter().any(|m| m.contains("`Result` 最多两个类型参数")), "{e:?}");
+    // 两个参数照收
+    let two = errors("fn f() -> Result<int, string> { return Ok(1); }\n");
+    assert!(two.is_empty(), "{two:?}");
+    // 一个参数也可以：`Err` 侧不约束
+    let one = errors("fn f() -> Result<int> { return Ok(1); }\n");
+    assert!(one.is_empty(), "{one:?}");
 }
 
 #[test]
