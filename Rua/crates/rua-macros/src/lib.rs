@@ -40,6 +40,20 @@ fn expand_interface(tr: &ItemTrait) -> syn::Result<Ts> {
     let name = &tr.ident;
     let stub_name = format_ident!("__RUA_STUB_{}", name.to_string().to_uppercase());
 
+    // 三种语言里没有的东西，早点说清楚，别指望生成的 impl 报一句难懂的错。
+    if tr.colon_token.is_some() {
+        return Err(syn::Error::new(
+            tr.span(),
+            "`#[rua::interface]` 不支持超 trait：Rua 的 trait 没有继承",
+        ));
+    }
+    if !tr.generics.params.is_empty() {
+        return Err(syn::Error::new(
+            tr.generics.span(),
+            "`#[rua::interface]` 不支持泛型 trait：Rua 的类型参数只有 array/dict/Result 三种写法",
+        ));
+    }
+
     let mut stub = format!("pub trait {name} {{\n");
     let mut impl_methods = Vec::new();
 
@@ -57,6 +71,13 @@ fn expand_interface(tr: &ItemTrait) -> syn::Result<Ts> {
             ));
         }
         let mname = &m.sig.ident;
+
+        if !m.sig.generics.params.is_empty() {
+            return Err(syn::Error::new(
+                m.sig.generics.span(),
+                "`#[rua::interface]` 不支持泛型方法：Rua 的 trait 方法没有类型参数",
+            ));
+        }
 
         let mut params = Vec::new();
         let mut recv = None;
