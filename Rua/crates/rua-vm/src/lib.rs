@@ -1542,6 +1542,82 @@ impl Vm {
         }
     }
 
+    /// 按名字造一个 enum 值（宿主侧 `Ok(v)` / `Err("...")`）。
+    ///
+    /// 编译期构造变体时 tag 是常量（`emit` 的 `variant_tuple` 直接写
+    /// `InitField($tag, k)`），运行期**看不到**它 —— 所以 v3 起 descriptor 带
+    /// 变体表，这里按名字查 tag。`type_name` 可写全名或末段。
+    ///
+    /// 载荷落进 `$0`：元组变体的第一个位置。单元变体传 `None`。
+    pub fn make_enum(
+        &mut self,
+        type_name: &str,
+        variant: &str,
+        payload: Option<Value>,
+    ) -> Result<Value, RuaError> {
+        let unit = self.unit.clone().ok_or_else(|| {
+            RuaError::new(
+                ErrorKind::HostError,
+                "宿主没有把编译产物交给 VM（`vm.attach_unit`），造不了 enum 值".to_string(),
+                Span::empty(),
+            )
+        })?;
+        let short = |s: &str| s.rsplit("::").next().unwrap_or(s).to_string();
+        let want = short(type_name);
+        let desc = unit
+            .types
+            .iter()
+            .find(|d| short(unit.symbol(d.name)) == want)
+            .copied()
+            .ok_or_else(|| {
+                RuaError::new(
+                    ErrorKind::TypeMismatch,
+                    format!("脚本里没有类型 `{type_name}`（用 `Result` 要先 `use std.result`）"),
+                    Span::empty(),
+                )
+            })?;
+        let tag = desc
+            .variant_tag(variant, |s| unit.symbol(s))
+            .ok_or_else(|| {
+                RuaError::new(
+                    ErrorKind::TypeMismatch,
+                    format!("`{}` 没有变体 `{variant}`", unit.symbol(desc.name)),
+                    Span::empty(),
+                )
+            })?;
+
+        let mut fields = vec![Value::None; desc.fields.len()];
+        let tag_idx = desc
+            .fields
+            .iter()
+            .position(|f| unit.symbol(f.name) == "$tag")
+            .ok_or_else(|| {
+                RuaError::new(
+                    ErrorKind::HostError,
+                    format!("`{}` 没有 `$tag` 槽（descriptor 与 emit 不一致）", unit.symbol(desc.name)),
+                    Span::empty(),
+                )
+            })?;
+        fields[tag_idx] = Value::Int(i64::from(tag));
+        if let Some(p) = payload {
+            let idx = desc
+                .fields
+                .iter()
+                .position(|f| unit.symbol(f.name) == "$0")
+                .ok_or_else(|| {
+                    RuaError::new(
+                        ErrorKind::HostError,
+                        format!("`{}` 没有 `$0` 载荷槽", unit.symbol(desc.name)),
+                        Span::empty(),
+                    )
+                })?;
+            fields[idx] = p;
+        }
+        let name = unit.symbol(desc.name);
+        let r = self.alloc_object(Object { desc, name, fields });
+        Ok(Value::Object(r))
+    }
+
     /// `print` / `to_string` 用的渲染：对象带 `fmt` 就调它，否则退回结构渲染。
     ///
     /// 静态类型已知时 emit 已经把 `Display` 编成显式调用；这里补的是**动态**那一半

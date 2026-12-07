@@ -43,8 +43,18 @@ pub struct MethodDesc {
     pub has_self: bool,
 }
 
-/// `impl Trait for Type` 的一条记录。
+/// 一个 enum 变体的名字与 tag。
 ///
+/// 编译期构造变体时 tag 是常量（见 `emit` 的 `variant_tuple`），运行期**看不到**它。
+/// 宿主想在脚本里造一个 `Err("...")`，就得有地方把名字翻成 tag —— 这就是它。
+/// 顺序与 `EnumInfo.variants` 一致，但真正的 tag 以 `tag` 字段为准（不是下标）。
+#[derive(Debug)]
+pub struct VariantDesc {
+    pub name: SymbolId,
+    pub tag: u32,
+}
+
+/// `impl Trait for Type` 的一条记录。///
 /// 只记 trait 名，不记方法表 —— 动态分派走 `CallMethodDyn` 的按名线性找
 /// （ADR-005），vtbl 从来不需要。早先预留的 `vtbl` 字段是空承诺，已删。
 #[derive(Debug)]
@@ -72,6 +82,8 @@ pub struct ClassDescriptor {
     pub layout_hash: u64,
     pub module: ModuleId,
     pub fields: &'static [FieldDesc],
+    /// enum 的变体表；`struct` 是空的。
+    pub variants: &'static [VariantDesc],
     pub methods: &'static [MethodDesc],
     pub traits: &'static [TraitImpl],
     pub gc_layout: GcLayout,
@@ -86,6 +98,14 @@ impl ClassDescriptor {
 
     pub fn trait_impl(&self, trait_sym: SymbolId) -> Option<&TraitImpl> {
         self.traits.iter().find(|t| t.trait_sym == trait_sym)
+    }
+
+    /// 按名字找变体的 tag（宿主造 enum 值用）。
+    pub fn variant_tag(&self, name: &str, names: impl Fn(SymbolId) -> &'static str) -> Option<u32> {
+        self.variants
+            .iter()
+            .find(|v| names(v.name) == name)
+            .map(|v| v.tag)
     }
 
     pub fn implements(&self, trait_sym: SymbolId) -> bool {

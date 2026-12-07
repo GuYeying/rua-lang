@@ -59,20 +59,25 @@ fn expand_interface(tr: &ItemTrait) -> syn::Result<Ts> {
         let mname = &m.sig.ident;
 
         let mut params = Vec::new();
-        let mut ok_self = false;
+        let mut recv = None;
         for (i, arg) in m.sig.inputs.iter().enumerate() {
             match arg {
                 FnArg::Receiver(r) => {
                     if i != 0 {
                         return Err(syn::Error::new(r.span(), "`self` 必须是第一个参数"));
                     }
-                    if r.mutability.is_some() || r.reference.is_none() {
-                        return Err(syn::Error::new(
-                            r.span(),
-                            "`#[rua::interface]` 只支持 `&self`：Rua 的对象是共享可变，没有 `&mut` 这层借用",
-                        ));
-                    }
-                    ok_self = true;
+                    // `&self` / `&mut self` / `self` 都收。Rua 的对象住在 GC 堆上，
+                    // 脚本方法本来就能直接改字段；`&mut` 在这里只是 Rust 侧的独占承诺，
+                    // 两个适配器指向同一对象时它并不成立 —— 但"改得到"这件事是真的。
+                    recv = Some(if r.reference.is_some() {
+                        if r.mutability.is_some() {
+                            quote!(&mut self)
+                        } else {
+                            quote!(&self)
+                        }
+                    } else {
+                        quote!(self)
+                    });
                 }
                 FnArg::Typed(t) => {
                     let Pat::Ident(id) = &*t.pat else {
@@ -85,12 +90,12 @@ fn expand_interface(tr: &ItemTrait) -> syn::Result<Ts> {
                 }
             }
         }
-        if !ok_self {
+        let Some(recv) = recv else {
             return Err(syn::Error::new(
                 m.sig.span(),
-                "`#[rua::interface]` 只支持实例方法（第一个参数 `&self`）",
+                "`#[rua::interface]` 只支持实例方法（第一个参数 `self`）",
             ));
-        }
+        };
 
         // Rua 侧声明
         stub.push_str(&format!("    fn {mname}(self"));
@@ -104,7 +109,7 @@ fn expand_interface(tr: &ItemTrait) -> syn::Result<Ts> {
         }
         stub.push('\n');
 
-        impl_methods.push(impl_method(name, mname, &params, &m.sig.output)?);
+        impl_methods.push(impl_method(name, mname, recv, &params, &m.sig.output)?);
     }
     stub.push_str("}\n");
 
@@ -124,10 +129,11 @@ fn expand_interface(tr: &ItemTrait) -> syn::Result<Ts> {
 fn impl_method(
     tr: &syn::Ident,
     mname: &syn::Ident,
+    recv: Ts,
     params: &[(syn::Ident, Type)],
     output: &ReturnType,
 ) -> syn::Result<Ts> {
-    let mut sig_inputs: Vec<Ts> = vec![quote!(&self)];
+    let mut sig_inputs: Vec<Ts> = vec![recv];
     let mut pack = Vec::new();
     for (id, ty) in params {
         sig_inputs.push(quote!(#id: #ty));
@@ -140,6 +146,12 @@ fn impl_method(
         ReturnType::Type(_, t) => quote!(#t),
     };
     let ret_m = ret_ty(output)?;
+    if let Some(Map::Res(_)) = ret_m {
+        return Err(syn::Error::new(
+            output.span(),
+            "trait 方法不支持返回 `Result`：`impl` 的签名必须和 trait 逐字一致，`Err` 转不成任意 `E`",
+        ));
+    }
     let unpack = match &ret_m {
         None => quote!(let _ = __out;),
         Some(m) => unpack_expr(m, tr, mname),
@@ -262,10 +274,12 @@ fn expand_func(f: &ItemFn, module: Option<&str>, rename: Option<&str>) -> syn::R
         let FnArg::Typed(t) = arg else {
             return Err(syn::Error::new(arg.span(), "不支持 `self` 参数"));
         };
-        let Pat::Ident(id) = &*t.pat else {
+        let Pat::Ident(pi) = &*t.pat else {
             return Err(syn::Error::new(t.pat.span(), "参数要写成 `名字: 类型`"));
         };
-        let id = &id.ident;
+        let id = &pi.ident;
+        // 原函数的 `mut x: T` 要带过来：`&mut self` 的方法要在 by-value 参数上调。
+        let pmut = pi.mutability;
         let slot = syn::Index::from(i);
         let at = quote!(&args[#slot]);
 
@@ -286,7 +300,7 @@ fn expand_func(f: &ItemFn, module: Option<&str>, rename: Option<&str>) -> syn::R
         if let Some(tr) = trait_name {
             rua_params.push(format!("dyn {tr}"));
             unpack.push(quote! {
-                let #id = ::rua::bridge::RuaObj::new(vm, args[#slot].clone())?;
+                let #pmut #id = ::rua::bridge::RuaObj::new(vm, args[#slot].clone())?;
             });
             call_args.push(quote!(#id));
             continue;
@@ -294,7 +308,7 @@ fn expand_func(f: &ItemFn, module: Option<&str>, rename: Option<&str>) -> syn::R
 
         let m = map_ty(&t.ty)?;
         rua_params.push(rua_ty(&m));
-        unpack.push(unpack_arg(&m, id, &at)?);
+        unpack.push(unpack_arg(&m, id, pmut.as_ref(), &at)?);
         // `&str` 形参：拆出来是 `String`，传的时候借一层。
         call_args.push(if let Map::Str = m {
             quote!(&#id)
@@ -439,7 +453,8 @@ fn rua_ty(m: &Map) -> String {
         Map::Str | Map::OwnedStr => "string".into(),
         Map::Value => "any".into(),
         Map::Opt(t) => format!("{}?", rua_ty(t)),
-        Map::Res(t) => rua_ty(t),
+        // `Err` 一律转成 `string`（`E` 只要 `Display` 就够，不必是 `string`）。
+        Map::Res(t) => format!("Result<{}, string>", rua_ty(t)),
     }
 }
 
@@ -457,10 +472,15 @@ fn pack_arg(m: &Map, id: &syn::Ident) -> Ts {
 }
 
 /// 包装函数里，`Value` → Rust 实参。
-fn unpack_arg(m: &Map, id: &syn::Ident, at: &Ts) -> syn::Result<Ts> {
+fn unpack_arg(
+    m: &Map,
+    id: &syn::Ident,
+    pmut: Option<&syn::token::Mut>,
+    at: &Ts,
+) -> syn::Result<Ts> {
     if let Map::Str | Map::OwnedStr = m {
         return Ok(quote! {
-            let #id: ::std::string::String = vm
+            let #pmut #id: ::std::string::String = vm
                 .host_text(#at)
                 .ok_or_else(|| ::rua::RuaError::new(
                     ::rua::ErrorKind::TypeMismatch,
@@ -471,7 +491,7 @@ fn unpack_arg(m: &Map, id: &syn::Ident, at: &Ts) -> syn::Result<Ts> {
         });
     }
     if let Map::Value = m {
-        return Ok(quote! { let #id = #at.clone(); });
+        return Ok(quote! { let #pmut #id = #at.clone(); });
     }
     let (pat, want) = match m {
         Map::Int => (quote!(::rua::Value::Int), "int"),
@@ -485,7 +505,7 @@ fn unpack_arg(m: &Map, id: &syn::Ident, at: &Ts) -> syn::Result<Ts> {
         }
     };
     Ok(quote! {
-        let #id = match #at {
+        let #pmut #id = match #at {
             #pat(v) => *v,
             other => return Err(::rua::RuaError::new(
                 ::rua::ErrorKind::TypeMismatch,
@@ -526,9 +546,18 @@ fn pack_ret(m: &Map, v: &Ts) -> Ts {
         }
         Map::Res(t) => {
             let inner = pack_ret(t, &quote!(x));
+            // 到脚本侧是一个真 `Result` 值（`std.result` 的普通 enum），
+            // 不是 panic —— 脚本可以 `match`，也可以照着 `Err(e)` 往外传。
             quote!(match #v {
-                ::std::result::Result::Ok(x) => #inner,
-                ::std::result::Result::Err(e) => panic!("宿主函数失败：{e}"),
+                ::std::result::Result::Ok(x) => {
+                    let __p = #inner;
+                    vm.make_enum("Result", "Ok", ::std::option::Option::Some(__p))?
+                }
+                ::std::result::Result::Err(e) => {
+                    let __s = ::std::format!("{e}");
+                    let __m = vm.host_string(&__s);
+                    vm.make_enum("Result", "Err", ::std::option::Option::Some(__m))?
+                }
             })
         }
     }

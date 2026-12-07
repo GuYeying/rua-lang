@@ -447,7 +447,7 @@ pub fn build(
     // 第二遍：真正建 descriptor
     for (mi, _logical, _short, full, unit) in pending {
         let aliases = &modules[mi].1.aliases;
-        let (fields, raw, kind) = match unit {
+        let (fields, raw, kind, variants) = match unit {
             Pending::Struct(info) => {
                 let fields: Vec<FieldDesc> = info
                     .fields
@@ -465,7 +465,7 @@ pub fn build(
                     .iter()
                     .map(|f| (f.name.clone(), f.ty.name.clone()))
                     .collect();
-                (fields, raw, TypeKind::Struct)
+                (fields, raw, TypeKind::Struct, Vec::new())
             }
             Pending::Enum(info) => {
                 // 字段区 = `$tag` + 所有变体的载荷字段。载荷字段**按名字去重**：
@@ -484,6 +484,15 @@ pub fn build(
                 let mut used: Vec<String> = vec!["$tag".to_string()];
                 // 变体名与 arity 先入 hash：增删、重排、改载荷个数都等于改 ABI
                 let mut raw: Vec<(String, String)> = vec![("$tag".to_string(), "int".to_string())];
+                // 运行期可查的变体表：宿主造 `Err("...")` 靠它把名字翻成 tag。
+                let vs: Vec<rua_core::descriptor::VariantDesc> = info
+                    .variants
+                    .iter()
+                    .map(|v| rua_core::descriptor::VariantDesc {
+                        name: names.intern(&v.name),
+                        tag: v.tag,
+                    })
+                    .collect();
                 for v in &info.variants {
                     raw.push((format!("${}", v.name), format!("#{}", v.shape.arity())));
                 }
@@ -512,7 +521,7 @@ pub fn build(
                         raw.push((fname, ty));
                     }
                 }
-                (fields, raw, TypeKind::Enum)
+                (fields, raw, TypeKind::Enum, vs)
             }
         };
 
@@ -551,6 +560,7 @@ pub fn build(
             layout_hash: layout,
             module: ModuleId(mi as u32),
             fields: Box::leak(fields.into_boxed_slice()),
+            variants: Box::leak(variants.into_boxed_slice()),
             methods: Box::leak(ms.into_boxed_slice()),
             traits: Box::leak(trs.into_boxed_slice()),
             gc_layout: GcLayout {

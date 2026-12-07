@@ -27,8 +27,8 @@
 //! ```
 //!
 //! descriptor = `type_id u32 | kind u8 | name_sym u32 | size u32 | layout_hash u64 |
-//! module u32 | fields | methods | traits | gc | finalizer`
-//! （各段都是 `u32 n` + 定长条目）
+//! module u32 | fields | methods | traits | variants | gc | finalizer`
+//! （各段都是 `u32 n` + 定长条目；`variants` 是 v3 起加的 enum 变体表）
 //!
 //! function = `name str | params u8 | frame_slots u16 | code | consts | lines |
 //! type_meta | profile | is_async u8 | suspend`
@@ -47,7 +47,7 @@ use std::fmt;
 use std::sync::Arc;
 
 use rua_core::descriptor::{
-    ClassDescriptor, FieldDesc, GcLayout, MethodDesc, TraitImpl, TypeKind,
+    ClassDescriptor, FieldDesc, GcLayout, MethodDesc, TraitImpl, TypeKind, VariantDesc,
 };
 use rua_core::span::{ModuleId, SymbolId};
 use rua_core::value::{FuncRef, Kind, TypeId};
@@ -63,7 +63,7 @@ use crate::unit::{Function, LineEntry, SlotType, Unit};
 /// 镜像魔数。
 pub const MAGIC: [u8; 4] = *b"RUAB";
 /// 格式版本。**改格式必须加一**，解码按版本号决定怎么读。
-pub const VERSION: u16 = 2;
+pub const VERSION: u16 = 3;
 
 /// 反序列化失败。
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -156,6 +156,12 @@ impl Writer {
         self.u32(d.traits.len() as u32);
         for t in d.traits {
             self.u32(t.trait_sym.0);
+        }
+
+        self.u32(d.variants.len() as u32);
+        for v in d.variants {
+            self.u32(v.name.0);
+            self.u32(v.tag);
         }
 
         self.u8(d.gc_layout.may_cycle as u8);
@@ -617,6 +623,15 @@ impl<'a> Reader<'a> {
             });
         }
 
+        let n = self.u32()? as usize;
+        let mut variants = Vec::with_capacity(n.min(1 << 12));
+        for _ in 0..n {
+            variants.push(VariantDesc {
+                name: SymbolId(self.u32()?),
+                tag: self.u32()?,
+            });
+        }
+
         let may_cycle = self.u8()? != 0;
         let n = self.u32()? as usize;
         let mut ref_slots = Vec::with_capacity(n.min(1 << 16));
@@ -638,6 +653,7 @@ impl<'a> Reader<'a> {
             layout_hash,
             module,
             fields: Box::leak(fields.into_boxed_slice()),
+            variants: Box::leak(variants.into_boxed_slice()),
             methods: Box::leak(methods.into_boxed_slice()),
             traits: Box::leak(traits.into_boxed_slice()),
             gc_layout: GcLayout {

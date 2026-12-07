@@ -29,6 +29,30 @@ fn process<C: Codec>(codec: C, data: &str) -> String {
     format!("[{}]", codec.encode(data))
 }
 
+/// `&mut self`：脚本对象的字段本来就是共享可变，Rust 侧的 `&mut` 只是独占承诺。
+#[rua::interface]
+trait Bump {
+    fn bump(&mut self, by: i64);
+    fn value(&self) -> i64;
+}
+
+#[rua::func]
+fn bump_twice(mut c: impl Bump, by: i64) -> i64 {
+    c.bump(by);
+    c.bump(by);
+    c.value()
+}
+
+/// `Result` 落到脚本侧是真 `Result` 值，不是 panic。
+#[rua::func]
+fn divide(a: i64, b: i64) -> Result<i64, String> {
+    if b == 0 {
+        Err("除以零".to_string())
+    } else {
+        Ok(a / b)
+    }
+}
+
 // ---------------------------------------------------------------------------
 // 跑一遍脚本
 // ---------------------------------------------------------------------------
@@ -52,12 +76,19 @@ fn main() -> string {
 
 /// 分析 + 编译。有诊断就返回 `None`（调用方自己断言）。
 fn build(src: &str) -> (Option<Arc<rua::Unit>>, Vec<String>) {
+    build_with(src, __RUA_DECL_PROCESS)
+}
+
+fn build_with(
+    src: &str,
+    decl: (&'static str, &'static [&'static str], Option<&'static str>),
+) -> (Option<Arc<rua::Unit>>, Vec<String>) {
     let inner = MemoryLoader::new(vec![("main".to_string(), src.to_string())]);
     let loader = rua::StdLoader::new(Box::new(inner));
     let mut ext = rua::ExternalSymbols::default();
     rua::std::declare(&mut ext);
     // 宏生成的声明：`(宿主名, 参数类型串, 返回类型串)`。
-    let (name, params, ret) = __RUA_DECL_PROCESS;
+    let (name, params, ret) = decl;
     ext.declare_host_fn_full(name, params, ret);
     let graph = rua::load_module_graph_with("main", &loader, &ext);
     let diags: Vec<String> = graph
@@ -149,4 +180,78 @@ fn main() -> string {
         "错误该说清是非对象：{}",
         err.message
     );
+}
+
+#[test]
+fn result_returns_become_a_real_result_value() {
+    let ok_src = r#"
+fn main() -> string {
+    return match __host_divide(10, 2) {
+        Ok(v) => "ok:" + to_string(v),
+        Err(e) => "err:" + to_string(e),
+    };
+}
+"#;
+    let (unit, diags) = build_with(ok_src, __RUA_DECL_DIVIDE);
+    assert!(diags.is_empty(), "分析阶段不该有错：{diags:?}");
+    let unit = unit.expect("编译产物不该缺");
+    let mut vm = rua::Vm::new();
+    rua::std::install(&mut vm);
+    __rua_install_divide(&mut vm);
+    vm.attach_unit(Arc::clone(&unit));
+    let v = vm.call(&unit, "main::main").expect("运行时不该报错");
+    assert_eq!(vm.display_value(&v), "ok:5");
+
+    let err_src = r#"
+fn main() -> string {
+    return match __host_divide(1, 0) {
+        Ok(v) => "ok:" + to_string(v),
+        Err(e) => "err:" + to_string(e),
+    };
+}
+"#;
+    let (unit, diags) = build_with(err_src, __RUA_DECL_DIVIDE);
+    assert!(diags.is_empty(), "分析阶段不该有错：{diags:?}");
+    let unit = unit.expect("编译产物不该缺");
+    let mut vm = rua::Vm::new();
+    rua::std::install(&mut vm);
+    __rua_install_divide(&mut vm);
+    vm.attach_unit(Arc::clone(&unit));
+    let v = vm.call(&unit, "main::main").expect("`Err` 不该把进程打崩");
+    assert_eq!(vm.display_value(&v), "err:除以零");
+}
+
+#[test]
+fn mut_self_methods_mutate_the_script_object() {
+    let src = r#"
+trait Bump {
+    fn bump(self, by: int)
+    fn value(self) -> int
+}
+
+struct Counter { n: int }
+
+impl Bump for Counter {
+    fn bump(self, by: int) { self.n = self.n + by; }
+    fn value(self) -> int { self.n }
+}
+
+fn main() -> int {
+    let c = Counter { n: 0 };
+    let r = __host_bump_twice(c, 2);
+    return c.n * 100 + r;
+}
+"#;
+    let (unit, diags) = build_with(src, __RUA_DECL_BUMP_TWICE);
+    assert!(diags.is_empty(), "分析阶段不该有错：{diags:?}");
+    let unit = unit.expect("编译产物不该缺");
+
+    let mut vm = rua::Vm::new();
+    rua::std::install(&mut vm);
+    __rua_install_bump_twice(&mut vm);
+    vm.attach_unit(Arc::clone(&unit));
+
+    let v = vm.call(&unit, "main::main").expect("运行时不该报错");
+    // `c.n` 从脚本侧读也是 4：`&mut self` 真的改到了同一个对象。
+    assert_eq!(vm.display_value(&v), "404", "`&mut self` 没改到脚本对象");
 }
