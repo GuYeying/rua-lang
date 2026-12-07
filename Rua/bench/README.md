@@ -244,7 +244,30 @@ C / Rust / Java 由同一模板生成，行数相差 5% 以内。
 - **这 1.5 s 是发版成本，不是开发循环成本。** 开发时 `rua run` 42 ms 启动，改一行立刻能跑；
   1.5 s 只在出 exe 时付一次。
 
-### 四、口径限制
+### 四、试过但没成立的一刀：镜像进 `.o` + 删产物强制重链
+
+推理看起来很顺：壳重编的 1.0 s 来自 `include_bytes!("../app.ruab")`，那把镜像换成 `.o` 里的
+数据段符号（`rua_aot_image` / `rua_aot_image_len`），壳源码就是常量了；cargo 会认为产物
+up-to-date 不重链，所以每次 build 前删掉目标 exe，逼它重链 —— 预计 1.5 s → 0.4 s。
+
+实测结果：**壳确实不再重编（改对了），但 cargo 也不重链。** 删掉
+`target/release/rua-aot-app.exe` 之后，cargo 从 `target/release/deps/rua_aot_app-<hash>.exe`
+把产物 hardlink 回来，mtime 都不变；于是拿到的是**上一个脚本的 exe**（`wc.ruab` 编出来却
+装了 502 个 native 函数 —— 那是 `big500` 的数字），运行结果错、退出码 255。
+
+所以在这条路上，"删产物"不是触发器：cargo 的 fingerprint 只认**输入**的时间戳，产物缺失
+它自己会补，补的方式是复用 deps 里的缓存。真正的触发器只有一个 —— 壳 crate 的编译输入
+变化，而那恰好就是那 1.0 s。
+
+结论：壳要真正"预编一次、之后只链"，必须**让壳不再依赖 `rua` 的 metadata**（现在 1 s 里
+约 0.9 s 是 rustc 反序列化 `rua` 的 rmeta）。可行的形态是：把"镜像 → VM → 调入口"这套
+逻辑沉到一个 `staticlib`（C ABI 六七个函数），壳退化成 20 行 C 或 Rust，用
+`clang shell.c app.o libruntime.a` 出 exe —— 绕开 cargo 与 rustc。代价是新增一个 crate、
+一套窄 C ABI、三平台链接参数；首次要预编运行时（约 30 s，之后缓存）。
+
+本次改动已回滚，代码保持 `include_bytes!` 版本（正确性优先）。
+
+### 五、口径限制
 
 - 三个对照程序是"同构"不是"同义"：Rua 的 AOT 只把内联占比够的函数编成机器码
   （wc 只有 7/39），其余仍由链进去的解释器跑。它本来就不是"全量编译"，编译工作量天然
