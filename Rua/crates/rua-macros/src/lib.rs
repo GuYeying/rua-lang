@@ -1,16 +1,22 @@
-//! 过程宏：把 Rust 函数与 trait 导出成脚本可调用的绑定。
+//! 过程宏：把 Rust 函数、trait、类型导出成脚本能用的绑定。
 //!
-//! 两个入口（原型）：
-//! - `#[rua::interface]`：一个自定义 trait → Rua 的 `trait` 声明（`.ruai` 文本）
+//! 四个入口：
+//! - `#[rua::func]`：函数 → 宿主包装 + 声明三元组 + `install(vm)`。
+//!   参数写成 `impl Trait` 或 `C: Trait` 时，包装里换成 `RuaObj`，
+//!   由 `interface` 生成的 impl 接住。
+//! - `#[rua::interface]`：trait → `__rua_interface_<Trait>(ext)`（交给分析器的形状）
 //!   + `impl Trait for RuaObj`（让脚本对象能当 Rust 侧的 `T: Trait` 用）。
-//! - `#[rua::func]`：一个函数 → 宿主函数包装 + 声明（名字/参数类型/返回类型）
-//!   + `install(vm)`。参数写成 `impl Trait` 或 `C: Trait` 时，包装里换成
-//!   `RuaObj`，由 `interface` 生成的 impl 接住。
+//! - `#[rua::ty]`：struct → `__rua_ty_<Name>(ext)` + `impl RuaTy`（字段双向映射）。
+//! - `#[rua::module]`：一组绑定 → 一对 `declare(ext)` / `install(vm)`。
 //!
-//! 类型映射（原型只覆盖这几个）：
+//! **没有接口文件**：形状由 `declare_trait` / `declare_struct` / `declare_host_fn_full`
+//! 直接写进分析器的表。不落盘，也不需要编辑器和宿主之间传一份文本。
+//!
+//! 类型映射：
 //! `i64 → int`、`f64 → float`、`bool → bool`、`&str / String → string`、
-//! `Option<T> → T?`（返回值）、`Value → any`、`() → 无返回值`。
-//! **返回值不支持 `Result`**：Rua 的错误通道就是 panic，`Err` 没有可恢复的地方。
+//! `Value → any`、`() → 无返回值`；
+//! 参数侧没有 `Option` / `Result`，返回值侧 `Option<T> → T?`、
+//! `Result<T, E> → Result<T, string>`（`E: Display`，错误变成脚本能 `match` 的值）。
 
 // Windows MSVC 下 proc-macro crate 会往 stderr 打链接器信息，噪音，屏蔽掉。
 #![allow(linker_messages)]
@@ -38,7 +44,7 @@ pub fn interface(_attr: TokenStream, item: TokenStream) -> TokenStream {
 
 fn expand_interface(tr: &ItemTrait) -> syn::Result<Ts> {
     let name = &tr.ident;
-    let stub_name = format_ident!("__RUA_STUB_{}", name.to_string().to_uppercase());
+    let reg_name = format_ident!("__rua_interface_{}", name);
 
     // 三种语言里没有的东西，早点说清楚，别指望生成的 impl 报一句难懂的错。
     if tr.colon_token.is_some() {
@@ -54,7 +60,7 @@ fn expand_interface(tr: &ItemTrait) -> syn::Result<Ts> {
         ));
     }
 
-    let mut stub = format!("pub trait {name} {{\n");
+    let mut decl_entries = Vec::new();
     let mut impl_methods = Vec::new();
 
     for item in &tr.items {
@@ -118,28 +124,39 @@ fn expand_interface(tr: &ItemTrait) -> syn::Result<Ts> {
             ));
         };
 
-        // Rua 侧声明
-        stub.push_str(&format!("    fn {mname}(self"));
-        for (id, ty) in &params {
-            let m = map_ty(ty)?;
-            stub.push_str(&format!(", {}: {}", id, rua_ty(&m)));
+        // 分析器那张表要的形状：`(方法名, 参数类型串, 返回类型串)`，接收者占第一个位置
+        let mut param_strs = vec!["self".to_string()];
+        for (_, ty) in &params {
+            param_strs.push(rua_ty(&map_ty(ty)?));
         }
-        stub.push(')');
-        if let Some(r) = ret_ty(&m.sig.output)? {
-            stub.push_str(&format!(" -> {}", rua_ty(&r)));
-        }
-        stub.push('\n');
+        let ret_expr = match ret_ty(&m.sig.output)? {
+            None => quote!(::core::option::Option::<&str>::None),
+            Some(r) => {
+                let s = rua_ty(&r);
+                quote!(::core::option::Option::Some(#s))
+            }
+        };
+        let mname_s = mname.to_string();
+        decl_entries.push(quote!((
+            #mname_s,
+            &[#(#param_strs),*] as &[&str],
+            #ret_expr
+        )));
 
         impl_methods.push(impl_method(name, mname, recv, &params, &m.sig.output)?);
     }
-    stub.push_str("}\n");
+
+    let name_s = name.to_string();
 
     Ok(quote! {
         #tr
 
+        /// 把 trait 的形状交给分析器：脚本里 `impl Trait for X` 的检查靠这张表。
         #[doc(hidden)]
-        #[allow(non_upper_case_globals)]
-        pub const #stub_name: &str = #stub;
+        #[allow(non_snake_case)]
+        pub fn #reg_name(ext: &mut ::rua::ExternalSymbols) {
+            ext.declare_trait(#name_s, &[#(#decl_entries),*]);
+        }
 
         impl #name for ::rua::bridge::RuaObj {
             #(#impl_methods)*
@@ -293,26 +310,47 @@ fn expand_module(m: &syn::ItemMod, tag: Option<&str>) -> syn::Result<Ts> {
     let mut decls = Vec::new();
     let mut calls = Vec::new();
     for it in items {
-        let syn::Item::Fn(f) = it else { continue };
-        let fid = &f.sig.ident;
-        let cfg: Vec<&syn::Attribute> = f
-            .attrs
-            .iter()
-            .filter(|a| a.path().is_ident("cfg"))
-            .collect();
-        let decl = format_ident!("__RUA_DECL_{}", fid.to_string().to_uppercase());
-        let inst = format_ident!("__rua_install_{}", fid);
-        decls.push(quote! {
-            #(#cfg)*
-            {
-                let (n, p, r) = #mod_ident::#decl;
-                ext.declare_host_fn_full(n, p, r);
+        match it {
+            syn::Item::Fn(f) => {
+                let fid = &f.sig.ident;
+                let cfg: Vec<&syn::Attribute> =
+                    f.attrs.iter().filter(|a| a.path().is_ident("cfg")).collect();
+                let decl = format_ident!("__RUA_DECL_{}", fid.to_string().to_uppercase());
+                let inst = format_ident!("__rua_install_{}", fid);
+                decls.push(quote! {
+                    #(#cfg)*
+                    {
+                        let (n, p, r) = #mod_ident::#decl;
+                        ext.declare_host_fn_full(n, p, r);
+                    }
+                });
+                calls.push(quote! {
+                    #(#cfg)*
+                    #mod_ident::#inst(vm);
+                });
             }
-        });
-        calls.push(quote! {
-            #(#cfg)*
-            #mod_ident::#inst(vm);
-        });
+            // trait / struct 的注册函数由内层 `#[rua::interface]` / `#[rua::ty]` 生成，
+            // 名字按同一个约定推得出来。没有那个属性的项不碰 —— 普通 struct 没有 `__rua_ty_*`。
+            syn::Item::Trait(t) if has_rua_attr(&t.attrs, "interface") => {
+                let reg = format_ident!("__rua_interface_{}", t.ident);
+                let cfg: Vec<&syn::Attribute> =
+                    t.attrs.iter().filter(|a| a.path().is_ident("cfg")).collect();
+                decls.push(quote! {
+                    #(#cfg)*
+                    #mod_ident::#reg(ext);
+                });
+            }
+            syn::Item::Struct(s) if has_rua_attr(&s.attrs, "ty") => {
+                let reg = format_ident!("__rua_ty_{}", s.ident);
+                let cfg: Vec<&syn::Attribute> =
+                    s.attrs.iter().filter(|a| a.path().is_ident("cfg")).collect();
+                decls.push(quote! {
+                    #(#cfg)*
+                    #mod_ident::#reg(ext);
+                });
+            }
+            _ => {}
+        }
     }
 
     Ok(quote! {
@@ -329,6 +367,14 @@ fn expand_module(m: &syn::ItemMod, tag: Option<&str>) -> syn::Result<Ts> {
         pub fn #install(vm: &mut ::rua::Vm) {
             #(#calls)*
         }
+    })
+}
+
+/// 这个项上有没有 `#[rua::<name>]`（只看最后一段，`::rua::interface` 也认）。
+fn has_rua_attr(attrs: &[syn::Attribute], name: &str) -> bool {
+    attrs.iter().any(|a| {
+        let segs: Vec<String> = a.path().segments.iter().map(|s| s.ident.to_string()).collect();
+        segs.len() >= 2 && segs[segs.len() - 2] == "rua" && segs[segs.len() - 1] == name
     })
 }
 
@@ -723,12 +769,12 @@ pub fn ty(_attr: TokenStream, item: TokenStream) -> TokenStream {
 }
 
 /// `struct Point { x: i64, y: i64 }` →
-/// `.ruai` 里的 `pub struct Point { x: int, y: int }` + `impl RuaTy for Point`。
+/// 交给分析器的 `struct Point { x: int, y: int }` + `impl RuaTy for Point`。
 ///
 /// **值语义**：`to_value` 拷字段，`from_value` 拷回来。脚本改字段不回写 Rust。
 fn expand_ty(s: &syn::ItemStruct) -> syn::Result<Ts> {
     let name = &s.ident;
-    let stub_name = format_ident!("__RUA_STUB_{}", name.to_string().to_uppercase());
+    let reg_name = format_ident!("__rua_ty_{}", name);
     let syn::Fields::Named(named) = &s.fields else {
         return Err(syn::Error::new(
             s.span(),
@@ -742,16 +788,14 @@ fn expand_ty(s: &syn::ItemStruct) -> syn::Result<Ts> {
         ));
     }
 
-    let mut stub = format!("pub struct {name} {{");
+    let mut field_strs: Vec<Ts> = Vec::new();
     let mut push: Vec<Ts> = Vec::new();
     let mut build: Vec<Ts> = Vec::new();
-    for (i, f) in named.named.iter().enumerate() {
+    for f in named.named.iter() {
         let fid = f.ident.as_ref().expect("具名字段");
         let m = map_ty(&f.ty)?;
-        if i > 0 {
-            stub.push(',');
-        }
-        stub.push_str(&format!(" {fid}: {}", rua_ty(&m)));
+        let ty_s = rua_ty(&m);
+        field_strs.push(quote!((::std::stringify!(#fid), #ty_s)));
 
         let packed = pack_field(&m, &quote!(self.#fid), &f.ty)?;
         push.push(quote!(__f.push((::std::stringify!(#fid), #packed));));
@@ -760,14 +804,16 @@ fn expand_ty(s: &syn::ItemStruct) -> syn::Result<Ts> {
         let unpacked = unpack_field(&m, &got, name, &f.ty)?;
         build.push(quote!(#fid: #unpacked));
     }
-    stub.push_str(" }");
 
     Ok(quote! {
         #s
 
+        /// 把 struct 的形状交给分析器：脚本里 `p.x` 的类型推导靠这张表。
         #[doc(hidden)]
-        #[allow(non_upper_case_globals)]
-        pub const #stub_name: &str = #stub;
+        #[allow(non_snake_case)]
+        pub fn #reg_name(ext: &mut ::rua::ExternalSymbols) {
+            ext.declare_struct(::std::stringify!(#name), &[#(#field_strs),*]);
+        }
 
         impl ::rua::bridge::RuaTy for #name {
             const NAME: &'static str = ::std::stringify!(#name);

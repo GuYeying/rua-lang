@@ -209,7 +209,7 @@ pub struct FnDecl {
     pub params: Vec<Param>,
     /// `None` 表示未标注。
     pub ret: Option<TypeRef>,
-    /// trait 里的方法声明没有函数体；`.ruai` 的声明也没有。
+    /// trait 里的方法声明没有函数体。
     pub body: Option<Block>,
     pub span: Span,
 }

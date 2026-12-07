@@ -344,16 +344,9 @@ fn reserved_keywords_are_rejected_with_reason() {
 }
 
 #[test]
-fn stub_mode_allows_declaration_only() {
-    use rua_syntax::{Lexer, Parser};
-    let (tokens, _) = Lexer::tokenize("fn spawn(x: float, y: float) -> Entity");
-    let (m, bag) = Parser::stub(&tokens).parse_module();
-    assert!(!bag.has_errors(), "stub 模式应允许无函数体：{:?}", bag.items());
-    assert_eq!(m.items.len(), 1);
-
-    // 正常模式下同一份源码必须报错
+fn a_declaration_without_a_body_is_an_error() {
     let (_, bag) = parse_source("fn spawn(x: float) -> Entity");
-    assert!(bag.has_errors(), "正常模式缺函数体应报错");
+    assert!(bag.has_errors(), "缺函数体应报错");
 }
 
 #[test]

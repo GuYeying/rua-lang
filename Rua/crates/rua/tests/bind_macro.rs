@@ -145,15 +145,18 @@ fn build_with(
 }
 
 #[test]
-fn stub_text_matches_the_handwritten_trait() {
-    // `.ruai` 里那句 trait 声明必须和脚本自己写的形状一致，否则两边对不上。
-    // 带 `pub` 是因为 stub 会作为独立模块交给宿主 `use`（同文件的 `trait` 顶层本就可见）。
-    let norm = |s: &str| s.split_whitespace().collect::<Vec<_>>().join(" ");
-    assert_eq!(
-        norm(__RUA_STUB_CODEC),
-        norm("pub trait Codec { fn encode(self, data: string) -> string }"),
-        "宏生成的 trait 声明和脚本手写的不是同一个形状"
-    );
+fn interface_registers_the_trait_shape() {
+    // 分析器拿到的形状必须就是 Rust 签名的那一份：接收者占第一个参数位。
+    let mut ext = rua::ExternalSymbols::default();
+    __rua_interface_Codec(&mut ext);
+
+    let info = ext.traits.get("Codec").expect("trait 应已进表");
+    assert_eq!(info.methods.len(), 1, "{:?}", info.methods);
+    let m = &info.methods[0];
+    assert_eq!(m.name, "encode");
+    assert!(m.has_self, "第一个参数是 self");
+    assert_eq!(m.arity, 1, "显式参数只有 data");
+    assert!(ext.prelude.contains("Codec"), "宿主 trait 不需要 use");
 }
 
 #[test]
@@ -282,12 +285,15 @@ fn main() -> string {
 }
 
 #[test]
-fn ty_stub_matches_the_handwritten_struct() {
-    let norm = |s: &str| s.split_whitespace().collect::<Vec<_>>().join(" ");
-    assert_eq!(
-        norm(__RUA_STUB_POINT),
-        norm("pub struct Point { x: int, y: int, tag: string }")
-    );
+fn ty_registers_the_struct_shape() {
+    // 分析器拿到的字段类型串必须就是 `RuaTy` 映射后的那一份。
+    let mut ext = rua::ExternalSymbols::default();
+    __rua_ty_Point(&mut ext);
+
+    assert!(ext.structs.contains_key("Point"), "struct 应已进表");
+    let fields = ext.fields.get("Point").expect("字段表应已进表");
+    let names: Vec<&str> = fields.iter().map(|f| f.name.as_str()).collect();
+    assert_eq!(names, ["x", "y", "tag"], "{:?}", fields);
 }
 
 #[test]

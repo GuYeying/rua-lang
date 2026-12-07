@@ -217,9 +217,10 @@ fn names_from_unused_modules_are_not_visible() {
 }
 
 #[test]
-fn stub_and_module_can_coexist() {
-    // 宿主绑定（.ruai）与源码模块一起提供声明
-    let (ext, _) = ExternalSymbols::from_stub_source("fn host_log(msg: string)\n");
+fn host_declarations_and_source_modules_can_coexist() {
+    // 宿主自己声明（`declare_host_fn_full`）与源码模块一起提供声明
+    let mut ext = ExternalSymbols::default();
+    ext.declare_host_fn_full("host_log", &["string"], None);
     let src = "use std::reflect;\nfn main() { host_log(\"hi\"); }\n";
     let g = load_module_graph("main", &loader(&[("main", src)]));
     assert!(!g.has_errors(), "{:?}", g.modules[0].diagnostics);

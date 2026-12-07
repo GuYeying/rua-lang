@@ -26,7 +26,7 @@ use crate::Vm;
 /// 之所以只能这样：当前 `Value` 没有"宿主对象"这个变体（`Kind` 编号 12–16
 /// 那一批随 ctypes 一起删了），16 字节的表示也塞不进一个 fat pointer。
 pub trait RuaTy: Sized {
-    /// 脚本侧类型名。`.ruai` 里的 `struct` 声明必须用同一个名字。
+    /// 脚本侧类型名。脚本里的 `struct` 声明必须用同一个名字。
     const NAME: &'static str;
 
     /// 按字段拷成一个脚本 `struct` 值。

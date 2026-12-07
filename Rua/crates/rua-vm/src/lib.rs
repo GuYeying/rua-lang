@@ -1563,7 +1563,7 @@ impl Vm {
             .ok_or_else(|| {
                 RuaError::new(
                     ErrorKind::TypeMismatch,
-                    format!("脚本里没有类型 `{type_name}`（`.ruai` 里声明了吗？）"),
+                    format!("脚本里没有类型 `{type_name}`（脚本自己 `struct` 声明了吗？）"),
                     Span::empty(),
                 )
             })

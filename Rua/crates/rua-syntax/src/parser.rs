@@ -43,8 +43,6 @@ pub struct Parser<'a> {
     bag: DiagnosticBag,
     /// 条件位置禁止 `Name { .. }` 被读成结构体字面量。
     no_struct: bool,
-    /// `.ruai` 模式：允许只有声明没有函数体。
-    pub stub_mode: bool,
     depth: u32,
 }
 
@@ -55,15 +53,8 @@ impl<'a> Parser<'a> {
             pos: 0,
             bag: DiagnosticBag::new(),
             no_struct: false,
-            stub_mode: false,
             depth: 0,
         }
-    }
-
-    pub fn stub(tokens: &'a [Token]) -> Self {
-        let mut p = Self::new(tokens);
-        p.stub_mode = true;
-        p
     }
 
     // ------------------------------------------------------------ 基础
@@ -449,11 +440,11 @@ impl<'a> Parser<'a> {
 
         let body = if self.at_punct(P::LBrace) {
             self.parse_block()
-        } else if sig_only || self.stub_mode {
+        } else if sig_only {
             None
         } else {
             let sp = self.span();
-            self.err("缺少函数体（`.ruai` 声明请用 stub 模式解析）", sp);
+            self.err("缺少函数体", sp);
             None
         };
 

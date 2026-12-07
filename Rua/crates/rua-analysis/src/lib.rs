@@ -8,7 +8,7 @@
 //! rua-compile  语义模型 → Unit（字节码）
 //! ```
 //!
-//! 三个消费者都只需要前两段：`rua check`、编辑器诊断、`.ruai` 导出。
+//! 三个消费者都只需要前两段：`rua check`、编辑器诊断、宿主 `declare` 之后的检查。
 //!
 //! **关键约束**：分析结果必须是**可传递的数据**，不能是"检查时顺手算出来、产码时再算一遍"。
 //! 两边各算一遍是这套拆分唯一会失败的方式 —— 一旦不一致，检查说没问题、运行却炸。
@@ -73,7 +73,7 @@ impl AnalyzedProgram {
 ///
 /// 必须显式传进类型推导：`Ty` 只记住名字，`Symbols` 只覆盖本模块，
 /// 而推导要同时回答三个问题 —— "本文件有吗""是 `use` 进来的吗"
-/// "是 `.ruai` / 宿主 prelude 吗"。只在 `Ty` 层判，缺的就是后两个。
+/// "是宿主 prelude 吗"。只在 `Ty` 层判，缺的就是后两个。
 #[derive(Debug, Default)]
 pub struct KnownTypes {
     pub structs: HashSet<String>,
@@ -186,7 +186,7 @@ pub struct FnSig {
     pub ret: Option<TypeRef>,
     pub has_body: bool,
     /// `async fn`（ADR-067）：`ret` 是 `await` 之后的值类型，调用点给的是
-    /// `Future<ret>`。声明在 `.ruai` / trait 里的签名一律 false。
+    /// `Future<ret>`。声明在宿主注册表 / trait 里的签名一律 false。
     pub is_async: bool,
     pub span: Span,
 }
@@ -405,10 +405,10 @@ pub struct Import {
 
 // ---------------------------------------------------------------- 外部声明
 
-/// 来自 `.ruai` 的外部声明表。
+/// 宿主注册的外部声明表。
 ///
 /// 这是"外部 trait / 外部类型"的唯一可查来源。没有它就等于名字未定义：
-/// 宿主注册的 trait 在 Rua 侧本来没有源码，`.ruai` 是它的接口投影（ADR-006）。
+/// 宿主注册的 trait 在 Rua 侧本来没有源码，宿主声明它就是它的接口投影（ADR-006 的后续形态）。
 #[derive(Debug, Default)]
 pub struct ExternalSymbols {
     pub traits: HashMap<String, TraitInfo>,
@@ -440,9 +440,9 @@ pub struct ExternalSymbols {
     ///
     /// - `false`（默认）：导入但查不到声明的 trait 只报 **warning** 并跳过方法检查
     ///   —— 模块图还没建立时，编译器无法区分"真不存在"和"还没加载"。
-    /// - `true`：调用方已经加载完模块/读完 `.ruai`，查不到就是**真不存在**，报 error。
+    /// - `true`：调用方已经加载完模块/装完宿主声明，查不到就是**真不存在**，报 error。
     pub assume_complete: bool,
-    /// 无需 `use` 即可见的名字（`.ruai` / 宿主注册的 prelude）。
+    /// 无需 `use` 即可见的名字（宿主注册的 prelude）。
     ///
     /// 与"依赖模块导出的表"共用 `traits` / `structs` / `fns` 三张表，用这个集合区分
     /// 可见性：在里面的是 prelude（预先加载好的声明），不在里面的必须被 `use` 引入。
@@ -589,65 +589,68 @@ impl ExternalSymbols {
         );
     }
 
-    /// 从 `.ruai` 源码建表。语法是 `.rua` 的子集：只有声明，没有函数体。
-    pub fn from_stub_source(src: &str) -> (Self, Vec<Diagnostic>) {
-        let (tokens, mut bag) = rua_syntax::Lexer::tokenize(src);
-        let (module, pbag) = rua_syntax::Parser::stub(&tokens).parse_module();
-        bag.extend(pbag.into_items());
+    /// 声明一个宿主 trait：名字 + 方法表。
+    ///
+    /// 每个方法是 `(方法名, 参数类型串, 返回类型串)`。参数串里第一个写 `"self"`
+    /// 表示带接收者，和脚本里的写法一致 —— `fn take(self, dmg: int)` 就是
+    /// `("take", &["self", "int"], None)`。接收者不计入 `arity`。
+    ///
+    /// 这是宿主注册 trait 的唯一入口。接口文件删掉之后，`#[rua::interface]`
+    /// 生成的 `__rua_interface_<Trait>` 就调它，把 Rust trait 的形状交给分析器。
+    /// 不注册的 trait 在脚本里 `impl` 时只能拿到 warning（"导入但查不到声明"）。
+    pub fn declare_trait(&mut self, name: &str, methods: &[(&str, &[&str], Option<&str>)]) {
+        let methods = methods
+            .iter()
+            .map(|(m, params, ret)| {
+                let has_self = params.first() == Some(&"self");
+                let skip = has_self as usize;
+                MethodSig {
+                    name: m.to_string(),
+                    arity: params.len() - skip,
+                    has_self,
+                    params: params
+                        .iter()
+                        .skip(skip)
+                        .map(|p| type_ref_from_str(p))
+                        .collect(),
+                    ret: ret.and_then(type_ref_from_str),
+                }
+            })
+            .collect();
+        self.traits.insert(
+            name.to_string(),
+            TraitInfo {
+                methods,
+                builtin: false,
+                span: Span::empty(),
+            },
+        );
+        // 先加载好的声明，和标准库一样不需要 `use`
+        self.prelude.insert(name.to_string());
+    }
 
-        let mut out = ExternalSymbols {
-            assume_complete: true,
-            ..Default::default()
-        };
-        for item in &module.items {
-            match item {
-                Item::Trait(t) => {
-                    out.traits.insert(
-                        t.name.clone(),
-                        TraitInfo {
-                            methods: t.methods.iter().map(MethodSig::of_trait_method).collect(),
-                            builtin: false,
-                            span: t.span,
-                        },
-                    );
-                }
-                Item::Struct(s) => {
-                    out.structs.insert(s.name.clone(), s.span);
-                    out.fields.insert(
-                        s.name.clone(),
-                        s.fields
-                            .iter()
-                            .map(|f| FieldInfo {
-                                name: f.name.clone(),
-                                ty: f.ty.clone(),
-                                span: f.span,
-                            })
-                            .collect(),
-                    );
-                }
-                Item::Fn(f) => {
-                    out.fns.insert(
-                        f.name.clone(),
-                        FnSig {
-                            params: params_of(&f.params),
-                            ret: f.ret.clone(),
-                            has_body: false,
-                            is_async: f.is_async,
-                            span: f.span,
-                        },
-                    );
-                }
-                // `.ruai` 的别名暂不导出：外部侧拿到别名要先展开，而展开表在
-                // 本文件的 `Symbols` 里，`ExternalSymbols` 没有它。v1 的 `.ruai`
-                // 只描述类型与函数，别名写在 `.rua` 里即可。
-                Item::Enum(_) | Item::Impl(_) | Item::Use(_) | Item::TypeAlias(_) | Item::Mod(_) => {}
-            }
-        }
-        // `.ruai` 的声明是"预先加载好的"：源码里不需要再 `use` 一次
-        out.prelude.extend(out.traits.keys().cloned());
-        out.prelude.extend(out.structs.keys().cloned());
-        out.prelude.extend(out.fns.keys().cloned());
-        (out, bag.into_items())
+    /// 声明一个宿主 struct：名字 + 字段表 `(字段名, 类型串)`。
+    ///
+    /// 类型串写成脚本里的样子（`"int"`、`"string?"`、`"array<int>"`）。
+    /// 解析不出的字段会被跳过 —— 名字还认得，只是那个字段的类型推不出来。
+    ///
+    /// 这是宿主注册类型的唯一入口；`#[rua::ty]` 生成的 `__rua_ty_<Name>` 调它。
+    pub fn declare_struct(&mut self, name: &str, fields: &[(&str, &str)]) {
+        self.structs.insert(name.to_string(), Span::empty());
+        self.fields.insert(
+            name.to_string(),
+            fields
+                .iter()
+                .filter_map(|(f, t)| {
+                    Some(FieldInfo {
+                        name: f.to_string(),
+                        ty: type_ref_from_str(t)?,
+                        span: Span::empty(),
+                    })
+                })
+                .collect(),
+        );
+        self.prelude.insert(name.to_string());
     }
 }
 
@@ -1491,14 +1494,14 @@ impl Analyzer<'_> {
                         span,
                     )
                     .with_note("该名字来自 `use`，但对应模块尚未加载成功")
-                    .with_note("宿主绑定的 trait 请提供 `.ruai` 声明，检查才能生效"),
+                    .with_note("宿主绑定的 trait 要由宿主自己 `declare_trait` 注册，检查才看得见"),
                 );
             } else if self.external.private.contains(short_name(&tname)) {
                 let msg = format!("trait `{tname}` 在定义它的模块里是私有的");
                 self.error_note(msg, span, "默认私有：在声明处加 `pub` 才能跨模块使用");
             } else {
                 self.error(
-                    format!("trait `{tname}` 未定义（既没有本文件声明，也没有 `.ruai` 声明）"),
+                    format!("trait `{tname}` 未定义（既没有本文件声明，也没有宿主注册）"),
                     span,
                 );
             }
@@ -1657,7 +1660,7 @@ impl Analyzer<'_> {
 
     /// 外部名字的可见性判定 —— 三种来源，缺一不可：
     ///
-    /// 1. `.ruai` / 宿主 prelude：无需 `use` 即可见（它就是"预先加载好的声明"）
+    /// 1. 宿主 prelude：无需 `use` 即可见（它就是"预先加载好的声明"）
     /// 2. `use a::Shape;`：按名引入
     /// 3. `use a;` 之后写 `a::Shape`：限定名自带出处，等价于已引入
     fn external_visible(&self, name: &str) -> bool {
@@ -1860,7 +1863,7 @@ pub(crate) fn check_type_ref(k: &KnownTypes, r: &TypeRef, out: &mut Vec<Diagnost
     if !k.has(&r.name) {
         out.push(
             Diagnostic::error(format!("未定义的类型 `{}`", r.name), r.span)
-                .with_note("检查拼写；跨模块使用要先 `use`，外部类型要在 `.ruai` 里声明"),
+                .with_note("检查拼写；跨模块使用要先 `use`，外部类型要由宿主 `declare_struct` 注册"),
         );
     }
 }

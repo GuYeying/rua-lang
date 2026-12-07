@@ -2,18 +2,20 @@
 //!
 //! 开发期工具，不追求功能完整。M2：`check`（含模块图）/ `parse` / `run` / `disasm`。
 //!
-//! 包布局约定（设计文档 §6.0）——**两个目录都是可选的，有就用，没有就当空**：
+//! 包布局约定（设计文档 §6.0）——**这两个目录都是可选的，有就用，没有就当空**：
 //!
 //! ```text
 //! main.rua        入口
 //! game.rua        模块本体
 //! game/            子模块目录
-//! ruai/            接口声明：`ruai/*.ruai` 全部自动加载，不必一个个 `--stub`
 //! ruac/            编译缓存：`--cache` 时启用（落盘格式待 M3）
 //! ```
 //!
-//! `.ruai` 收进目录是为了它一多也不散：一个宿主绑定一个文件，文件名只给人看，
-//! 解析上全部并入同一张 prelude 表（它们本来就不带模块名）。
+//! **没有接口文件这一层**（原来的 `.ruai` / `ruai/` 已删）。宿主函数的签名
+//! 由宿主自己 `declare` 进 `ExternalSymbols`：标准库走 `rua::std::declare`，
+//! 第三方宿主走自己的 `#[rua::module]` 生成的 `declare(ext)`。
+//! 编辑器要检查，调 `rua check`（或宿主自己的 `check` 子命令）——它内部
+//! 已经把该有的声明都装进去了，不需要一份跨进程的接口文件。
 
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
@@ -23,8 +25,6 @@ use rua::{ExternalSymbols, Severity};
 /// 编译产物的扩展名。带它进来就**不编译**，直接按镜像读（设计文档 §14.8）。
 const IMAGE_EXT: &str = "ruab";
 
-/// 接口声明目录。
-const RUAI_DIR: &str = "ruai";
 /// 编译缓存目录。`--cache` 时确认它存在（v1 只在内存，落盘待 M3）。
 const RUAC_DIR: &str = "ruac";
 
@@ -45,16 +45,16 @@ fn main() -> ExitCode {
         Some("--help") | Some("-h") | None => {
             println!("rua {} — 前端 + 模块图 + 字节码", rua::VERSION);
             println!("用法:");
-            println!("  rua check <file.rua> [--stub <file.ruai>] [--cache]");
+            println!("  rua check <file.rua> [--cache]");
             println!(
-                "  rua run <file.rua|file.ruab> [--stub <file.ruai>] [--cache] [--no-check] [--time] [--profile] [-- <脚本参数>…]"
+                "  rua run <file.rua|file.ruab> [--cache] [--no-check] [--time] [--profile] [-- <脚本参数>…]"
             );
             println!("  rua export <file.rua> [-o out.ruab] [--cache]");
-            println!("  rua disasm <file.rua|file.ruab> [--stub <file.ruai>]");
+            println!("  rua disasm <file.rua|file.ruab>");
             println!("  rua bench <file.rua> [--n <次数>] [--iters <轮数>] [--no-check]");
             println!("  rua parse <file.rua>");
             println!();
-            println!("`ruai/` 下的 `.ruai` 自动加载；`ruac/` 是缓存目录（`--cache`）");
+            println!("`ruac/` 是缓存目录（`--cache`）");
             println!(
                 "`--no-check` 让静态错误不阻断执行（推导照跑，代码不变）；`--time` 打阶段耗时"
             );
@@ -78,10 +78,9 @@ fn main() -> ExitCode {
 
 // ---------------------------------------------------------------- 参数与包根
 
-/// 三个子命令共用的参数。`--stub` 可重复，追加在自动发现的 `ruai/` 之后。
+/// 三个子命令共用的参数。
 struct Invocation {
     path: String,
-    stubs: Vec<String>,
     cache: bool,
     /// `--no-check`：静态错误不阻断执行（推导照跑，代码生成不变）。
     no_check: bool,
@@ -103,7 +102,6 @@ struct Invocation {
 
 fn parse_args(cmd: &str, args: &[String]) -> Option<Invocation> {
     let mut path: Option<String> = None;
-    let mut stubs = Vec::new();
     let mut cache = false;
     let mut no_check = false;
     let mut time = false;
@@ -118,16 +116,6 @@ fn parse_args(cmd: &str, args: &[String]) -> Option<Invocation> {
             "--" => {
                 script_args.extend(args[i + 1..].iter().cloned());
                 break;
-            }
-            "--stub" => {
-                i += 1;
-                match args.get(i) {
-                    Some(s) => stubs.push(s.clone()),
-                    None => {
-                        eprintln!("rua {cmd}: --stub 后面要跟 .ruai 路径");
-                        return None;
-                    }
-                }
             }
             "--cache" => cache = true,
             "--no-check" => no_check = true,
@@ -165,7 +153,6 @@ fn parse_args(cmd: &str, args: &[String]) -> Option<Invocation> {
     }
     Some(Invocation {
         path,
-        stubs,
         cache,
         no_check,
         time,
@@ -199,71 +186,6 @@ fn package_root(path: &str) -> (PathBuf, String) {
     (root, entry)
 }
 
-// ---------------------------------------------------------------- .ruai 加载
-
-/// 收集包的接口声明：`ruai/*.ruai` 全部加载，再追加显式 `--stub`。
-///
-/// 返回 `(外部表, 错误数)`。`.ruai` 自身语法错误**算失败**：它是接口真相，
-/// 错了就是错了，不能"忽略继续"——那会让检查结论建立在一张缺了东西的表上。
-fn load_external(root: &Path, extra: &[String]) -> (ExternalSymbols, usize) {
-    let mut external = ExternalSymbols::default();
-    let mut errors = 0usize;
-
-    let mut files: Vec<PathBuf> = std::fs::read_dir(root.join(RUAI_DIR))
-        .into_iter()
-        .flatten()
-        .flatten()
-        .map(|e| e.path())
-        .filter(|p| p.extension().and_then(|s| s.to_str()) == Some("ruai"))
-        .collect();
-    // 排序：诊断顺序稳定，重复声明时"取第一个"也可预期
-    files.sort();
-    files.extend(extra.iter().map(PathBuf::from));
-
-    for file in files {
-        let shown = file.display().to_string();
-        let Some(text) = read(&shown) else {
-            errors += 1;
-            continue;
-        };
-        let (ext, bag) = ExternalSymbols::from_stub_source(&text);
-        for d in &bag {
-            if d.severity == Severity::Error {
-                errors += 1;
-            }
-            eprintln!("{}", rua::syntax::render(d, &text, &shown));
-        }
-        merge_stub(&mut external, ext, &shown);
-    }
-
-    (external, errors)
-}
-
-/// 把一份 `.ruai` 表并进总表。
-///
-/// 名字冲突只警告不报错：两个文件声明同一个 trait，多半是复制粘贴留下的，
-/// 修法明确（删一个），而它的副作用只是"方法集合取先到的那份"。
-fn merge_stub(into: &mut ExternalSymbols, from: ExternalSymbols, from_path: &str) {
-    into.assume_complete |= from.assume_complete;
-    into.prelude.extend(from.prelude);
-
-    for (name, info) in from.traits {
-        if into.traits.contains_key(&name) {
-            eprintln!(
-                "warning: trait `{name}` 在多个 `.ruai` 里重复声明（{from_path}），取先声明的那份"
-            );
-        } else {
-            into.traits.insert(name, info);
-        }
-    }
-    for (name, span) in from.structs {
-        into.structs.entry(name).or_insert(span);
-    }
-    for (name, sig) in from.fns {
-        into.fns.entry(name).or_insert(sig);
-    }
-}
-
 // ---------------------------------------------------------------- check
 
 /// 语法 + 语义检查（含模块图）**加**一次代码生成。
@@ -282,11 +204,7 @@ fn check(args: &[String]) -> ExitCode {
     }
     let (root, entry) = package_root(&inv.path);
 
-    let (mut external, stub_errors) = load_external(&root, &inv.stubs);
-    if stub_errors > 0 {
-        eprintln!("\n检查失败：{stub_errors} 个 `.ruai` 错误");
-        return ExitCode::FAILURE;
-    }
+    let mut external = ExternalSymbols::default();
     // 标准库的宿主函数签名必须在分析之前进表：`use std::math` 之后
     // `math::sqrt(x)` 的类型检查靠它们（ADR-037）。
     rua::std::declare(&mut external);
@@ -361,11 +279,7 @@ fn build(inv: &Invocation) -> Option<std::sync::Arc<rua::Unit>> {
     let (root, entry) = package_root(&inv.path);
 
     let t0 = std::time::Instant::now();
-    let (mut external, stub_errors) = load_external(&root, &inv.stubs);
-    if stub_errors > 0 {
-        eprintln!("编译失败：{stub_errors} 个 `.ruai` 错误");
-        return None;
-    }
+    let mut external = ExternalSymbols::default();
     rua::std::declare(&mut external);
     let t_stub = t0.elapsed();
 
@@ -757,7 +671,6 @@ struct Sample {
 /// 计时只包住 `vm.run`，编译、`Vm::new` 都在计时之外。
 fn bench(args: &[String]) -> ExitCode {
     let mut path: Option<String> = None;
-    let mut stubs = Vec::new();
     let mut cache = false;
     let mut no_check = false;
     let mut time = false;
@@ -789,16 +702,6 @@ fn bench(args: &[String]) -> ExitCode {
                     }
                 }
             }
-            "--stub" => {
-                i += 1;
-                match args.get(i) {
-                    Some(s) => stubs.push(s.clone()),
-                    None => {
-                        eprintln!("rua bench: --stub 后面要跟 .ruai 路径");
-                        return ExitCode::from(2);
-                    }
-                }
-            }
             "--cache" => cache = true,
             "--no-check" => no_check = true,
             "--time" => time = true,
@@ -824,7 +727,6 @@ fn bench(args: &[String]) -> ExitCode {
 
     let inv = Invocation {
         path: path.clone(),
-        stubs,
         cache,
         no_check,
         time,

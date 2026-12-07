@@ -29,7 +29,7 @@ use rua_core::ModuleLoader;
 ///
 /// 只有这两样是**后端需要**的：名字决定调用点能不能解析，参数个数决定
 /// `Call` 的 `argc` 对不对。返回值和参数类型都不在这里 —— 类型契约归
-/// `rua_analysis::ExternalSymbols`（嵌入方给 `.ruai` 或直接 `declare_host_fn`），
+/// `rua_analysis::ExternalSymbols`（嵌入方 `declare_host_fn` / `declare_trait`），
 /// 后端只负责发指令。
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct HostSig {

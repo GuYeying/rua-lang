@@ -265,7 +265,7 @@ impl T for S {
     assert!(e.iter().any(|m| m.contains("缺少返回值")), "{e:?}");
 }
 
-// ---------------------------------------------------------------- 外部声明（.ruai）
+// ---------------------------------------------------------------- 外部声明
 
 #[test]
 fn imported_trait_without_declaration_is_only_a_warning() {
@@ -284,18 +284,16 @@ fn imported_trait_without_declaration_is_only_a_warning() {
 }
 
 #[test]
-fn stub_declares_trait_so_methods_get_checked() {
-    let (ext, bag) = rua_analysis::ExternalSymbols::from_stub_source(
-        "trait Damageable {\n    fn take(self, dmg: int)\n}\n",
-    );
-    assert!(bag.is_empty(), "stub 本身应能解析：{bag:?}");
+fn declared_trait_so_methods_get_checked() {
+    let mut ext = rua_analysis::ExternalSymbols::default();
+    ext.declare_trait("Damageable", &[("take", &["self", "int"], None)]);
 
     // 参数个数不符 → 报错（接收者一致，只差显式参数）
     let bad = "use game::entity::{ Damageable };\n\
                struct P { hp: int }\n\
                impl Damageable for P { fn take(self) { } }\n";
     let p = rua_analysis::analyze_source_with(bad, &ext);
-    assert!(p.has_errors(), "有 stub 时就必须查：{:?}", p.diagnostics);
+    assert!(p.has_errors(), "有声明时就必须查：{:?}", p.diagnostics);
     assert!(
         p.diagnostics
             .iter()
@@ -312,7 +310,9 @@ fn stub_declares_trait_so_methods_get_checked() {
 
 #[test]
 fn complete_externals_turn_missing_trait_into_error() {
-    let (ext, _) = rua_analysis::ExternalSymbols::from_stub_source("trait Known { fn f() }\n");
+    let mut ext = rua_analysis::ExternalSymbols::default();
+    ext.declare_trait("Known", &[("f", &[], None)]);
+    ext.assume_complete = true;
     let src = "use game::entity::{ Missing };\n\
                struct P { a: int }\n\
                impl Missing for P { }\n";
@@ -321,10 +321,12 @@ fn complete_externals_turn_missing_trait_into_error() {
 }
 
 #[test]
-fn stub_struct_counts_as_known_type() {
-    let (ext, _) = rua_analysis::ExternalSymbols::from_stub_source(
-        "trait Spawn { fn spawn() }\nstruct Entity { id: int }\n",
-    );
+fn a_declared_struct_counts_as_known_type() {
+    let mut ext = rua_analysis::ExternalSymbols::default();
+    ext.declare_trait("Spawn", &[("spawn", &[], None)]);
+    ext.structs
+        .insert("Entity".to_string(), rua_syntax::Span::empty());
+    ext.prelude.insert("Entity".to_string());
     let src = "use game::entity::{ Entity, Spawn };\n\
                impl Spawn for Entity { fn spawn() { } }\n";
     let p = rua_analysis::analyze_source_with(src, &ext);

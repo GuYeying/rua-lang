@@ -169,7 +169,7 @@ impl Default for LoadOptions {
     }
 }
 
-/// 同上，额外带一份全局外部声明（`.ruai` / 宿主注册），对所有模块可见。
+/// 同上，额外带一份全局外部声明（宿主注册），对所有模块可见。
 pub fn load_with(entry: &str, loader: &dyn ModuleLoader, globals: &ExternalSymbols) -> ModuleGraph {
     load_opts(entry, loader, globals, LoadOptions::default())
 }
@@ -1083,7 +1083,7 @@ impl Tarjan {
 }
 
 fn merge(from: &ExternalSymbols, into: &mut ExternalSymbols) {
-    // globals 是宿主 prelude：不需要 `use` 就能见（`.ruai` 的语义）
+    // globals 是宿主 prelude：不需要 `use` 就能见（宿主注册的语义）
     into.prelude.extend(from.prelude.iter().cloned());
     for (name, info) in &from.traits {
         into.traits
