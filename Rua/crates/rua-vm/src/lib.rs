@@ -138,6 +138,19 @@ struct Object {
     fields: Vec<Value>,
 }
 
+/// 一个捕获了外层变量的匿名函数（ADR-082）。
+///
+/// 只有两样东西：函数下标，和一份**按值快照**的捕获环境。没有指向外层帧的
+/// 引用 —— 那是"逃逸分析 + 堆提升"的另一整套题目，而脚本里绝大多数闭包
+/// （排序比较器、映射函数）只活几毫秒，按值拷贝更简单也更快。
+///
+/// `ups` 的顺序就是被调函数帧里 `params..params+n` 那几个槽的顺序：
+/// 编译期两边用同一张表生成，运行期不必再带名字。
+struct Closure {
+    func: u32,
+    ups: Vec<Value>,
+}
+
 /// 一个活动帧。`base` 是本帧 `r0` 在值栈上的绝对下标。
 #[derive(Clone, Copy, Debug)]
 struct Frame {
@@ -171,6 +184,9 @@ pub struct Vm {
     dicts: Arena<Dict>,
     /// 任务 / 异步句柄（ADR-065）。`Value::Future(GcRef)` 指向这里。
     handles: Arena<crate::handle::Handle>,
+    /// 带环境的匿名函数（ADR-082）。`Value::Closure(GcRef)` 指向这里。
+    /// 捕获值跟着它一起被 GC 扫描，所以闭包本身就是一条 GC 边。
+    closures: Arena<Closure>,
     /// 所有协程（ADR-067）。挂起时它们的值栈窗口存在这里，是**有出边**的 GC 根。
     coros: Vec<Coroutine>,
     /// 本实例的进程内唯一编号。句柄记下创建者的编号，取用时比对 ——
@@ -313,6 +329,7 @@ impl Vm {
             objects: Arena::new(),
             dicts: Arena::new(),
             handles: Arena::new(),
+            closures: Arena::new(),
         coros: Vec::new(),
             owner: crate::handle::next_owner(),
             unit: None,
@@ -519,6 +536,7 @@ impl Vm {
         let mut m_obj = vec![false; self.objects.slots()];
         let mut m_dic = vec![false; self.dicts.slots()];
         let mut m_hnd = vec![false; self.handles.slots()];
+        let mut m_clo = vec![false; self.closures.slots()];
 
         // 根：整个寄存器栈（含已死帧留下的槽，保守但安全 —— 只会少收，
         // 不会误收），加上字面量去重表（那些字符串永远活着，否则下次加载
@@ -597,6 +615,18 @@ impl Vm {
                         *b = true;
                     }
                 }
+                // 闭包：标记它自己，并把捕获值摊进工作队列 —— 环境里的
+                // `array` / `dict` 只从这里能被看见（ADR-082）。
+                Value::Closure(r) => {
+                    if let Some(b) = m_clo.get_mut(r.index() as usize) {
+                        if !*b {
+                            *b = true;
+                            if let Some(c) = self.closures.get(r) {
+                                work.extend(c.ups.iter().cloned());
+                            }
+                        }
+                    }
+                }
                 _ => {}
             }
         }
@@ -644,17 +674,31 @@ impl Vm {
             self.handles.remove(r);
         }
 
+        let dead: Vec<GcRef> = self
+            .closures
+            .iter_ids()
+            .filter(|r| !m_clo[r.index() as usize])
+            .collect();
+        for r in dead {
+            self.closures.remove(r);
+        }
+
         // 阈值自适应。注意用**槽位数**而不是存活数：`Arena` 的槽只增不减
         // （空洞留给 free list 复用），如果一次峰值之后剩下很少的活对象，
         // 按存活数定阈值会导致"几千次分配就扫一遍巨大的位图"。按槽位数定，
         // 扫描成本就与"每次分配"成正比地摊平了。
         self.gc_pending = false;
         self.alloc_since_gc = 0;
-        let live = self.strings.len() + self.arrays.len() + self.objects.len() + self.dicts.len();
+        let live = self.strings.len()
+            + self.arrays.len()
+            + self.objects.len()
+            + self.dicts.len()
+            + self.closures.len();
         let slots = self.strings.slots()
             + self.arrays.slots()
             + self.objects.slots()
-            + self.dicts.slots();
+            + self.dicts.slots()
+            + self.closures.slots();
         self.gc_threshold = slots.max(DEFAULT_GC_THRESHOLD);
         let _ = live;
     }
@@ -699,6 +743,12 @@ impl Vm {
 
     fn alloc_dict(&mut self, d: Dict) -> GcRef {
         let r = self.dicts.insert(d);
+        self.tick();
+        r
+    }
+
+    fn alloc_closure(&mut self, c: Closure) -> GcRef {
+        let r = self.closures.insert(c);
         self.tick();
         r
     }
@@ -1316,10 +1366,14 @@ impl Vm {
     ///
     /// 用途只有一个：`print(obj)` 要调对象的 `fmt`。静态类型已知时 emit 直接生成
     /// `Call`；静态类型是 `any` 时只能在运行期补这一跳。
+    ///
+    /// `ups` 是闭包的捕获环境（ADR-082）：铺在被调帧参数之后的槽里。直接传
+    /// 函数下标的地方（`fmt`、内建方法回调）一律给空切片。
     fn run_nested(
         &mut self,
         unit: &Unit,
         func: usize,
+        ups: &[Value],
         args: Vec<Value>,
     ) -> Result<Value, RuaError> {
         let Some(entry) = unit.functions.get(func) else {
@@ -1350,6 +1404,12 @@ impl Vm {
         }
         for (i, v) in args.into_iter().enumerate() {
             self.stack[base + i] = v;
+        }
+        // 捕获环境紧跟在参数后面，和 `op_call_dyn` 的铺法完全一致 ——
+        // 两处对不上就是"闭包在 `map` 里能跑、在自己调的时候读错格"。
+        debug_assert!(ups.len() <= entry.frame_slots as usize - entry.params as usize);
+        for (i, v) in ups.iter().enumerate() {
+            self.stack[base + entry.params as usize + i] = v.clone();
         }
 
         let prev_floor = self.nest_floor;
@@ -1452,7 +1512,8 @@ impl Vm {
                     .map(|m| m.func.0 as usize);
                 match idx {
                     Some(idx)
-                        if let Ok(Value::Str(s)) = self.run_nested(unit, idx, vec![v.clone()]) =>
+                        if let Ok(Value::Str(s)) =
+                            self.run_nested(unit, idx, &[], vec![v.clone()]) =>
                     {
                         match self.strings.get(s) {
                             Some(text) => text.to_string(),
@@ -1541,6 +1602,33 @@ impl Vm {
                 Op::LoadNone => self.stack[r!(a)] = Value::None,
                 Op::LoadBool => self.stack[r!(a)] = Value::Bool(b != 0),
                 Op::Move => self.stack[r!(a)] = self.stack[r!(b)].clone(),
+
+                // 建闭包（ADR-082）：`a = dst, b = 捕获值窗口起点, c = 个数,
+                // aux = 常量池下标（那个 `Const::Func` 已由编译期回填成真下标）`。
+                //
+                // 捕获值**按值拷一份**进闭包的环境。窗口可以就是 dst：先读
+                // `base..base+n` 再写 `dst`，`base` 那格之后没人再读。
+                //
+                // 没有捕获时不建堆对象，直接给一个 `Func` —— 这是绝大多数
+                // 匿名函数（`arr.map(|x| x + 1)`），别为一层环境白分配一次。
+                Op::Closure => {
+                    let Const::Func(fi) = func.consts.at(aux) else {
+                        return Err(self.err(
+                            &func,
+                            ip,
+                            ErrorKind::HostError,
+                            "`Closure` 的常量不是函数下标",
+                        ));
+                    };
+                    if c == 0 {
+                        self.stack[r!(a)] = Value::Func(FuncRef(fi));
+                    } else {
+                        let ups: Vec<Value> =
+                            self.stack[r!(b)..r!(b) + c].iter().cloned().collect();
+                        let g = self.alloc_closure(Closure { func: fi, ups });
+                        self.stack[r!(a)] = Value::Closure(g);
+                    }
+                }
 
                 Op::Add | Op::Sub | Op::Mul | Op::Div | Op::Rem => {
                     let lhs = self.stack[r!(b)].clone();
@@ -2060,6 +2148,12 @@ impl Vm {
     /// `function`"的特例就是这么来的，它让 `f as function` 为真，与
     /// `compatible` 的"extern 与普通函数互斥"直接对立。
     fn is_of_type(&self, v: &Value, type_id: u32) -> bool {
+        // 闭包在**类型面**上就是函数（ADR-082）：`f as function`、`function`
+        // 形参、`Kind::Func` 的类型号，都该认它。只有表示不同 —— 所以下面
+        // 那条 `0x101 + kind` 的公式对它不成立，得先拦一下。
+        if matches!(v, Value::Closure(_)) {
+            return type_id == 0x101 + Kind::Func as u32;
+        }
         // 用户类型（struct / enum）的编号是 `Unit.types` 的下标，与内建段不重叠。
         if let Value::Object(g) = v {
             return self
@@ -2138,8 +2232,15 @@ impl Vm {
         ip: &mut usize,
     ) -> Result<bool, RuaError> {
         let callee_val = self.stack[c].clone();
-        let (idx, want_args) = match callee_val {
-            Value::Func(FuncRef(idx)) => (idx, argc),
+        // 第三项是闭包捕获环境（ADR-082）：要铺到被调帧里参数之后的那几个槽。
+        let (idx, want_args, ups) = match callee_val {
+            Value::Func(FuncRef(idx)) => (idx, argc, Vec::new()),
+            Value::Closure(g) => match self.closures.get(g) {
+                Some(cl) => (cl.func, argc, cl.ups.clone()),
+                None => {
+                    return Err(self.err(&func, *ip, ErrorKind::HostError, "闭包引用已失效"));
+                }
+            },
             Value::Object(r) => {
                 let Some(obj) = self.objects.get(r) else {
                     return Err(self.err(&func, *ip, ErrorKind::HostError, "对象引用已失效"));
@@ -2167,7 +2268,7 @@ impl Vm {
                     self.stack[base + 1 + i] = self.stack[base + i].clone();
                 }
                 self.stack[base] = Value::Object(r);
-                (m.func.0, argc + 1)
+                (m.func.0, argc + 1, Vec::new())
             }
             other => {
                 return Err(self.err(
@@ -2199,6 +2300,12 @@ impl Vm {
             (new_base as usize + want_args)..(new_base as usize + callee.frame_slots as usize)
         {
             self.stack[slot] = Value::None;
+        }
+        // 捕获环境铺到参数之后的槽里 —— 编译期给它们排的就是 `params..params+n`
+        // 这一段（ADR-082），所以这里不需要名字，只要顺序。
+        debug_assert!(ups.len() <= callee.frame_slots as usize - want_args);
+        for (i, v) in ups.into_iter().enumerate() {
+            self.stack[new_base as usize + want_args + i] = v;
         }
         let callee = Arc::clone(callee);
         // 动态调用点真正的目标：devirtualize 的唯一依据（ADR-005 §6）。
@@ -2308,6 +2415,8 @@ impl Vm {
             0x10a => "function",
             0x10b => "type",
             0x10c => "future",
+            // 闭包（ADR-082）：类型面上就是 `function`，只在错误文案里出现。
+            0x10d => "function",
             _ => return None,
         })
     }
@@ -3125,7 +3234,7 @@ impl Vm {
             // 运行期借用检查。
             "map" | "filter" => {
                 let fv = self.stack[base + 1].clone();
-                let Value::Func(FuncRef(idx)) = fv else {
+                let Some((idx, ups)) = self.callable_of(&fv) else {
                     return Err(self.err(
                         f,
                         ip,
@@ -3141,7 +3250,7 @@ impl Vm {
                 let items: Vec<Value> = self.arrays.get(r).map(|v| v.to_vec()).unwrap_or_default();
                 let mut out: Vec<Value> = Vec::with_capacity(items.len());
                 for it in items {
-                    let got = self.run_nested(unit, idx as usize, vec![it.clone()])?;
+                    let got = self.run_nested(unit, idx, &ups, vec![it.clone()])?;
                     if who == "filter" {
                         match got {
                             Value::Bool(true) => out.push(it),
@@ -3172,7 +3281,7 @@ impl Vm {
                     self.natural_sort(items, f, ip)?
                 } else {
                     let fv = self.stack[base + 1].clone();
-                    let Value::Func(FuncRef(idx)) = fv else {
+                    let Some((idx, ups)) = self.callable_of(&fv) else {
                         return Err(self.err(
                             f,
                             ip,
@@ -3191,7 +3300,7 @@ impl Vm {
                         let (mut lo, mut hi) = (0usize, sorted.len());
                         while lo < hi {
                             let mid = (lo + hi) / 2;
-                            let c = self.call_cmp(unit, idx as usize, &v, &sorted[mid], f, ip)?;
+                            let c = self.call_cmp(unit, idx, &ups, &v, &sorted[mid], f, ip)?;
                             // 相等时插到后面 —— 这样是稳定排序
                             if c < 0 {
                                 hi = mid;
@@ -3219,7 +3328,7 @@ impl Vm {
             "sort_by" => {
                 let items: Vec<Value> = self.arrays.get(r).map(|v| v.to_vec()).unwrap_or_default();
                 let fv = self.stack[base + 1].clone();
-                let Value::Func(FuncRef(idx)) = fv else {
+                let Some((idx, ups)) = self.callable_of(&fv) else {
                     return Err(self.err(
                         f,
                         ip,
@@ -3232,7 +3341,7 @@ impl Vm {
                 };
                 let mut keyed: Vec<(SortKey, Value)> = Vec::with_capacity(items.len());
                 for it in items {
-                    let kv = self.run_nested(unit, idx as usize, vec![it.clone()])?;
+                    let kv = self.run_nested(unit, idx, &ups, vec![it.clone()])?;
                     let k = self.sort_key(&kv, f, ip, "`array.sort_by(key)` 的键函数")?;
                     keyed.push((k, it));
                 }
@@ -3253,8 +3362,23 @@ impl Vm {
         }
     }
 
-    /// 把值折算成排序键（`sort()` 的元素、`sort_by(key)` 的键都走这一条）。
+    /// 把"可调用值"拆成 `(函数下标, 捕获环境)`（ADR-082）。
     ///
+    /// 内建方法（`map` / `filter` / `sort` / `sort_by`）和 `fmt` 都从栈上拿到
+    /// 一个值就要跑它，而闭包和普通函数值在这里能当同一件东西用 —— 唯一的
+    /// 差别是闭包多一层环境，要跟着铺进被调帧。
+    fn callable_of(&self, v: &Value) -> Option<(usize, Vec<Value>)> {
+        match v {
+            Value::Func(FuncRef(i)) => Some((*i as usize, Vec::new())),
+            Value::Closure(g) => self
+                .closures
+                .get(*g)
+                .map(|c| (c.func as usize, c.ups.clone())),
+            _ => None,
+        }
+    }
+
+    /// 把值折算成排序键（`sort()` 的元素、`sort_by(key)` 的键都走这一条）。
     /// `what` 只进错误文案：调用方要说清楚"是谁的键不对"。
     fn sort_key(
         &self,
@@ -3356,12 +3480,13 @@ impl Vm {
         &mut self,
         unit: &Unit,
         idx: usize,
+        ups: &[Value],
         a: &Value,
         b: &Value,
         f: &Function,
         ip: usize,
     ) -> Result<i64, RuaError> {
-        let got = self.run_nested(unit, idx, vec![a.clone(), b.clone()])?;
+        let got = self.run_nested(unit, idx, ups, vec![a.clone(), b.clone()])?;
         match got {
             Value::Int(i) => Ok(i.signum()),
             other => Err(self.err(
@@ -3572,6 +3697,11 @@ impl Vm {
             Value::Future(r) => {
                 format!("<{:?}#{}>", v.kind(), r.index())
             }
+            // 闭包和普通函数值同一个写法：脚本层分不出这两者，也不该分得出。
+            Value::Closure(r) => match self.closures.get(*r) {
+                Some(c) => format!("<fn#{}>", c.func),
+                None => "<fn?>".into(),
+            },
         }
     }
 }

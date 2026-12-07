@@ -123,7 +123,7 @@ rua run doc\examples\all.rua
 | 结构体 | `struct P { x: int }`、`P { x: 1 }` |
 | 方法 | `impl P { fn f(self) -> int { ... } }` |
 | trait | `trait T { fn m(self) -> int }` + `impl T for P { ... }` |
-| 匿名函数 | `\|x: int\| x * 2` |
+| 匿名函数 | `\|x: int\| x * 2`；能捕获外层变量（按值快照，`\|x: int\| -> int { x + k }`） |
 | 可调用对象 | 有 `fn call(self, ...)` 的对象可以直接 `obj(args)` |
 | 错误处理 | `Result` + `Ok(v)` / `Err(e)`，靠 `match` 传播；`?` 只管可空（`T?`） |
 | 模式匹配 | 字面量、绑定、`P { x, .. }`、`A \| B`、`if` guard |

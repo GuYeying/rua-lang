@@ -59,6 +59,8 @@ pub enum Kind {
     Type = 10,
     Future = 11,
     // 编号 12-16 曾给 c_function / bytes / layout / c_ptr 用（ADR-069~076），已随 ctypes 一起移除。
+    /// 带环境的匿名函数（ADR-082）。**类型面上是 `function`**，见 `Vm::is_of_type`。
+    Closure = 12,
 }
 
 impl Kind {
@@ -77,6 +79,7 @@ impl Kind {
             9 => Kind::Func,
             10 => Kind::Type,
             11 => Kind::Future,
+            12 => Kind::Closure,
             _ => return None,
         })
     }
@@ -85,7 +88,7 @@ impl Kind {
     pub const fn is_heap(self) -> bool {
         matches!(
             self,
-            Kind::Str | Kind::Array | Kind::Dict | Kind::Object | Kind::Future
+            Kind::Str | Kind::Array | Kind::Dict | Kind::Object | Kind::Future | Kind::Closure
         )
     }
 }
@@ -110,6 +113,16 @@ pub enum Value {
     Type(TypeId),
     /// 预留：v1 不实现 async，但值分类先占位，避免以后重排编号。
     Future(GcRef),
+    /// 捕获了外层变量的匿名函数（ADR-082）。
+    ///
+    /// 和 `Func` 的区别只有一个：它带一份**按值快照**的环境。类型面上它就是
+    /// 函数（`Kind::Closure` 在 `is_of_type` 里按 `function` 判），只是表示
+    /// 上多一个堆对象 —— 环境要跟着 GC 走，所以挂在 arena 里而不是塞进
+    /// `FuncRef`。
+    ///
+    /// 编号 12 是 ctypes（ADR-069~076）删除后空出来的，**放在末尾**：前面
+    /// 每个 variant 的 tag 都已写进 JIT / AOT 的机器码，动一个就换一次 ABI。
+    Closure(GcRef),
 }
 
 impl Value {
@@ -135,6 +148,7 @@ impl Value {
             Value::Func(_) => Kind::Func,
             Value::Type(_) => Kind::Type,
             Value::Future(_) => Kind::Future,
+            Value::Closure(_) => Kind::Closure,
         }
     }
 
@@ -149,7 +163,8 @@ impl Value {
             | Value::Array(r)
             | Value::Dict(r)
             | Value::Object(r)
-            | Value::Future(r) => Some(*r),
+            | Value::Future(r)
+            | Value::Closure(r) => Some(*r),
             _ => None,
         }
     }

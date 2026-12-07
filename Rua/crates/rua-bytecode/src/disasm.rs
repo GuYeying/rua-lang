@@ -22,7 +22,17 @@ pub fn instr_text(ip: u32, i: &Instr) -> String {
     let _ = write!(s, "{ip:04X}  {:<14}", i.op.mnemonic());
 
     match i.op {
-        Op::Nop | Op::ReturnNone | Op::GcCheck | Op::Closure => {}
+        Op::Nop | Op::ReturnNone | Op::GcCheck => {}
+
+        // 建闭包（ADR-082）：目标槽、常量池里的函数下标、捕获窗口。
+        // `c == 0` 就只是个函数值，那时窗口起点没有意义，不打印。
+        Op::Closure => {
+            if c == 0 {
+                let _ = write!(s, "r{a}  #{}  (无捕获)", aux);
+            } else {
+                let _ = write!(s, "r{a}  #{}  捕获 r{b}..{}", aux, b + c - 1);
+            }
+        }
 
         Op::Jump => {
             let _ = write!(s, "-> {target:04X}  ({:+})", i.rel());

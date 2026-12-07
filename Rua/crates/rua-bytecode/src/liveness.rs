@@ -37,8 +37,16 @@ pub fn access(i: &Instr) -> (Vec<u16>, Vec<u16>) {
     let b = i.b as u16;
     let c = i.c as u16;
     match i.op {
-        Op::Nop | Op::GcCheck | Op::Jump | Op::ReturnNone | Op::Closure => {
-            (Vec::new(), Vec::new())
+        Op::Nop | Op::GcCheck | Op::Jump | Op::ReturnNone => (Vec::new(), Vec::new()),
+
+        // 建闭包（ADR-082）：写 `a`，读 `b..b+c` 那段捕获窗口。
+        //
+        // 以前这里跟 `Nop` 一组，理由是"v1 不生成这条指令"。现在它真的会生成：
+        // 漏掉这些读，`await` 前建、`await` 后用的闭包在恢复时环境会变成
+        // 一堆 `None` —— 正是本文件开头说的"过小致命"。
+        Op::Closure => {
+            let reads = (0..c).map(|k| b + k).collect();
+            (reads, vec![a])
         }
 
         // 只写：目标是槽 `a`

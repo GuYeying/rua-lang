@@ -5042,3 +5042,243 @@ fn jit_reports_the_same_runtime_error() {
     assert_eq!(a, b, "错误文案必须逐字相同");
     assert!(jitted.2 > 0, "函数没编，这条错误不是从机器码里抛的");
 }
+
+// ------------------------------------------------ 闭包捕获（ADR-082）
+
+#[test]
+fn a_closure_captures_an_enclosing_local() {
+    // 以前这条直接编译失败："未知的名字 `base`"。现在按**值快照**捕获。
+    let src = "\
+fn main() -> int {
+    let base = 10;
+    let f = |x: int| -> int { x + base };
+    f(5)
+}";
+    assert_eq!(run_graph_int(src), 15);
+
+    // 捕获的名字参与静态类型：`base` 是 `int`，`f` 的返回也就推成 `int`
+    let src = "\
+fn main() -> int {
+    let base = 10;
+    let f = |x: int| -> int { x + base };
+    f(1) + base
+}";
+    assert_eq!(run_graph_int(src), 21);
+}
+
+#[test]
+fn a_closure_snapshots_scalars_but_shares_containers() {
+    // 标量：建闭包那一刻拷一份，之后改外层变量**看不见**。
+    let src = "\
+fn main() -> int {
+    let base = 10;
+    let f = |x: int| -> int { x + base };
+    base = 99;
+    f(1)
+}";
+    assert_eq!(run_graph_int(src), 11);
+
+    // 容器：拷的是句柄，内容改了看得见 —— 这正是"按值快照"里"值"的含义。
+    let src = "\
+fn main() -> int {
+    let d = #{\"k\": 1};
+    let peek = || d.get(\"k\", -1);
+    d[\"k\"] = 42;
+    peek()
+}";
+    assert_eq!(run_graph_int(src), 42);
+}
+
+#[test]
+fn closures_per_iteration_keep_their_own_values() {
+    // 每轮循环都建一个新闭包，各记各自的 `i`（按引用捕获的话这里会是 3 3 3）。
+    let src = "\
+fn main() -> int {
+    let fs: array = [];
+    for i in 0..3 {
+        fs.push(|| i * 10);
+    }
+    let vals = fs.map(|f| f() as int);
+    vals[0] * 100 + vals[1] * 10 + vals[2]
+}";
+    // 每轮各捕各的 `i`：0 / 10 / 20
+    assert_eq!(run_graph_int(src), 0 * 100 + 10 * 10 + 20);
+}
+
+#[test]
+fn a_closure_sorts_by_an_outer_dict() {
+    // 本轮的目标场景：比较器要看外面那张表。以前只能把表塞进全局或者
+    // 手写一遍插入排序。
+    let src = "\
+fn main() -> int {
+    let total = #{ \"a\": 3.0, \"b\": 1.0, \"c\": 2.0 };
+    let keys = [\"a\", \"b\", \"c\"];
+    keys.sort(|x, y| {
+        let l = total.get(x as string, 0.0);
+        let r = total.get(y as string, 0.0);
+        if l > r { -1 } else { 1 }
+    });
+    let ok = keys[0] == \"a\" && keys[1] == \"c\" && keys[2] == \"b\";
+    if ok { 1 } else { 0 }
+}";
+    assert_eq!(run_graph_int(src), 1);
+}
+
+#[test]
+fn a_closure_sees_self_of_its_method() {
+    // `self` 也是被捕获的变量之一：`|x| self.total + ...` 以前会退成
+    // "`self` 只出现在 impl 方法里"（闭包在 emit 里是另一个函数）。
+    let src = "\
+struct Acc { total: int, step: int }
+
+impl Acc {
+    fn make(self) -> function(int) -> int {
+        return |x| self.total + self.step * x;
+    }
+    fn scaled(self, xs: array) -> array {
+        return xs.map(|x| x as int * self.step);
+    }
+}
+
+fn apply(f: function(int) -> int, v: int) -> int {
+    return f(v);
+}
+
+fn main() -> int {
+    let a = Acc { total: 100, step: 3 };
+    let f = a.make();
+    // 106 + 112 + [3, 6, 9] 的末项
+    let xs = a.scaled([1, 2, 3]);
+    f(2) + apply(f, 4) + (xs[2] as int)
+}";
+    assert_eq!(run_graph_int(src), 106 + 112 + 9);
+}
+
+#[test]
+fn a_closure_is_a_function_value_everywhere() {
+    // 类型面上就是 `function`：能当形参、能进 dict、能 `as function` 断言、
+    // 能放进数组再取出来调。
+    let src = "\
+fn twice(f: function(int) -> int, v: int) -> int {
+    return f(f(v));
+}
+
+fn main() -> int {
+    let k = 4;
+    let f = |x: int| -> int { x + k };
+    let box = #{\"f\": f};
+    let g = box[\"f\"] as function;
+    let anyf: any = f;
+    let arr = [f];
+    let h = arr[0] as function;
+    twice(f, 1) + (g(0) as int) + ((anyf as function)(0) as int) + (h(5) as int)
+}";
+    // 9 + 4 + 4 + 9
+    assert_eq!(run_graph_int(src), 26);
+}
+
+#[test]
+fn a_closure_survives_gc() {
+    // 捕获的值挂在闭包的堆对象上：闭包活着，环境就得活着。
+    // 不标这条边，一轮回收之后 `k` 会变成 `None`。
+    let src = "\
+fn main() -> int {
+    let k = 7;
+    let f = |x: int| -> int { x + k };
+    let i = 0;
+    let junk: array = [];
+    while i < 3000 {
+        junk.push(\"x\");
+        i = i + 1;
+    }
+    f(1)
+}";
+    let unit = graph_std_unit(src);
+    let entry = format!("{}::main", unit.name);
+    let mut vm = Vm::new();
+    rua::std::install(&mut vm);
+    match vm.call(&unit, &entry).expect("应当跑通") {
+        Value::Int(i) => assert_eq!(i, 8),
+        other => panic!("期望 int，实际 {other:?}"),
+    }
+
+    // 手动扫两轮：闭包在栈上就还在，环境里的值不能被收掉
+    vm.collect();
+    vm.collect();
+    assert!(vm.gc_runs() >= 2, "应当扫过");
+    match vm.call(&unit, &entry).expect("回收后重跑不该报错") {
+        Value::Int(i) => assert_eq!(i, 8),
+        other => panic!("期望 int，实际 {other:?}"),
+    }
+}
+
+#[test]
+fn assigning_to_a_captured_variable_is_rejected() {
+    // 捕获是按值快照：赋值只改闭包自己那份。这种"写了但什么都没发生"
+    // 必须编译期拒，而不是让人运行期找半天。
+    let e = compile_message("fn main() -> int { let n = 0; let f = || { n = n + 1; n }; f() }");
+    assert!(e.contains("不能给捕获的变量赋值"), "{e}");
+
+    // `+=` 走同一条路
+    let e = compile_message("fn main() -> int { let n = 0; let f = || { n += 1; n }; f() }");
+    assert!(e.contains("不能给捕获的变量赋值"), "{e}");
+}
+
+#[test]
+fn a_closure_can_shadow_a_captured_name() {
+    // 函数体里 `let` 一个同名变量：它有自己的一份，不碰捕获槽。
+    // 这也是一条"过近似捕获"的安全证据 —— 多收的那格会被正常遮蔽。
+    let src = "\
+fn main() -> int {
+    let base = 10;
+    let f = |x: int| -> int {
+        let base = 1;
+        x + base
+    };
+    f(2) + base
+}";
+    assert_eq!(run_graph_int(src), 13);
+}
+
+///
+/// 建闭包的那条指令（`Op::Closure`）不在 JIT 支持面里：带闭包创建的函数
+/// 整块退回解释器，所以**机器码里调闭包**这条路只能从"闭包当参数传进
+/// 一个能编的函数"来走 —— 走的是 `h_call_dyn` → `op_call_dyn`，环境要
+/// 在那儿铺进被调帧。这条测试就是盯这个接缝。
+#[cfg(feature = "jit")]
+#[test]
+fn jit_calls_a_closure_the_same_way() {
+    let src = "\
+fn run(f: function(int) -> int, n: int) -> int {
+    let i = 0;
+    let s = 0;
+    while i < n {
+        s = s + f(i);
+        i = i + 1;
+    }
+    s
+}
+
+fn main() -> int {
+    let k = 3;
+    let f = |x: int| -> int { x * k };
+    // 叫够 `HOT` 次，`run` 才会真的被编出来
+    let i = 0;
+    let s = 0;
+    while i < 20 {
+        s = s + run(f, 5);
+        i = i + 1;
+    }
+    print(s);
+    run(f, 2000)
+}";
+    let unit = graph_std_unit(src);
+    let entry = format!("{}::main", unit.name);
+    let interp = run_capture(&unit, &entry);
+    let jitted = run_capture_jit(&unit, &entry);
+    assert_eq!(interp.0, jitted.0, "输出必须一致");
+    let a = interp.1.expect("解释器应当跑通");
+    let b = jitted.1.expect("JIT 应当跑通");
+    assert_eq!(format!("{a:?}"), format!("{b:?}"), "返回值必须一致");
+    assert!(jitted.2 > 0, "`run` 没编，这条测试没测到接缝");
+}

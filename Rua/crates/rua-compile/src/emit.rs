@@ -22,8 +22,8 @@ use rua_bytecode::{
 use crate::HostSig;
 use rua_syntax::Span;
 use rua_syntax::ast::{
-    BinOp, Block, Expr, ExprKind, FnDecl, MatchArm, Path, Pattern, PatternKind, Stmt, StrPiece,
-    UnOp,
+    BinOp, Block, Expr, ExprKind, FnDecl, MatchArm, Param, Path, Pattern, PatternKind, Stmt,
+    StrPiece, UnOp,
 };
 use rua_syntax::lexer::Lit;
 
@@ -332,7 +332,7 @@ fn ty_of_kind(k: rua_core::Kind) -> Option<rua_analysis::Ty> {
         Kind::Array => Ty::Array,
         Kind::Dict => Ty::Dict,
         Kind::Object => Ty::Object,
-        Kind::Func => Ty::Func(None),
+        Kind::Func | Kind::Closure => Ty::Func(None),
         Kind::Type => Ty::Type,
         // `Future` 是运行期才定内层的东西，不猜（ADR-067）。
         Kind::Future => return None,
@@ -482,11 +482,139 @@ fn walk_expr(e: &Expr, value: bool, out: &mut std::collections::HashSet<String>)
     }
 }
 
-pub fn compile_graph(graph: &ModuleGraph) -> Result<Unit, CompileError> {
-    compile_graph_with(graph, &[])
+/// 收集匿名函数体里出现的单段名字（含 `self`），用于决定捕获谁（ADR-082）。
+///
+/// 和 [`walk_expr`] 的区别只有一个：**被调位置上的路径也算**。`f(x)` 里的 `f`
+/// 可能是个外层局部变量（函数值），它不捕获就调不到；而 `walk_expr` 在那里
+/// 刻意跳过，因为"被调 = 具名函数"是它自己的判定前提。
+///
+/// 不区分作用域，也不排除函数体自己 `let` 出来的名字 —— 见
+/// [`FnCompiler::captures_of`] 里"过近似为什么安全"。
+fn capture_names(e: &Expr, out: &mut std::collections::BTreeSet<String>) {
+    match &e.kind {
+        ExprKind::Await(inner) => capture_names(inner, out),
+        ExprKind::Path(p) => {
+            if let Some(last) = p.segments.last() {
+                out.insert(last.clone());
+            }
+        }
+        ExprKind::SelfValue => {
+            out.insert("self".to_string());
+        }
+        ExprKind::Lit(_)
+        | ExprKind::Int(_)
+        | ExprKind::Float(_)
+        | ExprKind::Str(_)
+        | ExprKind::Continue => {}
+        ExprKind::Interp(pieces) => {
+            for p in pieces {
+                if let StrPiece::Expr(x) = p {
+                    capture_names(x, out);
+                }
+            }
+        }
+        ExprKind::Unary { rhs, .. } => capture_names(rhs, out),
+        ExprKind::Binary { lhs, rhs, .. } => {
+            capture_names(lhs, out);
+            capture_names(rhs, out);
+        }
+        ExprKind::Assign { target, value, .. } => {
+            capture_names(target, out);
+            capture_names(value, out);
+        }
+        ExprKind::Range { start, end, .. } => {
+            if let Some(x) = start {
+                capture_names(x, out);
+            }
+            if let Some(x) = end {
+                capture_names(x, out);
+            }
+        }
+        ExprKind::Field { obj, .. } => capture_names(obj, out),
+        ExprKind::Index { obj, index } => {
+            capture_names(obj, out);
+            capture_names(index, out);
+        }
+        ExprKind::Call { callee, args } => {
+            capture_names(callee, out);
+            for a in args {
+                capture_names(a, out);
+            }
+        }
+        ExprKind::MethodCall { recv, args, .. } => {
+            capture_names(recv, out);
+            for a in args {
+                capture_names(a, out);
+            }
+        }
+        ExprKind::StructLit { fields, .. } => {
+            for f in fields {
+                capture_names(&f.value, out);
+            }
+        }
+        ExprKind::Array(xs) => {
+            for x in xs {
+                capture_names(x, out);
+            }
+        }
+        ExprKind::Block(b) => capture_block(b, out),
+        ExprKind::If { cond, then, else_ } => {
+            capture_names(cond, out);
+            capture_block(then, out);
+            if let Some(x) = else_ {
+                capture_names(x, out);
+            }
+        }
+        ExprKind::Match { scrutinee, arms } => {
+            capture_names(scrutinee, out);
+            for a in arms {
+                if let Some(g) = &a.guard {
+                    capture_names(g, out);
+                }
+                capture_names(&a.body, out);
+            }
+        }
+        ExprKind::While { cond, body } => {
+            capture_names(cond, out);
+            capture_block(body, out);
+        }
+        ExprKind::Loop { body } => capture_block(body, out),
+        ExprKind::For { iter, body, .. } => {
+            capture_names(iter, out);
+            capture_block(body, out);
+        }
+        ExprKind::Return(x) | ExprKind::Break(x) => {
+            if let Some(x) = x {
+                capture_names(x, out);
+            }
+        }
+        ExprKind::Dict(kv) => {
+            for (k, v) in kv {
+                capture_names(k, out);
+                capture_names(v, out);
+            }
+        }
+        // 嵌套匿名函数：它的自由名字也是我们的候选（过近似），而且真写嵌套时
+        // emit 本来就会报"暂不支持再嵌套"，这里多收几个不影响错误信息。
+        ExprKind::Closure { body, .. } => capture_names(body, out),
+        ExprKind::Try(x) => capture_names(x, out),
+        ExprKind::Cast { expr, .. } => capture_names(expr, out),
+        ExprKind::Has { expr, .. } => capture_names(expr, out),
+    }
 }
 
-/// 带宿主函数表的全程序编译（见 [`compile_program_with`]）。
+fn capture_block(b: &Block, out: &mut std::collections::BTreeSet<String>) {
+    for s in &b.stmts {
+        match s {
+            Stmt::Let(l) => capture_names(&l.value, out),
+            Stmt::Value { expr, .. } => capture_names(expr, out),
+        }
+    }
+}
+
+pub fn compile_graph(graph: &ModuleGraph) -> Result<Unit, CompileError> {
+    compile_graph_with(graph, &[])
+}/// 带宿主函数表的全程序编译（见 [`compile_program_with`]）。
 pub fn compile_graph_with(
     graph: &ModuleGraph,
     host_sigs: &[HostSig],
@@ -701,6 +829,8 @@ fn compile_fn<'a>(
     if has_self {
         let slot = c.alloc()?;
         c.bind("self".to_string(), slot);
+        // `impl P { fn f(self) }` 的 `self` 是 `P` —— 名字来自函数全名的前半段。
+        c.self_ty = name.rsplit_once("::").map(|(owner, _)| owner.to_string());
         c.slot_types.push((
             slot,
             "self".to_string(),
@@ -855,6 +985,11 @@ struct FnCompiler<'a> {
     aliases: &'a HashMap<String, rua_analysis::TypeAliasInfo>,
     /// 本函数在类型标注表里的名字（`模块::fn` / `Type::method`），用来查推导类型
     fn_name: String,
+    /// 本函数里 `self` 的类型名（`impl P` 的 `P`）。见 `proven_ty`。
+    ///
+    /// 单独存一份而不是从 `fn_name` 里切：闭包的 `fn_name` 是
+    /// `P::double::__lambda_0`，切出来的东西不是类型名。
+    self_ty: Option<String>,
     types_table: Option<&'a TypeTable>,
     code: Vec<Instr>,
     consts: ConstantPool,
@@ -886,6 +1021,11 @@ struct FnCompiler<'a> {
     lambdas: Vec<Function>,
     /// 占位常量回填表：`(consts 下标, 该 lambda 的全局序号)`。
     lambda_fixups: Vec<(u32, usize)>,
+    /// 本函数里哪些槽是**匿名函数捕获进来的**（ADR-082）。
+    ///
+    /// 只用于一件事：拦住对捕获变量的赋值。捕获是按值快照，赋值只改闭包自己
+    /// 那份 —— 静默地"什么都没发生"是最难查的一类错，宁可编译期拒。
+    capture_slots: std::collections::HashSet<u8>,
     /// 槽号 → 插入 `CheckType` 的 ip。生成 `type_meta.checked_at` 用
     /// （ADR-004 §11.3）：JIT 从这条指令之后可以无条件信任该槽的标注。
     checked: Vec<(u8, u32)>,
@@ -912,6 +1052,7 @@ impl<'a> FnCompiler<'a> {
             aliases,
             hosts,
             fn_name: String::new(),
+            self_ty: None,
             types_table: None,
             code: Vec::new(),
             consts: ConstantPool::new(),
@@ -928,6 +1069,7 @@ impl<'a> FnCompiler<'a> {
             ret_try_ok: false,
             lambdas: Vec::new(),
             lambda_fixups: Vec::new(),
+            capture_slots: Default::default(),
             checked: Vec::new(),
             entry_checks: false,
         }
@@ -1149,19 +1291,18 @@ impl<'a> FnCompiler<'a> {
         }
         // 标注过的变量/参数：标注就是它的静态类型。这条让 `a + b`（两个
         // `int` 参数）不必在返回前再查一次。
-        // `self` 的类型不在标注里，在函数名里（`P::double` → `P`）
+        // `self` 的类型不在标注里：声明它的是 impl 的 target（`impl P` → `P`）。
+        // 以前这里现从 `fn_name`（`P::double`）里切，闭包一进来就切错了 ——
+        // 闭包自己的 `fn_name` 是 `P::double::__lambda_0`，切出来的"类型"
+        // 叫 `P::double`，字段一个都找不到。所以改成编译期钉住的 `self_ty`。
         if matches!(e.kind, ExprKind::SelfValue) {
-            if let Some((owner, _)) = self.fn_name.rsplit_once("::") {
-                return Some(rua_analysis::Ty::Named(owner.to_string()));
-            }
-            return None;
+            return self.self_ty.clone().map(rua_analysis::Ty::Named);
         }
         if let ExprKind::Path(p) = &e.kind {
             if p.segments.len() == 1 {
-                // `self` 的类型不在标注里，在函数名里（`P::double` → `P`）
                 if p.last() == "self" {
-                    if let Some((owner, _)) = self.fn_name.rsplit_once("::") {
-                        return Some(rua_analysis::Ty::Named(owner.to_string()));
+                    if let Some(owner) = self.self_ty.clone() {
+                        return Some(rua_analysis::Ty::Named(owner));
                     }
                 }
                 if let Some(a) = self.annotation_of(p.last()) {
@@ -1410,6 +1551,30 @@ impl<'a> FnCompiler<'a> {
 
     fn scope(&mut self) {
         self.scopes.push(HashMap::new());
+    }
+
+    /// 一个匿名函数要捕获哪些外层变量，各自在外层帧的哪个槽（ADR-082）。
+    ///
+    /// 收集是**过近似**的：函数体里出现的每个单段名字都算候选，再筛掉
+    /// 自己的参数和"在本函数里根本找不到"的（模块级函数、`use` 进来的名字）。
+    ///
+    /// 过近似是安全的：
+    /// - 多收一个 → 建闭包时多一条 `Move`、环境里多一格没人读的值；
+    /// - 漏收 → 内层 `lookup` 失败，报"未知的名字"把**合法代码**挡住。
+    ///
+    /// 两个方向的代价不对称，所以宁可多收。多收的那一格也不会改变语义：
+    /// 函数体里 `let x = ...` 会开新作用域遮蔽同名的捕获槽。
+    ///
+    /// 返回的表按名字排序 —— 外层铺窗口和内层排槽用的是同一张表，顺序必须
+    /// 一致；排序只为让 `disasm` / 测试输出可复现。
+    fn captures_of(&self, body: &Expr, params: &[Param]) -> Vec<(String, u8)> {
+        let mut names = std::collections::BTreeSet::new();
+        capture_names(body, &mut names);
+        names
+            .into_iter()
+            .filter(|n| !params.iter().any(|p| p.name == *n))
+            .filter_map(|n| self.lookup(&n).map(|s| (n, s)))
+            .collect()
     }
 
     fn drop_scope(&mut self) {
@@ -1943,6 +2108,15 @@ impl<'a> FnCompiler<'a> {
                     return Ok(dst);
                 }
                 let slot = self.assign_target(target)?;
+                // 捕获是**按值快照**（ADR-082）：改它只改闭包自己那份，外层
+                // 那个变量不会动。这种"赋值了但什么都没发生"是最难查的静默
+                // 行为，编译期直接拒 —— 真要一份可变副本，在函数体里
+                // `let total = total;` 显式拷一份就说得通了。
+                if self.capture_slots.contains(&slot) {
+                    return Err(CompileError::new(
+                        "不能给捕获的变量赋值：匿名函数捕获的是**快照**，改的只是它自己那份，外层看不见（要可变副本就在函数体里先 `let 新名字 = 它;`）",
+                    ));
+                }
                 // 特化必须先放 self 再求 value：`v += w` 里 value 会从 `dst+1`
                 // 起分配，先放 self 再求值，两者才不会撞（否则 `v += w` 变成
                 // `v + v`）。
@@ -2420,8 +2594,9 @@ impl<'a> FnCompiler<'a> {
                 self.expr_tys.insert(dst, target.ty);
             }
             ExprKind::Closure { params, ret, body } => {
-                // 匿名函数 = 一个隐藏的具名函数 + 一个 `Func` 常量（ADR-008）。
-                // 无捕获版：函数体只能引用自己的参数与模块级名字，看不见外层局部变量。
+                // 匿名函数 = 一个隐藏的具名函数 + 一个函数值（ADR-008）。
+                // 带捕获时多一层环境（ADR-082）：捕获值**按值快照**进闭包，
+                // 铺在被调帧参数之后的那几个槽里。
                 let k = self.lambdas.len();
                 let lname = format!("{}::__lambda_{k}", self.fn_name);
                 let mut sub = FnCompiler::new(
@@ -2433,12 +2608,35 @@ impl<'a> FnCompiler<'a> {
                     self.hosts,
                 );
                 sub.fn_name = lname.clone();
+                // 闭包看得见外层的 `self`：把"我属于哪个类型"一起带过去，
+                // 否则 `|x| self.total + x` 里的 `self.total` 找不到字段。
+                sub.self_ty = self.self_ty.clone();
                 sub.scope();
                 for p in params {
                     let slot = sub.alloc()?;
                     sub.bind(p.name.clone(), slot);
                     let st = sub.resolve_opt(&p.ty);
                     sub.slot_types.push((slot, p.name.clone(), st));
+                }
+                // 捕获槽必须紧跟在参数后面：调用方（`op_call_dyn` / `run_nested`）
+                // 只按"参数之后连续 n 格"铺环境，不带名字、也不带偏移表。
+                let caps = self.captures_of(body, params);
+                if !caps.is_empty() {
+                    sub.scope();
+                }
+                for (name, outer) in &caps {
+                    let slot = sub.alloc()?;
+                    sub.bind(name.clone(), slot);
+                    sub.capture_slots.insert(slot);
+                    // 类型跟着外层那个变量走：`total` 是 `dict<string, float>`
+                    // 的话，闭包里 `total[k]` 也就该是 `float?`。
+                    let ty = self
+                        .var_tyref(name)
+                        .unwrap_or_else(|| TyRef::new(rua_analysis::Ty::Dynamic));
+                    sub.slot_types.push((slot, name.clone(), ty));
+                    if let Some(t) = self.expr_tys.get(outer) {
+                        sub.expr_tys.insert(slot, t.clone());
+                    }
                 }
                 let r = sub.expr(body)?;
                 // 写了 `-> T` 就和具名函数一样在返回前核一次：标注是契约，
@@ -2457,7 +2655,24 @@ impl<'a> FnCompiler<'a> {
                 // 函数下标要等所有具名函数排定才知道，先放哨兵，由 `compile_graph` 回填
                 let c = self.consts.push_raw(Const::Func(u32::MAX));
                 self.lambda_fixups.push((c, k));
-                self.emit(Instr::new(Op::LoadConst, dst, 0, 0, c), e.span);
+                // 先建一个"窗口"把捕获值排成连续的一段。`base` 之后紧接着
+                // 就是它们，`Closure` 读 `base..base+n` 一次搬进环境。
+                let base = if caps.is_empty() {
+                    0
+                } else {
+                    let b = self.alloc()?;
+                    for _ in 1..caps.len() {
+                        self.alloc()?;
+                    }
+                    for (i, (_, outer)) in caps.iter().enumerate() {
+                        self.emit(Instr::three(Op::Move, b + i as u8, *outer, 0), e.span);
+                    }
+                    b
+                };
+                self.emit(
+                    Instr::new(Op::Closure, dst, base, caps.len() as u8, c),
+                    e.span,
+                );
             }
         }
         self.free_to(mark);

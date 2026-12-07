@@ -66,6 +66,12 @@ impl Vm {
                 return Err(cannot("type", "类型身份属于进程级描述表，v1 不做跨 Vm 传播"));
             }
             Value::Future(_) => return Err(cannot("future", "它还没有跨线程的形态")),
+            Value::Closure(_) => {
+                return Err(cannot(
+                    "function",
+                    "它捕获的环境挂在这个 Vm 的堆上（ADR-082）",
+                ));
+            }
         })
     }
 
