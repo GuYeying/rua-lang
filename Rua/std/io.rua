@@ -13,8 +13,15 @@
 //     悄悄丢掉。
 //   * `exists` 永远不抛错；`list_dir` 出错给空数组（"没有可列的东西"）。
 //
-// 没有 `remove` / `rename` / `mkdir`：删除和改名是不可逆的破坏性操作，
-// 不该由"一个脚本可能在跑"这件事顺手带进来。宿主真需要就自己注册。
+// 没有 `remove` / `rename` / `mkdir` 的**旧说法已作废**（ADR-081）：当初的理由
+// 是"删除和改名是不可逆的破坏性操作，不该由'一个脚本可能在跑'这件事顺手带进来"。
+// 但 `write_text` 本来就能覆盖任意文件，把这三个留成"宿主自己注册"只是提高了
+// 使用门槛，没有多拦住任何东西。现在给，语义按下面写死：
+//
+//   * `remove` 删文件或**空**目录，删不掉抛错；不存在也抛错（写错了路径该当场说）。
+//     不做递归删除 —— 那是另一个决定，该由调用方写清楚。
+//   * `rename` 改名 / 移动，目标已存在按平台语义报错（Windows 上不覆盖）。
+//   * `mkdir` **递归**创建，已存在不算错（`mkdir -p`）。
 //
 // 路径就是字符串，没有沙箱、没有根目录限制 —— 这个 feature 一开，脚本能读
 // 本机的任何它有权读的文件。要限制就自己写宿主函数，别用这个模块。
@@ -32,6 +39,26 @@ pub fn append_text(path: string, text: string) {
 pub fn exists(path: string) -> bool { __std_io_exists(path) }
 
 pub fn list_dir(path: string) -> array<string> { __std_io_list_dir(path) }
+
+// ── 破坏性操作（ADR-081）────────────────────────────────────────
+//
+// 三个都**失败即抛错**：写不进去、删不掉、改不了名，脚本都补救不了，
+// 静默 `false` 只会让调用点以为做成了。
+
+/// 删文件或**空**目录。不存在也抛错 —— 路径写错了该当场知道。
+pub fn remove(path: string) {
+    __std_io_remove(path);
+}
+
+/// 改名 / 移动。目标已存在按平台语义报错（Windows 上不覆盖）。
+pub fn rename(from: string, to: string) {
+    __std_io_rename(from, to);
+}
+
+/// **递归**创建目录，已存在不算错（`mkdir -p`）。
+pub fn mkdir(path: string) {
+    __std_io_mkdir(path);
+}
 
 // ── 异步版（ADR-068）─────────────────────────────────────────────
 //
@@ -58,3 +85,11 @@ pub fn append_text_async(path: string, text: string) -> any {
 pub fn exists_async(path: string) -> any { return __std_io_exists_async(path) }
 
 pub fn list_dir_async(path: string) -> any { return __std_io_list_dir_async(path) }
+
+pub fn remove_async(path: string) -> any { return __std_io_remove_async(path) }
+
+pub fn rename_async(from: string, to: string) -> any {
+    return __std_io_rename_async(from, to);
+}
+
+pub fn mkdir_async(path: string) -> any { return __std_io_mkdir_async(path) }

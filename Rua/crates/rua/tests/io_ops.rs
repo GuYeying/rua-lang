@@ -1,0 +1,189 @@
+//! `std.io` 的破坏性操作（删除 / 改名 / 建目录）与 `std.path`（ADR-081）。
+//!
+//! 守四件事：
+//!
+//! 1. `mkdir` 是递归的、已存在不算错；`remove` 删文件与空目录；`rename` 真的换位置。
+//! 2. 失败**抛错**而不是静默 `false` —— 尤其是 `remove` 一个不存在的路径。
+//! 3. 异步版与同步版语义一致（ADR-068 的口径）。
+//! 4. `std.path` 只看字符串：不碰文件系统、`/` 与 `\` 都认、不消解 `..`。
+//!
+//! 这一层默认不开：`rua` 的 `io` feature 关着时整文件不编译。
+#![cfg(feature = "io")]
+
+use std::sync::Arc;
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use rua::core::MemoryLoader;
+use rua::{Compiler, Vm};
+
+fn unit_of(src: &str) -> Arc<rua::Unit> {
+    let inner = MemoryLoader::new(vec![("main".to_string(), src.to_string())]);
+    let loader = rua::StdLoader::new(Box::new(inner));
+    let mut ext = rua::ExternalSymbols::default();
+    rua::std::declare(&mut ext);
+    let graph = rua::load_module_graph_with("main", &loader, &ext);
+    let errors: Vec<String> = graph
+        .modules
+        .iter()
+        .flat_map(|m| m.diagnostics.iter().map(|d| d.message.clone()))
+        .collect();
+    assert!(errors.is_empty(), "分析阶段就错了：{errors:?}");
+    let mut cc = Compiler::new(Box::new(loader));
+    for h in rua::std::hosts() {
+        cc = cc.with_host(h.name, h.params.len());
+    }
+    cc.compile_graph(&graph).expect("编译失败")
+}
+
+fn run(src: &str) -> Vec<String> {
+    let unit = unit_of(src);
+    let mut vm = Vm::new();
+    rua::std::install(&mut vm);
+    vm.attach_unit(Arc::clone(&unit));
+    let buf = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+    let sink = Arc::clone(&buf);
+    vm.set_output(move |s| sink.lock().unwrap().push(s.to_string()));
+    let idx = Vm::find(&unit, "main::main").expect("找不到入口");
+    let out = vm
+        .run(&unit, idx, Vec::new())
+        .unwrap_or_else(|e| panic!("运行出错：{}", e.message));
+    if matches!(out, rua::Value::Future(_)) {
+        vm.await_value(&out)
+            .unwrap_or_else(|e| panic!("运行出错：{}", e.message));
+    }
+    let out = buf.lock().unwrap().clone();
+    out
+}
+
+/// 期望运行期报错，返回错误文案。
+fn run_err(src: &str) -> String {
+    let unit = unit_of(src);
+    let mut vm = Vm::new();
+    rua::std::install(&mut vm);
+    vm.attach_unit(Arc::clone(&unit));
+    let idx = Vm::find(&unit, "main::main").expect("找不到入口");
+    match vm.run(&unit, idx, Vec::new()) {
+        Ok(_) => panic!("这条应该报错"),
+        Err(e) => e.message,
+    }
+}
+
+/// 每个测试用自己的临时目录，别互相踩。
+fn temp_dir(tag: &str) -> String {
+    let n = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    std::env::temp_dir()
+        .join(format!("rua_io_ops_{tag}_{n}"))
+        .to_string_lossy()
+        // 脚本里写反斜杠要转义，统一成正斜杠（Windows 也认）
+        .replace('\\', "/")
+}
+
+#[test]
+fn mkdir_rename_remove_round_trip() {
+    let base = temp_dir("round");
+    let src = format!(
+        r#"
+use std::io;
+
+fn main() {{
+    io::mkdir("{base}/a/b");
+    print(io::exists("{base}/a/b"));
+    // 递归：父目录不存在也能一次建好；再建一次不算错
+    io::mkdir("{base}/a/b");
+
+    io::write_text("{base}/a/b/x.txt", "hi");
+    print(io::read_text("{base}/a/b/x.txt"));
+
+    io::rename("{base}/a/b/x.txt", "{base}/a/b/y.txt");
+    print(io::exists("{base}/a/b/x.txt"));
+    print(io::exists("{base}/a/b/y.txt"));
+
+    io::remove("{base}/a/b/y.txt");
+    print(io::exists("{base}/a/b/y.txt"));
+    // 空目录也删得掉
+    io::remove("{base}/a/b");
+    print(io::exists("{base}/a/b"));
+    print(io::exists("{base}/a"));
+}}
+"#
+    );
+    assert_eq!(run(&src), vec!["true", "hi", "false", "true", "false", "false", "true"]);
+}
+
+#[test]
+fn removing_a_missing_path_raises() {
+    let base = temp_dir("missing");
+    let src = format!(
+        r#"
+use std::io;
+fn main() {{ io::remove("{base}/nope.txt"); }}
+"#
+    );
+    let e = run_err(&src);
+    assert!(e.contains("不存在"), "{e}");
+}
+
+#[test]
+fn async_variants_match_the_blocking_ones() {
+    let base = temp_dir("async");
+    let src = format!(
+        r#"
+use std::io;
+
+async fn main() {{
+    await io::mkdir_async("{base}/d1/d2");
+    await io::write_text_async("{base}/d1/d2/a.txt", "one");
+    await io::rename_async("{base}/d1/d2/a.txt", "{base}/d1/d2/b.txt");
+    print(await io::read_text_async("{base}/d1/d2/b.txt"));
+    await io::remove_async("{base}/d1/d2/b.txt");
+    print(await io::exists_async("{base}/d1/d2/b.txt"));
+}}
+"#
+    );
+    assert_eq!(run(&src), vec!["one", "false"]);
+}
+
+#[test]
+fn path_helpers_are_pure_string_ops() {
+    let src = r#"
+use std::path;
+
+fn main() {
+    print(path::join("a/b", "c.txt"));
+    print(path::join("a/b/", "c.txt"));
+    print(path::join("a", "abs/x"));
+    print(path::file_name("a/b/c.txt"));
+    print(path::parent("a/b/c.txt"));
+    print(path::ext("a/b/c.tar.gz"));
+    print(path::stem("a/b/c.tar.gz"));
+    print(path::ext("a/noext"));
+    print(path::stem("a/noext"));
+    print(path::is_absolute("/a"));
+    print(path::is_absolute("a/b"));
+    // 反斜杠也当分隔符认（从 Windows 抄来的路径不该再踩一次）
+    print(path::file_name("a\\b\\c.txt"));
+    print(path::join("a\\b", "c"));
+}
+"#;
+    assert_eq!(
+        run(src),
+        vec![
+            "a/b/c.txt",
+            "a/b/c.txt",
+            "a/abs/x",
+            "c.txt",
+            "a/b",
+            "gz",
+            "c.tar",
+            "None",
+            "noext",
+            "true",
+            "false",
+            "c.txt",
+            "a\\b\\c",
+        ]
+    );
+}

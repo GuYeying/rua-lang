@@ -129,6 +129,7 @@
 | 078 | [模块系统正规化 —— `mod` 与文件模块合一](Rua-ADR-078-模块系统正规化.md) |
 | 079 | [`Result<T, E>` 与 `for` 区间 —— 两处"静态信息缺一块"的补法](Rua-ADR-079-Result类型参数与for区间.md) |
 | 080 | [`dict.get(k, default)` 与 `array.sort_by(key)`](Rua-ADR-080-dict.get与array.sort_by.md) |
+| 081 | [`std.io` 补删除 / 改名 / 建目录，新增 `std.path`](Rua-ADR-081-std.io破坏性操作与std.path.md) ⚠️ 部分推翻 ADR-037 |
 
 ---
 

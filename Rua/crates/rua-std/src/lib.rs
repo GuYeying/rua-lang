@@ -60,6 +60,11 @@ pub const SOURCES: &[StdModule] = &[
         path: "std.result",
         body: include_str!("../../../std/result.rua"),
     },
+    // `std.path` 不挂 feature：它只处理字符串，不碰文件系统（ADR-081）
+    StdModule {
+        path: "std.path",
+        body: include_str!("../../../std/path.rua"),
+    },
     #[cfg(feature = "math")]
     StdModule {
         path: "std.math",
@@ -195,6 +200,12 @@ const IO_HOSTS: &[HostDecl] = &[
     HostDecl { name: "__std_io_append_text", params: &["string", "string"], ret: Some("None") },
     HostDecl { name: "__std_io_exists", params: &["string"], ret: Some("bool") },
     HostDecl { name: "__std_io_list_dir", params: &["string"], ret: Some("array<string>") },
+    // 破坏性操作（ADR-081）：删、改名、建目录。**默认就不该给脚本**的是
+    // "能删任意文件"，但既然 `write_text` 已经能覆盖任意文件，把这三个
+    // 留成"宿主自己注册"只提高了使用门槛、没有提高安全性。
+    HostDecl { name: "__std_io_remove", params: &["string"], ret: Some("None") },
+    HostDecl { name: "__std_io_rename", params: &["string", "string"], ret: Some("None") },
+    HostDecl { name: "__std_io_mkdir", params: &["string"], ret: Some("None") },
     // 异步版（ADR-068）：返回 `any`（运行期是 `Future`），`await` 之后拿到
     // 与同步版同样的类型。同一条磁盘操作，跑在池线程上。
     HostDecl { name: "__std_io_read_text_async", params: &["string"], ret: Some("any") },
@@ -210,6 +221,13 @@ const IO_HOSTS: &[HostDecl] = &[
     },
     HostDecl { name: "__std_io_exists_async", params: &["string"], ret: Some("any") },
     HostDecl { name: "__std_io_list_dir_async", params: &["string"], ret: Some("any") },
+    HostDecl { name: "__std_io_remove_async", params: &["string"], ret: Some("any") },
+    HostDecl {
+        name: "__std_io_rename_async",
+        params: &["string", "string"],
+        ret: Some("any"),
+    },
+    HostDecl { name: "__std_io_mkdir_async", params: &["string"], ret: Some("any") },
 ];
 
 #[cfg(feature = "thread")]
@@ -273,6 +291,15 @@ const CORE_HOSTS: &[HostDecl] = &[
     // 切片是**新数组**，不是视图：语言里没有引用语义（`array` 是值语义的
     // 宿主对象），开一个视图会引出"改了切片原数组也变"的意外。
     HostDecl { name: "__std_array_slice", params: &["array", "int", "int"], ret: Some("array") },
+    // `std.path`（ADR-081）：**只看字符串，不碰文件系统**。所以它们进
+    // `CORE_HOSTS` 而不是 `io` —— 拆个路径不该需要"能读写本机文件"的授权。
+    HostDecl { name: "__std_path_join", params: &["string", "string"], ret: Some("string") },
+    HostDecl { name: "__std_path_file_name", params: &["string"], ret: Some("string?") },
+    HostDecl { name: "__std_path_parent", params: &["string"], ret: Some("string?") },
+    HostDecl { name: "__std_path_ext", params: &["string"], ret: Some("string?") },
+    HostDecl { name: "__std_path_stem", params: &["string"], ret: Some("string?") },
+    HostDecl { name: "__std_path_is_absolute", params: &["string"], ret: Some("bool") },
+    HostDecl { name: "__std_path_separator", params: &[], ret: Some("string") },
 ];
 
 /// `__std_int_abs` → `("int", "abs")`，`__std_array_slice` → `("array", "slice")`。
@@ -639,6 +666,131 @@ fn install_core(vm: &mut Vm) {
             Ok(vm.host_array(picked))
         }),
     );
+
+    install_path(vm);
+}
+
+// ---------------------------------------------------------------- std.path
+
+/// `std.path` 的字符串规则（ADR-081）。
+///
+/// 分隔符 `/` 和 `\` **都认**；返回的路径跟着输入的风格走（`a` 里用 `\`
+/// 就用 `\`，否则用 `/`）。不消解 `..` / `.` —— 那要先知道"相对于谁"。
+fn path_sep_of(s: &str) -> &'static str {
+    if s.contains('\\') && !s.contains('/') {
+        "\\"
+    } else {
+        "/"
+    }
+}
+
+/// 去掉末尾的分隔符（根 `/` 除外）。`"a/b/"` → `"a/b"`。
+fn trim_tail(s: &str) -> &str {
+    let t = s.trim_end_matches(['/', '\\']);
+    if t.is_empty() { s } else { t }
+}
+
+fn path_file_name(p: &str) -> Option<&str> {
+    let t = trim_tail(p);
+    let cut = t.rfind(['/', '\\']).map(|i| i + 1).unwrap_or(0);
+    let name = &t[cut..];
+    if name.is_empty() { None } else { Some(name) }
+}
+
+fn path_parent(p: &str) -> Option<&str> {
+    let t = trim_tail(p);
+    match t.rfind(['/', '\\']) {
+        // 根：`"/a"` 的父目录是 `"/"`
+        Some(0) => Some(&t[..1]),
+        Some(i) => Some(&t[..i]),
+        None => None,
+    }
+}
+
+fn path_ext(p: &str) -> Option<&str> {
+    let name = path_file_name(p)?;
+    // `.gitignore` 这种点开头的不算扩展名
+    match name.rfind('.') {
+        Some(i) if i > 0 && i + 1 < name.len() => Some(&name[i + 1..]),
+        _ => None,
+    }
+}
+
+fn path_stem(p: &str) -> Option<&str> {
+    let name = path_file_name(p)?;
+    match name.rfind('.') {
+        Some(i) if i > 0 => Some(&name[..i]),
+        _ => Some(name),
+    }
+}
+
+fn path_is_absolute(p: &str) -> bool {
+    let b = p.as_bytes();
+    if b.first().is_some_and(|c| *c == b'/' || *c == b'\\') {
+        return true;
+    }
+    // Windows 盘符：`C:` / `c:` 开头就算绝对（`C:foo` 是"盘符相对"，
+    // 但把它当绝对更安全 —— 至少脚本不会以为自己在当前目录下）
+    b.len() >= 2 && b[0].is_ascii_alphabetic() && b[1] == b':'
+}
+
+fn install_path(vm: &mut Vm) {
+    vm.register("__std_path_join", |vm: &mut Vm, args: &[Value]| {
+        let a = need_str(vm, "path.join", &args[0])?;
+        let b = need_str(vm, "path.join", &args[1])?;
+        // `b` 本身是绝对路径时，`a` 直接被顶掉（和 `Path::join` 同一条）
+        if b.is_empty() {
+            return Ok(vm.host_string(&a));
+        }
+        if path_is_absolute(&b) || a.is_empty() {
+            return Ok(vm.host_string(&b));
+        }
+        let sep = path_sep_of(&a);
+        let head = a.trim_end_matches(['/', '\\']);
+        let out = format!("{head}{sep}{b}");
+        Ok(vm.host_string(&out))
+    });
+
+    vm.register("__std_path_file_name", |vm: &mut Vm, args: &[Value]| {
+        let p = need_str(vm, "path.file_name", &args[0])?;
+        Ok(match path_file_name(&p) {
+            Some(n) => vm.host_string(n),
+            None => Value::None,
+        })
+    });
+
+    vm.register("__std_path_parent", |vm: &mut Vm, args: &[Value]| {
+        let p = need_str(vm, "path.parent", &args[0])?;
+        Ok(match path_parent(&p) {
+            Some(n) => vm.host_string(n),
+            None => Value::None,
+        })
+    });
+
+    vm.register("__std_path_ext", |vm: &mut Vm, args: &[Value]| {
+        let p = need_str(vm, "path.ext", &args[0])?;
+        Ok(match path_ext(&p) {
+            Some(n) => vm.host_string(n),
+            None => Value::None,
+        })
+    });
+
+    vm.register("__std_path_stem", |vm: &mut Vm, args: &[Value]| {
+        let p = need_str(vm, "path.stem", &args[0])?;
+        Ok(match path_stem(&p) {
+            Some(n) => vm.host_string(n),
+            None => Value::None,
+        })
+    });
+
+    vm.register("__std_path_is_absolute", |vm: &mut Vm, args: &[Value]| {
+        let p = need_str(vm, "path.is_absolute", &args[0])?;
+        Ok(Value::Bool(path_is_absolute(&p)))
+    });
+
+    vm.register("__std_path_separator", |vm: &mut Vm, _args: &[Value]| {
+        Ok(vm.host_string(std::path::MAIN_SEPARATOR_STR))
+    });
 }
 
 // ---------------------------------------------------------------- std.math
@@ -1111,6 +1263,46 @@ fn install_io_async(vm: &mut Vm, pool: &Arc<thread::Pool>) {
             }))
         },
     );
+
+    // 删除 / 改名 / 建目录的异步版（ADR-081）：和同步版同一条语义，
+    // 只是跑在池线程上。失败让 `await` 抛"任务失败：…"。
+    let p = Arc::clone(pool);
+    vm.register("__std_io_remove_async", move |vm: &mut Vm, args: &[Value]| {
+        let path = need_str(vm, "io.remove_async", &args[0])?;
+        Ok(thread::spawn_blocking(vm, &p, move || {
+            let p = std::path::Path::new(&path);
+            if !p.exists() {
+                return Err(format!("`io.remove` 失败：{path}：不存在"));
+            }
+            if p.is_dir() {
+                fs::remove_dir(p).map_err(|e| write_error("remove", &path, &e))?;
+            } else {
+                fs::remove_file(p).map_err(|e| write_error("remove", &path, &e))?;
+            }
+            Ok(Wire::None)
+        }))
+    });
+
+    let p = Arc::clone(pool);
+    vm.register("__std_io_rename_async", move |vm: &mut Vm, args: &[Value]| {
+        let from = need_str(vm, "io.rename_async", &args[0])?;
+        let to = need_str(vm, "io.rename_async", &args[1])?;
+        Ok(thread::spawn_blocking(vm, &p, move || {
+            fs::rename(&from, &to)
+                .map(|()| Wire::None)
+                .map_err(|e| format!("`io.rename` 失败：{from} → {to}：{e}"))
+        }))
+    });
+
+    let p = Arc::clone(pool);
+    vm.register("__std_io_mkdir_async", move |vm: &mut Vm, args: &[Value]| {
+        let path = need_str(vm, "io.mkdir_async", &args[0])?;
+        Ok(thread::spawn_blocking(vm, &p, move || {
+            fs::create_dir_all(&path)
+                .map(|()| Wire::None)
+                .map_err(|e| write_error("mkdir", &path, &e))
+        }))
+    });
 }
 
 /// 池线程上的错误只能给一句话（`RuaError` 带 `Span`，那是这边的坐标系）。
@@ -1183,6 +1375,54 @@ fn install_io(vm: &mut Vm) {
         names.sort();
         let items: Vec<Value> = names.iter().map(|n| vm.host_string(n)).collect();
         Ok(vm.host_array(items))
+    });
+
+    // 删除（ADR-081）：文件或**空**目录。删不掉就抛错 —— 和写一样，
+    // 脚本补救不了权限问题，静默 `false` 只会让调用点以为删好了。
+    vm.register("__std_io_remove", |vm: &mut Vm, args: &[Value]| {
+        let path = need_str(vm, "io.remove", &args[0])?;
+        let p = Path::new(&path);
+        if !p.exists() {
+            return Err(RuaError::new(
+                ErrorKind::HostError,
+                format!("`io.remove` 失败：{path}：不存在"),
+                Span::empty(),
+            ));
+        }
+        if p.is_dir() {
+            // 非空目录这里会报"目录不是空的" —— 不做递归删除，那种事该由
+            // 调用方自己写清楚（一个一个删，或者先 `list_dir`）
+            fs::remove_dir(p).map_err(|e| io_err("remove", &path, &e))?;
+        } else {
+            fs::remove_file(p).map_err(|e| io_err("remove", &path, &e))?;
+        }
+        Ok(Value::None)
+    });
+
+    // 改名 / 移动。目标已存在时按平台语义报错（Windows 上不覆盖）
+    vm.register("__std_io_rename", |vm: &mut Vm, args: &[Value]| {
+        let from = need_str(vm, "io.rename", &args[0])?;
+        let to = need_str(vm, "io.rename", &args[1])?;
+        fs::rename(&from, &to).map_err(|e| {
+            RuaError::new(
+                ErrorKind::HostError,
+                format!("`io.rename` 失败：{from} → {to}：{e}"),
+                Span::empty(),
+            )
+        })?;
+        Ok(Value::None)
+    });
+
+    // 建目录：**递归**创建，已存在不算错（`mkdir -p` 的语义）。
+    // 单层语义在脚本里没好处 —— 少一级父目录就失败，调用点还得自己补。
+    vm.register("__std_io_mkdir", |vm: &mut Vm, args: &[Value]| {
+        let path = need_str(vm, "io.mkdir", &args[0])?;
+        let p = Path::new(&path);
+        if p.is_dir() {
+            return Ok(Value::None);
+        }
+        fs::create_dir_all(p).map_err(|e| io_err("mkdir", &path, &e))?;
+        Ok(Value::None)
     });
 }
 
@@ -1271,19 +1511,26 @@ mod tests {
     }
 
     #[test]
-    fn every_host_decl_has_a_matching_module() {
-        // 声明了宿主函数却没编进对应的 `.rua`，等于白注册一份没人调的实现。
+    fn every_host_decl_has_a_home() {
+        // 声明了宿主函数却没人包装，等于白注册一份实现。
+        // 两种合法归宿：直接编成内建方法（`core_method_of` / `string_method_of`），
+        // 或者被某个编进来的 `std` 模块的 `.rua` 源码调用。
+        //
+        // 以前这里按名字猜"含 math 就是 std.math，否则 std.time"，`int.abs`
+        // 这类内建方法和 `std.io` / `std.path` 全被猜成 `std.time`，于是
+        // `--no-default-features` 下必挂、全 feature 下靠歪打正着才过。
         for h in hosts() {
-            let owner = if h.name.contains("math") {
-                "std.math"
-            } else if h.name.contains("string") {
-                "std.string"
-            } else {
-                "std.time"
-            };
+            #[cfg(feature = "string")]
+            let is_method = core_method_of(h.name).is_some() || string_method_of(h.name).is_some();
+            #[cfg(not(feature = "string"))]
+            let is_method = core_method_of(h.name).is_some();
+            if is_method {
+                continue;
+            }
+            let home = SOURCES.iter().find(|m| m.body.contains(h.name));
             assert!(
-                StdLoader::has_source(owner),
-                "`{}` 属于 `{owner}`，但那个模块没编进来",
+                home.is_some(),
+                "`{}` 既没有方法形式，也没有任何编进来的 `std` 模块包装它",
                 h.name
             );
         }
