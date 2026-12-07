@@ -1542,11 +1542,38 @@ impl Vm {
         }
     }
 
+    /// 按名字找类型描述符。`type_name` 可写全名或末段。
+    ///
+    /// 返回 `&'static`：descriptor 是进程级的（`Box::leak` / arena），
+    /// 不随 `unit` 的 `Arc` 一起走。
+    fn find_type_desc(&self, type_name: &str) -> Result<&'static ClassDescriptor, RuaError> {
+        let unit = self.unit.as_ref().ok_or_else(|| {
+            RuaError::new(
+                ErrorKind::HostError,
+                "宿主没有把编译产物交给 VM（`vm.attach_unit`），宿主侧造不了脚本值".to_string(),
+                Span::empty(),
+            )
+        })?;
+        let short = |s: &str| s.rsplit("::").next().unwrap_or(s).to_string();
+        let want = short(type_name);
+        unit.types
+            .iter()
+            .find(|d| short(unit.symbol(d.name)) == want)
+            .copied()
+            .ok_or_else(|| {
+                RuaError::new(
+                    ErrorKind::TypeMismatch,
+                    format!("脚本里没有类型 `{type_name}`（`.ruai` 里声明了吗？）"),
+                    Span::empty(),
+                )
+            })
+    }
+
     /// 按名字造一个 enum 值（宿主侧 `Ok(v)` / `Err("...")`）。
     ///
     /// 编译期构造变体时 tag 是常量（`emit` 的 `variant_tuple` 直接写
     /// `InitField($tag, k)`），运行期**看不到**它 —— 所以 v3 起 descriptor 带
-    /// 变体表，这里按名字查 tag。`type_name` 可写全名或末段。
+    /// 变体表，这里按名字查 tag。
     ///
     /// 载荷落进 `$0`：元组变体的第一个位置。单元变体传 `None`。
     pub fn make_enum(
@@ -1555,27 +1582,8 @@ impl Vm {
         variant: &str,
         payload: Option<Value>,
     ) -> Result<Value, RuaError> {
-        let unit = self.unit.clone().ok_or_else(|| {
-            RuaError::new(
-                ErrorKind::HostError,
-                "宿主没有把编译产物交给 VM（`vm.attach_unit`），造不了 enum 值".to_string(),
-                Span::empty(),
-            )
-        })?;
-        let short = |s: &str| s.rsplit("::").next().unwrap_or(s).to_string();
-        let want = short(type_name);
-        let desc = unit
-            .types
-            .iter()
-            .find(|d| short(unit.symbol(d.name)) == want)
-            .copied()
-            .ok_or_else(|| {
-                RuaError::new(
-                    ErrorKind::TypeMismatch,
-                    format!("脚本里没有类型 `{type_name}`（用 `Result` 要先 `use std.result`）"),
-                    Span::empty(),
-                )
-            })?;
+        let desc = self.find_type_desc(type_name)?;
+        let unit = self.unit.clone().expect("`find_type_desc` 已经确认过");
         let tag = desc
             .variant_tag(variant, |s| unit.symbol(s))
             .ok_or_else(|| {
@@ -1616,6 +1624,53 @@ impl Vm {
         let name = unit.symbol(desc.name);
         let r = self.alloc_object(Object { desc, name, fields });
         Ok(Value::Object(r))
+    }
+
+    /// 按字段名造一个脚本 `struct` 值（`#[rua::ty]` 的 `to_value` 走这里）。
+    ///
+    /// 没给的字段留 `None`。字段名对不上就是宿主侧写错了 —— 报错而不是留空。
+    pub fn make_struct(
+        &mut self,
+        type_name: &str,
+        fields: &[(&str, Value)],
+    ) -> Result<Value, RuaError> {
+        let desc = self.find_type_desc(type_name)?;
+        let unit = self.unit.clone().expect("`find_type_desc` 已经确认过");
+        let mut slots = vec![Value::None; desc.fields.len()];
+        for (fname, v) in fields {
+            let idx = desc
+                .fields
+                .iter()
+                .position(|f| unit.symbol(f.name) == *fname)
+                .ok_or_else(|| {
+                    RuaError::new(
+                        ErrorKind::TypeMismatch,
+                        format!("`{}` 没有字段 `{fname}`", unit.symbol(desc.name)),
+                        Span::empty(),
+                    )
+                })?;
+            slots[idx] = v.clone();
+        }
+        let name = unit.symbol(desc.name);
+        let r = self.alloc_object(Object { desc, name, fields: slots });
+        Ok(Value::Object(r))
+    }
+
+    /// 读对象的一个字段（`#[rua::ty]` 的 `from_value` 走这里）。
+    ///
+    /// 不是对象、没有这个字段都给 `None` —— 调用方负责报"类型不对"。
+    pub fn get_field(&self, v: &Value, field: &str) -> Option<Value> {
+        let Value::Object(r) = v else {
+            return None;
+        };
+        let obj = self.objects.get(*r)?;
+        let unit = self.unit.as_ref()?;
+        let idx = obj
+            .desc
+            .fields
+            .iter()
+            .position(|f| unit.symbol(f.name) == field)?;
+        obj.fields.get(idx).cloned()
     }
 
     /// `print` / `to_string` 用的渲染：对象带 `fmt` 就调它，否则退回结构渲染。

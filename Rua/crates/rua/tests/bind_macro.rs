@@ -53,6 +53,23 @@ fn divide(a: i64, b: i64) -> Result<i64, String> {
     }
 }
 
+/// Rust 类型 ↔ 脚本 `struct`：值语义，字段拷贝。
+#[rua::ty]
+struct Point {
+    x: i64,
+    y: i64,
+    tag: String,
+}
+
+#[rua::func]
+fn midpoint(a: Point, b: Point) -> Point {
+    Point {
+        x: (a.x + b.x) / 2,
+        y: (a.y + b.y) / 2,
+        tag: format!("{}|{}", a.tag, b.tag),
+    }
+}
+
 // ---------------------------------------------------------------------------
 // 跑一遍脚本
 // ---------------------------------------------------------------------------
@@ -219,6 +236,41 @@ fn main() -> string {
     vm.attach_unit(Arc::clone(&unit));
     let v = vm.call(&unit, "main::main").expect("`Err` 不该把进程打崩");
     assert_eq!(vm.display_value(&v), "err:除以零");
+}
+
+#[test]
+fn rust_type_crosses_into_the_script_as_a_struct() {
+    let src = r#"
+struct Point { x: int, y: int, tag: string }
+
+fn main() -> string {
+    let a = Point { x: 0, y: 0, tag: "a" };
+    let b = Point { x: 10, y: 8, tag: "b" };
+    let m = __host_midpoint(a, b);
+    return "{m.x},{m.y},{m.tag}";
+}
+"#;
+    let (unit, diags) = build_with(src, __RUA_DECL_MIDPOINT);
+    assert!(diags.is_empty(), "分析阶段不该有错：{diags:?}");
+    let unit = unit.expect("编译产物不该缺");
+
+    let mut vm = rua::Vm::new();
+    rua::std::install(&mut vm);
+    __rua_install_midpoint(&mut vm);
+    vm.attach_unit(Arc::clone(&unit));
+
+    let v = vm.call(&unit, "main::main").expect("运行时不该报错");
+    // 字段真的过去了、也真的回来了：`x`/`y` 是算出来的，`tag` 是拼出来的。
+    assert_eq!(vm.display_value(&v), "5,4,a|b");
+}
+
+#[test]
+fn ty_stub_matches_the_handwritten_struct() {
+    let norm = |s: &str| s.split_whitespace().collect::<Vec<_>>().join(" ");
+    assert_eq!(
+        norm(__RUA_STUB_POINT),
+        norm("pub struct Point { x: int, y: int, tag: string }")
+    );
 }
 
 #[test]

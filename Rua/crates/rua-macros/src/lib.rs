@@ -17,7 +17,7 @@
 
 use proc_macro::TokenStream;
 use proc_macro2::TokenStream as Ts;
-use quote::{format_ident, quote};
+use quote::{format_ident, quote, ToTokens};
 use syn::{
     spanned::Spanned, FnArg, GenericArgument, ItemFn, ItemTrait, Pat, PathArguments, ReturnType,
     TraitItem, Type,
@@ -159,6 +159,12 @@ fn impl_method(
     for (id, ty) in params {
         sig_inputs.push(quote!(#id: #ty));
         let m = map_ty(ty)?;
+        if let Map::Ty(_) = m {
+            return Err(syn::Error::new(
+                ty.span(),
+                "`#[rua::interface]` 的方法参数不支持宿主类型：`RuaTy` 的 `to_value` 要 `&mut Vm`，而 impl 里只有 `&self`",
+            ));
+        }
         pack.push(pack_arg(&m, id));
     }
     // 返回类型照抄 trait 声明 —— impl 的签名必须和 trait 逐字一致。
@@ -171,6 +177,12 @@ fn impl_method(
         return Err(syn::Error::new(
             output.span(),
             "trait 方法不支持返回 `Result`：`impl` 的签名必须和 trait 逐字一致，`Err` 转不成任意 `E`",
+        ));
+    }
+    if let Some(Map::Ty(_)) = ret_m {
+        return Err(syn::Error::new(
+            output.span(),
+            "trait 方法不支持返回宿主类型：`RuaTy` 的 `from_value` 要 `&Vm`，impl 里借不到",
         ));
     }
     let unpack = match &ret_m {
@@ -230,6 +242,7 @@ fn unpack_expr(m: &Map, tr: &syn::Ident, mn: &syn::Ident) -> Ts {
             })
         }
         Map::Res(_) => quote!(panic!("trait 方法返回 Result 暂不支持（错误即 panic）")),
+        Map::Ty(_) => quote!(panic!("trait 方法的宿主类型返回值暂不支持")),
     }
 }
 
@@ -406,6 +419,8 @@ enum Map {
     Opt(Box<Map>),
     /// `Result<T, E>`：`Err` 即 panic。
     Res(Box<Map>),
+    /// `#[rua::ty]` 导出的 Rust 类型：走 `RuaTy` 的 `to_value` / `from_value`。
+    Ty(Type),
 }
 
 fn map_ty(ty: &Type) -> syn::Result<Map> {
@@ -441,12 +456,15 @@ fn map_ty(ty: &Type) -> syn::Result<Map> {
                     &seg.arguments,
                     seg.span(),
                 )?)?))),
-                other => Err(syn::Error::new(
+                // 脚本只有 i64 / f64，这几个是最容易手滑的。
+                "i8" | "i16" | "i32" | "u8" | "u16" | "u32" | "u64" | "isize" | "usize"
+                | "f32" => Err(syn::Error::new(
                     seg.span(),
-                    format!(
-                        "不支持的参数类型 `{other}`（原型支持 i64/f64/bool/&str/String/Value/Option/Result/impl Trait）"
-                    ),
+                    format!("脚本只有 `i64` / `f64`，`{}` 请换掉", seg.ident),
                 )),
+                // 其余一律当"用 `#[rua::ty]` 导出过的类型"：没实现 `RuaTy`
+                // 会在编译期报未满足的 trait bound，指向的是真原因。
+                _ => Ok(Map::Ty(ty.clone())),
             }
         }
         _ => Err(syn::Error::new(ty.span(), "不支持的类型")),
@@ -476,6 +494,20 @@ fn rua_ty(m: &Map) -> String {
         Map::Opt(t) => format!("{}?", rua_ty(t)),
         // `Err` 一律转成 `string`（`E` 只要 `Display` 就够，不必是 `string`）。
         Map::Res(t) => format!("Result<{}, string>", rua_ty(t)),
+        Map::Ty(t) => type_short(t),
+    }
+}
+
+/// 类型的末段名：`crate::geo::Point` → `Point`。
+fn type_short(t: &Type) -> String {
+    match t {
+        Type::Path(p) => p
+            .path
+            .segments
+            .last()
+            .map(|s| s.ident.to_string())
+            .unwrap_or_default(),
+        other => other.to_token_stream().to_string(),
     }
 }
 
@@ -489,6 +521,7 @@ fn pack_arg(m: &Map, id: &syn::Ident) -> Ts {
         Map::OwnedStr => quote!(self.str_value(&#id)),
         Map::Value => quote!(#id.clone()),
         Map::Opt(_) | Map::Res(_) => quote!(panic!("trait 方法的 Option/Result 参数暂不支持")),
+        Map::Ty(_) => quote!(panic!("trait 方法的宿主类型参数暂不支持")),
     }
 }
 
@@ -513,6 +546,11 @@ fn unpack_arg(
     }
     if let Map::Value = m {
         return Ok(quote! { let #pmut #id = #at.clone(); });
+    }
+    if let Map::Ty(t) = m {
+        return Ok(quote! {
+            let #pmut #id: #t = <#t as ::rua::bridge::RuaTy>::from_value(vm, #at)?;
+        });
     }
     let (pat, want) = match m {
         Map::Int => (quote!(::rua::Value::Int), "int"),
@@ -561,6 +599,7 @@ fn pack_ret(m: &Map, v: &Ts) -> Ts {
         Map::Bool => quote!(::rua::Value::Bool(#v)),
         Map::Str | Map::OwnedStr => quote!(vm.host_string(&#v)),
         Map::Value => quote!(#v),
+        Map::Ty(t) => quote!(<#t as ::rua::bridge::RuaTy>::to_value(&#v, vm)?),
         Map::Opt(t) => {
             let inner = pack_ret(t, &quote!(x));
             quote!(match #v { ::std::option::Option::Some(x) => #inner, ::std::option::Option::None => ::rua::Value::None })
@@ -583,3 +622,171 @@ fn pack_ret(m: &Map, v: &Ts) -> Ts {
         }
     }
 }
+
+// ---------------------------------------------------------------------------
+// ty：Rust 类型导出成脚本 struct
+// ---------------------------------------------------------------------------
+
+#[proc_macro_attribute]
+pub fn ty(_attr: TokenStream, item: TokenStream) -> TokenStream {
+    let s = syn::parse_macro_input!(item as syn::ItemStruct);
+    match expand_ty(&s) {
+        Ok(ts) => ts.into(),
+        Err(e) => e.to_compile_error().into(),
+    }
+}
+
+/// `struct Point { x: i64, y: i64 }` →
+/// `.ruai` 里的 `pub struct Point { x: int, y: int }` + `impl RuaTy for Point`。
+///
+/// **值语义**：`to_value` 拷字段，`from_value` 拷回来。脚本改字段不回写 Rust。
+fn expand_ty(s: &syn::ItemStruct) -> syn::Result<Ts> {
+    let name = &s.ident;
+    let stub_name = format_ident!("__RUA_STUB_{}", name.to_string().to_uppercase());
+    let syn::Fields::Named(named) = &s.fields else {
+        return Err(syn::Error::new(
+            s.span(),
+            "`#[rua::ty]` 只支持具名字段的 struct（Rua 的 `struct` 没有元组形式）",
+        ));
+    };
+    if !s.generics.params.is_empty() {
+        return Err(syn::Error::new(
+            s.generics.span(),
+            "`#[rua::ty]` 不支持泛型：Rua 的类型参数只有 array/dict/Result 三种写法",
+        ));
+    }
+
+    let mut stub = format!("pub struct {name} {{");
+    let mut push: Vec<Ts> = Vec::new();
+    let mut build: Vec<Ts> = Vec::new();
+    for (i, f) in named.named.iter().enumerate() {
+        let fid = f.ident.as_ref().expect("具名字段");
+        let m = map_ty(&f.ty)?;
+        if i > 0 {
+            stub.push(',');
+        }
+        stub.push_str(&format!(" {fid}: {}", rua_ty(&m)));
+
+        let packed = pack_field(&m, &quote!(self.#fid), &f.ty)?;
+        push.push(quote!(__f.push((::std::stringify!(#fid), #packed));));
+
+        let got = quote!(__get(::std::stringify!(#fid))?);
+        let unpacked = unpack_field(&m, &got, name, &f.ty)?;
+        build.push(quote!(#fid: #unpacked));
+    }
+    stub.push_str(" }");
+
+    Ok(quote! {
+        #s
+
+        #[doc(hidden)]
+        #[allow(non_upper_case_globals)]
+        pub const #stub_name: &str = #stub;
+
+        impl ::rua::bridge::RuaTy for #name {
+            const NAME: &'static str = ::std::stringify!(#name);
+
+            fn to_value(
+                &self,
+                vm: &mut ::rua::Vm,
+            ) -> ::std::result::Result<::rua::Value, ::rua::RuaError> {
+                let mut __f: ::std::vec::Vec<(&'static str, ::rua::Value)> =
+                    ::std::vec::Vec::new();
+                #(#push)*
+                vm.make_struct(<Self as ::rua::bridge::RuaTy>::NAME, &__f)
+            }
+
+            fn from_value(
+                vm: &::rua::Vm,
+                v: &::rua::Value,
+            ) -> ::std::result::Result<Self, ::rua::RuaError> {
+                let __get = |field: &str| {
+                    vm.get_field(v, field).ok_or_else(|| {
+                        ::rua::RuaError::new(
+                            ::rua::ErrorKind::TypeMismatch,
+                            ::std::format!(
+                                "`{}` 需要字段 `{field}`，拿到 {:?}",
+                                <Self as ::rua::bridge::RuaTy>::NAME,
+                                v.kind()
+                            ),
+                            ::rua::Span::empty(),
+                        )
+                    })
+                };
+                ::std::result::Result::Ok(#name { #(#build),* })
+            }
+        }
+    })
+}
+
+/// 字段：Rust 值 → `Value`。
+fn pack_field(m: &Map, v: &Ts, ty: &Type) -> syn::Result<Ts> {
+    Ok(match m {
+        Map::Int => quote!(::rua::Value::Int(#v)),
+        Map::Float => quote!(::rua::Value::Float(#v)),
+        Map::Bool => quote!(::rua::Value::Bool(#v)),
+        Map::OwnedStr => quote!(vm.host_string(&#v)),
+        Map::Value => quote!(#v.clone()),
+        Map::Ty(t) => quote!(<#t as ::rua::bridge::RuaTy>::to_value(&#v, vm)?),
+        Map::Str => {
+            return Err(syn::Error::new(
+                ty.span(),
+                "字段用 `String`：`&str` 借不到自己身上",
+            ));
+        }
+        Map::Opt(_) | Map::Res(_) => {
+            return Err(syn::Error::new(
+                ty.span(),
+                "字段暂不支持 `Option` / `Result`（原型只做平铺字段）",
+            ));
+        }
+    })
+}
+
+/// 字段：`Value` → Rust 值。
+fn unpack_field(m: &Map, got: &Ts, tyname: &syn::Ident, ty: &Type) -> syn::Result<Ts> {
+    let msg = format!("`{tyname}` 的字段");
+    Ok(match m {
+        Map::Int => quote!(match #got {
+            ::rua::Value::Int(i) => i,
+            other => return ::std::result::Result::Err(::rua::RuaError::new(
+                ::rua::ErrorKind::TypeMismatch,
+                ::std::format!("{}不是 int，拿到 {:?}", #msg, other.kind()),
+                ::rua::Span::empty(),
+            )),
+        }),
+        Map::Float => quote!(match #got {
+            ::rua::Value::Float(f) => f,
+            other => return ::std::result::Result::Err(::rua::RuaError::new(
+                ::rua::ErrorKind::TypeMismatch,
+                ::std::format!("{}不是 float，拿到 {:?}", #msg, other.kind()),
+                ::rua::Span::empty(),
+            )),
+        }),
+        Map::Bool => quote!(match #got {
+            ::rua::Value::Bool(b) => b,
+            other => return ::std::result::Result::Err(::rua::RuaError::new(
+                ::rua::ErrorKind::TypeMismatch,
+                ::std::format!("{}不是 bool，拿到 {:?}", #msg, other.kind()),
+                ::rua::Span::empty(),
+            )),
+        }),
+        Map::OwnedStr => quote!(vm
+            .host_text(&#got)
+            .ok_or_else(|| ::rua::RuaError::new(
+                ::rua::ErrorKind::TypeMismatch,
+                ::std::format!("{}不是 string", #msg),
+                ::rua::Span::empty(),
+            ))?
+            .to_string()),
+        Map::Value => quote!(#got),
+        Map::Ty(t) => quote!(<#t as ::rua::bridge::RuaTy>::from_value(vm, &#got)?),
+        Map::Str | Map::Opt(_) | Map::Res(_) => {
+            return Err(syn::Error::new(
+                ty.span(),
+                "字段暂不支持 `&str` / `Option` / `Result`",
+            ));
+        }
+    })
+}
+

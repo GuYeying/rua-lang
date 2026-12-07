@@ -16,6 +16,26 @@ use rua_core::{ErrorKind, RuaError, Span, Value};
 
 use crate::Vm;
 
+/// 一个 Rust 类型 ↔ 脚本 `struct` 的双向转换（`#[rua::ty]` 生成实现）。
+///
+/// **是值语义，不是引用**：`to_value` 把字段拷进一个脚本对象，`from_value`
+/// 再拷回来。脚本改字段不会回写 Rust 那个值，Rust 改也不会让脚本看见 ——
+/// 它适合数据记录，不适合句柄/资源。要共享可变状态就得走 `RuaObj` 那半边
+/// （脚本对象 → Rust trait）。
+///
+/// 之所以只能这样：当前 `Value` 没有"宿主对象"这个变体（`Kind` 编号 12–16
+/// 那一批随 ctypes 一起删了），16 字节的表示也塞不进一个 fat pointer。
+pub trait RuaTy: Sized {
+    /// 脚本侧类型名。`.ruai` 里的 `struct` 声明必须用同一个名字。
+    const NAME: &'static str;
+
+    /// 按字段拷成一个脚本 `struct` 值。
+    fn to_value(&self, vm: &mut Vm) -> Result<Value, RuaError>;
+
+    /// 从脚本对象拷回来。字段缺失或类型不对就报错。
+    fn from_value(vm: &Vm, v: &Value) -> Result<Self, RuaError>;
+}
+
 /// 一个脚本对象，包成 Rust 侧可调用的形状。
 pub struct RuaObj {
     obj: Value,
