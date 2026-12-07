@@ -4,7 +4,9 @@
 
 - 作者：**GuYeying** · <https://github.com/GuYeying>
 - 许可：MIT 或 Apache-2.0 双许可
-- 状态：语言内核完成，三档执行（解释器 / JIT / AOT）可用，标准库只有最小集（见 [doc/05-能力边界.md](doc/05-能力边界.md)）
+- 状态：**0.2.0** —— 语言内核完成，三档执行（解释器 / JIT / AOT）可用，
+  能当命令行小工具用（参数、退出码、stdin 都有）；标准库仍是小集
+  （见 [doc/05-能力边界.md](doc/05-能力边界.md)），变更见 [CHANGELOG.md](CHANGELOG.md)
 
 ## 这是什么
 
@@ -37,6 +39,24 @@ cd rua-lang/Rua
 cargo build --release
 .\target\release\rua.exe run ..\doc\examples\hello.rua
 ```
+
+要当命令用，把 `rua.exe` 放进 `PATH`（或者建个别名）：
+
+```powershell
+# 当前会话有效
+$env:PATH = "$PWD\target\release;$env:PATH"
+rua --version        # rua 0.2.0
+rua --help
+```
+
+```bash
+# Linux / macOS
+cargo build --release
+export PATH="$PWD/target/release:$PATH"
+```
+
+没有安装脚本，也没有预编译包：**这就是从源码构建**。产物是单个静态链接的
+`rua`（约 3 MB），拷到同平台的别的机器上能直接跑。
 
 写一个脚本：
 
@@ -111,6 +131,74 @@ fn main() {
 rua run doc\examples\all.rua
 ```
 
+## 当命令行工具用
+
+脚本要能被 shell 调用，需要三样东西：拿到参数、交回退出码、读标准输入。
+这三样都有了（ADR-083）：
+
+```rua
+// doc/examples/wc.rua —— 数行、数字节
+use std::env;
+use std::io;
+use std::string;
+
+/// `a\nb\n` 是 2 行，`a\nb` 也是 2 行，空文本是 0 行。
+fn lines_of(text: string) -> int {
+    if text == "" { return 0; }
+    let n = string::split(text, "\n").len();
+    if string::ends_with(text, "\n") { return n - 1; }
+    return n;
+}
+
+fn report(name: string, text: string) {
+    print("{name}  行 {lines_of(text)}  字节 {text.len()}");
+}
+
+fn main() -> int {
+    let argv = env::args();          // 不含 `rua run` 和脚本路径本身
+
+    if argv.len() == 0 {             // 没给文件名：从管道读到底
+        report("<stdin>", io::read_all());
+        return 0;
+    }
+
+    let bad = 0;
+    let i = 0;
+    while i < argv.len() {
+        let path = argv[i] as string;
+        match io::read_text(path) {
+            None => {
+                print("wc: 读不到 {path}");
+                bad = 1;             // 下游要知道有文件没读到
+            }
+            text => report(path, text),
+        }
+        i += 1;
+    }
+    return bad;                      // 这个整数就是进程退出码
+}
+```
+
+```powershell
+rua run doc\examples\wc.rua README.md          # 按文件读
+cat README.md | rua run doc\examples\wc.rua    # 按管道读
+rua run doc\examples\wc.rua nope.txt; echo $LASTEXITCODE   # 1
+```
+
+口径写死在这三条里：
+
+- **参数**：脚本路径之后的都归脚本；`--` 之后的也算（即使名字像 `--jit`）。
+  `check` / `disasm` / `export` 不接受多余位置参数。
+- **退出码**：`fn main() -> int` 的返回值，或 `std.process.exit(n)`（优先，
+  截到 `0..=255`）。运行时错误给 1。`process.exit` **不杀进程**，只落码后
+  展开调用栈 —— 嵌进宿主时不该替宿主决定进程生死。
+- **stdin**：`std.io.read_line()`（EOF 给 `None`）与 `std.io.read_all()`。
+  两个都挂在 `io` feature 下，和读写文件同一类授权。
+
+要发给别人、不让他装 Rust：`rua export tool.rua` 出 `.ruab`，
+`rua-aot build tool.ruab` 出一个自带运行时的独立 exe（release 约 0.5 MB），
+参数与退出码的口径完全一样。见 [doc/06-构建与交付.md](doc/06-构建与交付.md)。
+
 ## 语言速览
 
 | 概念 | 写法 |
@@ -129,6 +217,7 @@ rua run doc\examples\all.rua
 | 模式匹配 | 字面量、绑定、`P { x, .. }`、`A \| B`、`if` guard |
 | Display | `fn fmt(self) -> string` |
 | 模块 | `use game::entity::Entity;`，`pub` 默认私有 |
+| 命令行 | `std.env.args()`、`std.env.var(n)`、`fn main() -> int` 当退出码、`std.io.read_all()` |
 
 ## 性能
 
@@ -177,7 +266,7 @@ codegen 才判得动；没标注的部分退回解释器，同一进程里两条
 │   ├── README.md             索引：先读哪篇、ADR 全表
 │   ├── Rua-完整设计文档.md    唯一权威规格
 │   ├── Rua-项目架构.md        各 crate 职责与关键决策
-│   └── Rua-ADR-*.md          设计决策记录（ADR-002 ~ ADR-078，77 篇）
+│   └── Rua-ADR-*.md          设计决策记录（ADR-002 ~ ADR-083）
 ├── LICENSE-MIT
 └── LICENSE-APACHE
 ```
@@ -199,8 +288,11 @@ codegen 才判得动；没标注的部分退回解释器，同一进程里两条
 
 这份清单是**故意的**，不是待办：
 
-- **标准库只有 `print` / `reflect` / `to_string` 和少量容器方法**。没有文件、网络、进程、
-  时间（默认 feature 下）。写不了有真实 IO 的程序。
+- **标准库是小集，不是全集**。已经有的：`std.io`（读写文件、标准输入、
+  `remove` / `rename` / `mkdir`）、`std.path`、`std.env`（参数、环境变量、
+  当前目录）、`std.process`（`exit`）、`std.math`、`std.string`、`std.time`、
+  `std.thread`、`std.result`。**没有** JSON、正则、日期格式化、递归删除、
+  网络、子进程。写"处理 CSV / 拼命令行工具"够用，写"发 HTTP 请求"不够。
 - **宿主函数要靠嵌入方显式挂**：`Compiler::with_host` 声明名字与参数个数，`Vm::register` 挂实现。
   语言侧不提供默认实现，也不做类型校验（参数类型归嵌入方）。
 - **静态 tier 只吃全静态声明的代码**。参数、局部、字段都标注了，AOT 才编得动；动态部分

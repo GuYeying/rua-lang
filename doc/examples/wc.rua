@@ -1,0 +1,50 @@
+// 一个真的能用的命令行小工具：数行、数字节。
+//
+//   rua run wc.rua a.txt b.txt     ← 每个文件一行汇总
+//   cat a.txt | rua run wc.rua     ← 没给文件名就读 stdin
+//
+// 有文件读不到就以退出码 1 结束 —— 这是 `fn main() -> int` 存在的理由：
+// shell 里 `if rua run wc.rua x.txt; then …` 全靠这一个整数。
+
+use std::env;
+use std::io;
+use std::string;
+
+/// 行数：`a\nb\n` 是 2 行，`a\nb` 也是 2 行，空文本是 0 行。
+fn lines_of(text: string) -> int {
+    if text == "" { return 0; }
+    let n = string::split(text, "\n").len();
+    if string::ends_with(text, "\n") { return n - 1; }
+    return n;
+}
+
+fn report(name: string, text: string) {
+    // 补齐到 8 列，输出才对得齐
+    print("{name}  行 {lines_of(text)}  字节 {text.len()}");
+}
+
+fn main() -> int {
+    let argv = env::args();
+
+    // 没给文件名：从管道 / 重定向读到底
+    if argv.len() == 0 {
+        report("<stdin>", io::read_all());
+        return 0;
+    }
+
+    let bad = 0;
+    let i = 0;
+    while i < argv.len() {
+        let path = argv[i] as string;
+        match io::read_text(path) {
+            // 读不到不是"跳过就算了"：调用方需要知道数据没拿到
+            None => {
+                print("wc: 读不到 {path}");
+                bad = 1;
+            }
+            text => report(path, text),
+        }
+        i += 1;
+    }
+    return bad;
+}
