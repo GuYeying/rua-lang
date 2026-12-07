@@ -143,3 +143,19 @@ Rua 的静态检查只剩标注处，等于退化成纯动态。
   `resolve_opt` 的口径要不要统一，等有具体用例再定。
 - 遗留：`widen_local` 是顺序敏感的（按源码顺序拓宽），不支持"先赋 `int` 后读回 `string`"的
   流程分析；这是半强类型能接受的上限。
+
+## 7. 补记：`match` 对 `T?` 的收窄与分支合并（ADR-079 同期）
+
+写"解析 + 提前返回"时撞到两处，都是本节规则漏掉的一半：
+
+1. **`None` 臂之后的绑定臂没收窄**。`match string::parse_int(s) { None => return Err(..), v => Ok(v) }`
+   里 `v` 仍按 `int?` 绑，于是 `Ok(v)` 报"载荷类型可能为 None"，唯一的出路是写
+   `v as int`。已改成：`None` 臂**之后**的绑定臂按非空类型绑。顺序是有意的 ——
+   `match q { v => .., None => .. }` 的第一个 `v` 拿到的可能还是 `None`，收窄就是撒谎。
+2. **分支合并只合并 `Ty`，把可空性丢了**。`match q { None => None, v => .. }` 直接报
+   "分支类型不一致：None / string"——"把缺失原样传出去"这种最常见的写法反而写不出来。
+   现在按 `(类型, 有没有哪支给了 None)` 合并：`None` 与具体类型合并 = 那个类型 + 可空，
+   `never`（`return` / `break` / `panic`）不参与合并。
+
+这条不影响运行期：收窄是静态信息，值还是那个值。
+测试：`match_narrows_the_arm_after_none`、`a_none_arm_merges_into_an_optional_type`。

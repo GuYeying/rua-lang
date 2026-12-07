@@ -4942,6 +4942,42 @@ fn a_none_tail_is_not_a_value_for_a_typed_return() {
     );
 }
 
+#[test]
+fn match_narrows_the_arm_after_none() {
+    // `None` 臂之后，绑定臂按**非空**类型绑：`v => Ok(v)` 不再报
+    // "载荷类型可能为 None"。这正是 `Result` 风格的解析函数要写的样子。
+    let src = "\
+use std::string;
+fn p(s: string) -> Result<int, string> {
+    match string::parse_int(s) {
+        None => return Err(\"坏\"),
+        v => Ok(v),
+    }
+}
+fn main() -> int { match p(\"12\") { Ok(n) => n, Err(_) => 0 } }";
+    assert_eq!(run_graph_int(src), 12);
+}
+
+#[test]
+fn a_none_arm_merges_into_an_optional_type() {
+    // `None` 臂和具体类型合并 = 那个类型 + 可空。以前这是"分支类型不一致"，
+    // 于是"把缺失原样传出去"这种最常见的写法反而写不出来。
+    let src = "\
+use std::string;
+fn p(s: string) -> string? {
+    match string::parse_int(s) {
+        None => None,
+        v => \"{s}!\" + v.to_string(),
+    }
+}
+fn main() -> int {
+    let a = p(\"7\");
+    let b = p(\"x\");
+    match b { None => 1, t => 0 } + match a { None => 10, t => 0 }
+}";
+    assert_eq!(run_graph_int(src), 1);
+}
+
 ///
 /// 除零放在**热循环里面**：这样它一定是从机器码里那个 `h_arith` 抛的，
 /// 而不是"函数没编、错误其实来自解释器"。

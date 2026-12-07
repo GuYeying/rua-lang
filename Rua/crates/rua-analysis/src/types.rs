@@ -2205,35 +2205,76 @@ impl FnScope<'_, '_> {
                         }
                     }
                 }
-                let mut out: Option<Ty> = None;
+                // 分支合并：`(类型, 有没有哪支给了 None)`。
+                //
+                // 带上"可空"这一位，是因为 `match q { None => None, … => v }`
+                // 结果本来就该是 `T?`。以前这里只合并 `Ty`，两种情况都错：
+                // `None` 与具体类型被判成"分支类型不一致"，而 `T?` 与 `T`
+                // 又丢掉可空性（结果变成非空，等于替脚本担保了它没担保的事）。
+                let mut out: Option<(Ty, bool)> = None;
+                // 可空收窄（与 `if x != None` 同一条思路，ADR-030）：
+                // `match x { None => …, v => … }` 里，走到 `v` 那支时 `x`
+                // 一定**不是** None。以前 `v` 仍按 `T?` 绑，于是
+                // `v => Ok(v)` 报"载荷类型可能为 None"、`v as string` 成了唯一出路。
+                //
+                // 只在 `None` 臂**之后**才收窄：`match x { v => …, None => … }`
+                // 的第一个 `v` 拿到的可能还是 None，收窄就是撒谎。
+                let mut past_none = false;
                 for arm in arms {
+                    let mut arm_ty = s.clone();
+                    let arm_is_none = arm.guard.is_none()
+                        && matches!(
+                            arm.pattern.kind,
+                            PatternKind::Lit(rua_syntax::lexer::Lit::None)
+                        );
+                    if past_none && s.nullable && !arm_is_none {
+                        arm_ty.nullable = false;
+                    }
                     self.push();
-                    self.pattern(&arm.pattern, &s, Some(scrutinee));
+                    self.pattern(&arm.pattern, &arm_ty, Some(scrutinee));
                     let t = self.expr(&arm.body);
                     self.pop();
+                    if arm_is_none {
+                        past_none = true;
+                    }
                     out = Some(match out {
-                        None => t.ty,
-                        Some(prev) if prev.compatible(&t.ty) => {
-                            if prev.is_dynamic() {
-                                prev
+                        None => (t.ty.clone(), t.nullable || t.ty == Ty::None),
+                        Some((prev, null)) => {
+                            let null = null || t.nullable || t.ty == Ty::None;
+                            if t.ty == Ty::Never {
+                                // 这一支不落空（`return` / `break` / `panic`），
+                                // 不参与合并 —— 否则整个 `match` 会被推成 never。
+                                (prev, null)
+                            } else if prev == Ty::Never {
+                                (t.ty, null)
+                            } else if prev == Ty::None || t.ty == Ty::None {
+                                // `None` 臂和别的分支合并 = 那个类型 + 可空
+                                let other = if prev == Ty::None { t.ty.clone() } else { prev };
+                                (other, true)
+                            } else if prev.compatible(&t.ty) {
+                                if prev.is_dynamic() {
+                                    (prev, null)
+                                } else {
+                                    (t.ty, null)
+                                }
                             } else {
-                                t.ty
+                                self.owner.error(
+                                    format!(
+                                        "`match` 分支类型不一致：{} / {}",
+                                        prev.display(),
+                                        t.ty.display()
+                                    ),
+                                    arm.span,
+                                );
+                                (Ty::Dynamic, null)
                             }
-                        }
-                        Some(prev) => {
-                            self.owner.error(
-                                format!(
-                                    "`match` 分支类型不一致：{} / {}",
-                                    prev.display(),
-                                    t.ty.display()
-                                ),
-                                arm.span,
-                            );
-                            Ty::Dynamic
                         }
                     });
                 }
-                TyRef::new(out.unwrap_or(Ty::None))
+                let (ty, nullable) = out.unwrap_or((Ty::None, false));
+                let mut r = TyRef::new(ty);
+                r.nullable = nullable;
+                r
             }
 
             ExprKind::While { cond, body } => {
