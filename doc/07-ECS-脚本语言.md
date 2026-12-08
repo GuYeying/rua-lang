@@ -138,7 +138,76 @@ Rua 没有全局变量，没有 `static`。每次调用都是纯函数，栈和�
 
 判据一句话：**调用次数由"事件"或"批"决定，而不是由"实体数量"决定**。
 
-下面四类都落在 §0 的前两种形状里——要么是稀疏事件，要么是一次处理一整批。
+下面四类都落在 §0 的前两种形状里——要么是稀疏事件，要么是一次处理一整批。但先说清楚三要素归谁，否则"脚本写 entity"会走偏。
+
+### 先说清楚：entity / component / system 各归谁
+
+常见误解是"system 和 component 绑在一起写"。准确的说法是：**system 声明它依赖哪些组件的类型**（`Query<(&Transform, &mut Velocity)>`），这是**编译期的类型依赖**，不是"代码要放在一起"。这个区别决定了脚本能碰哪一层。
+
+| 三要素 | 是什么 | 归谁 |
+| --- | --- | --- |
+| Entity | 一个 id，加上它挂了哪些组件 | **Rust** |
+| Component | 纯数据，没有方法 | **Rust**（形状与存储） |
+| System | 读组件、写组件的函数 | **Rust**（遍历、并行、SIMD） |
+| 数值与规则 | "这一刀多少伤害""这只怪掉什么" | **Rua** |
+
+**为什么 component 的形状必须由 Rust 持有**，三条，任一条都够：
+
+1. **Rust 的 system 编译期要看得见类型。** `Query<&Health>` 里的 `Health` 必须是 Rust 类型。脚本定义的新组件，system 里写不出来——除非退到 `HashMap<TypeId, Box<dyn Any>>` 的动态组件，那已经不是高性能 ECS 了。
+2. **权威存储必须在宿主。** 组件躺在紧凑数组里（`Vec<Health>`），这是 ECS 的性能来源。数据挪到脚本堆，system 每次读都跨边界，§1 的账直接爆。
+3. **不能跨帧。** 组件天然是跨帧的，而脚本没有全局状态（§2.3）。
+
+结论很硬：**component 的"形状"是编译期契约，Rua 只能给"值"。**
+
+那"用 Rua 写 entity 和 component"能写到什么程度？三种，都是"产出一份数据、宿主拿去用"：
+
+**A. 产出组件的初始值**（spawn 时，最常用）
+
+```rua
+fn monster_stats(level: int) -> combat::Stats {
+    combat::Stats {
+        hp: 80 + level * 12,
+        armor: (level * 3).to_float() * 0.01,
+        fire_res: 0.0,
+    }
+}
+```
+
+Rust 侧 `#[rua::ty] struct Stats { hp: i64, armor: f64, fire_res: f64 }`，spawn 时 `vm.get_field(&v, "hp")` 读出来建组件。**一只怪一次，不是每帧。**
+
+**B. 产出组件的组合**（预制体 / 模板）
+
+```rua
+fn prefab(kind: string) -> array<string> {
+    if kind == "slime" {
+        ["Health", "Armor", "SlimeAI"]
+    } else {
+        ["Health"]
+    }
+}
+```
+
+Rust 按名字查注册表组装。编辑器和工具层用，运行时不走这条。
+
+**C. 不碰存储，只碰规则**（最主要）
+
+system 在 Rust 里遍历，遍历到"要判断"的地方把这一批攒起来，一次调脚本——就是 §1 的批量形状：
+
+```rust
+let mut batch = Vec::new();
+for (e, hp, armor) in query {              // Rust 遍历，快
+    if needs_rule(hp, armor) { batch.push(e.id as i64); }
+}
+let out = vm.run(&unit, rule_idx, vec![vm.host_array(batch)])?;   // 一次调用
+```
+
+**不能做的**（正好对应上面三条）：
+
+- 脚本持有 `array<Health>` 当权威存储；
+- 脚本定义一个 system 能 `Query` 的新组件类型；
+- 在脚本里逐实体跑 system（§7 反模式 1）。
+
+**一个顺带对齐的巧合**：§5.1 说过 `#[rua::ty]` 只能"脚本产出、宿主读"，这是个能力限制。放进 ECS 里它恰好是对的——宿主读脚本产出的唯一时机就是 spawn（一次性），而"宿主把数据送进脚本"的正确形态本来就是批量 `array`，不需要记录。**这个方向限制和 ECS 的需求是对齐的，不是缺陷。**
 
 ### A. 内容表求值（最推荐）
 
