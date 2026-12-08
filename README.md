@@ -4,7 +4,7 @@
 
 - 作者：**GuYeying** · <https://github.com/GuYeying>
 - 许可：MIT 或 Apache-2.0 双许可
-- 状态：**0.4.0** —— 语言内核完成，三档执行（解释器 / JIT / AOT）可用，宿主绑定宏两条通道齐，
+- 状态：**0.4.0** —— 语言内核完成，三档执行（解释器 / JIT / AOT）可用，宿主绑定六个宏齐，
   能当命令行小工具用（参数、退出码、stdin 都有）；标准库仍是小集
   （见 [doc/05-能力边界.md](doc/05-能力边界.md)），变更见 [CHANGELOG.md](CHANGELOG.md)
 
@@ -24,7 +24,7 @@ Rua 是一套用 Rust 写的脚本语言实现，包含 12 个 crate：
 | `rua-codegen` | 字节码 → 机器码（Cranelift），**JIT 与 AOT 共用** |
 | `rua-aot` | `.ruab` → 独立 exe，自带运行时 |
 | `rua-std` | 标准库（**最小集**） |
-| `rua-macros` | 宿主绑定宏（**空壳**） |
+| `rua-macros` | 宿主绑定宏：`ty` / `handle` / `impls` / `interface` / `module` / `func` |
 | `rua-cli` | `rua` 命令行 |
 
 **解释器零外部依赖**：`default` feature 下整个 workspace 不依赖任何第三方 crate，连
@@ -40,20 +40,7 @@ cargo build --release
 .\target\release\rua.exe run ..\doc\examples\hello.rua
 ```
 
-要当命令用，把 `rua.exe` 放进 `PATH`（或者建个别名）：
-
-```powershell
-# 当前会话有效
-$env:PATH = "$PWD\target\release;$env:PATH"
-rua --version        # rua 0.4.0
-rua --help
-```
-
-```bash
-# Linux / macOS
-cargo build --release
-export PATH="$PWD/target/release:$PATH"
-```
+要当命令用，把 `rua.exe` 放进 `PATH`：`$env:PATH = "$PWD\target\release;$env:PATH"`。
 
 没有安装脚本，也没有预编译包：**这就是从源码构建**。产物是单个 `rua`
 （release 约 1.9 MB，只依赖系统自带运行时），拷到同平台的别的机器上能直接跑。
@@ -131,74 +118,91 @@ fn main() {
 rua run doc\examples\all.rua
 ```
 
-## 当命令行工具用
+## 嵌入 Rust
 
-脚本要能被 shell 调用，需要三样东西：拿到参数、交回退出码、读标准输入。
-这三样都有了（ADR-083）：
+三步：分析 → 编译成 `Arc<Unit>` → 用 `Vm` 跑。三个对象要分清：
+
+| 对象 | 是什么 | 生命周期 |
+| --- | --- | --- |
+| `AnalyzedProgram` | 分析结果：AST + 模块图 + 诊断 | 编译完就可以丢 |
+| `Arc<Unit>` | 编译产物：函数表 + 常量池 + 类型表 | **可复用**，一份 Unit 可以跑很多次、多 VM 共享 |
+| `Vm` | 执行状态：栈、帧、GC 堆 | **有状态**，各自独立（不是 `Send`） |
+
+完整代码见 [doc/04-嵌入宿主.md §2](doc/04-嵌入宿主.md)。下面说脚本要调 Rust 时怎么接。
+
+### 宿主接口：六个宏
+
+脚本要调 Rust 的东西，签名写在 Rust 代码里，宏一步生成"声明 + 注册"两份——不用手工维护，
+也不会和 `impl` 块不同步。
+
+| 导出什么 | Rust 写法 | 宏 |
+| --- | --- | --- |
+| 自由函数 | `fn f(x: i64) -> i64` | `#[rua::func]` |
+| 关联函数 | `fn new(..) -> Point` | `#[rua::impls] impl Point { fn new(..) }`<br>或 `#[rua::func(name = "Point::new")]` |
+| 自有类型的方法 | `impl Point { fn m(&self) }` | `#[rua::impls] impl Point` |
+| 内建类型的方法 | 没有 Rust 类型可挂 | `#[rua::func(method = "int.abs")]` |
+| 类型映射（结构体 / 枚举） | `struct P { x: i64 }` | `#[rua::ty]` |
+| 引用语义（World、连接、文件） | `impl World { fn m(&mut self) }` | `#[rua::handle]` |
+| 脚本对象实现的能力 | `trait Codec` | `#[rua::interface]` |
+| 打包成一个模块 | `mod game { ... }` | `#[rua::module(name = "game")]` |
+
+`#[rua::ty]` 是**值投影**——按字段拷贝，脚本侧看到的是同名 `struct`，不用再声明一遍。
+`#[rua::handle]` 是**引用语义**——脚本拿到 16 字节的引用，调方法真的改到宿主那一份，
+但看不见字段，也不能构造。
+
+```rust
+#[rua::module(name = "combat")]
+mod combat {
+    #[rua::ty]
+    pub struct Stats { pub hp: i64, pub armor: f64 }
+
+    #[rua::func]
+    pub fn crit_multiplier(level: i64) -> f64 { 1.5 + level as f64 * 0.02 }
+}
+```
+
+脚本侧直接用，不需要额外声明（`combat` 由上面那个 Rust 模块提供，不在盘上——
+所以单独对这份脚本跑 `rua check` 会报"模块 combat 未找到"，这是对的）：
 
 ```rua
-// doc/examples/wc.rua —— 数行、数字节
-use std::env;
-use std::io;
-use std::string;
+use combat;
 
-/// `a\nb\n` 是 2 行，`a\nb` 也是 2 行，空文本是 0 行。
-fn lines_of(text: string) -> int {
-    if text == "" { return 0; }
-    let n = string::split(text, "\n").len();
-    if string::ends_with(text, "\n") { return n - 1; }
-    return n;
-}
-
-fn report(name: string, text: string) {
-    print("{name}  行 {lines_of(text)}  字节 {text.len()}");
-}
-
-fn main() -> int {
-    let argv = env::args();          // 不含 `rua run` 和脚本路径本身
-
-    if argv.len() == 0 {             // 没给文件名：从管道读到底
-        report("<stdin>", io::read_all());
-        return 0;
-    }
-
-    let bad = 0;
-    let i = 0;
-    while i < argv.len() {
-        let path = argv[i] as string;
-        match io::read_text(path) {
-            None => {
-                print("wc: 读不到 {path}");
-                bad = 1;             // 下游要知道有文件没读到
-            }
-            text => report(path, text),
-        }
-        i += 1;
-    }
-    return bad;                      // 这个整数就是进程退出码
+fn main() {
+    let s = combat::Stats { hp: 100, armor: 0.25 };
+    print(s.hp);                         // 100
+    print(combat::crit_multiplier(10));  // 1.7
 }
 ```
 
-```powershell
-rua run doc\examples\wc.rua README.md          # 按文件读
-cat README.md | rua run doc\examples\wc.rua    # 按管道读
-rua run doc\examples\wc.rua nope.txt; echo $LASTEXITCODE   # 1
+宿主侧接线（`loader` 是 `rua::StdLoader::new(Box::new(MemoryLoader::new(...)))`）：
+
+```rust
+// 1. 声明：分析期要看见的东西，一次喂完
+let mut ext = ExternalSymbols::default();
+rua::std::declare(&mut ext);
+__rua_combat_declare(&mut ext);
+let graph = rua::load_module_graph_with("main", &loader, &ext);
+
+// 2. 编译：宿主函数清单也要给，否则脚本调不到
+let mut cc = Compiler::new(Box::new(loader)).with_type_methods(__RUA_METHODS_COMBAT);
+for h in rua::std::hosts() { cc = cc.with_host(h.name, h.params.len()); }
+for (name, arity) in __RUA_HOSTS_COMBAT { cc = cc.with_host(*name, *arity); }
+let unit: Arc<rua::Unit> = cc.with_externals(&ext).compile_graph(&graph)?;
+
+// 3. 运行
+let mut vm = Vm::new();
+rua::std::install(&mut vm);
+__rua_combat_install(&mut vm);
+vm.attach_unit(Arc::clone(&unit));
+let out = vm.call(&unit, "main::main")?;
 ```
 
-口径写死在这三条里：
+一个容易踩的地方：走 `load_module_graph_with` 这条路时模块名是显式给的（这里 `"main"`），
+函数全名因此是 `main::main`；用 `analyze_source` 的短路径则是 `main`。
 
-- **参数**：脚本路径之后的位置参数归脚本；以 `-` 开头的参数里，CLI 认得的
-  （`--time` / `--cache` …）归 CLI，其余归脚本。要保证一定归脚本，写在 `--` 之后。
-  `check` / `disasm` / `export` 不接受多余位置参数。
-- **退出码**：`fn main() -> int` 的返回值，或 `std.process.exit(n)`（优先，
-  截到 `0..=255`）。运行时错误给 1。`process.exit` **不杀进程**，只落码后
-  展开调用栈 —— 嵌进宿主时不该替宿主决定进程生死。
-- **stdin**：`std.io.read_line()`（EOF 给 `None`）与 `std.io.read_all()`。
-  两个都挂在 `io` feature 下，和读写文件同一类授权。
-
-要发给别人、不让他装 Rust：`rua export tool.rua` 出 `.ruab`，
-`rua-aot build tool.ruab` 出一个自带运行时的独立 exe（release 约 0.5 MB），
-参数与退出码的口径完全一样。见 [doc/06-构建与交付.md](doc/06-构建与交付.md)。
+`__RUA_HOSTS_COMBAT` / `__RUA_METHODS_COMBAT` 都是宏从 AST 抄出来的常量字面量，
+宿主侧没有一处要手抄。类型映射的完整规则（哪些类型能映射、枚举怎么放、
+`Rc<RefCell<T>>` 怎么递归展开）见 [doc/04-嵌入宿主.md §5](doc/04-嵌入宿主.md)。
 
 ## 语言速览
 
@@ -267,7 +271,7 @@ codegen 才判得动；没标注的部分退回解释器，同一进程里两条
 │   ├── README.md             索引：先读哪篇、ADR 全表
 │   ├── Rua-完整设计文档.md    唯一权威规格
 │   ├── Rua-项目架构.md        各 crate 职责与关键决策
-│   └── Rua-ADR-*.md          设计决策记录（ADR-002 ~ ADR-083）
+│   └── Rua-ADR-*.md          设计决策记录（ADR-002 ~ ADR-084）
 ├── LICENSE-MIT
 └── LICENSE-APACHE
 ```
@@ -279,9 +283,10 @@ codegen 才判得动；没标注的部分退回解释器，同一进程里两条
 | [doc/01-快速开始.md](doc/01-快速开始.md) | 安装、构建、CLI、第一个程序 |
 | [doc/02-语言教程.md](doc/02-语言教程.md) | 语法全貌，从变量到模块 |
 | [doc/03-与-Rust-的差异.md](doc/03-与-Rust-的差异.md) | Rust 程序员最容易踩的 20 个差别 |
-| [doc/04-嵌入宿主.md](doc/04-嵌入宿主.md) | 在 Rust 程序里嵌入 Rua |
+| [doc/04-嵌入宿主.md](doc/04-嵌入宿主.md) | 在 Rust 程序里嵌入 Rua，六个宏的完整用法 |
 | [doc/05-能力边界.md](doc/05-能力边界.md) | 已经能做什么、还不能做什么 |
 | [doc/06-构建与交付.md](doc/06-构建与交付.md) | 两种产物怎么打、JIT 为什么不是打包参数、四平台实测到哪 |
+| [doc/07-ECS-脚本语言.md](doc/07-ECS-脚本语言.md) | 要把 Rua 接到游戏引擎里，先看这篇划边界 |
 
 设计层面的文档（规格、架构、ADR）在 `others/` 目录，从 [others/README.md](others/README.md) 进。
 
@@ -294,8 +299,8 @@ codegen 才判得动；没标注的部分退回解释器，同一进程里两条
   当前目录）、`std.process`（`exit`）、`std.math`、`std.string`、`std.time`、
   `std.thread`、`std.result`。**没有** JSON、正则、日期格式化、递归删除、
   网络、子进程。写"处理 CSV / 拼命令行工具"够用，写"发 HTTP 请求"不够。
-- **宿主函数要靠嵌入方显式挂**：`Compiler::with_host` 声明名字与参数个数，`Vm::register` 挂实现。
-  语言侧不提供默认实现，也不做类型校验（参数类型归嵌入方）。
+- **宿主接口要显式注册**：宏生成声明与注册代码，但语言侧不提供默认实现，
+  也不替嵌入方做类型校验——参数类型归你自己的 Rust 函数签名。
 - **静态 tier 只吃全静态声明的代码**。参数、局部、字段都标注了，AOT 才编得动；动态部分
   一律退回解释器。这不是"两种语言"，是同语义的两条路径，但**性能上的收益只给静态代码**。
 - **JIT 只在开发期**：要编译期 `--features jit`，运行期 `--jit`。交付给最终用户的 exe 不带。
@@ -306,7 +311,8 @@ codegen 才判得动；没标注的部分退回解释器，同一进程里两条
 - **`ruac` 编译缓存只存在于进程内**（`--cache` 会建 `ruac/` 目录但不写文件，落盘格式未实现）：
   每次启动都重新解析 + 编译。
 - 没有泛型、继承、`async`、宏、变参。
-- wasm 目标能编译，但运行期有三处会崩（`HashMap::new()`、`std::fs`、`Box::leak`）。
+- **`Vm` 不是 `Send`**：一份 `Unit` 可以给多线程共享，但每个线程要自己建 `Vm`。
+  `std.thread` 的线程池内部已按这个模型搭好。
 
 详见 [doc/05-能力边界.md](doc/05-能力边界.md)。
 
@@ -318,5 +324,3 @@ codegen 才判得动；没标注的部分退回解释器，同一进程里两条
 - [Apache License 2.0](LICENSE-APACHE)
 
 除非你明确声明，否则任何有意提交给本项目的贡献都应按上述双许可授权，不附加额外条款。
-
-
