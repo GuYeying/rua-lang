@@ -450,19 +450,20 @@ fn check_unit(unit: &Unit) -> Result<()> {
                         )));
                     }
                 }
-                // `LoadField` 的两个下标都能在这里查实：类型表里有 descriptor，
-                // descriptor 里有字段数。坏镜像不该等到运行期才崩。
-                Op::LoadField => {
+                // `LoadField` / `StoreField` 的两个下标都能在这里查实：类型表里有
+                // descriptor，descriptor 里有字段数。坏镜像不该等到运行期才崩。
+                Op::LoadField | Op::StoreField => {
+                    let what = i.op.mnemonic();
                     if i.aux >= type_max {
                         return Err(ImageError::new(format!(
-                            "{}:{} 的 `LoadField` 类型下标 {} 超出类型表（{}）",
+                            "{}:{} 的 `{what}` 类型下标 {} 超出类型表（{}）",
                             f.name, ip, i.aux, type_max
                         )));
                     }
                     let n = unit.types[i.aux as usize].fields.len();
                     if i.c as usize >= n {
                         return Err(ImageError::new(format!(
-                            "{}:{} 的 `LoadField` 字段下标 {} 超出类型 #{} 的字段数（{}）",
+                            "{}:{} 的 `{what}` 字段下标 {} 超出类型 #{} 的字段数（{}）",
                             f.name, ip, i.c, i.aux, n
                         )));
                     }

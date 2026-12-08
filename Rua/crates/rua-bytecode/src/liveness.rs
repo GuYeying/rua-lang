@@ -119,6 +119,11 @@ pub fn access(i: &Instr) -> (Vec<u16>, Vec<u16>) {
         | Op::ArrayPush
         | Op::InitField => (vec![a, b, c], Vec::new()),
 
+        // 写字段：`c` 是字段下标（常量），**不是槽** —— 只有对象 `a` 和值 `b` 要活。
+        // 和 `SetFieldDyn` 不一样：那条把名字放在 `aux`、`c` 恒 0，所以能混进
+        // 上面那组；这条把下标放在 `c`，混进去就会当成槽号读。
+        Op::StoreField => (vec![a, b], Vec::new()),
+
         // 调用窗口：结果写 `a`，实参从 `a+1` 起连续 `argc` 个
         Op::Call | Op::CallAsync | Op::CallDyn | Op::CallMethodDyn => {
             let argc = i.b as u16;

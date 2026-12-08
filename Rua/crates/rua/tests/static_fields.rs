@@ -1,6 +1,6 @@
-//! `LoadField` 的发射条件（字段访问第一层）。
+//! 字段读写的发射条件（字段访问第一层）。
 //!
-//! 第一层只做一件事：**静态类型确定的字段读，编成「类型 + 下标」**，
+//! 第一层只做一件事：**静态类型确定的字段读 / 写，编成「类型 + 下标」**，
 //! 运行期不再按名字做一次线性扫。它不改对象表示（`Object.fields` 还是
 //! `Vec<Value>`），所以省下的只是那次扫描 + `SymbolId` 比较；真正的
 //! 一条 `mov` 要等第二层（字段内联进对象、偏移固定）。
@@ -54,6 +54,31 @@ fn has_dyn(unit: &rua::Unit, func: &str) -> bool {
         .code
         .iter()
         .any(|i| i.op == Op::GetFieldDyn)
+}
+
+/// 该函数体里所有 `StoreField`，同样收成 `(类型下标, 字段下标)`。
+fn stores(unit: &rua::Unit, func: &str) -> Vec<(u32, u8)> {
+    let f = unit
+        .functions
+        .iter()
+        .find(|f| f.name == func)
+        .unwrap_or_else(|| panic!("没有函数 `{func}`"));
+    f.code
+        .iter()
+        .filter(|i| i.op == Op::StoreField)
+        .map(|Instr { c, aux, .. }| (*aux, *c))
+        .collect()
+}
+
+/// 该函数体里有没有任何动态字段写。
+fn has_dyn_store(unit: &rua::Unit, func: &str) -> bool {
+    unit.functions
+        .iter()
+        .find(|f| f.name == func)
+        .unwrap_or_else(|| panic!("没有函数 `{func}`"))
+        .code
+        .iter()
+        .any(|i| i.op == Op::SetFieldDyn)
 }
 
 /// 类型下标 → 类型名（断言里读起来是人话）。
@@ -163,6 +188,125 @@ fn main() -> int {
     let got = loads(&unit, "bump");
     assert_eq!(got.len(), 1, "`p.x += 1` 的读应当发一条 LoadField：{got:?}");
     assert_eq!(got[0].1, 0);
+}
+
+/// 静态接收者上的写也走下标。
+#[test]
+fn static_receiver_emits_store_field() {
+    let unit = unit_of(
+        "\
+struct P {
+    x: int,
+    y: int,
+}
+
+fn set_x(p: P) {
+    p.x = 7;
+}
+
+fn main() -> int {
+    set_x(P { x: 0, y: 0 });
+    0
+}
+",
+    );
+    let got = stores(&unit, "set_x");
+    assert_eq!(got.len(), 1, "`p.x = 7` 应当发一条 StoreField：{got:?}");
+    let (ti, c) = got[0];
+    assert_eq!(type_name(&unit, ti), "P");
+    assert_eq!(c, 0);
+    assert!(!has_dyn_store(&unit, "set_x"), "不应再有按名字写的 SetFieldDyn");
+}
+
+/// `p.x += 1` 两半都是静态的：读一条 `LoadField`、写一条 `StoreField`。
+#[test]
+fn compound_assign_emits_both_static_halves() {
+    let unit = unit_of(
+        "\
+struct P {
+    x: int,
+    y: int,
+}
+
+fn bump(p: P) {
+    p.y += 1;
+}
+
+fn main() -> int {
+    0
+}
+",
+    );
+    assert_eq!(stores(&unit, "bump").len(), 1, "写的那一半要发 StoreField");
+    assert_eq!(loads(&unit, "bump").len(), 1, "读的那一半要发 LoadField");
+    assert_eq!(stores(&unit, "bump")[0].1, 1, "y 是第二个字段");
+    assert_eq!(loads(&unit, "bump")[0].1, 1);
+    assert!(!has_dyn_store(&unit, "bump"));
+}
+
+/// 同名不同位的两个类型，写的时候下标各算各的。
+#[test]
+fn write_index_follows_receiver_type() {
+    let unit = unit_of(
+        "\
+struct A {
+    x: int,
+    pad: int,
+}
+
+struct B {
+    pad: int,
+    x: int,
+}
+
+fn put_a(a: A) {
+    a.x = 1;
+}
+
+fn put_b(b: B) {
+    b.x = 2;
+}
+
+fn main() -> int {
+    0
+}
+",
+    );
+    let (ta, ca) = stores(&unit, "put_a")[0];
+    let (tb, cb) = stores(&unit, "put_b")[0];
+    assert_eq!(type_name(&unit, ta), "A");
+    assert_eq!(type_name(&unit, tb), "B");
+    assert_eq!(ca, 0, "A.x 是第一个");
+    assert_eq!(cb, 1, "B.x 是第二个 —— 写错这里会安静地改坏 pad");
+}
+
+/// 写进去的值要真的落在字段上。
+#[test]
+fn writes_are_still_right() {
+    let unit = unit_of(
+        "\
+struct P {
+    x: int,
+    y: int,
+}
+
+fn set(p: P) -> int {
+    p.x = 3;
+    p.y = 4;
+    p.x * 10 + p.y
+}
+
+fn main() -> int {
+    set(P { x: 0, y: 0 })
+}
+",
+    );
+    let mut vm = rua::Vm::new();
+    match vm.call(&unit, "main").expect("运行时不报错") {
+        rua::Value::Int(v) => assert_eq!(v, 3 * 10 + 4),
+        other => panic!("期望 int，实际 {other:?}"),
+    }
+    assert_eq!(stores(&unit, "set").len(), 2, "两次写各一条 StoreField");
 }
 
 /// 值是对的 —— 语义层面的门槛。发射断言立住了但值错了，等于换了个更快的错。

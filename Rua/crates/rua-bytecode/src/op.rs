@@ -89,6 +89,13 @@ pub enum Op {
     /// 配套的问题，直接报错而不是猜一个下标 —— 猜出来的字段值静默错，比报错
     /// 难查得多。
     LoadField = 0x66,
+    /// 按**静态下标**写字段：`a`=对象，`b`=值，`c`=字段下标，`aux`=类型下标。
+    ///
+    /// 和 `LoadField` 同一套约定：只在不改对象布局、且编译期类型与运行期是同一个
+    /// descriptor 时才发射，其余退回 `SetFieldDyn`。注意"不改布局"这一条对它更
+    /// 关键 —— 读错字段只是拿到错误的值，**写错字段会破坏别人的数据**，所以
+    /// `obj.desc` 与 `unit.types[aux]` 的指针校验在这里是必需项，不是保险。
+    StoreField = 0x67,
 
     // ── 0x70–0x7F 数组与字典 ──
     NewArray = 0x70,
@@ -181,6 +188,7 @@ impl Op {
             Op::CheckLayout => "CheckLayout",
             Op::CallMethodDyn => "CallMethodDyn",
             Op::LoadField => "LoadField",
+            Op::StoreField => "StoreField",
             Op::NewArray => "NewArray",
             Op::ArrayGet => "ArrayGet",
             Op::ArraySet => "ArraySet",
@@ -284,6 +292,7 @@ pub fn from_u8(b: u8) -> Option<Op> {
         0x64 => Some(Op::CheckLayout),
         0x65 => Some(Op::CallMethodDyn),
         0x66 => Some(Op::LoadField),
+        0x67 => Some(Op::StoreField),
         0x70 => Some(Op::NewArray),
         0x71 => Some(Op::ArrayGet),
         0x72 => Some(Op::ArraySet),
@@ -331,6 +340,6 @@ mod tests {
                 assert_eq!(op as u8, b as u8, "编号必须回到原处");
             }
         }
-        assert_eq!(seen, 66, "操作码总数变了就要一起改这个数");
+        assert_eq!(seen, 67, "操作码总数变了就要一起改这个数");
     }
 }

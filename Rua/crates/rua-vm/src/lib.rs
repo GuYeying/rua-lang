@@ -2387,6 +2387,9 @@ impl Vm {
                     self.op_load_field(unit, r!(a), r!(b), c as usize, aux, &func, ip)?;
                 }
                 Op::SetFieldDyn => self.op_set_field(unit, r!(a), r!(b), aux, &func, ip)?,
+                Op::StoreField => {
+                    self.op_store_field(unit, r!(a), r!(b), c as usize, aux, &func, ip)?;
+                }
 
                 other => {
                     return Err(self.err(
@@ -4811,6 +4814,60 @@ impl Vm {
         };
         let v = v.clone();
         self.stack[a] = v;
+        Ok(())
+    }
+
+    /// `StoreField`：按静态下标写字段。
+    ///
+    /// 和 `op_load_field` 同一套校验，但**理由比它重**：读错字段只是拿到错的值，
+    /// 写错字段会改坏别人的数据 —— 那种破坏在很远的地方才显形。所以
+    /// `obj.desc` 与 `unit.types[ti]` 的指针校验在这里是必需项，不是保险。
+    fn op_store_field(
+        &mut self,
+        unit: &Unit,
+        a: usize,
+        b: usize,
+        index: usize,
+        ti: u32,
+        f: &Function,
+        ip: usize,
+    ) -> Result<(), RuaError> {
+        let Value::Object(r) = self.stack[a].clone() else {
+            return Err(self.err(f, ip, ErrorKind::TypeMismatch, "字段赋值需要对象"));
+        };
+        let value = self.stack[b].clone();
+        let Some(desc) = unit.types.get(ti as usize) else {
+            return Err(self.err(
+                f,
+                ip,
+                ErrorKind::HostError,
+                format!("`StoreField` 的类型下标 {ti} 超出类型表"),
+            ));
+        };
+        let Some(obj) = self.objects.get_mut(r) else {
+            return Err(self.err(f, ip, ErrorKind::HostError, "对象引用已失效"));
+        };
+        if !std::ptr::eq(obj.desc, *desc) {
+            let compile = unit.symbol(desc.name);
+            let actual = obj.name;
+            return Err(self.err(
+                f,
+                ip,
+                ErrorKind::HostError,
+                format!("`StoreField` 的类型对不上：编译期认的是 `{compile}`，手上这个是 `{actual}`"),
+            ));
+        }
+        let n = obj.fields.len();
+        if index >= n {
+            let owner = obj.name;
+            return Err(self.err(
+                f,
+                ip,
+                ErrorKind::HostError,
+                format!("`StoreField` 的字段下标 {index} 超出 `{owner}` 的 {n} 个字段"),
+            ));
+        }
+        obj.fields[index] = value;
         Ok(())
     }
 

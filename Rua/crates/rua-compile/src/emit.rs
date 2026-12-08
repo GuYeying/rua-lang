@@ -1609,6 +1609,26 @@ impl<'a> FnCompiler<'a> {
         }
     }
 
+    /// 写一个字段：静态布局已知发 `StoreField`，否则 `SetFieldDyn`。
+    ///
+    /// 与 `read_field` 同一个判据、同一份 `field_layout`。写这一侧出错比读更贵：
+    /// 下标错了不会崩，只会安静地改坏另一个字段，所以 VM 那边保留了
+    /// descriptor 指针校验。
+    fn write_field(
+        &mut self,
+        obj: u8,
+        val: u8,
+        name: &str,
+        ty: Option<&rua_analysis::Ty>,
+        sid: rua_core::span::SymbolId,
+        span: Span,
+    ) {
+        match self.field_layout(ty, name) {
+            Some((ti, index)) => self.emit(Instr::new(Op::StoreField, obj, val, index, ti), span),
+            None => self.emit(Instr::new(Op::SetFieldDyn, obj, val, 0, sid.0), span),
+        }
+    }
+
     // ------------------------------------------------------------ 槽与作用域
 
     fn alloc(&mut self) -> Result<u8, CompileError> {
@@ -2151,7 +2171,8 @@ impl<'a> FnCompiler<'a> {
             },
 
             ExprKind::Assign { op, target, value } => {
-                // 字段赋值走 `SetFieldDyn`：不经过"槽"，直接写对象里那一格
+                // 字段赋值：静态布局已知发 `StoreField`，否则 `SetFieldDyn`。
+                // 两条都不经过"槽"，直接写对象里那一格。
                 if let ExprKind::Field { obj, name, .. } = &target.kind {
                     // 左值先求值：`+=` 也要复用它，顺手拿到静态类型给字段名兜底
                     let o = self.expr(obj)?;
@@ -2171,7 +2192,7 @@ impl<'a> FnCompiler<'a> {
                         let v = self.expr(value)?;
                         let r = self.alloc()?;
                         self.emit(Instr::three(assign_op(*op), r, cur, v), e.span);
-                        self.emit(Instr::new(Op::SetFieldDyn, o, r, 0, sid.0), e.span);
+                        self.write_field(o, r, name, ty.as_ref(), sid, e.span);
                         if !self.discard {
                             self.emit(Instr::unary(Op::LoadNone, dst, 0), e.span);
                         }
@@ -2179,7 +2200,7 @@ impl<'a> FnCompiler<'a> {
                         return Ok(dst);
                     }
                     let v = self.expr(value)?;
-                    self.emit(Instr::new(Op::SetFieldDyn, o, v, 0, sid.0), e.span);
+                    self.write_field(o, v, name, ty.as_ref(), sid, e.span);
                     // 语句位置上没人读这个值 —— 别写那条 `LoadNone`
                     // （`p.x = ...;` 是循环体里最常见的形状，每轮省一条）。
                     if !self.discard {

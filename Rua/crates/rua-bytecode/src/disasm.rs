@@ -124,7 +124,7 @@ pub fn instr_text(ip: u32, i: &Instr) -> String {
         Op::CallMethodDyn => {
             let _ = write!(s, "r{a}  argc={b}  sym#{aux}");
         }
-        Op::LoadField => {
+        Op::LoadField | Op::StoreField => {
             let _ = write!(s, "r{a}  r{b}  desc#{aux}+{c}");
         }
 

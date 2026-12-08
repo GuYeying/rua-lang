@@ -956,6 +956,12 @@ pub fn emit<M: Module>(
                     let st = hcall!("rua_h_load_field", ip_after, a, bb, cslot, aux);
                     check!(st, next);
                 }
+                // 写同理：`c` 传字段下标，helper 里少一次按名字的线性扫。
+                // 这里换错下标不会有任何崩溃 —— 只会安静地改坏另一个字段。
+                Op::StoreField => {
+                    let st = hcall!("rua_h_store_field", ip_after, a, bb, cslot, aux);
+                    check!(st, next);
+                }
                 Op::SetFieldDyn => {
                     let st = hcall!("rua_h_set_field", ip_after, a, bb, 0, aux);
                     check!(st, next);
