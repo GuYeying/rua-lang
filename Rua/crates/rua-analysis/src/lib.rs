@@ -608,6 +608,36 @@ impl ExternalSymbols {
         );
     }
 
+    /// 一个脚本名只能对应一个类型。
+    ///
+    /// 宏看不见彼此：两个平级 `#[rua::module]`、根级 `#[rua::ty]` 和模块里的
+    /// 同名类型，proc macro 展开哪一边都不知道另一边导出了什么（没有全局符号
+    /// 表）。能撞的地方只剩这里 —— 所有声明都过同一个 `ExternalSymbols`。
+    /// 早于脚本加载就报停，比让后一个静默覆盖、最后在脚本里报
+    /// "`struct P` 没有字段 `x`"清楚得多。
+    ///
+    /// `enum` 也登记在 `structs` 里（`is_struct` 靠它认 `Point::A` 构造路径），
+    /// 所以 struct 和 enum 互相查；trait 单独一套，和类型不同名空间。
+    #[track_caller]
+    fn claim(&self, name: &str, this: &str) {
+        let prev = if this == "trait" {
+            self.traits.contains_key(name).then_some("trait")
+        } else if self.enums.contains_key(name) {
+            Some("enum")
+        } else if self.structs.contains_key(name) {
+            Some("struct")
+        } else {
+            None
+        };
+        if let Some(prev) = prev {
+            panic!(
+                "宿主导出重名：`{name}` 已经声明为 {prev}，这里又声明为 {this}。\
+                 同一个脚本名只能对应一个类型 —— 改掉其中一个的 Rust 类型名，\
+                 脚本名跟着变。"
+            );
+        }
+    }
+
     /// 声明一个宿主 trait：名字 + 方法表。
     ///
     /// 每个方法是 `(方法名, 参数类型串, 返回类型串)`。参数串里第一个写 `"self"`
@@ -625,12 +655,14 @@ impl ExternalSymbols {
     ///
     /// 超 trait 只参与静态检查 —— `impl A for X` 要求 X 也实现每个 super。
     /// 运行期不做任何检查（`has` / `as` / 方法调用都只按方法名走，`any` 更不查）。
+    #[track_caller]
     pub fn declare_trait_with_supers(
         &mut self,
         name: &str,
         supers: &[&str],
         methods: &[(&str, &[&str], Option<&str>)],
     ) {
+        self.claim(name, "trait");
         let methods = methods
             .iter()
             .map(|(m, params, ret)| {
@@ -668,7 +700,9 @@ impl ExternalSymbols {
     /// 解析不出的字段会被跳过 —— 名字还认得，只是那个字段的类型推不出来。
     ///
     /// 这是宿主注册类型的唯一入口；`#[rua::ty]` 生成的 `__rua_ty_<Name>` 调它。
+    #[track_caller]
     pub fn declare_struct(&mut self, name: &str, fields: &[(&str, &str)]) {
+        self.claim(name, "struct");
         self.structs.insert(name.to_string(), Span::empty());
         self.fields.insert(
             name.to_string(),
@@ -695,7 +729,9 @@ impl ExternalSymbols {
     /// - `&[]` —— 单元变体（`Red`）
     /// - `&["int", "string"]` —— 元组载荷（`Rgb(int, int, int)`）
     /// - `&["x:int", "y:int"]` —— 具名字段（`Pt { x: int }`），带冒号就是具名
+    #[track_caller]
     pub fn declare_enum(&mut self, name: &str, variants: &[(&str, u32, &[&str])]) {
+        self.claim(name, "enum");
         let mut out = Vec::new();
         for (vname, tag, payload) in variants {
             let shape = if payload.is_empty() {
