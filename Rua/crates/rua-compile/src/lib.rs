@@ -84,6 +84,15 @@ impl Compiler {
         self
     }
 
+    /// 批量版 `with_host`：吃 `#[rua::impls]` 生成的关联函数清单
+    /// （`::RUA_HOSTS_类型`），宿主不用逐条手抄名字和参数个数。
+    pub fn with_hosts(mut self, list: &[(&'static str, usize)]) -> Self {
+        for (name, arity) in list {
+            self.hosts.push(HostSig::new(*name, *arity));
+        }
+        self
+    }
+
     /// 声明一个宿主方法 `(类型, 方法名)`，对应 `#[rua::impls]` 或
     /// `#[rua::func(method = "…")]` 生成的那一份。
     ///

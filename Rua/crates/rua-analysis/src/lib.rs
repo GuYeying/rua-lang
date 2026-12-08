@@ -325,7 +325,7 @@ impl VariantShape {
 #[derive(Debug, Clone)]
 pub struct TraitInfo {
     pub methods: Vec<MethodSig>,
-    /// 超 trait（只有宿主导出的 `trait A: B + C` 才有；脚本语法还没有超 trait 写法）。
+    /// 超 trait（`trait A: B + C` 里的 `B`、`C`）。宿主导出和脚本自己声明的都走这里。
     ///
     /// **纯静态约束**：`impl A for X` 时要求 X 也实现每个 super。运行期
     /// `has` / `as` / 方法调用都只按方法名走，`any` 值更是不做检查 ——
@@ -1377,8 +1377,7 @@ impl Analyzer<'_> {
             t.name.clone(),
             TraitInfo {
                 methods,
-                // 脚本语法还没有超 trait 写法（`TraitDecl` 没有这个字段）
-                supers: Vec::new(),
+                supers: t.supers.clone(),
                 builtin: false,
                 span: t.span,
             },

@@ -1268,3 +1268,74 @@ fn a_nested_mod_without_its_own_macro_is_not_taken_over() {
     );
 }
 
+// ---------------------------------------------------------------------------
+// `#[rua::impls]` 里的关联函数：没有 `self` 就是 `Vec3::new(..)`
+// ---------------------------------------------------------------------------
+
+#[rua::ty]
+struct Vec3 {
+    pub x: f64,
+    pub y: f64,
+}
+
+#[rua::impls]
+impl Vec3 {
+    /// 关联函数：脚本里写 `Vec3::new(3.0, 4.0)`
+    pub fn new(x: f64, y: f64) -> Vec3 {
+        Vec3 { x, y }
+    }
+
+    /// 实例方法：脚本里写 `v.len_sq()`
+    pub fn len_sq(&self) -> f64 {
+        self.x * self.x + self.y * self.y
+    }
+}
+
+#[test]
+fn assoc_function_declared_inside_impls() {
+    // 两份清单分工清楚：关联函数进 `hosts`（走 `Call` 直调名字），
+    // 实例方法进 `type_methods`（影响静态调用点判定）。宿主不用手抄任何名字。
+    assert_eq!(__RUA_HOSTS_VEC3, [("Vec3::new", 2)].as_slice());
+    assert_eq!(__RUA_METHODS_VEC3, [("Vec3", "len_sq")].as_slice());
+
+    let src = r#"
+struct Vec3 { x: float, y: float }
+
+fn main() -> float {
+    let v = Vec3::new(3.0, 4.0);
+    return v.len_sq();
+}
+"#;
+    let inner = MemoryLoader::new(vec![("main".to_string(), src.to_string())]);
+    let loader = rua::StdLoader::new(Box::new(inner));
+    let mut ext = rua::ExternalSymbols::default();
+    rua::std::declare(&mut ext);
+    __rua_ty_Vec3(&mut ext);
+    __rua_methods_Vec3_declare(&mut ext);
+
+    let graph = rua::load_module_graph_with("main", &loader, &ext);
+    let diags: Vec<String> = graph
+        .modules
+        .iter()
+        .flat_map(|m| m.diagnostics.iter().map(|d| d.message.clone()))
+        .collect();
+    assert!(diags.is_empty(), "分析阶段不该有错：{diags:?}");
+
+    let mut cc = Compiler::new(Box::new(loader));
+    for h in rua::std::hosts() {
+        cc = cc.with_host(h.name, h.params.len());
+    }
+    cc = cc
+        .with_hosts(__RUA_HOSTS_VEC3)
+        .with_type_methods(__RUA_METHODS_VEC3);
+    let unit = cc.compile_graph(&graph).expect("编译不该失败");
+
+    let mut vm = rua::Vm::new();
+    rua::std::install(&mut vm);
+    __rua_methods_Vec3(&mut vm);
+    vm.attach_unit(Arc::clone(&unit));
+
+    let v = vm.call(&unit, "main::main").expect("运行时不该报错");
+    assert_eq!(vm.display_value(&v), "25", "3² + 4² 该是 25");
+}
+

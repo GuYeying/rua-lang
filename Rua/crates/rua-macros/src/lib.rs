@@ -1649,6 +1649,9 @@ fn expand_impls(imp: &syn::ItemImpl) -> syn::Result<Ts> {
     let mut installs: Vec<Ts> = Vec::new();
     let mut declares: Vec<Ts> = Vec::new();
     let mut entries: Vec<Ts> = Vec::new();
+    // 关联函数 `(脚本名, 参数个数)`：喂给 `Compiler::with_hosts`，宿主不用手抄。
+    let mut assoc: Vec<Ts> = Vec::new();
+    let hosts_manifest = format_ident!("__RUA_HOSTS_{}", ty_name.to_uppercase());
 
     for item in &imp.items {
         let syn::ImplItem::Fn(m) = item else {
@@ -1665,8 +1668,9 @@ fn expand_impls(imp: &syn::ItemImpl) -> syn::Result<Ts> {
         }
         let mname = &m.sig.ident;
 
-        // 接收者三种形态，决定 `self` 怎么交给方法
-        let mut recv: Option<&syn::FnArg> = None;
+        // 接收者三种形态，决定 `self` 怎么交给方法；**没有 `self` 就是关联函数**
+        // （脚本里 `Point::origin(..)`）—— 它不在类型方法表里，走宿主函数表那条路。
+        let mut recv: Option<&syn::Receiver> = None;
         let mut params: Vec<(syn::Ident, Type, Option<syn::token::Mut>)> = Vec::new();
         for (i, arg) in m.sig.inputs.iter().enumerate() {
             match arg {
@@ -1674,7 +1678,7 @@ fn expand_impls(imp: &syn::ItemImpl) -> syn::Result<Ts> {
                     if i != 0 {
                         return Err(syn::Error::new(r.span(), "`self` 必须是第一个参数"));
                     }
-                    recv = Some(arg);
+                    recv = Some(r);
                 }
                 FnArg::Typed(t) => {
                     let Pat::Ident(pi) = &*t.pat else {
@@ -1687,32 +1691,29 @@ fn expand_impls(imp: &syn::ItemImpl) -> syn::Result<Ts> {
                 }
             }
         }
-        let Some(FnArg::Receiver(r)) = recv else {
-            return Err(syn::Error::new(
-                m.sig.span(),
-                "`#[rua::impls]` 只导出实例方法（第一个参数要 `self`）；没有 `self` 的关联函数用 `#[rua::func(name = \"类型::方法名\")]` 单独导出",
-            ));
-        };
 
-        let by_mut = r.reference.is_some() && r.mutability.is_some();
-        let bind = if by_mut {
+        let by_mut = recv.is_some_and(|r| r.reference.is_some() && r.mutability.is_some());
+        // 关联函数没有接收者：`args[0]` 就是第一个显式参数。
+        let base: usize = if recv.is_some() { 1 } else { 0 };
+        let bind = if recv.is_none() {
+            quote!()
+        } else if by_mut {
             quote!(let mut __self_ = <#ty_ty as ::rua::bridge::RuaTy>::from_value(vm, &args[0])?;)
         } else {
             quote!(let __self_ = <#ty_ty as ::rua::bridge::RuaTy>::from_value(vm, &args[0])?;)
         };
-        let give_self = if r.reference.is_none() {
-            quote!(__self_)
-        } else if by_mut {
-            quote!(&mut __self_)
-        } else {
-            quote!(&__self_)
+        let give_self = match recv {
+            None => quote!(),
+            Some(r) if r.reference.is_none() => quote!(__self_),
+            Some(_) if by_mut => quote!(&mut __self_),
+            Some(_) => quote!(&__self_),
         };
 
         let mut rua_params: Vec<String> = Vec::new();
         let mut unpack: Vec<Ts> = Vec::new();
         let mut call_args: Vec<Ts> = Vec::new();
         for (i, (id, ty, pmut)) in params.iter().enumerate() {
-            let slot = syn::Index::from(i + 1);
+            let slot = syn::Index::from(i + base);
             let at = quote!(&args[#slot]);
             let mp = map_ty(ty)?;
             rua_params.push(rua_ty(&mp));
@@ -1724,12 +1725,19 @@ fn expand_impls(imp: &syn::ItemImpl) -> syn::Result<Ts> {
             });
         }
 
+        // 关联函数没有接收者，调用里就不能留 `#give_self` 那个占位（会多一个逗号）。
+        let call = if recv.is_some() {
+            quote!(#ty_ty::#mname(#give_self #(, #call_args)*))
+        } else {
+            quote!(#ty_ty::#mname(#(#call_args),*))
+        };
+
         let ret = ret_ty(&m.sig.output)?;
         let (ret_decl, finish) = match &ret {
             None => (
                 quote!(::core::option::Option::<&str>::None),
                 quote! {
-                    #ty_ty::#mname(#give_self #(, #call_args)*);
+                    #call;
                     Ok(::rua::Value::None)
                 },
             ),
@@ -1739,14 +1747,19 @@ fn expand_impls(imp: &syn::ItemImpl) -> syn::Result<Ts> {
                 (
                     quote!(::core::option::Option::Some(#r)),
                     quote! {
-                        let __out = #ty_ty::#mname(#give_self #(, #call_args)*);
+                        let __out = #call;
                         Ok(#packed)
                     },
                 )
             }
         };
 
-        let wrapper = format_ident!("__rua_method_{}_{}", ty_ident, mname);
+        let is_assoc = recv.is_none();
+        let wrapper = if is_assoc {
+            format_ident!("__rua_assoc_{}_{}", ty_ident, mname)
+        } else {
+            format_ident!("__rua_method_{}_{}", ty_ident, mname)
+        };
         wrappers.push(quote! {
             #[doc(hidden)]
             #[allow(non_snake_case, unused_mut)]
@@ -1762,23 +1775,33 @@ fn expand_impls(imp: &syn::ItemImpl) -> syn::Result<Ts> {
 
         let mname_s = mname.to_string();
         let arity = params.len();
-        entries.push(quote! { (#ty_name, #mname_s) });
-        installs.push(quote! {
-            vm.register_type_method(
-                #ty_name,
-                #mname_s,
-                #arity,
-                ::std::rc::Rc::new(#wrapper),
-            );
-        });
-        declares.push(quote! {
-            ext.declare_builtin_method(
-                #ty_name,
-                #mname_s,
-                &[#(#rua_params),*],
-                #ret_decl,
-            );
-        });
+        if is_assoc {
+            // 关联函数进宿主函数表（`Point::origin` 就是它的脚本名），不进类型方法表。
+            let full = format!("{ty_name}::{mname}");
+            assoc.push(quote! { (#full, #arity) });
+            installs.push(quote!(vm.register(#full, #wrapper);));
+            declares.push(quote! {
+                ext.declare_host_fn_full(#full, &[#(#rua_params),*], #ret_decl);
+            });
+        } else {
+            entries.push(quote! { (#ty_name, #mname_s) });
+            installs.push(quote! {
+                vm.register_type_method(
+                    #ty_name,
+                    #mname_s,
+                    #arity,
+                    ::std::rc::Rc::new(#wrapper),
+                );
+            });
+            declares.push(quote! {
+                ext.declare_builtin_method(
+                    #ty_name,
+                    #mname_s,
+                    &[#(#rua_params),*],
+                    #ret_decl,
+                );
+            });
+        }
     }
 
     Ok(quote! {
@@ -1807,6 +1830,13 @@ fn expand_impls(imp: &syn::ItemImpl) -> syn::Result<Ts> {
         #[doc(hidden)]
         #[allow(non_upper_case_globals)]
         pub const #manifest: &[(&'static str, &'static str)] = &[#(#entries),*];
+
+        /// 关联函数清单 `(脚本名, 参数个数)`，喂给 `Compiler::with_hosts`。
+        ///
+        /// 没有关联函数就是空切片 —— 统一形状，宿主不用分情况写。
+        #[doc(hidden)]
+        #[allow(non_upper_case_globals)]
+        pub const #hosts_manifest: &[(&'static str, usize)] = &[#(#assoc),*];
     })
 }
 

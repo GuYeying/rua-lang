@@ -304,6 +304,9 @@ pub enum VariantKind {
 pub struct TraitDecl {
     pub is_pub: bool,
     pub name: String,
+    /// 超 trait（`trait A: B + C`）。**只参与静态检查**：`impl A for X` 要求 X
+    /// 也实现每个 super；运行期不做任何检查（`has` / `as` / 方法调用只按方法名走）。
+    pub supers: Vec<String>,
     pub methods: Vec<TraitMethod>,
     pub span: Span,
 }

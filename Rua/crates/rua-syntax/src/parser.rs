@@ -833,6 +833,20 @@ impl<'a> Parser<'a> {
     fn parse_trait(&mut self, is_pub: bool) -> Option<TraitDecl> {
         let start = self.bump().span; // trait
         let (name, _) = self.expect_ident("trait 名")?;
+        // 超 trait：`trait A: B + C`。只参与静态检查，所以这里只记名字 ——
+        // 解析成路径再取末段，`crate::A` / `super::A` 在 Rua 侧都是裸名。
+        let mut supers: Vec<String> = Vec::new();
+        if self.eat_punct(P::Colon) {
+            loop {
+                let (seg, _) = self.parse_path_segs("超 trait 名")?;
+                if let Some(last) = seg.last() {
+                    supers.push(last.clone());
+                }
+                if !self.eat_punct(P::Plus) {
+                    break;
+                }
+            }
+        }
         self.expect_punct(P::LBrace, "trait 体")?;
         let mut methods = Vec::new();
         while !self.at_punct(P::RBrace) && !self.at_eof() {
@@ -862,6 +876,7 @@ impl<'a> Parser<'a> {
         Some(TraitDecl {
             is_pub,
             name,
+            supers,
             methods,
             span: start.to(self.prev_span()),
         })

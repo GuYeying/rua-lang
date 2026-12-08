@@ -4869,6 +4869,49 @@ fn main() -> int {
     assert_eq!(err, 3, "Err 侧该把载荷还原成 string");
 }
 
+/// `trait A: B` 在脚本里也是纯静态约束：`impl A for X` 要求 X 也实现 B。
+#[test]
+fn script_supertrait_is_a_static_requirement() {
+    let e = compile_err(
+        "\
+trait Named { fn name(self) -> string }
+
+trait Sized2: Named { fn size(self) -> int }
+
+struct S { n: int }
+impl Sized2 for S { fn size(self) -> int { return 1; } }
+
+fn main() -> int { 0 }
+",
+    );
+    assert!(
+        e.contains("要求") && e.contains("Named") && e.contains("Sized2"),
+        "该点名缺哪条超 trait：{e}"
+    );
+}
+
+/// 两个都实现了就通过 —— 而且只在静态检查里成立，运行期 `has` 不去查超 trait。
+#[test]
+fn script_supertrait_passes_when_both_are_implemented() {
+    let n = run_int(
+        "\
+trait Named { fn name(self) -> string }
+
+trait Sized2: Named { fn size(self) -> int }
+
+struct S { n: int }
+impl Named for S { fn name(self) -> string { return \"s\"; } }
+impl Sized2 for S { fn size(self) -> int { return 41; } }
+
+fn main() -> int {
+    let s = S { n: 0 };
+    s.size() + 1
+}
+",
+    );
+    assert_eq!(n, 42);
+}
+
 /// `for i in a..b`：区间当循环语法用，不物化成值。
 ///
 /// 顺带钉住"元素类型是 `int`"：`t = t + i` 以前把 `t` 拖成 `any`，
