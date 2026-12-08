@@ -124,6 +124,17 @@ fn greet_hello(g: impl Greet) -> String {
     g.hello()
 }
 
+/// 超 trait：`impl Sized2 for X` 也要求 `impl Named for X`。
+#[rua::interface]
+pub trait Named {
+    fn label(&self) -> String;
+}
+
+#[rua::interface]
+pub trait Sized2: Named {
+    fn size(&self) -> i64;
+}
+
 /// `#[rua::impls]` 的 `&mut self`：改的是**拷贝**，不回写脚本对象。
 #[rua::ty]
 struct Counter {
@@ -813,6 +824,90 @@ fn main() -> int {
         .flat_map(|m| m.diagnostics.iter())
         .any(|d| d.span.line == 3);
     assert!(!in_body, "方法体内部不该有额外报错：{diags:?}");
+}
+
+// ---------------------------------------------------------------------------
+// 超 trait：只做静态检查，运行期不查
+// ---------------------------------------------------------------------------
+
+#[test]
+fn a_supertrait_must_be_implemented_too() {
+    let src = r#"
+struct S { n: int }
+
+impl Sized2 for S {
+    fn size(self) -> int { return self.n; }
+}
+
+fn main() -> int { return 0; }
+"#;
+    let inner = MemoryLoader::new(vec![("main".to_string(), src.to_string())]);
+    let loader = rua::StdLoader::new(Box::new(inner));
+    let mut ext = rua::ExternalSymbols::default();
+    rua::std::declare(&mut ext);
+    __rua_interface_Named(&mut ext);
+    __rua_interface_Sized2(&mut ext);
+    // 形状里带着 supers，脚本侧才查得到
+    assert_eq!(ext.traits["Sized2"].supers, vec!["Named".to_string()]);
+    ext.assume_complete = true;
+
+    let graph = rua::load_module_graph_with("main", &loader, &ext);
+    let msgs: Vec<String> = graph
+        .modules
+        .iter()
+        .flat_map(|m| m.diagnostics.iter().map(|d| d.message.clone()))
+        .collect();
+    assert!(
+        msgs.iter()
+            .any(|m| m.contains("要求 `S` 也实现 `Named`")),
+        "该指出缺超 trait：{msgs:?}"
+    );
+}
+
+#[test]
+fn implementing_both_the_trait_and_its_supertrait_passes() {
+    let src = r#"
+struct S { n: int }
+
+impl Named for S {
+    fn label(self) -> string { return "s"; }
+}
+
+impl Sized2 for S {
+    fn size(self) -> int { return self.n; }
+}
+
+fn main() -> int {
+    let s = S { n: 4 };
+    return s.size();
+}
+"#;
+    let inner = MemoryLoader::new(vec![("main".to_string(), src.to_string())]);
+    let loader = rua::StdLoader::new(Box::new(inner));
+    let mut ext = rua::ExternalSymbols::default();
+    rua::std::declare(&mut ext);
+    __rua_interface_Named(&mut ext);
+    __rua_interface_Sized2(&mut ext);
+    ext.assume_complete = true;
+
+    let graph = rua::load_module_graph_with("main", &loader, &ext);
+    let msgs: Vec<String> = graph
+        .modules
+        .iter()
+        .flat_map(|m| m.diagnostics.iter().map(|d| d.message.clone()))
+        .collect();
+    assert!(msgs.is_empty(), "两个都实现了就不该报：{msgs:?}");
+
+    let mut cc = Compiler::new(Box::new(loader));
+    for h in rua::std::hosts() {
+        cc = cc.with_host(h.name, h.params.len());
+    }
+    let unit = cc.compile_graph(&graph).expect("编译不该失败");
+    let mut vm = rua::Vm::new();
+    rua::std::install(&mut vm);
+    vm.attach_unit(Arc::clone(&unit));
+    let v = vm.call(&unit, "main::main").expect("运行不该报错");
+    assert_eq!(vm.display_value(&v), "4");
 }
 
 // ---------------------------------------------------------------------------

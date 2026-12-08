@@ -325,6 +325,12 @@ impl VariantShape {
 #[derive(Debug, Clone)]
 pub struct TraitInfo {
     pub methods: Vec<MethodSig>,
+    /// 超 trait（只有宿主导出的 `trait A: B + C` 才有；脚本语法还没有超 trait 写法）。
+    ///
+    /// **纯静态约束**：`impl A for X` 时要求 X 也实现每个 super。运行期
+    /// `has` / `as` / 方法调用都只按方法名走，`any` 值更是不做检查 ——
+    /// 漏了不会在运行期炸，只会让"看起来实现了 A"的断言失效。
+    pub supers: Vec<String>,
     pub builtin: bool,
     pub span: Span,
 }
@@ -612,6 +618,19 @@ impl ExternalSymbols {
     /// 生成的 `__rua_interface_<Trait>` 就调它，把 Rust trait 的形状交给分析器。
     /// 不注册的 trait 在脚本里 `impl` 时只能拿到 warning（"导入但查不到声明"）。
     pub fn declare_trait(&mut self, name: &str, methods: &[(&str, &[&str], Option<&str>)]) {
+        self.declare_trait_with_supers(name, &[], methods);
+    }
+
+    /// 带超 trait 的版本：`trait A: B + C` 里的 `B`、`C`。
+    ///
+    /// 超 trait 只参与静态检查 —— `impl A for X` 要求 X 也实现每个 super。
+    /// 运行期不做任何检查（`has` / `as` / 方法调用都只按方法名走，`any` 更不查）。
+    pub fn declare_trait_with_supers(
+        &mut self,
+        name: &str,
+        supers: &[&str],
+        methods: &[(&str, &[&str], Option<&str>)],
+    ) {
         let methods = methods
             .iter()
             .map(|(m, params, ret)| {
@@ -634,6 +653,7 @@ impl ExternalSymbols {
             name.to_string(),
             TraitInfo {
                 methods,
+                supers: supers.iter().map(|s| s.to_string()).collect(),
                 builtin: false,
                 span: Span::empty(),
             },
@@ -1306,6 +1326,8 @@ impl Analyzer<'_> {
             t.name.clone(),
             TraitInfo {
                 methods,
+                // 脚本语法还没有超 trait 写法（`TraitDecl` 没有这个字段）
+                supers: Vec::new(),
                 builtin: false,
                 span: t.span,
             },
@@ -1543,6 +1565,33 @@ impl Analyzer<'_> {
             return;
         };
 
+        // 超 trait：`impl A for X` 也要求 X 实现 A 的每个 super。
+        //
+        // 纯静态约束 —— 运行期 `has` / `as` / 方法调用都只按方法名走，`any`
+        // 值更是不做检查。所以漏了不会在运行期炸，只会让"看起来实现了 A"的
+        // 断言失效，这类静默只能在编译期报。两个 impl 表都查：本模块的
+        // `symbols.impls` 和宿主/跨模块的 `external.impls`。
+        let short_target = short_name(&target);
+        for sup in &tinfo.supers {
+            // super 自己没声明过就别在这儿重报 —— `impl {sup} for ..` 那边会先说
+            if self.lookup_trait(sup).is_none() {
+                continue;
+            }
+            let implemented = self.symbols.impls.iter().any(|i| {
+                i.trait_name.as_deref() == Some(sup.as_str())
+                    && short_name(&i.target) == short_target
+            }) || self.external.impls.iter().any(|(tr, tg)| {
+                tr.as_deref() == Some(sup.as_str()) && short_name(tg) == short_target
+            });
+            if !implemented {
+                self.error_note(
+                    format!("`impl {tname} for {target}` 要求 `{target}` 也实现 `{sup}`"),
+                    span,
+                    &format!("再写一个 `impl {sup} for {target}` —— `{tname}` 声明了超 trait"),
+                );
+            }
+        }
+
         // trait 的方法必须全部实现，且签名一致
         for decl in &tinfo.methods {
             match methods.iter().find(|m| m.name == decl.name) {
@@ -1721,6 +1770,7 @@ impl Analyzer<'_> {
         if let Some(t) = self.symbols.traits.get(short) {
             return Some(TraitInfo {
                 methods: t.methods.clone(),
+                supers: t.supers.clone(),
                 builtin: false,
                 span: t.span,
             });
@@ -2039,6 +2089,8 @@ pub fn builtin_trait(name: &str) -> Option<TraitInfo> {
         span: Span::empty(),
     };
     Some(TraitInfo {
+        // 内建 trait（`Display` / `Add` / ...）没有超 trait
+        supers: Vec::new(),
         methods: vec![MethodSig {
             name: t.method.into(),
             arity: t.arity,

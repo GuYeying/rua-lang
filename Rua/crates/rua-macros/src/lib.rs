@@ -51,12 +51,8 @@ fn expand_interface(tr: &ItemTrait) -> syn::Result<Ts> {
     let reg_name = format_ident!("__rua_interface_{}", name);
 
     // 三种语言里没有的东西，早点说清楚，别指望生成的 impl 报一句难懂的错。
-    if tr.colon_token.is_some() {
-        return Err(syn::Error::new(
-            tr.span(),
-            "`#[rua::interface]` 不支持超 trait：Rua 的 trait 没有继承",
-        ));
-    }
+    // 超 trait 见下面 `super_lits`：只导出给静态检查用，Rua 的 trait 本身没有继承
+    // 语义（`dyn A` 值上仍然只按方法名查）。
     if !tr.generics.params.is_empty() {
         return Err(syn::Error::new(
             tr.generics.span(),
@@ -66,6 +62,23 @@ fn expand_interface(tr: &ItemTrait) -> syn::Result<Ts> {
 
     let mut decl_entries = Vec::new();
     let mut impl_methods = Vec::new();
+
+    // 超 trait：只参与静态检查（`impl A for X` 要求 X 也实现每个 super）。
+    // 运行期不做检查 —— `has` / `as` / 方法调用都只按方法名走。
+    let mut super_lits: Vec<syn::LitStr> = Vec::new();
+    for s in &tr.supertraits {
+        let syn::TypeParamBound::Trait(tb) = s else {
+            return Err(syn::Error::new(
+                s.span(),
+                "`#[rua::interface]` 的超 trait 只支持普通 trait 约束（不支持生命周期约束）",
+            ));
+        };
+        if let Some(seg) = tb.path.segments.last() {
+            // 只取末段：`crate::A` / `super::A` 在 Rua 侧都写成裸名
+            let name = seg.ident.to_string();
+            super_lits.push(syn::LitStr::new(&name, proc_macro2::Span::call_site()));
+        }
+    }
 
     for item in &tr.items {
         let TraitItem::Fn(m) = item else {
@@ -159,7 +172,7 @@ fn expand_interface(tr: &ItemTrait) -> syn::Result<Ts> {
         #[doc(hidden)]
         #[allow(non_snake_case)]
         pub fn #reg_name(ext: &mut ::rua::ExternalSymbols) {
-            ext.declare_trait(#name_s, &[#(#decl_entries),*]);
+            ext.declare_trait_with_supers(#name_s, &[#(#super_lits),*], &[#(#decl_entries),*]);
         }
 
         impl #name for ::rua::bridge::RuaObj {
