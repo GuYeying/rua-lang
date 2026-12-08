@@ -120,6 +120,33 @@ enum Dep {
     Cycle,
 }
 
+/// 分项计时用的时钟。
+///
+/// `wasm32-unknown-unknown` 上 `std::time::Instant::now()` 是**编译过、运行
+/// 时 panic** —— 那一层没有时钟实现。这些计时只服务于 `RUA_TRACE_TIME` 的
+/// 诊断输出，不是功能，所以在 wasm 上退化成恒 0，而不是让整段代码炸掉。
+///
+/// 这里刻意不加 feature：`rua-analysis` 是所有前端共用的内核，给它一个
+/// "wasm 必须关掉"的能力位，等于又添一种"关掉才编得过"的组合 —— 那正是
+/// `rua-std` 的 `io` 踩过的坑。按目标平台在编译期决定，没有组合要记。
+struct Clock(Option<std::time::Instant>);
+
+impl Clock {
+    #[cfg(not(target_family = "wasm"))]
+    fn now() -> Self {
+        Self(Some(std::time::Instant::now()))
+    }
+
+    #[cfg(target_family = "wasm")]
+    fn now() -> Self {
+        Self(None)
+    }
+
+    fn ns(&self) -> u128 {
+        self.0.map(|t| t.elapsed().as_nanos()).unwrap_or(0)
+    }
+}
+
 struct Loader<'a> {
     loader: &'a dyn ModuleLoader,
     /// 宿主注册的外部声明。`use demo::Codec;` 里的 `demo` 是宿主模块（没有源码）
@@ -458,9 +485,9 @@ impl Loader<'_> {
         declared: bool,
         diagnostics: Vec<Diagnostic>,
     ) -> usize {
-        let t = std::time::Instant::now();
+        let t = Clock::now();
         let symbols = symbols_only(&module, &ExternalSymbols::default(), &logical);
-        self.collect_ns += t.elapsed().as_nanos();
+        self.collect_ns += t.ns();
 
         let idx = self.modules.len();
         self.modules.push(LoadedModule {
@@ -590,12 +617,12 @@ impl Loader<'_> {
             }
 
             if semicolon {
-                let t = std::time::Instant::now();
+                let t = Clock::now();
                 let loaded = self.loader.load(&child);
                 match loaded {
                     Ok(s) => {
                         let (mut m, bag) = rua_syntax::parse_source(&s.text);
-                        self.parse_ns += t.elapsed().as_nanos();
+                        self.parse_ns += t.ns();
                         rua_syntax::paths::absolutize(&mut m, &child, &self.root);
                         let path = self.loader.display_path(&child);
                         let cidx = self.push_module(
@@ -875,9 +902,9 @@ impl Loader<'_> {
 
         self.state.insert(logical.to_string(), State::Visiting);
 
-        let t_parse = std::time::Instant::now();
+        let t_parse = Clock::now();
         let (mut module, bag) = rua_syntax::parse_source(&src.text);
-        self.parse_ns += t_parse.elapsed().as_nanos();
+        self.parse_ns += t_parse.ns();
 
         // `crate::` / `self::` / `super::` 一次性折成绝对路径（ADR-078）：
         // 后面所有环节（`use`、表达式、类型、模式）只处理绝对路径。
@@ -931,7 +958,7 @@ impl Loader<'_> {
     }
     /// 依赖齐了之后再逐模块做语义检查。
     fn analyze_all(&mut self, globals: &ExternalSymbols) {
-        let t_all = std::time::Instant::now();
+        let t_all = Clock::now();
         // 全程序的 impl 表先算出来：`impl A for T` 可以写在第三个模块里，
         // 只看直接依赖会漏，漏了就会对合法代码报错（§3.6.1）。
         let program_impls: Vec<(Option<String>, String)> = self
@@ -1044,7 +1071,7 @@ impl Loader<'_> {
         if self.opts.check {
             self.check_cross_module_impls();
         }
-        self.analyze_ns += t_all.elapsed().as_nanos();
+        self.analyze_ns += t_all.ns();
     }
 
     /// 同一个 `(trait, 类型)` 只能有一个 `impl`，写在哪个模块都一样。

@@ -110,3 +110,23 @@ probe2.rua（print + "abc".len()）
 - `wasm32-wasip1` / `wasm32-wasip2`（`wasmtime` 本机未装，未跑）
 - 大内存 / 长跑（GC 在 32 位地址空间下的阈值行为没测）
 - 启动时间拆分（实例化 + 编译 + 执行各占多少）
+
+---
+
+## 6. 后续：正式落地（2026-12-08）
+
+这份报告是"能不能跑"的体检，落地在 `crates/rua-wasm`。落地时对上面的结论有两条
+修正，都记在这儿而不改原文：
+
+1. **§3 说"三条真障碍全在胶水层"，漏了一条在内核**：`rua-analysis/src/graph.rs`
+   的分项计时（`parse_ns` / `collect_ns` / `analyze_ns`）也用 `Instant::now()`，
+   在 wasm 上第一次 `rua_run` 就 `unreachable`。它是内核 crate、没有合适的
+   feature 可关，已改成 `Clock`（非 wasm 真计时 / wasm 恒 0，编译期决定）。
+2. **`std::time` 这条的修法不是"注入宿主函数"**：`rua` 的 `std-time` feature
+   关掉之后 `use std::time` 是"模块未找到"的编译错误，比运行 panic 好——能力
+   缺席就该在编译期说清楚，而不是留个能编过的坑。
+
+另外补了两件报告里没提、但宿主一定会撞的：`Vm::set_output` 的回调不含换行；
+`.ruab` 镜像的入口名是 `<crate>::main`（crate 名取自源文件名）。
+
+体积（`opt-level=3` + thin LTO）：带前端 1198 KB / 仅镜像 437 KB。

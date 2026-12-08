@@ -49,6 +49,34 @@
 复述表（数组/字典）、VM 的 `array_method` / `dict_method`。漏了第一处就是
 "分析过了、编译说 `string` 没有方法 `count`"，而且错误点离真正原因很远。
 
+### 新 crate：`rua-wasm`（wasm32-unknown-unknown 能跑了）
+
+`doc/05` 里那句"wasm 有三处运行期障碍、16 处 `HashMap::new()` 启动即崩"是推测，
+被实测推翻了 —— 六个内核 crate `cargo check --target wasm32-unknown-unknown`
+零错误。真障碍只有两类**能力错配**，都不在内核：
+
+- `std::time` 编得过、`Instant::now()` 运行 panic → 关 `std-time`；
+- 文件系统编得过、运行时没有文件 → 源码走 `MemoryLoader`，生产走 `.ruab`。
+
+`crates/rua-wasm` 就是补这层胶水，五个导出：`rua_alloc` / `rua_run`（吃源码）/
+`rua_run_image`（吃镜像）/ `rua_out_ptr` / `rua_out_len`。node 里与原生 CLI
+逐条对拍（整数循环、递归、标准库、容器、多模块镜像、退出码、错误路径）全部一致。
+
+两种形态的体积（`opt-level=3` + thin LTO）：带前端 **1198 KB**，关掉 `source`
+feature 只剩镜像入口 **437 KB** —— 差的 761 KB 就是整个前端。生产该用后者。
+
+顺手抓到三件只有上 wasm 才会暴露的事：
+
+1. **`rua-analysis` 自己也在用 `Instant::now()`** 做分项计时（`parse_ns` /
+   `collect_ns` / `analyze_ns`），那是内核算不了 feature，于是改成 `Clock`：
+   非 wasm 真计时、wasm 上恒 0，按目标平台在**编译期**决定。加 feature 是最后
+   手段 —— `rua-std` 的 `io` 已经证明"关掉才编得过"的组合没人记得测。
+2. **`Vm::set_output` 的回调拿到的是一段、不含换行**，`println!` 那个 `\n` 只有
+   走 stdout 才补。8 处现有调用方都自己补了，但文档没写 —— 补上，否则下一个换
+   sink 的宿主必然让整段输出粘成一行。
+3. **镜像的入口名是 `<crate>::main`，crate 名取自源文件名**（`rua export demo.rua`
+   → `demo::main`），不能写死 `main::main`。
+
 ## 0.4.0 — 2026-12-08
 
 这一版是**映射模型收口**。宏系统从"把一个类型摊平给脚本看"变成两条完整通道：

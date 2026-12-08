@@ -1,0 +1,29 @@
+[package]
+name = "rua-wasm"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "wasm32-unknown-unknown 宿主：把一段 .rua 源码跑起来，输出走缓冲区"
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[features]
+# `source`：能直接吃 `.rua` 源码（分析 + 编译全带上）。开发、热改、脚本由
+# 用户当场输入的场景要它。
+#
+# 关掉就只剩 `rua_run_image`：吃 `rua export` 出来的 `.ruab` 镜像，整条前端
+# 没有入口，LTO 会把它删干净。这是**生产形态** —— 游戏里跑的是预先编好的
+# 脚本包，不需要在玩家机器上再编一遍。
+default = ["source"]
+source = []
+
+[dependencies]
+# 不走 `workspace = true`：那个继承不允许这里再用 `default-features = false`
+# 覆盖（Cargo 的限制）。所以写显式 path，只要 `rua` 不自带默认 feature。
+#
+# 关掉 `dynamic-module` / `std-time` / `thread`：前两个在
+# `wasm32-unknown-unknown` 上会**运行期 panic**（`std::time` 没有实现），
+# 线程在 wasm 单线程模型下用不上。`rua-std` 的 `math` / `string` 仍开着
+# —— 那两个只依赖 `&str` 与 `Vec`，wasm 上没有任何问题。
+rua = { path = "../rua", default-features = false }

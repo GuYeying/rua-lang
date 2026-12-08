@@ -481,6 +481,10 @@ impl Vm {
     ///
     /// 回调里拿不到 `&mut Vm`（那会和正在执行的帧撞借用）。要"边打印边读
     /// 状态"的场景不存在；真需要就先把文本收集起来，函数跑完再看。
+    ///
+    /// **回调收到的是"一段"，不含换行**：`println!` 那个换行是只有走 stdout
+    /// 时才加的。换 sink 的宿主得自己补，否则一次 `print` 的全部输出会粘成
+    /// 一行 —— `set_output(move |s| { buf.push_str(s); buf.push('\n'); })`。
     pub fn set_output<F>(&mut self, f: F)
     where
         F: FnMut(&str) + 'static,
@@ -561,6 +565,8 @@ impl Vm {
     /// worker 的 `print` 攒成文本，`join` 时由主线程按序补打 —— 直接在各线程
     /// 打会交错成无法阅读的一团（线程池 §5.3）。所以这里要给"替别人打一行"留个口子。
     pub fn emit_output(&mut self, s: &str) {
+        // 换行只在这一支加：`set_output` 的约定是"给你一段，换行你补"，
+        // 所以回调前后不能替它补 —— 补了两边就都不对称了。
         match self.out.as_mut() {
             Some(f) => f(s),
             None => println!("{s}"),

@@ -457,6 +457,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "rua-wasm"
+version = "0.4.0"
+dependencies = [
+ "rua",
+]
+
+[[package]]
 name = "rustc-hash"
 version = "2.1.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"

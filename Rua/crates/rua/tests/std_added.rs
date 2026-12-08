@@ -51,7 +51,7 @@ fn run_int(src: &str) -> i64 {
     }
 }
 
-fn run_text(src: &str, vm: &Vm, v: &Value) -> String {
+fn run_text(vm: &Vm, v: &Value) -> String {
     vm.host_text(v)
         .unwrap_or_else(|| panic!("期望 string，实际 {v:?}"))
         .to_string()
@@ -160,7 +160,7 @@ fn main() -> string {
 }
 "#,
     );
-    assert_eq!(run_text("", &vm, &v), "abc");
+    assert_eq!(run_text(&vm, &v), "abc");
 }
 
 #[test]
