@@ -166,3 +166,210 @@ impl RuaObj {
         Ok(idx)
     }
 }
+
+// ---------------------------------------------------------------------------
+// 标准容器的映射
+// ---------------------------------------------------------------------------
+
+// 这几个 impl 是"容器字段"的全部秘密：`#[rua::ty]` 生成的代码只有一句
+// `<字段类型 as RuaTy>::to_value`，所以一个 Rust 类型能不能进脚本，答案就在
+// "有没有这个 impl"。宏对字段位置的标量仍走直连（`Value::Int(x)`，少一次
+// 间接调用），这几个 impl 只为"标量被容器包起来"时用 —— `Vec<i64>` 要
+// `i64: RuaTy` 才成立，`Vec<Item>` 靠 `Item` 自己的 impl，递归自动铺开。
+
+impl RuaTy for i64 {
+    const NAME: &'static str = "int";
+
+    fn to_value(&self, _vm: &mut Vm) -> Result<Value, RuaError> {
+        Ok(Value::Int(*self))
+    }
+
+    fn from_value(_vm: &Vm, v: &Value) -> Result<Self, RuaError> {
+        match v {
+            Value::Int(i) => Ok(*i),
+            other => Err(RuaError::new(
+                ErrorKind::TypeMismatch,
+                format!("需要 int，拿到 {:?}", other.kind()),
+                Span::empty(),
+            )),
+        }
+    }
+}
+
+impl RuaTy for f64 {
+    const NAME: &'static str = "float";
+
+    fn to_value(&self, _vm: &mut Vm) -> Result<Value, RuaError> {
+        Ok(Value::Float(*self))
+    }
+
+    fn from_value(_vm: &Vm, v: &Value) -> Result<Self, RuaError> {
+        match v {
+            Value::Float(f) => Ok(*f),
+            other => Err(RuaError::new(
+                ErrorKind::TypeMismatch,
+                format!("需要 float，拿到 {:?}", other.kind()),
+                Span::empty(),
+            )),
+        }
+    }
+}
+
+impl RuaTy for bool {
+    const NAME: &'static str = "bool";
+
+    fn to_value(&self, _vm: &mut Vm) -> Result<Value, RuaError> {
+        Ok(Value::Bool(*self))
+    }
+
+    fn from_value(_vm: &Vm, v: &Value) -> Result<Self, RuaError> {
+        match v {
+            Value::Bool(b) => Ok(*b),
+            other => Err(RuaError::new(
+                ErrorKind::TypeMismatch,
+                format!("需要 bool，拿到 {:?}", other.kind()),
+                Span::empty(),
+            )),
+        }
+    }
+}
+
+impl RuaTy for String {
+    const NAME: &'static str = "string";
+
+    fn to_value(&self, vm: &mut Vm) -> Result<Value, RuaError> {
+        Ok(vm.host_string(self))
+    }
+
+    fn from_value(vm: &Vm, v: &Value) -> Result<Self, RuaError> {
+        vm.host_text(v).map(str::to_string).ok_or_else(|| {
+            RuaError::new(
+                ErrorKind::TypeMismatch,
+                format!("需要 string，拿到 {:?}", v.kind()),
+                Span::empty(),
+            )
+        })
+    }
+}
+
+/// `Option<T>` 落到 `Value::None` / 内层值。容器里带可空字段靠它
+/// （`Vec<Item?>` → `array<Item?>`）。
+impl<T: RuaTy> RuaTy for Option<T> {
+    /// 可空不进名字：脚本侧的可空位挂在使用处（`Item?`），不在类型名里。
+    const NAME: &'static str = "any";
+
+    fn to_value(&self, vm: &mut Vm) -> Result<Value, RuaError> {
+        match self {
+            Some(x) => x.to_value(vm),
+            None => Ok(Value::None),
+        }
+    }
+
+    fn from_value(vm: &Vm, v: &Value) -> Result<Self, RuaError> {
+        match v {
+            Value::None => Ok(None),
+            x => Ok(Some(T::from_value(vm, x)?)),
+        }
+    }
+}
+
+impl<T: RuaTy> RuaTy for Vec<T> {
+    /// 元素类型不进名字：脚本侧 `array<Point>` 与 `array<int>` 是同一个 `array`，
+    /// 元素类型由分析器的字段表守着（`declare_struct` 的类型串）。
+    const NAME: &'static str = "array";
+
+    fn to_value(&self, vm: &mut Vm) -> Result<Value, RuaError> {
+        let mut items = Vec::with_capacity(self.len());
+        for x in self {
+            items.push(x.to_value(vm)?);
+        }
+        Ok(vm.host_array(items))
+    }
+
+    fn from_value(vm: &Vm, v: &Value) -> Result<Self, RuaError> {
+        let items = vm.host_array_get(v).ok_or_else(|| {
+            RuaError::new(
+                ErrorKind::TypeMismatch,
+                format!("需要 array，拿到 {:?}", v.kind()),
+                Span::empty(),
+            )
+        })?;
+        let mut out = Vec::with_capacity(items.len());
+        for x in items {
+            out.push(T::from_value(vm, x)?);
+        }
+        Ok(out)
+    }
+}
+
+impl<T: RuaTy> RuaTy for std::collections::HashMap<String, T> {
+    /// 脚本 dict 的键只有 `string`，所以键类型写死在 impl 上 —— `HashMap<i64, _>`
+    /// 压根没有实现，编译期就过不去，不用等到运行期才发现键塞不进去。
+    const NAME: &'static str = "dict";
+
+    fn to_value(&self, vm: &mut Vm) -> Result<Value, RuaError> {
+        let mut entries = Vec::with_capacity(self.len());
+        for (k, v) in self {
+            entries.push((k.clone(), v.to_value(vm)?));
+        }
+        vm.host_dict(entries)
+    }
+
+    fn from_value(vm: &Vm, v: &Value) -> Result<Self, RuaError> {
+        let d = vm.host_dict_get(v).ok_or_else(|| {
+            RuaError::new(
+                ErrorKind::TypeMismatch,
+                format!("需要 dict，拿到 {:?}", v.kind()),
+                Span::empty(),
+            )
+        })?;
+        let mut out = std::collections::HashMap::with_capacity(d.len());
+        for (k, v) in d.iter() {
+            let key = vm.host_text(k).ok_or_else(|| {
+                RuaError::new(
+                    ErrorKind::TypeMismatch,
+                    "dict 的键不是 string".to_string(),
+                    Span::empty(),
+                )
+            })?;
+            out.insert(key.to_string(), T::from_value(vm, v)?);
+        }
+        Ok(out)
+    }
+}
+
+impl<T: RuaTy> RuaTy for std::collections::BTreeMap<String, T> {
+    /// 和 `HashMap` 同一套映射，只是脚本侧看不到顺序差 —— dict 的迭代顺序由
+    /// 脚本侧自己决定，回填时 `BTreeMap` 会重新排序。
+    const NAME: &'static str = "dict";
+
+    fn to_value(&self, vm: &mut Vm) -> Result<Value, RuaError> {
+        let mut entries = Vec::with_capacity(self.len());
+        for (k, v) in self {
+            entries.push((k.clone(), v.to_value(vm)?));
+        }
+        vm.host_dict(entries)
+    }
+
+    fn from_value(vm: &Vm, v: &Value) -> Result<Self, RuaError> {
+        let d = vm.host_dict_get(v).ok_or_else(|| {
+            RuaError::new(
+                ErrorKind::TypeMismatch,
+                format!("需要 dict，拿到 {:?}", v.kind()),
+                Span::empty(),
+            )
+        })?;
+        let mut out = std::collections::BTreeMap::new();
+        for (k, v) in d.iter() {
+            let key = vm.host_text(k).ok_or_else(|| {
+                RuaError::new(
+                    ErrorKind::TypeMismatch,
+                    "dict 的键不是 string".to_string(),
+                    Span::empty(),
+                )
+            })?;
+            out.insert(key.to_string(), T::from_value(vm, v)?);
+        }
+        Ok(out)
+    }
+}

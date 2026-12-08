@@ -306,6 +306,9 @@ fn unpack_expr(m: &Map, tr: &syn::Ident, mn: &syn::Ident) -> Ts {
                 }
                 Map::Value => quote!(v => Some(v.clone())),
                 Map::Ty(ty) => quote!(v => Some(self.unpack_of::<#ty>(v))),
+                Map::Seq(t, _) | Map::Dict(t, _) => {
+                    quote!(v => Some(self.unpack_of::<#t>(v)))
+                }
                 _ => quote!(v => panic!("trait 方法的嵌套 Option 暂不支持")),
             };
             quote!(match &__out {
@@ -326,6 +329,7 @@ fn unpack_expr(m: &Map, tr: &syn::Ident, mn: &syn::Ident) -> Ts {
                 }
                 Map::Value => quote!(v => v.clone()),
                 Map::Ty(ty) => quote!(v => self.unpack_of::<#ty>(v)),
+                Map::Seq(t, _) | Map::Dict(t, _) => quote!(v => self.unpack_of::<#t>(v)),
                 _ => quote!(v => panic!("trait 方法的嵌套 Result 暂不支持")),
             };
             quote!({
@@ -347,6 +351,7 @@ fn unpack_expr(m: &Map, tr: &syn::Ident, mn: &syn::Ident) -> Ts {
             })
         }
         Map::Ty(t) => quote!(self.unpack_of::<#t>(&__out)),
+        Map::Seq(t, _) | Map::Dict(t, _) => quote!(self.unpack_of::<#t>(&__out)),
     }
 }
 
@@ -1224,6 +1229,11 @@ enum Map {
     Res(Box<Map>),
     /// `#[rua::ty]` 导出的 Rust 类型：走 `RuaTy` 的 `to_value` / `from_value`。
     Ty(Type),
+    /// `Vec<T>`：脚本侧 `array<T>`。元素走 `RuaTy`，所以可以任意嵌套。
+    Seq(Type, Box<Map>),
+    /// `HashMap<String, V>` / `BTreeMap<String, V>`：脚本侧 `dict<string, V>`。
+    /// 键写死 `String` —— 脚本 dict 的键就是 string。
+    Dict(Type, Box<Map>),
 }
 
 fn map_ty(ty: &Type) -> syn::Result<Map> {
@@ -1259,6 +1269,24 @@ fn map_ty(ty: &Type) -> syn::Result<Map> {
                     &seg.arguments,
                     seg.span(),
                 )?)?))),
+                // 容器：元素类型要能进脚本，所以递归下去 —— `Vec<Vec<Point>>`
+                // 这种嵌套不用再写一行映射，`RuaTy` 自己会套娃。
+                "Vec" | "VecDeque" => Ok(Map::Seq(
+                    ty.clone(),
+                    Box::new(map_ty(first_generic(&seg.arguments, seg.span())?)?),
+                )),
+                "HashMap" | "BTreeMap" => {
+                    let (k, v) = two_generics(&seg.arguments, seg.span())?;
+                    // 脚本 dict 的键就是 `string`，键不是 `String` 就没有去处。
+                    // 这里明确报，比让 `RuaTy` 报个"没实现"更好定位。
+                    if !matches!(k, Type::Path(p) if p.path.is_ident("String")) {
+                        return Err(syn::Error::new(
+                            k.span(),
+                            "dict 的键只能是 `String`（脚本 dict 的键就是 string）",
+                        ));
+                    }
+                    Ok(Map::Dict(ty.clone(), Box::new(map_ty(v)?)))
+                }
                 // 脚本只有 i64 / f64，这几个是最容易手滑的。
                 "i8" | "i16" | "i32" | "u8" | "u16" | "u32" | "u64" | "isize" | "usize"
                 | "f32" => Err(syn::Error::new(
@@ -1287,6 +1315,21 @@ fn first_generic(args: &PathArguments, span: proc_macro2::Span) -> syn::Result<&
         .ok_or_else(|| syn::Error::new(span, "缺少类型参数"))
 }
 
+/// 取前两个类型参数：`HashMap<K, V>` → `(K, V)`。
+fn two_generics(args: &PathArguments, span: proc_macro2::Span) -> syn::Result<(&Type, &Type)> {
+    let PathArguments::AngleBracketed(ab) = args else {
+        return Err(syn::Error::new(span, "缺少类型参数"));
+    };
+    let mut it = ab.args.iter().filter_map(|a| match a {
+        GenericArgument::Type(t) => Some(t),
+        _ => None,
+    });
+    match (it.next(), it.next()) {
+        (Some(k), Some(v)) => Ok((k, v)),
+        _ => Err(syn::Error::new(span, "需要两个类型参数：键和值")),
+    }
+}
+
 fn rua_ty(m: &Map) -> String {
     match m {
         Map::Int => "int".into(),
@@ -1298,6 +1341,10 @@ fn rua_ty(m: &Map) -> String {
         // `Err` 一律转成 `string`（`E` 只要 `Display` 就够，不必是 `string`）。
         Map::Res(t) => format!("Result<{}, string>", rua_ty(t)),
         Map::Ty(t) => type_short(t),
+        // `Vec<T>` → `array<T>`：脚本侧的容器类型就这两个写法，元素类型带上
+        // 分析器才能推 `xs[0]` 的类型。
+        Map::Seq(_, t) => format!("array<{}>", rua_ty(t)),
+        Map::Dict(_, t) => format!("dict<string, {}>", rua_ty(t)),
     }
 }
 
@@ -1335,6 +1382,7 @@ fn pack_one(t: &Map, v: &syn::Ident) -> Ts {
         Map::OwnedStr => quote!(self.str_value(#v)),
         Map::Value => quote!(#v.clone()),
         Map::Ty(ty) => quote!(self.pack_of::<#ty>(#v)),
+        Map::Seq(t, _) | Map::Dict(t, _) => quote!(self.pack_of::<#t>(#v)),
         _ => quote!(panic!(
             "trait 方法的 `Option<T>` / `Result<T, _>` 内层只支持基础类型、`any` 和 `#[rua::ty]` 类型"
         )),
@@ -1373,6 +1421,7 @@ fn pack_arg(m: &Map, id: &syn::Ident) -> Ts {
             })
         }
         Map::Ty(t) => quote!(self.pack_of::<#t>(&#id)),
+        Map::Seq(t, _) | Map::Dict(t, _) => quote!(self.pack_of::<#t>(&#id)),
     }
 }
 
@@ -1399,6 +1448,13 @@ fn unpack_arg(
         return Ok(quote! { let #pmut #id = #at.clone(); });
     }
     if let Map::Ty(t) = m {
+        return Ok(quote! {
+            let #pmut #id: #t = <#t as ::rua::bridge::RuaTy>::from_value(vm, #at)?;
+        });
+    }
+    // 容器形参（`Vec<T>` / `HashMap<String, V>`）与 `Ty` 同一条路：
+    // `RuaTy` 的 impl 自己递归，宏这边不用按容器类型分情况。
+    if let Map::Seq(t, _) | Map::Dict(t, _) = m {
         return Ok(quote! {
             let #pmut #id: #t = <#t as ::rua::bridge::RuaTy>::from_value(vm, #at)?;
         });
@@ -1498,6 +1554,9 @@ fn pack_ret(m: &Map, v: &Ts) -> Ts {
         Map::Str | Map::OwnedStr => quote!(vm.host_string(&#v)),
         Map::Value => quote!(#v),
         Map::Ty(t) => quote!(<#t as ::rua::bridge::RuaTy>::to_value(&#v, vm)?),
+        Map::Seq(t, _) | Map::Dict(t, _) => {
+            quote!(<#t as ::rua::bridge::RuaTy>::to_value(&#v, vm)?)
+        }
         Map::Opt(t) => {
             let inner = pack_ret(t, &quote!(x));
             quote!(match #v { ::std::option::Option::Some(x) => #inner, ::std::option::Option::None => ::rua::Value::None })
@@ -2097,6 +2156,9 @@ fn pack_field(m: &Map, v: &Ts, ty: &Type) -> syn::Result<Ts> {
         Map::OwnedStr => quote!(vm.host_string(&#v)),
         Map::Value => quote!(#v.clone()),
         Map::Ty(t) => quote!(<#t as ::rua::bridge::RuaTy>::to_value(&#v, vm)?),
+        Map::Seq(t, _) | Map::Dict(t, _) => {
+            quote!(<#t as ::rua::bridge::RuaTy>::to_value(&#v, vm)?)
+        }
         Map::Str => {
             return Err(syn::Error::new(
                 ty.span(),
@@ -2168,6 +2230,9 @@ fn unpack_field(m: &Map, got: &Ts, tyname: &syn::Ident, ty: &Type) -> syn::Resul
             .to_string()),
         Map::Value => quote!(#got),
         Map::Ty(t) => quote!(<#t as ::rua::bridge::RuaTy>::from_value(vm, &#got)?),
+        Map::Seq(t, _) | Map::Dict(t, _) => {
+            quote!(<#t as ::rua::bridge::RuaTy>::from_value(vm, &#got)?)
+        }
         Map::Opt(t) => {
             let inner = unpack_field(t, &quote!(__v), tyname, ty)?;
             quote!(match #got {

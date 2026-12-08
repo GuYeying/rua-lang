@@ -3,7 +3,27 @@
 ## 未发布
 
 0.3.0 打 tag 之后补的三件 —— 前两件是 trait 那半边（正好是 0.3.0 自己列在缺口里的
-两条），第三件把 `#[rua::ty]` 那条缺口也补上了。
+两条），第三件把 `#[rua::ty]` 那两条都补上了：容器字段能映射了，脚本侧也不用再
+声明一份 `struct`。
+
+### 容器字段：`Vec` / `HashMap` / `BTreeMap`
+
+`#[rua::ty]` 的字段以前只能是标量、`String`、`Option`、`Result` 和别的
+`#[rua::ty]` 类型 —— `Vec<i64>` 直接撞 `E0277: Vec<i64>: RuaTy`。补上三组 impl：
+
+| Rust | 脚本 |
+|---|---|
+| `Vec<T>` / `VecDeque<T>` | `array<T>` |
+| `HashMap<String, V>` / `BTreeMap<String, V>` | `dict<string, V>` |
+| `Option<T>`（容器里也能用）、`i64` / `f64` / `bool` / `String` | 标量位递归 |
+
+递归自动成立：`Vec<Vec<Item>>`、`HashMap<String, Vec<Item>>` 不用额外写映射。
+键写死 `String`（脚本 dict 的键就是 string），`HashMap<i64, _>` 编译期就过不去。
+`Vm` 加了 `host_dict` / `host_dict_get`，与既有的 `host_array` / `host_array_get`
+对称。
+
+**`dyn` 仍然到不了这里**：`RuaTy: Sized`，trait object 不是 `Sized`，而且它要的是
+"身份"不是"字段表"。那是 `Kind::Host` 的地盘，值投影到此为止。
 
 ### 外部类型不用脚本再声明一份 `struct`
 

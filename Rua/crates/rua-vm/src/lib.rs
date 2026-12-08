@@ -567,6 +567,45 @@ impl Vm {
         }
     }
 
+    /// 宿主函数造字典。键只能是字符串（脚本 dict 的键就是 string）。
+    ///
+    /// 与 [`Self::host_array`] 对称：`HashMap` 这类容器要能进脚本，就得有一个
+    /// "把 Rust 的键值对塞进去"的口子。键先 intern 再进 dict，所以同一个键在
+    /// 脚本侧看到的就是同一个字符串。
+    pub fn host_dict(
+        &mut self,
+        entries: Vec<(String, Value)>,
+    ) -> Result<Value, RuaError> {
+        let mut d = Dict::new();
+        // 先 intern 完再借 `strings`：`Dict::insert` 要 `&Strings`，
+        // 中途不能再 `&mut self`。
+        let mut pairs: Vec<(GcRef, Value)> = Vec::with_capacity(entries.len());
+        for (k, v) in entries {
+            pairs.push((self.intern(&k), v));
+        }
+        {
+            let strs = Strings(&self.strings);
+            for (k, v) in pairs {
+                d.insert(&strs, Value::Str(k), v).map_err(|_| {
+                    RuaError::new(
+                        ErrorKind::TypeMismatch,
+                        "dict 的键只能是 string".to_string(),
+                        Span::empty(),
+                    )
+                })?;
+            }
+        }
+        Ok(Value::Dict(self.alloc_dict(d)))
+    }
+
+    /// 读字典。非 dict 返回 `None`。
+    pub fn host_dict_get(&self, v: &Value) -> Option<&Dict> {
+        match v {
+            Value::Dict(r) => self.dicts.get(*r),
+            _ => None,
+        }
+    }
+
     /// 已执行的指令数（诊断 / 基准用）。
     pub fn steps(&self) -> u64 {
         self.steps
