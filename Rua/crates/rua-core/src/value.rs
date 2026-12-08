@@ -61,6 +61,16 @@ pub enum Kind {
     // 编号 12-16 曾给 c_function / bytes / layout / c_ptr 用（ADR-069~076），已随 ctypes 一起移除。
     /// 带环境的匿名函数（ADR-082）。**类型面上是 `function`**，见 `Vm::is_of_type`。
     Closure = 12,
+    /// 宿主对象的句柄（`#[rua::handle]`）。载荷是一个 `GcRef`，指向 `Vm` 的
+    /// 宿主对象槽 —— 脚本侧看到的是"同一个东西"，不是一份拷贝。
+    ///
+    /// 这是 `#[rua::ty]`（值投影）的对偶：值投影适合数据记录，这个适合资源与
+    /// 身份（`File` / `TcpStream` / 任何不可 `Clone` 或带 `Drop` 的类型）。
+    ///
+    /// 编号 13 是 ctypes 删除后空出来的，**放在末尾**：前面每个 variant 的 tag
+    /// 都已写进 JIT / AOT 的机器码，动一个就换一次 ABI。这是**扩展**不是重排：
+    /// `Value` 仍是 16 字节，`tag@0` / `payload@8` 不变。
+    Host = 13,
 }
 
 impl Kind {
@@ -80,6 +90,7 @@ impl Kind {
             10 => Kind::Type,
             11 => Kind::Future,
             12 => Kind::Closure,
+            13 => Kind::Host,
             _ => return None,
         })
     }
@@ -88,7 +99,13 @@ impl Kind {
     pub const fn is_heap(self) -> bool {
         matches!(
             self,
-            Kind::Str | Kind::Array | Kind::Dict | Kind::Object | Kind::Future | Kind::Closure
+            Kind::Str
+                | Kind::Array
+                | Kind::Dict
+                | Kind::Object
+                | Kind::Future
+                | Kind::Closure
+                | Kind::Host
         )
     }
 }
@@ -123,6 +140,12 @@ pub enum Value {
     /// 编号 12 是 ctypes（ADR-069~076）删除后空出来的，**放在末尾**：前面
     /// 每个 variant 的 tag 都已写进 JIT / AOT 的机器码，动一个就换一次 ABI。
     Closure(GcRef),
+    /// 宿主对象句柄（`#[rua::handle]`）。载荷是 8 字节的 `GcRef`，所以
+    /// **布局一个字节都没变** —— 只是多了一个 tag 值，`size_of` 仍是 16。
+    ///
+    /// 语义上和前面几个 heap 变体的差别：它们指向 `Vm` 内部 arena，这个指向
+    /// `Vm::hosts` 里的宿主对象槽 —— 槽里是 `Rc<dyn Any>`，活多久由 GC 决定。
+    Host(GcRef),
 }
 
 impl Value {
@@ -149,6 +172,7 @@ impl Value {
             Value::Type(_) => Kind::Type,
             Value::Future(_) => Kind::Future,
             Value::Closure(_) => Kind::Closure,
+            Value::Host(_) => Kind::Host,
         }
     }
 
@@ -165,6 +189,7 @@ impl Value {
             | Value::Object(r)
             | Value::Future(r)
             | Value::Closure(r) => Some(*r),
+            Value::Host(r) => Some(*r),
             _ => None,
         }
     }
@@ -235,12 +260,37 @@ mod tests {
         assert_eq!(Kind::Int as u8, 2);
         assert_eq!(Kind::Type as u8, 10);
         assert_eq!(Kind::Future as u8, 11);
+        assert_eq!(Kind::Closure as u8, 12);
+        // 13 是 `Host`：加在末尾，前面每一个都不能动。
+        assert_eq!(Kind::Host as u8, 13);
+        assert_eq!(Kind::from_u8(13), Some(Kind::Host));
+    }
+
+    /// `Host` 只多了一个 tag 值，布局没动。
+    ///
+    /// 注意这里断的是 **12** 而不是 `Kind::Host as u8`（13）：`Value` 的 tag 是
+    /// variant 序号，`Kind` 是逻辑分类，两套编号从 `Str` 起就错位（`Value` 里
+    /// 没有 `Number` 这个 variant）。判定类型只能走 `Value::kind()`，不能拿
+    /// `Kind as u8` 直接和 tag 比。
+    #[test]
+    fn host_variant_keeps_the_layout() {
+        fn dump(v: Value) -> [u8; 16] {
+            // SAFETY: 同 `tag_at_0_payload_at_8`，按字节读。
+            unsafe { core::mem::transmute(v) }
+        }
+        let r = GcRef::new(42, 5);
+        let b = dump(Value::Host(r));
+        assert_eq!(b[Value::TAG_OFFSET], 12, "Host 是第 13 个 variant（0 起）");
+        assert_eq!(&b[Value::PAYLOAD_OFFSET..], &r.0.to_le_bytes());
+        assert_eq!(core::mem::size_of::<Value>(), 16);
+        assert_eq!(Value::Host(r).kind(), Kind::Host);
     }
 
     #[test]
     fn only_arena_kinds_are_heap() {
         assert!(Kind::Str.is_heap());
         assert!(!Kind::Float.is_heap());
+        assert!(Kind::Host.is_heap(), "宿主对象要跟着 GC 回收");
     }
 
     #[test]

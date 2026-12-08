@@ -1,0 +1,325 @@
+//! 句柄：`#[rua::handle]` 把 Rust 对象以**引用**交给脚本。
+//!
+//! 和 `#[rua::ty]` 的分工是一句话：**数据走值，身份走句柄**。`Counter` 有可变
+//! 状态、宿主手里也留着一份，脚本改的必须是那一个 —— 所以过边界时只递一个
+//! 8 字节的 `GcRef`，不拷字段。
+//!
+//! 这里测的都是"值投影做不到的事"：
+//! - 方法里 `&mut self` 真改到宿主那个对象（`Rc::strong_count` 证明没复制）
+//! - 脚本造不出句柄（对象在宿主那边，`Counter { … }` 没有意义）
+//! - 借不到时给明确错误，而不是 panic
+
+#![allow(dead_code)]
+
+use std::cell::RefCell;
+use std::rc::Rc;
+use std::sync::Arc;
+
+use rua::bridge::RuaHandle;
+use rua::core::MemoryLoader;
+use rua::{Compiler, ExternalSymbols, Value, Vm};
+
+/// 一个"身份"型对象：有可变状态，宿主也持有同一份。
+struct Counter {
+    n: i64,
+    label: String,
+}
+
+#[rua::handle]
+impl Counter {
+    /// `&mut self`：改的是宿主那个对象。
+    fn add(&mut self, d: i64) -> i64 {
+        self.n += d;
+        self.n
+    }
+
+    /// `&self`：只读。
+    fn get(&self) -> i64 {
+        self.n
+    }
+
+    /// 返回值不是 `Value`：`String` 走 `RuaTy`，和值投影一样。
+    fn tag(&self) -> String {
+        self.label.clone()
+    }
+}
+
+fn declare(ext: &mut ExternalSymbols) {
+    rua::std::declare(ext);
+    __rua_methods_Counter_declare(ext);
+    // 造一个句柄给脚本：宿主函数返回 `Counter`（句柄类型名）。
+    ext.declare_host_fn_full("new_counter", &[], Some("Counter"));
+}
+
+fn run(src: &str) -> (String, Rc<RefCell<Counter>>) {
+    let shared = Rc::new(RefCell::new(Counter {
+        n: 0,
+        label: "c".to_string(),
+    }));
+
+    let inner = MemoryLoader::new(vec![("main".to_string(), src.to_string())]);
+    let loader = rua::StdLoader::new(Box::new(inner));
+    let mut ext = ExternalSymbols::default();
+    declare(&mut ext);
+    let graph = rua::load_module_graph_with("main", &loader, &ext);
+    let diags: Vec<String> = graph
+        .modules
+        .iter()
+        .flat_map(|m| m.diagnostics.iter().map(|d| d.message.clone()))
+        .collect();
+    assert!(diags.is_empty(), "分析期不该报错：{}", diags.join("；"));
+
+    let mut cc = Compiler::new(Box::new(loader));
+    for h in rua::std::hosts() {
+        cc = cc.with_host(h.name, h.params.len());
+    }
+    cc = cc.with_host("new_counter", 0);
+    let unit = cc
+        .with_type_methods(__RUA_METHODS_COUNTER)
+        .with_externals(&ext)
+        .compile_graph(&graph)
+        .unwrap_or_else(|e| panic!("编译失败：{}", e.message));
+
+    let mut vm = Vm::new();
+    rua::std::install(&mut vm);
+    __rua_methods_Counter(&mut vm);
+    let give = Rc::clone(&shared);
+    vm.register("new_counter", move |vm: &mut Vm, _args: &[Value]| {
+        Ok(<Counter as RuaHandle>::share_rc(Rc::clone(&give), vm))
+    });
+    vm.attach_unit(Arc::clone(&unit));
+
+    let v = vm.call(&unit, "main::main").expect("运行时不该报错");
+    (vm.display_value(&v), shared)
+}
+
+/// 宿主交给脚本的那个对象就是脚本在改的那个 —— 中间没有拷贝。
+#[test]
+fn handle_method_mutates_the_host_object() {
+    let (out, shared) = run(
+        r#"
+fn main() -> int {
+    let c = new_counter();
+    c.add(5);
+    c.add(3);
+    c.get()
+}
+"#,
+    );
+    assert_eq!(out, "8");
+    // 宿主侧读到的是脚本改过的值 —— 这就是"同一个对象"的证据。
+    // 若过边界时做了值投影，宿主这份会还是 0。
+    assert_eq!(shared.borrow().n, 8);
+}
+
+/// `&self` 方法照读，返回的 `String` 照常走值映射。
+#[test]
+fn handle_read_only_method_returns_values() {
+    let (out, shared) = run(
+        r#"
+fn main() -> string {
+    let c = new_counter();
+    c.tag()
+}
+"#,
+    );
+    assert_eq!(out, "c");
+    assert_eq!(shared.borrow().n, 0);
+}
+
+/// 脚本造不出句柄：对象在 Rust 那边，字面量构造没有意义。
+#[test]
+fn script_cannot_construct_a_handle() {
+    let inner = MemoryLoader::new(vec![(
+        "main".to_string(),
+        r#"
+fn main() -> int {
+    let c = Counter { n: 1 };
+    0
+}
+"#
+        .to_string(),
+    )]);
+    let loader = rua::StdLoader::new(Box::new(inner));
+    let mut ext = ExternalSymbols::default();
+    declare(&mut ext);
+    let graph = rua::load_module_graph_with("main", &loader, &ext);
+    let diags: Vec<String> = graph
+        .modules
+        .iter()
+        .flat_map(|m| m.diagnostics.iter().map(|d| d.message.clone()))
+        .collect();
+    let all = diags.join("；");
+    assert!(
+        all.contains("Counter") || all.contains("句柄") || all.contains("构造"),
+        "该报错说清楚造不出来，实际：{all}（handle 已登记={}，diag 条数={}）",
+        ext.is_handle("Counter"),
+        diags.len()
+    );
+}
+
+/// 句柄类型能当参数标注 —— 宿主收句柄时按名字查类型。
+#[test]
+fn handle_type_is_a_usable_annotation() {
+    let (out, _shared) = run(
+        r#"
+fn main() -> int {
+    let c: Counter = new_counter();
+    c.add(1)
+}
+"#,
+    );
+    assert_eq!(out, "1");
+}
+
+/// 宿主正 `borrow_mut` 着的时候脚本再调方法：给一条明确错误，不是 panic。
+///
+/// 这就是 `try_borrow_mut` 而不是 `borrow_mut` 的原因 —— 同一个对象同时被借两次
+/// 是脚本能写出来的事（宿主回调、重入），崩掉整个进程是最坏的处理方式。
+#[test]
+fn borrowing_a_busy_handle_reports_clearly() {
+    let shared = Rc::new(RefCell::new(Counter {
+        n: 0,
+        label: "c".to_string(),
+    }));
+
+    let inner = MemoryLoader::new(vec![(
+        "main".to_string(),
+        r#"
+fn inner() -> int {
+    let c = new_counter();
+    c.add(1)
+}
+
+fn main() -> int {
+    probe()
+}
+"#
+        .to_string(),
+    )]);
+    let loader = rua::StdLoader::new(Box::new(inner));
+    let mut ext = ExternalSymbols::default();
+    declare(&mut ext);
+    ext.declare_host_fn_full("probe", &[], Some("int"));
+    let graph = rua::load_module_graph_with("main", &loader, &ext);
+    let diags: Vec<String> = graph
+        .modules
+        .iter()
+        .flat_map(|m| m.diagnostics.iter().map(|d| d.message.clone()))
+        .collect();
+    assert!(diags.is_empty(), "分析期不该报错：{}", diags.join("；"));
+
+    let mut cc = Compiler::new(Box::new(loader));
+    for h in rua::std::hosts() {
+        cc = cc.with_host(h.name, h.params.len());
+    }
+    cc = cc.with_host("new_counter", 0).with_host("probe", 0);
+    let unit = cc
+        .with_type_methods(__RUA_METHODS_COUNTER)
+        .with_externals(&ext)
+        .compile_graph(&graph)
+        .unwrap_or_else(|e| panic!("编译失败：{}", e.message));
+
+    let mut vm = Vm::new();
+    rua::std::install(&mut vm);
+    __rua_methods_Counter(&mut vm);
+    let give = Rc::clone(&shared);
+    vm.register("new_counter", move |vm: &mut Vm, _args: &[Value]| {
+        Ok(<Counter as RuaHandle>::share_rc(Rc::clone(&give), vm))
+    });
+    // `probe` 先把对象借走，再让脚本去改它 —— 那句 `add` 必须失败而不是崩。
+    let busy = Rc::clone(&shared);
+    let u = Arc::clone(&unit);
+    vm.register("probe", move |vm: &mut Vm, _args: &[Value]| {
+        let _guard = busy.borrow_mut();
+        vm.call(&u, "main::inner")
+    });
+    vm.attach_unit(Arc::clone(&unit));
+
+    let err = vm.call(&unit, "main::main").unwrap_err();
+    assert!(
+        err.message.contains("正在被使用"),
+        "该说清楚是被借走了，实际：{}",
+        err.message
+    );
+}
+
+// ---------------------------------------------------------------------------
+// 同一个 Rust 类型，两种导法：脚本名不同，所以脚本里看得见区别。
+// ---------------------------------------------------------------------------
+
+/// `val::Gauge` 是**值**：脚本拿到一份拷下来的字段。
+#[rua::ty(module = "val")]
+struct Gauge {
+    v: i64,
+}
+
+/// `hnd::Gauge` 是**句柄**：脚本拿到同一个对象。
+///
+/// 同一个 Rust 类型既能拷也能递，这件事本身不矛盾 —— 矛盾的是"同一个脚本名下
+/// 有时拷有时递"，那脚本侧看不出来。所以规则是：两种导法必须用两个脚本名
+/// （两个 `module` 前缀是最省事的做法），同名直接编译失败。
+#[rua::handle(module = "hnd")]
+impl Gauge {
+    fn bump(&mut self) -> i64 {
+        self.v += 1;
+        self.v
+    }
+}
+
+#[test]
+fn one_rust_type_can_be_both_value_and_handle() {
+    let shared = Rc::new(RefCell::new(Gauge { v: 0 }));
+
+    let inner = MemoryLoader::new(vec![(
+        "main".to_string(),
+        r#"
+fn main() -> int {
+    let snap = val::Gauge { v: 7 };
+    let live = new_gauge();
+    live.bump();
+    live.bump();
+    snap.v + live.bump()
+}
+"#
+        .to_string(),
+    )]);
+    let loader = rua::StdLoader::new(Box::new(inner));
+    let mut ext = ExternalSymbols::default();
+    rua::std::declare(&mut ext);
+    __rua_ty_Gauge(&mut ext);
+    __rua_methods_Gauge_declare(&mut ext);
+    ext.declare_host_fn_full("new_gauge", &[], Some("hnd::Gauge"));
+    let graph = rua::load_module_graph_with("main", &loader, &ext);
+    let diags: Vec<String> = graph
+        .modules
+        .iter()
+        .flat_map(|m| m.diagnostics.iter().map(|d| d.message.clone()))
+        .collect();
+    assert!(diags.is_empty(), "分析期不该报错：{}", diags.join("；"));
+
+    let mut cc = Compiler::new(Box::new(loader));
+    for h in rua::std::hosts() {
+        cc = cc.with_host(h.name, h.params.len());
+    }
+    cc = cc.with_host("new_gauge", 0);
+    let unit = cc
+        .with_type_methods(__RUA_METHODS_GAUGE)
+        .with_externals(&ext)
+        .compile_graph(&graph)
+        .unwrap_or_else(|e| panic!("编译失败：{}", e.message));
+
+    let mut vm = Vm::new();
+    rua::std::install(&mut vm);
+    __rua_methods_Gauge(&mut vm);
+    let give = Rc::clone(&shared);
+    vm.register("new_gauge", move |vm: &mut Vm, _args: &[Value]| {
+        Ok(<Gauge as RuaHandle>::share_rc(Rc::clone(&give), vm))
+    });
+    vm.attach_unit(Arc::clone(&unit));
+
+    let v = vm.call(&unit, "main::main").expect("运行时不该报错");
+    assert_eq!(vm.display_value(&v), "10");
+    // 值那一半是快照（改不到宿主），句柄那一半改的就是这一个。
+    assert_eq!(shared.borrow().v, 3);
+}

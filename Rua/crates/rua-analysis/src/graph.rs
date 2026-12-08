@@ -1200,6 +1200,9 @@ fn merge(from: &ExternalSymbols, into: &mut ExternalSymbols) {
     for (name, sig) in &from.fns {
         into.fns.entry(name.clone()).or_insert_with(|| sig.clone());
     }
+    // 宿主导出的句柄类型同样是"全局能力"：漏了这一句，`ExternalSymbols` 里
+    // 明明登记了 `File`，分析期却当它是未知名字。
+    into.handles.extend(from.handles.iter().cloned());
     for (name, info) in &from.enums {
         into.enums
             .entry(name.clone())

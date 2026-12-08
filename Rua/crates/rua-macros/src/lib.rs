@@ -820,6 +820,27 @@ fn script_type_name(prefix: Option<&str>, rust_name: &str) -> String {
     }
 }
 
+/// 脚本名占位常量的标识符（`demo::File` → `__RUA_SCRIPT_TYPE_DEMO_FILE`）。
+///
+/// `#[rua::ty]` 与 `#[rua::handle]` 都往同一个 Rust 作用域里放一个这种常量：
+/// 脚本名相同时 rustc 直接报"重复定义"（E0428），这是"一个类型可以按值、按句柄
+/// 各导一份，但脚本名必须不同"这条规则唯一能落在编译期的位置 —— proc macro
+/// 之间互相看不见，只能靠共用一个名字空间来撞。
+fn claim_ident(script_ty: &str) -> syn::Ident {
+    let mut out = String::from("__RUA_SCRIPT_TYPE");
+    let mut sep = true;
+    for c in script_ty.chars() {
+        if c.is_ascii_alphanumeric() {
+            out.push(c.to_ascii_uppercase());
+            sep = false;
+        } else if !sep {
+            out.push('_');
+            sep = true;
+        }
+    }
+    format_ident!("{}", out)
+}
+
 
 fn func_opt(attrs: &[syn::Attribute], key: &str) -> Option<String> {
     let attr = attrs
@@ -1794,6 +1815,7 @@ fn expand_ty_enum(e: &syn::ItemEnum, module: Option<&str>) -> syn::Result<Ts> {
 fn expand_ty(s: &syn::ItemStruct, module: Option<&str>) -> syn::Result<Ts> {
     let name = &s.ident;
     let script_name = script_type_name(module, &name.to_string());
+    let claim = claim_ident(&script_name);
     let reg_name = format_ident!("__rua_ty_{}", name);
     let syn::Fields::Named(named) = &s.fields else {
         return Err(syn::Error::new(
@@ -1827,6 +1849,16 @@ fn expand_ty(s: &syn::ItemStruct, module: Option<&str>) -> syn::Result<Ts> {
 
     Ok(quote! {
         #s
+
+        /// 脚本名占位：同一个脚本名只能有一个来源。
+        ///
+        /// `#[rua::handle]` 会生成**同名**常量，两者同时标上就是 `E0428`
+        /// （rustc 报"重复定义"）。这是"一类型可两导，但脚本名必须不同"
+        /// 这条规则唯一能落到编译期的检查点 —— 宏之间看不见彼此，
+        /// 只能靠往同一个名字空间里放标记。
+        #[doc(hidden)]
+        #[allow(non_upper_case_globals)]
+        const #claim: () = ();
 
         /// 把 struct 的形状交给分析器：脚本里 `p.x` 的类型推导靠这张表。
         #[doc(hidden)]
@@ -1888,6 +1920,50 @@ pub fn impls(attr: TokenStream, item: TokenStream) -> TokenStream {
     }
 }
 
+/// `#[rua::handle] impl File { … }`：把 Rust 对象以**引用**形式交给脚本。
+///
+/// 和 `#[rua::impls]` 的唯一差别是 `self` 怎么来：那边从脚本对象拷一份，这边
+/// 借的是宿主那个真对象（`Rc<RefCell<T>>`）。方法签名、参数、返回值全一样。
+///
+/// 标在 `impl` 上而不是 `struct` 上：没有 `impl` 的句柄在脚本里什么也做不了
+/// （不能构造、不能调方法），那一层没有存在的意义。
+///
+/// `struct` 自己不用改，也不需要 `#[rua::ty]` —— 句柄不摊字段，脚本侧看到的是
+/// 一个 `<File#3>` 这样的引用。
+#[proc_macro_attribute]
+pub fn handle(attr: TokenStream, item: TokenStream) -> TokenStream {
+    let imp = syn::parse_macro_input!(item as syn::ItemImpl);
+    let module = match parse_module_opt(attr, "`#[rua::handle]`") {
+        Ok(m) => m,
+        Err(e) => return e.into_compile_error().into(),
+    };
+    if imp.trait_.is_some() {
+        return syn::Error::new(
+            imp.span(),
+            "`#[rua::handle]` 只标固有 impl；trait impl 请配合 `#[rua::interface]` 使用",
+        )
+        .to_compile_error()
+        .into();
+    }
+    match expand_impls_as(&imp, module.as_deref(), SelfMode::Handle) {
+        Ok(ts) => ts.into(),
+        Err(e) => e.to_compile_error().into(),
+    }
+}
+
+/// `impl` 块里 `self` 从哪来：值投影（`RuaTy`）还是句柄（`RuaHandle`）。
+///
+/// 两者的差别只在这一处 —— 方法签名、参数拆包、返回装箱全一样。分开是因为
+/// 语义完全不同：`RuaTy` 拷一份进来（方法里改了不回写），`RuaHandle` 借的是
+/// 宿主那个真对象（改了就是改了）。
+#[derive(Clone, Copy, PartialEq)]
+enum SelfMode {
+    /// `#[rua::impls]`：`self` 从脚本对象拷一份。
+    Value,
+    /// `#[rua::handle]`：`self` 是宿主对象，按 `RefCell` 借。
+    Handle,
+}
+
 /// 作用在固有 `impl` 块上，把每个方法挂成脚本侧的 `Point.norm`。
 ///
 /// 类型从 `impl` 的 self type 推出来，不用手写字符串 —— 这是它和
@@ -1896,6 +1972,16 @@ pub fn impls(attr: TokenStream, item: TokenStream) -> TokenStream {
 /// **值语义**：`self` 从脚本对象拷一份进去（`RuaTy::from_value`），
 /// 方法里改字段不回写脚本对象。要改脚本对象请走 `#[rua::interface]`。
 fn expand_impls(imp: &syn::ItemImpl, module: Option<&str>) -> syn::Result<Ts> {
+    expand_impls_as(imp, module, SelfMode::Value)
+}
+
+/// 两者的共同实现。`mode` 只影响 `self` 怎么绑，其余完全一样 —— 所以
+/// `#[rua::handle]` 不用另抄一份 400 行的生成器。
+fn expand_impls_as(
+    imp: &syn::ItemImpl,
+    module: Option<&str>,
+    mode: SelfMode,
+) -> syn::Result<Ts> {
     if !imp.generics.params.is_empty() {
         return Err(syn::Error::new(
             imp.generics.span(),
@@ -1917,6 +2003,28 @@ fn expand_impls(imp: &syn::ItemImpl, module: Option<&str>) -> syn::Result<Ts> {
     let ty_name = ty_ident.to_string();
     let script_ty = script_type_name(module, &ty_name);
     let ty_ty = &*imp.self_ty;
+
+    // 句柄：多一份 `RuaHandle` 实现，并在分析器里登记"这是个句柄类型"
+    // （不是 struct —— 脚本不能 `File { … }` 造一个出来）。
+    let claim = claim_ident(&script_ty);
+    let (handle_impl, handle_declare) = if mode == SelfMode::Handle {
+        (
+            quote! {
+                /// 脚本名占位，与 `#[rua::ty]` 生成的是同一个名字 ——
+                /// 两者撞上就是编译期的"重复定义"，见 `#[rua::ty]` 那处注释。
+                #[doc(hidden)]
+                #[allow(non_upper_case_globals)]
+                const #claim: () = ();
+
+                impl ::rua::bridge::RuaHandle for #ty_ty {
+                    const NAME: &'static str = #script_ty;
+                }
+            },
+            quote!(ext.declare_handle(#script_ty);),
+        )
+    } else {
+        (quote!(), quote!())
+    };
 
     // `impl Codec for Point` 也要能导出方法：Rust 侧已经写了一份实现，没必要再
     // 抄一遍固有 `impl`。方法挂到的还是 `Point`（脚本侧 `p.encode()`），trait 名
@@ -1990,15 +2098,47 @@ fn expand_impls(imp: &syn::ItemImpl, module: Option<&str>) -> syn::Result<Ts> {
                 "trait impl 里的方法必须有 `self`；要导出关联函数请用固有 `impl` 或 `#[rua::func]`",
             ));
         }
-        let bind = if recv.is_none() {
-            quote!()
-        } else if by_mut {
-            quote!(let mut __self_ = <#ty_ty as ::rua::bridge::RuaTy>::from_value(vm, &args[0])?;)
-        } else {
-            quote!(let __self_ = <#ty_ty as ::rua::bridge::RuaTy>::from_value(vm, &args[0])?;)
+        let bind = match (mode, recv) {
+            (_, None) => quote!(),
+            // 句柄：`self` 是宿主对象，借来用，不拷。`try_borrow_mut` 而不是
+            // `borrow_mut` —— 脚本在方法里回调同一个对象时，这里会拿到一条
+            // 明确的错误，而不是 panic。
+            (SelfMode::Handle, Some(r)) => {
+                if r.reference.is_none() {
+                    return Err(syn::Error::new(
+                        r.span(),
+                        "句柄类型的方法必须写 `&self` 或 `&mut self`：按值取走会掉出宿主对象",
+                    ));
+                }
+                let borrow = if by_mut {
+                    quote!(__h.try_borrow_mut())
+                } else {
+                    quote!(__h.try_borrow())
+                };
+                let what = if by_mut { "可写借用" } else { "借用" };
+                let m = quote! {
+                    let __h =
+                        <#ty_ty as ::rua::bridge::RuaHandle>::from_handle(vm, &args[0])?;
+                    let mut __self_ = #borrow.map_err(|_| ::rua::RuaError::new(
+                        ::rua::ErrorKind::HostError,
+                        ::std::format!("`{}` 正在被使用，拿不到{}", #script_ty, #what),
+                        ::rua::Span::empty(),
+                    ))?;
+                };
+                m
+            }
+            (SelfMode::Value, Some(_)) if by_mut => {
+                quote!(let mut __self_ = <#ty_ty as ::rua::bridge::RuaTy>::from_value(vm, &args[0])?;)
+            }
+            (SelfMode::Value, Some(_)) => {
+                quote!(let __self_ = <#ty_ty as ::rua::bridge::RuaTy>::from_value(vm, &args[0])?;)
+            }
         };
         let give_self = match recv {
             None => quote!(),
+            // 句柄按值取走要 `Clone`，那语义上又变回"拷一份"了 —— 拒绝。
+            Some(_) if mode == SelfMode::Handle && by_mut => quote!(&mut *__self_),
+            Some(_) if mode == SelfMode::Handle => quote!(&*__self_),
             Some(r) if r.reference.is_none() => quote!(__self_),
             Some(_) if by_mut => quote!(&mut __self_),
             Some(_) => quote!(&__self_),
@@ -2114,6 +2254,8 @@ fn expand_impls(imp: &syn::ItemImpl, module: Option<&str>) -> syn::Result<Ts> {
     Ok(quote! {
         #imp
 
+        #handle_impl
+
         #(#wrappers)*
 
         /// 挂上类型方法：脚本里 `p.norm()` 走的就是这里。
@@ -2127,6 +2269,7 @@ fn expand_impls(imp: &syn::ItemImpl, module: Option<&str>) -> syn::Result<Ts> {
         #[doc(hidden)]
         #[allow(non_snake_case)]
         pub fn #declare(ext: &mut ::rua::ExternalSymbols) {
+            #handle_declare
             #(#declares)*
         }
 

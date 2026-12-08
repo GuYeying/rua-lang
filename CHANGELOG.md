@@ -2,9 +2,10 @@
 
 ## 未发布
 
-0.3.0 打 tag 之后补的三件 —— 前两件是 trait 那半边（正好是 0.3.0 自己列在缺口里的
+0.3.0 打 tag 之后补的四件 —— 前两件是 trait 那半边（正好是 0.3.0 自己列在缺口里的
 两条），第三件把 `#[rua::ty]` 那两条都补上了：容器字段能映射了，脚本侧也不用再
-声明一份 `struct`。
+声明一份 `struct`。第四件是映射模型的另一半：值投影之外补上引用语义，
+`File` / `TcpStream` 这类"身份"终于能交给脚本了。
 
 ### 容器字段：`Vec` / `HashMap` / `BTreeMap`
 
@@ -71,6 +72,35 @@ impl（两份实现迟早对不上）。脚本侧还是 `e.encode("x")`；调用
 
 同一类型可以既有固有 impl 又有 trait impl：注册函数、安装函数、清单都带 trait
 后缀（`__RUA_METHODS_ENC_CODEC`），不会撞。
+
+### 引用语义：`#[rua::handle]` 与 `Kind::Host`
+
+值投影到此为止的那一半补上了：有 `Drop`、不可 `Clone`、本来就不该摊开的东西
+（文件、连接、锁），现在能按**引用**交给脚本。
+
+- `Value` 加一个 `Host(GcRef)` 变体，`Kind::Host`（逻辑编号 13，占用 ctypes 删除后
+  空出来的位置）。布局没动：还是 16 字节，tag 在 0、载荷在 8 —— 这是 ABI 扩展，
+  不是重排。`Value` 的 tag 是变体序号、`Kind` 是逻辑分类，两套编号从 `Str` 起就
+  错位（`Host` 的 tag 是 12、`Kind` 是 13），判类型只能走 `Value::kind()`。
+- `Vm` 加 `host_slots: Arena<HostSlot>`，`host_object` / `host_ref::<T>` /
+  `host_any` / `host_name` 四个入口；GC 把 `Value::Host` 当**叶子**（无出边），
+  槽被清掉时 `Rc` 计数减一 —— 宿主留着那份就不会析构。
+- `RuaHandle` trait：`NAME`、`into_handle` / `share` / `share_rc`（交出去）、
+  `from_handle`（取回同一个 `Rc<RefCell<T>>`）。对象用 `RefCell` 包，`&mut self`
+  的方法才能真改到它。
+- `#[rua::handle]` 标在**固有 impl** 上：`self` 从宿主槽里借（`try_borrow_mut`；
+  `self` 按值取走编译期拒收），参数与返回值和 `#[rua::impls]` 完全一样。
+  生成 `__rua_methods_<T>` 那套同名符号，宿主照旧 `install` + `with_type_methods` +
+  `declare`。
+- 分析器：`ExternalSymbols::handles` + `declare_handle`，句柄因此能当类型名写；
+  但 `Counter { … }` 字面量构造会报「是宿主句柄，脚本造不出来」。
+  动态分派也认句柄（`method_host_on_object` 用槽里的名字查 `type_methods`）。
+- 一个 Rust 类型可以同时按值（`#[rua::ty(module = "val")]`）和按句柄
+  （`#[rua::handle(module = "hnd")]`）导出，但**脚本名必须不同**。同名由 rustc 报
+  `E0428`：两个宏往同一个作用域里放 `__RUA_SCRIPT_TYPE_<名字>` 常量。同名时拷时递
+  脚本侧看不出来，是最难查的一类 bug，所以这条不留运行期余地。
+- 句柄不能跨线程：`wire_of` 遇到 `Value::Host` 报「代表同一个实体，不能复制到
+  另一个线程」。
 
 ### 顺带
 

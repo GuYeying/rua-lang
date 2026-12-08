@@ -36,6 +36,64 @@ pub trait RuaTy: Sized {
     fn from_value(vm: &Vm, v: &Value) -> Result<Self, RuaError>;
 }
 
+/// 宿主对象 ↔ 脚本句柄的双向桥（`#[rua::handle]` 生成实现）。
+///
+/// **是引用语义，不是值**：`into_handle` 把一个 Rust 对象放进 `Vm` 的宿主槽，
+/// 脚本侧拿到的是指向它的 `GcRef`；`from_handle` 取回的是**同一个**对象的
+/// `Rc<RefCell<T>>`，不是拷贝。这正是它和 [`RuaTy`] 的分工：
+///
+/// | | `RuaTy`（`#[rua::ty]`） | `RuaHandle`（`#[rua::handle]`） |
+/// |---|---|---|
+/// | 语义 | 值 | 引用 |
+/// | 过边界 | 拷字段 | 递一个 8 字节 `GcRef` |
+/// | 脚本侧大小 | 字段数 × 16 | 恒 16 |
+/// | 适合 | 数据记录 | 文件、连接、锁、任何带 `Drop` 的 |
+///
+/// 脚本侧 `Value::Host(GcRef)` 是 16 字节常量 —— 不管 Rust 对象多大，句柄
+/// 就是这个开销，这也是它比值投影省的地方。
+///
+/// `RefCell` 是因为 `&mut self` 的方法要真的改到那个对象上。代价是同一个对象
+/// 不能被同时借两次：脚本在方法里回调同一个对象会拿到一条明确错误，
+/// 而不是未定义行为（`try_borrow_mut`，不是 `borrow_mut`）。
+pub trait RuaHandle: Sized + 'static {
+    /// 脚本侧类型名。解析器认这个名字，`print` 与报错也用它。
+    const NAME: &'static str;
+
+    /// 把 Rust 对象交给脚本，房里新建一个 `Rc`（适合"交出去就不要了"）。
+    fn into_handle(self, vm: &mut Vm) -> Value {
+        Self::share(RefCell::new(self), vm)
+    }
+
+    /// 交出一个**已经存在**的对象：宿主手里那份 `Rc` 与脚本拿到的是同一个。
+    ///
+    /// 这是句柄的本义 —— `Rc` 计数加一，不是复制对象。宿主保留自己那份，
+    /// 之后随时能读到脚本改过的值。
+    fn share(this: RefCell<Self>, vm: &mut Vm) -> Value {
+        Self::share_rc(std::rc::Rc::new(this), vm)
+    }
+
+    /// 同上，但直接给 `Rc`。
+    fn share_rc(this: std::rc::Rc<RefCell<Self>>, vm: &mut Vm) -> Value {
+        vm.host_object(this, Self::NAME)
+    }
+
+    /// 从脚本句柄取回那个对象（同一个，不是拷贝）。
+    fn from_handle(vm: &Vm, v: &Value) -> Result<std::rc::Rc<RefCell<Self>>, RuaError> {
+        vm.host_ref::<RefCell<Self>>(v).ok_or_else(|| {
+            // 分清两种失败：压根不是句柄，还是句柄但类型不对。
+            let got = match vm.host_name(v) {
+                Some(n) => n.to_string(),
+                None => format!("{:?}", v.kind()),
+            };
+            RuaError::new(
+                ErrorKind::TypeMismatch,
+                format!("需要 `{}` 句柄，拿到 `{got}`", Self::NAME),
+                Span::empty(),
+            )
+        })
+    }
+}
+
 /// 一个脚本对象，包成 Rust 侧可调用的形状。
 pub struct RuaObj {
     obj: Value,

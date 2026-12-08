@@ -341,6 +341,9 @@ fn ty_of_kind(k: rua_core::Kind) -> Option<rua_analysis::Ty> {
         Kind::Type => Ty::Type,
         // `Future` 是运行期才定内层的东西，不猜（ADR-067）。
         Kind::Future => return None,
+        // `Host` 也是：静态类型是 `#[rua::handle]` 的那个脚本名，而这里只拿到
+        // "是个句柄"，具体是哪个宿主类型要回查 `ExternalSymbols`。
+        Kind::Host => return None,
     })
 }
 

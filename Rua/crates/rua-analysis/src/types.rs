@@ -652,6 +652,9 @@ pub fn is_type_defined_in(
         || known.structs.contains(full)
         || known.enums.contains(full)
         || known.traits.contains(full)
+        // 句柄也算"这个模块里有的类型"：`File` 不能被限定成 `main::File`，
+        // 否则 `type_methods` 的键（裸名）就对不上了。
+        || known.handles.contains(short_name(full))
 }
 
 struct Infer<'a> {
@@ -683,6 +686,13 @@ struct Infer<'a> {
 impl<'a> Infer<'a> {
     fn error(&mut self, msg: impl Into<String>, span: Span) {
         self.diags.push(Diagnostic::error(msg, span));
+    }
+
+    /// 这个名字是不是宿主导出的句柄类型（`#[rua::handle]`）。
+    ///
+    /// 句柄能当类型名写，但不能字面量构造 —— 对象在 Rust 那边。
+    fn is_handle(&self, name: &str) -> bool {
+        self.known.handles.contains(short_name(name))
     }
 
     /// 解析标注位置上的类型引用：先查名字是否存在，再展开别名。
@@ -2134,6 +2144,19 @@ impl FnScope<'_, '_> {
                                 f.span,
                             ),
                         }
+                    }
+                } else if self.owner.is_handle(&shown) {
+                    // 句柄：对象在 Rust 那边，脚本手里只有一个引用 ——
+                    // 字面量构造出来的是个"没有实体"的空壳，不能放行。
+                    self.owner.error(
+                        format!(
+                            "`{shown}` 是宿主句柄，脚本造不出来：它由宿主对象支撑，\
+                             只能用宿主给的函数拿到（比如返回 `{shown}` 的那个）"
+                        ),
+                        e.span,
+                    );
+                    for f in fields {
+                        self.expr(&f.value);
                     }
                 } else {
                     for f in fields {

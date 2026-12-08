@@ -80,6 +80,11 @@ pub struct KnownTypes {
     pub enums: HashSet<String>,
     pub traits: HashSet<String>,
     pub aliases: HashSet<String>,
+    /// 宿主导出的句柄类型（`#[rua::handle]`）。
+    ///
+    /// 能当类型名写，但**不是** `struct`：`is_struct` 不认它，所以脚本
+    /// `File { … }` 构造不了 —— 对象在宿主那边，脚本只能收一个用。
+    pub handles: HashSet<String>,
     /// 可能是类型、但本层无法确认身份的名字。
     ///
     /// `use` 引入的一切、外部模块导出的全部名字、prelude 都在这里。判定它们的
@@ -105,6 +110,7 @@ impl KnownTypes {
             || self.enums.contains(s)
             || self.traits.contains(s)
             || self.aliases.contains(s)
+            || self.handles.contains(s)
             || self.opaque.contains(s)
             || is_builtin_type(s)
             || builtin_trait(s).is_some()
@@ -143,6 +149,9 @@ fn known_types(symbols: &Symbols, external: &ExternalSymbols) -> KnownTypes {
     }
     for n in external.structs.keys() {
         k.opaque.insert(short_name(n).to_string());
+    }
+    for n in &external.handles {
+        k.handles.insert(short_name(n).to_string());
     }
     for n in external.traits.keys() {
         k.opaque.insert(short_name(n).to_string());
@@ -493,6 +502,13 @@ pub struct ExternalSymbols {
     /// `p.tag()` 里 `p` 来自别的模块时，`symbols.impls` 是本模块的，查不到，
     /// 返回类型就成了"未知"。
     pub methods: HashMap<String, MethodSig>,
+    /// 宿主导出的**句柄**类型（`#[rua::handle]`）：`File` / `Conn` 这些。
+    ///
+    /// 和 `structs` 分开，因为脚本侧对它们的用法完全不同：
+    /// - 不能字面量构造（`File { … }` 没有意义，字段根本不在脚本侧）
+    /// - 类型名认得，能当参数 / 返回值标注
+    /// - 方法走宿主挂的（`declare_builtin_method`），不查 descriptor
+    pub handles: HashSet<String>,
     /// 内建类型上的方法签名，键是 `(类型名, 方法名)`（`("string", "split")`）。
     ///
     /// `string` 没有 `impl` 也没有 descriptor，`"a,b".split(",")` 的类型推导
@@ -908,6 +924,23 @@ impl ExternalSymbols {
             .collect();
         self.fields.insert(name.to_string(), parsed);
         self.prelude.insert(name.to_string());
+    }
+
+    /// 宿主导出**句柄**类型（`#[rua::handle]`）。
+    ///
+    /// 只登记名字：脚本侧认得它（能当参数 / 返回值标注），但**造不出来** ——
+    /// 对象在 Rust 那边，脚本手里只有一个引用。所以这里不写 `structs`
+    /// （那会被当成"有字段表、可字面量构造"），单独进 `handles`。
+    #[track_caller]
+    pub fn declare_handle(&mut self, name: &str) {
+        self.claim(name, "handle");
+        self.handles.insert(name.to_string());
+        self.prelude.insert(name.to_string());
+    }
+
+    /// 这个名字是不是宿主导出的句柄类型。
+    pub fn is_handle(&self, name: &str) -> bool {
+        self.handles.contains(name)
     }
 
     /// 宿主导出 enum 的形状。
@@ -1984,7 +2017,12 @@ impl Analyzer<'_> {
         self.external_visible(name)
             && self
                 .external_name(short, name)
-                .is_some_and(|orig| self.external.structs.contains_key(&orig))
+                .is_some_and(|orig| {
+                    self.external.structs.contains_key(&orig)
+                        // 句柄也是已知类型：脚本能把它当参数 / 返回值标注，
+                        // 只是造不出来（那要宿主给的关联函数）。
+                        || self.external.handles.contains(&orig)
+                })
     }
 
     /// 名字是否被显式引入（`use a::Shape`，或 `use a;` 之后写 `a::Shape`）。

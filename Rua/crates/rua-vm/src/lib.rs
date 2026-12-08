@@ -139,8 +139,20 @@ struct Object {
     fields: Vec<Value>,
 }
 
-/// 一个捕获了外层变量的匿名函数（ADR-082）。
+/// 一个宿主对象槽（`#[rua::handle]`）。
 ///
+/// `Rc` 而不是 `Box`：宿主可以同时持有一份（`let h = Arc::new(File)`，
+/// 脚本侧只是一个引用），两边看到的是**同一个**对象，不是拷贝。这也是句柄
+/// 与值投影的分水岭 —— 值投影每过一次边界就拷一份，句柄永远是同一个。
+///
+/// `name` 是脚本侧的类型名（`#[rua::handle]` 的 `NAME`）。存一份是为了报错和
+/// `print` 不必回头查表；类型检查靠 `Any::type_id`，不靠这个名字。
+struct HostSlot {
+    obj: Rc<dyn std::any::Any>,
+    name: &'static str,
+}
+
+/// 一个捕获了外层变量的匿名函数（ADR-082）。
 /// 只有两样东西：函数下标，和一份**按值快照**的捕获环境。没有指向外层帧的
 /// 引用 —— 那是"逃逸分析 + 堆提升"的另一整套题目，而脚本里绝大多数闭包
 /// （排序比较器、映射函数）只活几毫秒，按值拷贝更简单也更快。
@@ -185,6 +197,18 @@ pub struct Vm {
     dicts: Arena<Dict>,
     /// 任务 / 异步句柄（ADR-065）。`Value::Future(GcRef)` 指向这里。
     handles: Arena<crate::handle::Handle>,
+    /// 宿主对象（`#[rua::handle]`）。`Value::Host(GcRef)` 指向这里。
+    ///
+    /// 槽里是 `Rc<dyn Any>` —— 胖指针，16 字节，塞不进 `Value` 的 8 字节载荷，
+    /// 所以脚本侧只拿 `GcRef`。这也正是句柄省内存的原因：不管 Rust 对象多大，
+    /// 脚本侧的 `Value` 永远是 16 字节。
+    ///
+    /// GC 把 `Host` 当**叶子**（里面没有 `Value` 可扫），但回收槽位时会 drop
+    /// 那个 `Rc` —— 所以脚本侧最后一个引用消失后，宿主对象的 `Drop` 该跑就跑。
+    ///
+    /// 名字避开 `hosts`：那个字段是宿主**函数**表（`HashMap<String, Rc<Fn>>`），
+    /// 两者不是一回事。
+    host_slots: Arena<HostSlot>,
     /// 带环境的匿名函数（ADR-082）。`Value::Closure(GcRef)` 指向这里。
     /// 捕获值跟着它一起被 GC 扫描，所以闭包本身就是一条 GC 边。
     closures: Arena<Closure>,
@@ -348,6 +372,7 @@ impl Vm {
             objects: Arena::new(),
             dicts: Arena::new(),
             handles: Arena::new(),
+            host_slots: Arena::new(),
             closures: Arena::new(),
         coros: Vec::new(),
             owner: crate::handle::next_owner(),
@@ -606,6 +631,50 @@ impl Vm {
         }
     }
 
+    /// 把一个宿主对象交给脚本 —— 拿到的是**同一个**对象，不是拷贝。
+    ///
+    /// `#[rua::handle]` 生成的就是这一句。`name` 只用于报错和 `print`；
+    /// 真正的类型检查由 `Rc<dyn Any>` 的 `downcast` 做。
+    ///
+    /// 解引用成 `Value::Host(GcRef)` 之后，宿主手里那份 `Rc` 和脚本手里这个
+    /// 句柄是**两个**引用，计数为 2；脚本侧最后一个引用被 GC 回收时，`Rc`
+    /// 掉到 1，对象还在宿主那里活着 —— 这就是句柄该有的生命周期。
+    pub fn host_object(&mut self, obj: Rc<dyn std::any::Any>, name: &'static str) -> Value {
+        Value::Host(self.alloc_host(HostSlot { obj, name }))
+    }
+
+    /// 句柄背后的宿主对象，按具体类型取出。
+    ///
+    /// 拿不到的情形有三种，都算调用点的类型错了：不是句柄、句柄已失效（GC 之后
+    /// 用了旧值）、类型对不上。三者都返回 `None` —— 调用方（宏生成的方法体）
+    /// 会把它变成一条说清"期望什么、拿到什么"的错误。
+    pub fn host_ref<T: 'static>(&self, v: &Value) -> Option<Rc<T>>
+    where
+        T: Sized,
+    {
+        let Value::Host(r) = v else {
+            return None;
+        };
+        let slot = self.host_slots.get(*r)?;
+        slot.obj.clone().downcast::<T>().ok()
+    }
+
+    /// 句柄背后的宿主对象，按 `dyn Any` 取（做类型名 / 诊断输出用）。
+    pub fn host_any(&self, v: &Value) -> Option<&dyn std::any::Any> {
+        match v {
+            Value::Host(r) => self.host_slots.get(*r).map(|s| s.obj.as_ref()),
+            _ => None,
+        }
+    }
+
+    /// 句柄在脚本侧的类型名（`print` 与报错用）。
+    pub fn host_name(&self, v: &Value) -> Option<&'static str> {
+        match v {
+            Value::Host(r) => self.host_slots.get(*r).map(|s| s.name),
+            _ => None,
+        }
+    }
+
     /// 已执行的指令数（诊断 / 基准用）。
     pub fn steps(&self) -> u64 {
         self.steps
@@ -641,6 +710,7 @@ impl Vm {
         let mut m_obj = vec![false; self.objects.slots()];
         let mut m_dic = vec![false; self.dicts.slots()];
         let mut m_hnd = vec![false; self.handles.slots()];
+        let mut m_host = vec![false; self.host_slots.slots()];
         let mut m_clo = vec![false; self.closures.slots()];
 
         // 根：整个寄存器栈（含已死帧留下的槽，保守但安全 —— 只会少收，
@@ -720,6 +790,14 @@ impl Vm {
                         *b = true;
                     }
                 }
+                // 宿主对象句柄：**叶子**，没有出边 —— 槽里是 `Rc<dyn Any>`，
+                // 里面没有 `Value` 可扫。标记它就够了；回收槽位时会 drop `Rc`，
+                // 那才是宿主对象真正被放掉的地方。
+                Value::Host(r) => {
+                    if let Some(b) = m_host.get_mut(r.index() as usize) {
+                        *b = true;
+                    }
+                }
                 // 闭包：标记它自己，并把捕获值摊进工作队列 —— 环境里的
                 // `array` / `dict` 只从这里能被看见（ADR-082）。
                 Value::Closure(r) => {
@@ -780,6 +858,17 @@ impl Vm {
         }
 
         let dead: Vec<GcRef> = self
+            .host_slots
+            .iter_ids()
+            .filter(|r| !m_host[r.index() as usize])
+            .collect();
+        for r in dead {
+            // 这里 drop 掉 `HostSlot`，也就是放掉一个 `Rc<dyn Any>` —— 宿主对象
+            // 的 `Drop` 就是在这一句跑的（如果宿主那边也没留住）。
+            self.host_slots.remove(r);
+        }
+
+        let dead: Vec<GcRef> = self
             .closures
             .iter_ids()
             .filter(|r| !m_clo[r.index() as usize])
@@ -803,7 +892,8 @@ impl Vm {
             + self.arrays.slots()
             + self.objects.slots()
             + self.dicts.slots()
-            + self.closures.slots();
+            + self.closures.slots()
+            + self.host_slots.slots();
         self.gc_threshold = slots.max(DEFAULT_GC_THRESHOLD);
         let _ = live;
     }
@@ -848,6 +938,12 @@ impl Vm {
 
     fn alloc_dict(&mut self, d: Dict) -> GcRef {
         let r = self.dicts.insert(d);
+        self.tick();
+        r
+    }
+
+    fn alloc_host(&mut self, h: HostSlot) -> GcRef {
+        let r = self.host_slots.insert(h);
         self.tick();
         r
     }
@@ -3927,6 +4023,9 @@ impl Vm {
             (Value::Array(x), Value::Array(y)) => x == y,
             (Value::Dict(x), Value::Dict(y)) => x == y,
             (Value::Object(x), Value::Object(y)) => x == y,
+            // 句柄按"同一个槽"比：两个句柄指向同一个对象就是相等，
+            // 不比内容 —— 内容根本不在脚本侧。
+            (Value::Host(x), Value::Host(y)) => x == y,
             (Value::Type(x), Value::Type(y)) => x == y,
             _ => false,
         }
@@ -3981,6 +4080,14 @@ impl Vm {
                     format!("<{short}#{}>", r.index())
                 }
                 None => "<object?>".into(),
+            },
+            // 句柄和对象长得一样（`<File#3>`）：脚本侧看它就是一个引用。
+            Value::Host(r) => match self.host_slots.get(*r) {
+                Some(h) => {
+                    let short = h.name.rsplit("::").next().unwrap_or(h.name);
+                    format!("<{short}#{}>", r.index())
+                }
+                None => "<handle?>".into(),
             },
             // 打印按插入顺序：`{"a": 1, "b": 2}`。删过的空洞自然被跳过。
             Value::Dict(r) => match self.dicts.get(*r) {
@@ -4582,29 +4689,36 @@ impl Vm {
         ip: usize,
     ) -> Option<Result<Value, RuaError>> {
         let recv = a + 1;
-        let Value::Object(r) = self.stack[recv].clone() else {
-            return None;
-        };
-        let desc = self.objects.get(r)?.desc;
-        let ty = unit.symbol(desc.name);
-        // descriptor 里的名字可能带模块前缀（`main::Vec2`），注册用的是裸名
-        let short = ty.rsplit("::").next().unwrap_or(ty);
-        let key = if self.type_methods.contains_key(ty) {
-            ty
-        } else if self.type_methods.contains_key(short) {
-            short
-        } else {
-            return None;
+        let ty: &'static str = match &self.stack[recv] {
+            Value::Object(r) => {
+                let desc = self.objects.get(*r)?.desc;
+                let full = unit.symbol(desc.name);
+                // descriptor 里的名字可能带模块前缀（`main::Vec2`），注册用的是裸名
+                let short = full.rsplit("::").next().unwrap_or(full);
+                if self.type_methods.contains_key(full) {
+                    full
+                } else if self.type_methods.contains_key(short) {
+                    short
+                } else {
+                    return None;
+                }
+            }
+            // 句柄：对象在宿主那边，没有 descriptor —— 类型名就在槽里
+            // （`#[rua::handle]` 生成的 `RuaHandle::NAME`），直接拿去查。
+            // 这也是句柄方法唯一的分派路径：静态调用点先按 descriptor 找，
+            // 找不到就降级到这里。
+            Value::Host(r) => self.host_slots.get(*r)?.name,
+            _ => return None,
         };
         let hooked = self
             .type_methods
-            .get(key)
+            .get(ty)
             .is_some_and(|m| m.contains_key(unit.symbol(name)));
         if !hooked {
             return None;
         }
         let rel = a - frame_base;
-        Some(self.builtin_type_method(key, frame_base, rel, argc - 1, name, unit, f, ip))
+        Some(self.builtin_type_method(ty, frame_base, rel, argc - 1, name, unit, f, ip))
     }
 
     /// 对象方法的目标函数下标。找不到 / 参数个数不对就抛。
