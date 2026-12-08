@@ -127,6 +127,23 @@ mod demo {
     pub fn bit_len(x: i64) -> i64 {
         64 - x.leading_zeros() as i64
     }
+
+    // 脚本对象实现的能力：由 `#[rua::interface]` 声明形状，`RuaObj: Sink` 接住。
+    // `#[rua::module]` 要把这份声明一起聚合，脚本那边的 `impl Sink for Bucket`
+    // 才不会被判"没有声明这个方法"。
+    #[rua::interface]
+    pub trait Sink {
+        fn push(&mut self, item: i64);
+    }
+
+    /// 接收者是 `RuaObj`：每次 `push` 都重入解释器，调脚本自己的 `impl`。
+    #[rua::func]
+    pub fn drain(mut sink: impl Sink, n: i64) -> i64 {
+        for i in 0..n {
+            sink.push(i);
+        }
+        n
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -343,11 +360,20 @@ fn module_macro_aggregates_declare_and_install() {
     let src = r#"
 struct Vec2 { x: float, y: float }
 
+trait Sink { fn push(self, item: int) }
+
+struct Bucket { total: int }
+impl Sink for Bucket {
+    fn push(self, item: int) { self.total = self.total + item; }
+}
+
 fn main() -> int {
     let v = Vec2 { x: 3.0, y: 4.0 };
     let w = v.scaled(2.0);
     let n = 5;
-    return __host_twice(21) + __host_name_len("rua!") + w.x.to_int() + n.bitlen();
+    let b = Bucket { total: 0 };
+    __host_drain(b, 4);        // 0 + 1 + 2 + 3，写回 b.total
+    return __host_twice(21) + __host_name_len("rua!") + w.x.to_int() + n.bitlen() + b.total;
 }
 "#;
     let inner = MemoryLoader::new(vec![("main".to_string(), src.to_string())]);
@@ -371,6 +397,7 @@ fn main() -> int {
     cc = cc
         .with_host("__host_twice", 1)
         .with_host("__host_name_len", 1)
+        .with_host("__host_drain", 2)
         // 模块里 `#[rua::impls]` 与 `method = "…"` 的清单，同一条语句吃进去
         .with_type_methods(__RUA_METHODS_DEMO);
     let unit = cc.compile_graph(&graph).expect("编译不该失败");
@@ -381,8 +408,8 @@ fn main() -> int {
     __rua_demo_install(&mut vm);
     vm.attach_unit(Arc::clone(&unit));
     let v = vm.call(&unit, "main::main").expect("运行时不该报错");
-    // 42 + 4 + 6(=3.0*2) + 3(=bitlen(5))
-    assert_eq!(vm.display_value(&v), "55");
+    // 42 + 4 + 6(=3.0*2) + 3(=bitlen(5)) + 6(=0+1+2+3)
+    assert_eq!(vm.display_value(&v), "61");
 }
 
 #[test]
