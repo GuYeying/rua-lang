@@ -80,17 +80,43 @@ pub trait RuaHandle: Sized + 'static {
     /// 从脚本句柄取回那个对象（同一个，不是拷贝）。
     fn from_handle(vm: &Vm, v: &Value) -> Result<std::rc::Rc<RefCell<Self>>, RuaError> {
         vm.host_ref::<RefCell<Self>>(v).ok_or_else(|| {
-            // 分清两种失败：压根不是句柄，还是句柄但类型不对。
-            let got = match vm.host_name(v) {
-                Some(n) => n.to_string(),
-                None => format!("{:?}", v.kind()),
+            // 失败分三种，能给的具体一点就具体一点：压根不是句柄、句柄类型不对、
+            // 句柄已经失效（GC 之后又用了旧值）或根本不是这个 VM 的。
+            let msg = match vm.host_name(v) {
+                Some(n) if n == Self::NAME => format!(
+                    "`{}` 句柄已经失效（GC 之后又用了旧值）",
+                    Self::NAME
+                ),
+                Some(n) => format!("需要 `{}` 句柄，拿到 `{n}`", Self::NAME),
+                None if vm.host_foreign(v) => {
+                    "这个句柄属于另一个 VM —— 宿主对象不跨 VM 共享，换 VM 就是换一套槽"
+                        .to_string()
+                }
+                None => format!("需要 `{}` 句柄，拿到 `{:?}`", Self::NAME, v.kind()),
             };
-            RuaError::new(
-                ErrorKind::TypeMismatch,
-                format!("需要 `{}` 句柄，拿到 `{got}`", Self::NAME),
-                Span::empty(),
-            )
+            RuaError::new(ErrorKind::TypeMismatch, msg, Span::empty())
         })
+    }
+}
+
+/// 句柄的**值形态**：`Rc<RefCell<T>>` 就是脚本侧那一个引用。
+///
+/// 有了这条，句柄才能出现在需要 `RuaTy` 的位置 —— `Option<Rc<RefCell<Conn>>>`
+/// 映射成 `Conn?`（"可能没打开"），`Vec<Rc<RefCell<Conn>>>` 映射成 `array<Conn>`，
+/// `#[rua::ty]` 的字段里也能放一个句柄。过边界时递的仍是那个 `GcRef`，不是对象：
+/// `to_value` 是 `Rc::clone` 加一次槽分配，`from_value` 是 `from_handle`。
+///
+/// 注意它**不是** `T` 的 `RuaTy`：`&T` 手里没有宿主那份 `Rc`，硬映射只能靠
+/// `clone` 出一个新对象 —— 那是值语义，正好是句柄要避免的事。
+impl<T: RuaHandle> RuaTy for std::rc::Rc<RefCell<T>> {
+    const NAME: &'static str = T::NAME;
+
+    fn to_value(&self, vm: &mut Vm) -> Result<Value, RuaError> {
+        Ok(<T as RuaHandle>::share_rc(std::rc::Rc::clone(self), vm))
+    }
+
+    fn from_value(vm: &Vm, v: &Value) -> Result<Self, RuaError> {
+        <T as RuaHandle>::from_handle(vm, v)
     }
 }
 

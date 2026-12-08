@@ -91,11 +91,18 @@ impl（两份实现迟早对不上）。脚本侧还是 `e.encode("x")`；调用
 - `#[rua::handle]` 标在 `impl` 上：`self` 从宿主槽里借（`try_borrow_mut`；
   `self` 按值取走编译期拒收），参数与返回值和 `#[rua::impls]` 完全一样。
   固有 impl 和 trait impl 都能标（`<T as Trait>::m`），**固有 impl 是注册点**
-  —— `impl RuaHandle` 与脚本名占位常量只由它生成。
-- 相等性比"是不是同一个对象"（`Rc::ptr_eq`），不比槽号。同一对象落到两个槽里
-  `==` 仍是 `true`；两个长得一样的宿主对象永远不等。
+  —— `impl RuaHandle` 与脚本名占位常量只由它生成。报错文案按模式分叉，
+  不再让 `#[rua::handle]` 说"`#[rua::impls]` 不支持…"。
   生成 `__rua_methods_<T>` 那套同名符号，宿主照旧 `install` + `with_type_methods` +
   `declare`。
+- 相等性比"是不是同一个对象"（`Rc::ptr_eq`），不比槽号。同一对象落到两个槽里
+  `==` 仍是 `true`；两个长得一样的宿主对象永远不等。
+- `Rc<RefCell<T>>` 实现了 `RuaTy`，所以句柄能进 `Option` / 容器 / `#[rua::ty]`
+  字段：`Option<Rc<RefCell<Conn>>>` 是脚本侧的 `Conn?`，`Vec<…>` 是 `array<Conn>`。
+  过边界的仍是那个 `GcRef`，`to_value` 是 `Rc::clone` 加一次槽分配。
+  `&T` 不映射成句柄 —— 手里没有宿主那份 `Rc`，硬映射只能 `clone` 出新对象。
+- 句柄带 16 位 VM 标签（`GcRef` 40..56 位，`index` / `generation` 不受影响）：
+  跨 VM 使用明确报「属于另一个 VM」，而不是命中对方同号的槽静默拿到错对象。
 - 分析器：`ExternalSymbols::handles` + `declare_handle`，句柄因此能当类型名写；
   但 `Counter { … }` 字面量构造会报「是宿主句柄，脚本造不出来」。
   动态分派也认句柄（`method_host_on_object` 用槽里的名字查 `type_methods`）。

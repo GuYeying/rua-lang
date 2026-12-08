@@ -305,7 +305,7 @@ fn unpack_expr(m: &Map, tr: &syn::Ident, mn: &syn::Ident) -> Ts {
                     quote!(::rua::Value::Str(_) => Some(self.expect_text(&__out).unwrap()))
                 }
                 Map::Value => quote!(v => Some(v.clone())),
-                Map::Ty(ty) => quote!(v => Some(self.unpack_of::<#ty>(v))),
+                Map::Ty(ty) | Map::Handle(ty) => quote!(v => Some(self.unpack_of::<#ty>(v))),
                 Map::Seq(t, _) | Map::Dict(t, _) => {
                     quote!(v => Some(self.unpack_of::<#t>(v)))
                 }
@@ -350,7 +350,7 @@ fn unpack_expr(m: &Map, tr: &syn::Ident, mn: &syn::Ident) -> Ts {
                 }
             })
         }
-        Map::Ty(t) => quote!(self.unpack_of::<#t>(&__out)),
+        Map::Ty(t) | Map::Handle(t) => quote!(self.unpack_of::<#t>(&__out)),
         Map::Seq(t, _) | Map::Dict(t, _) => quote!(self.unpack_of::<#t>(&__out)),
     }
 }
@@ -1252,6 +1252,15 @@ enum Map {
     Res(Box<Map>),
     /// `#[rua::ty]` 导出的 Rust 类型：走 `RuaTy` 的 `to_value` / `from_value`。
     Ty(Type),
+    /// `Rc<RefCell<T>>`：句柄的**值形态**，脚本侧类型名就是 `T`（`Conn`）。
+    ///
+    /// 打包/解包与 `Ty` 完全同路（`RuaTy` 那个 impl 里做的事就是"递句柄"），
+    /// 只有脚本侧类型串不同：`Ty` 取末段名，这里也要取**内层**的末段名，否则
+    /// `Rc` 会变成类型名。
+    ///
+    /// 有了它，句柄才能出现在 `Option` / 容器 / `#[rua::ty]` 字段里：
+    /// `Rc<RefCell<Conn>>?` 就是脚本侧的 `Conn?`。
+    Handle(Type),
     /// `Vec<T>`：脚本侧 `array<T>`。元素走 `RuaTy`，所以可以任意嵌套。
     Seq(Type, Box<Map>),
     /// `HashMap<String, V>` / `BTreeMap<String, V>`：脚本侧 `dict<string, V>`。
@@ -1310,6 +1319,28 @@ fn map_ty(ty: &Type) -> syn::Result<Map> {
                     }
                     Ok(Map::Dict(ty.clone(), Box::new(map_ty(v)?)))
                 }
+                // 句柄的值形态：`Rc<RefCell<T>>`。脚本侧类型名是 `T`，
+                // 过边界递一个 `GcRef`（`impl RuaTy for Rc<RefCell<T>>`）。
+                // 写成别的形状（`Arc`、`Rc<T>`）是手滑，直接说清楚。
+                "Rc" => {
+                    let inner = first_generic(&seg.arguments, seg.span())?;
+                    let Type::Path(cell) = inner else {
+                        return Err(syn::Error::new(
+                            inner.span(),
+                            "句柄要写成 `Rc<RefCell<T>>`（宿主对象要能被 `&mut self` 改到）",
+                        ));
+                    };
+                    let Some(cell_seg) = cell.path.segments.last() else {
+                        return Err(syn::Error::new(inner.span(), "空类型路径"));
+                    };
+                    if cell_seg.ident != "RefCell" {
+                        return Err(syn::Error::new(
+                            inner.span(),
+                            "句柄要写成 `Rc<RefCell<T>>`（宿主对象要能被 `&mut self` 改到）",
+                        ));
+                    }
+                    Ok(Map::Handle(ty.clone()))
+                }
                 // 脚本只有 i64 / f64，这几个是最容易手滑的。
                 "i8" | "i16" | "i32" | "u8" | "u16" | "u32" | "u64" | "isize" | "usize"
                 | "f32" => Err(syn::Error::new(
@@ -1364,6 +1395,8 @@ fn rua_ty(m: &Map) -> String {
         // `Err` 一律转成 `string`（`E` 只要 `Display` 就够，不必是 `string`）。
         Map::Res(t) => format!("Result<{}, string>", rua_ty(t)),
         Map::Ty(t) => type_short(t),
+        // 句柄：脚本侧名字是内层的 `T`（`Rc<RefCell<Conn>>` 就是 `Conn`）。
+        Map::Handle(t) => handle_inner_short(t),
         // `Vec<T>` → `array<T>`：脚本侧的容器类型就这两个写法，元素类型带上
         // 分析器才能推 `xs[0]` 的类型。
         Map::Seq(_, t) => format!("array<{}>", rua_ty(t)),
@@ -1395,6 +1428,23 @@ fn type_short(t: &Type) -> String {
     }
 }
 
+/// `Rc<RefCell<T>>` → `T` 的末段名（脚本侧类型名）。
+///
+/// 句柄在 Rust 侧的形态是三层包装，脚本侧只看得见里面的 `T`：`Rc<RefCell<Conn>>`
+/// 就是 `Conn`。形状不对时退回外层名 —— `map_ty` 已经拦过一次，这里只是兜底。
+fn handle_inner_short(t: &Type) -> String {
+    if let Type::Path(p) = t
+        && let Some(rc) = p.path.segments.last()
+        && let Ok(inner) = first_generic(&rc.arguments, rc.span())
+        && let Type::Path(cell) = inner
+        && let Some(cs) = cell.path.segments.last()
+        && let Ok(t2) = first_generic(&cs.arguments, cs.span())
+    {
+        return type_short(t2);
+    }
+    type_short(t)
+}
+
 /// 拆 `Option<T>` / `Result<T, E>` 的内层 Rust 值，`v` 是内层绑定名（`&T`）。
 fn pack_one(t: &Map, v: &syn::Ident) -> Ts {
     match t {
@@ -1404,7 +1454,7 @@ fn pack_one(t: &Map, v: &syn::Ident) -> Ts {
         Map::Str => quote!(self.str_value(*#v)),
         Map::OwnedStr => quote!(self.str_value(#v)),
         Map::Value => quote!(#v.clone()),
-        Map::Ty(ty) => quote!(self.pack_of::<#ty>(#v)),
+        Map::Ty(ty) | Map::Handle(ty) => quote!(self.pack_of::<#ty>(#v)),
         Map::Seq(t, _) | Map::Dict(t, _) => quote!(self.pack_of::<#t>(#v)),
         _ => quote!(panic!(
             "trait 方法的 `Option<T>` / `Result<T, _>` 内层只支持基础类型、`any` 和 `#[rua::ty]` 类型"
@@ -1443,7 +1493,7 @@ fn pack_arg(m: &Map, id: &syn::Ident) -> Ts {
                 }
             })
         }
-        Map::Ty(t) => quote!(self.pack_of::<#t>(&#id)),
+        Map::Ty(t) | Map::Handle(t) => quote!(self.pack_of::<#t>(&#id)),
         Map::Seq(t, _) | Map::Dict(t, _) => quote!(self.pack_of::<#t>(&#id)),
     }
 }
@@ -1470,7 +1520,7 @@ fn unpack_arg(
     if let Map::Value = m {
         return Ok(quote! { let #pmut #id = #at.clone(); });
     }
-    if let Map::Ty(t) = m {
+    if let Map::Ty(t) | Map::Handle(t) = m {
         return Ok(quote! {
             let #pmut #id: #t = <#t as ::rua::bridge::RuaTy>::from_value(vm, #at)?;
         });
@@ -1576,7 +1626,7 @@ fn pack_ret(m: &Map, v: &Ts) -> Ts {
         Map::Bool => quote!(::rua::Value::Bool(#v)),
         Map::Str | Map::OwnedStr => quote!(vm.host_string(&#v)),
         Map::Value => quote!(#v),
-        Map::Ty(t) => quote!(<#t as ::rua::bridge::RuaTy>::to_value(&#v, vm)?),
+        Map::Ty(t) | Map::Handle(t) => quote!(<#t as ::rua::bridge::RuaTy>::to_value(&#v, vm)?),
         Map::Seq(t, _) | Map::Dict(t, _) => {
             quote!(<#t as ::rua::bridge::RuaTy>::to_value(&#v, vm)?)
         }
@@ -1979,16 +2029,22 @@ fn expand_impls_as(
     module: Option<&str>,
     mode: SelfMode,
 ) -> syn::Result<Ts> {
+    // 报错里点的必须是用户写的那一个宏：模式不同、错误相同，照着另一个宏去改
+    // 只会白折腾一遍。
+    let attr = match mode {
+        SelfMode::Value => "`#[rua::impls]`",
+        SelfMode::Handle => "`#[rua::handle]`",
+    };
     if !imp.generics.params.is_empty() {
         return Err(syn::Error::new(
             imp.generics.span(),
-            "`#[rua::impls]` 不支持泛型 impl：Rua 的类型参数只有 array/dict/Result 三种写法",
+            format!("{attr} 不支持泛型 impl：Rua 的类型参数只有 array/dict/Result 三种写法"),
         ));
     }
     let syn::Type::Path(tp) = &*imp.self_ty else {
         return Err(syn::Error::new(
             imp.self_ty.span(),
-            "`#[rua::impls]` 的 self 类型要写成简单路径（`impl Point`）",
+            format!("{attr} 的 self 类型要写成简单路径（`impl Point`）"),
         ));
     };
     let ty_ident = tp
@@ -2056,13 +2112,13 @@ fn expand_impls_as(
         let syn::ImplItem::Fn(m) = item else {
             return Err(syn::Error::new(
                 item.span(),
-                "`#[rua::impls]` 只支持方法，不支持关联常量 / 类型",
+                format!("{attr} 只支持方法，不支持关联常量 / 类型"),
             ));
         };
         if !m.sig.generics.params.is_empty() {
             return Err(syn::Error::new(
                 m.sig.generics.span(),
-                "`#[rua::impls]` 不支持泛型方法：Rua 的方法没有类型参数",
+                format!("{attr} 不支持泛型方法：Rua 的方法没有类型参数"),
             ));
         }
         let mname = &m.sig.ident;
@@ -2302,7 +2358,7 @@ fn pack_field(m: &Map, v: &Ts, ty: &Type) -> syn::Result<Ts> {
         Map::Bool => quote!(::rua::Value::Bool(#v)),
         Map::OwnedStr => quote!(vm.host_string(&#v)),
         Map::Value => quote!(#v.clone()),
-        Map::Ty(t) => quote!(<#t as ::rua::bridge::RuaTy>::to_value(&#v, vm)?),
+        Map::Ty(t) | Map::Handle(t) => quote!(<#t as ::rua::bridge::RuaTy>::to_value(&#v, vm)?),
         Map::Seq(t, _) | Map::Dict(t, _) => {
             quote!(<#t as ::rua::bridge::RuaTy>::to_value(&#v, vm)?)
         }
@@ -2376,7 +2432,7 @@ fn unpack_field(m: &Map, got: &Ts, tyname: &syn::Ident, ty: &Type) -> syn::Resul
             ))?
             .to_string()),
         Map::Value => quote!(#got),
-        Map::Ty(t) => quote!(<#t as ::rua::bridge::RuaTy>::from_value(vm, &#got)?),
+        Map::Ty(t) | Map::Handle(t) => quote!(<#t as ::rua::bridge::RuaTy>::from_value(vm, &#got)?),
         Map::Seq(t, _) | Map::Dict(t, _) => {
             quote!(<#t as ::rua::bridge::RuaTy>::from_value(vm, &#got)?)
         }

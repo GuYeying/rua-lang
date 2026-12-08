@@ -640,14 +640,21 @@ impl Vm {
     /// 句柄是**两个**引用，计数为 2；脚本侧最后一个引用被 GC 回收时，`Rc`
     /// 掉到 1，对象还在宿主那里活着 —— 这就是句柄该有的生命周期。
     pub fn host_object(&mut self, obj: Rc<dyn std::any::Any>, name: &'static str) -> Value {
-        Value::Host(self.alloc_host(HostSlot { obj, name }))
+        // 句柄里带一个"哪个 VM"的标签：槽号是各 VM 自己的下标，不带标签的话
+        // 同一个 `GcRef` 扔进另一个 VM 会正好落在它的某个真实槽上。
+        Value::Host(self.alloc_host(HostSlot { obj, name }).with_tag(self.tag()))
+    }
+
+    /// 本 `Vm` 的身份标签（句柄里带的那 16 位）。
+    fn tag(&self) -> u16 {
+        (self.owner & 0xFFFF) as u16
     }
 
     /// 句柄背后的宿主对象，按具体类型取出。
     ///
-    /// 拿不到的情形有三种，都算调用点的类型错了：不是句柄、句柄已失效（GC 之后
-    /// 用了旧值）、类型对不上。三者都返回 `None` —— 调用方（宏生成的方法体）
-    /// 会把它变成一条说清"期望什么、拿到什么"的错误。
+    /// 拿不到的情形有四种，都算调用点的类型错了：不是句柄、句柄已失效（GC 之后
+    /// 用了旧值）、属于另一个 `Vm`（标签对不上）、类型对不上。四者都返回 `None`
+    /// —— 调用方（宏生成的方法体）会把它变成一条说清"期望什么、拿到什么"的错误。
     pub fn host_ref<T: 'static>(&self, v: &Value) -> Option<Rc<T>>
     where
         T: Sized,
@@ -655,6 +662,9 @@ impl Vm {
         let Value::Host(r) = v else {
             return None;
         };
+        if r.tag() != self.tag() {
+            return None;
+        }
         let slot = self.host_slots.get(*r)?;
         slot.obj.clone().downcast::<T>().ok()
     }
@@ -668,11 +678,24 @@ impl Vm {
     }
 
     /// 句柄在脚本侧的类型名（`print` 与报错用）。
+    ///
+    /// 别的 `Vm` 的句柄一律当作"不认识"：槽号是各 VM 自己的下标，说出那个名字
+    /// 只会让人以为对象就在手边。
     pub fn host_name(&self, v: &Value) -> Option<&'static str> {
         match v {
-            Value::Host(r) => self.host_slots.get(*r).map(|s| s.name),
+            Value::Host(r) if r.tag() == self.tag() => {
+                self.host_slots.get(*r).map(|s| s.name)
+            }
             _ => None,
         }
+    }
+
+    /// 这个句柄是不是**别的 `Vm`** 的。
+    ///
+    /// 专供报错用：`from_handle` 要把"跨 VM"和"类型不对"分开说，否则用户看到的
+    /// 是"需要 `Counter` 句柄，拿到 `Counter`"。
+    pub fn host_foreign(&self, v: &Value) -> bool {
+        matches!(v, Value::Host(r) if r.tag() != self.tag())
     }
 
     /// 已执行的指令数（诊断 / 基准用）。

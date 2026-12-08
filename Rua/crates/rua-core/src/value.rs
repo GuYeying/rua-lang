@@ -23,6 +23,23 @@ impl GcRef {
     pub const fn generation(self) -> u8 {
         (self.0 >> 32) as u8
     }
+
+    /// 打一个 16 位标签（放在 40..56 位的空闲区），`Arena` 看不见它。
+    ///
+    /// 目前只有 `Value::Host` 用：句柄的槽号是**每个 `Vm` 自己的**下标，同一个
+    /// `GcRef` 扔进另一个 VM 会正好落在一个真实存在的槽上。标签就是"这是谁的
+    /// 句柄"，`index()` / `generation()` 都不受影响，所以 aena 的存取照旧。
+    ///
+    /// 用 16 位而不是全局唯一：这是**防误用**，不是安全边界。真要撞上得同时活着
+    /// 六万多个 VM 还互相传句柄 —— 到那时也已经先撞上别的限制了。
+    pub const fn with_tag(self, tag: u16) -> Self {
+        Self(self.0 | ((tag as u64) << 40))
+    }
+
+    /// 上面那个标签，没打过就是 0。
+    pub const fn tag(self) -> u16 {
+        (self.0 >> 40) as u16
+    }
 }
 
 impl fmt::Debug for GcRef {

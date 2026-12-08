@@ -376,3 +376,216 @@ fn main() -> int {
     assert_eq!(out, "5");
     assert_eq!(shared.borrow().label, "hello");
 }
+
+// ---------------------------------------------------------------------------
+// 句柄进 `Option` / 容器：`File?` 这种"可能没有的对象"是最常见的形状。
+// ---------------------------------------------------------------------------
+
+/// 宿主交出去的三个入口，演示句柄的三种"值形态"。
+fn open_counter(n: i64) -> Option<Rc<RefCell<Counter>>> {
+    if n < 0 {
+        None
+    } else {
+        Some(Rc::new(RefCell::new(Counter {
+            n,
+            label: "open".to_string(),
+        })))
+    }
+}
+
+#[rua::func(name = "maybe_counter")]
+fn maybe_counter(n: i64) -> Option<Rc<RefCell<Counter>>> {
+    open_counter(n)
+}
+
+/// `array<Counter>`：一组句柄。
+#[rua::func(name = "three_counters")]
+fn three_counters() -> Vec<Rc<RefCell<Counter>>> {
+    (1..=3)
+        .map(|i| {
+            Rc::new(RefCell::new(Counter {
+                n: i,
+                label: "v".to_string(),
+            }))
+        })
+        .collect()
+}
+
+/// 句柄当字段：整条记录仍然是值投影，其中一格是引用。
+#[rua::ty]
+struct Session {
+    name: String,
+    conn: Rc<RefCell<Counter>>,
+}
+
+#[rua::func(name = "echo_session")]
+fn echo_session(s: Session) -> Session {
+    s
+}
+
+fn declare_opt(ext: &mut ExternalSymbols) {
+    declare(ext);
+    __rua_ty_Session(ext);
+    for (name, params, ret) in [
+        __RUA_DECL_MAYBE_COUNTER,
+        __RUA_DECL_THREE_COUNTERS,
+        __RUA_DECL_ECHO_SESSION,
+    ] {
+        ext.declare_host_fn_full(name, params, ret);
+    }
+}
+
+fn run_opt(src: &str) -> String {
+    let inner = MemoryLoader::new(vec![("main".to_string(), src.to_string())]);
+    let loader = rua::StdLoader::new(Box::new(inner));
+    let mut ext = ExternalSymbols::default();
+    declare_opt(&mut ext);
+    let graph = rua::load_module_graph_with("main", &loader, &ext);
+    let diags: Vec<String> = graph
+        .modules
+        .iter()
+        .flat_map(|m| m.diagnostics.iter().map(|d| d.message.clone()))
+        .collect();
+    assert!(diags.is_empty(), "分析期不该报错：{}", diags.join("；"));
+
+    let mut cc = Compiler::new(Box::new(loader));
+    for h in rua::std::hosts() {
+        cc = cc.with_host(h.name, h.params.len());
+    }
+    for (name, params, _) in [
+        __RUA_DECL_MAYBE_COUNTER,
+        __RUA_DECL_THREE_COUNTERS,
+        __RUA_DECL_ECHO_SESSION,
+    ] {
+        cc = cc.with_host(name, params.len());
+    }
+    let unit = cc
+        .with_type_methods(__RUA_METHODS_COUNTER)
+        .with_type_methods(__RUA_METHODS_COUNTER_SINK)
+        .with_externals(&ext)
+        .compile_graph(&graph)
+        .unwrap_or_else(|e| panic!("编译失败：{}", e.message));
+
+    let mut vm = Vm::new();
+    rua::std::install(&mut vm);
+    __rua_methods_Counter(&mut vm);
+    __rua_methods_Counter_Sink(&mut vm);
+    __rua_install_maybe_counter(&mut vm);
+    __rua_install_three_counters(&mut vm);
+    __rua_install_echo_session(&mut vm);
+    vm.attach_unit(Arc::clone(&unit));
+    let v = vm.call(&unit, "main::main").expect("运行时不该报错");
+    vm.display_value(&v)
+}
+
+/// `Counter?`：`None` 就是脚本侧的 `None`，有就是句柄。
+#[test]
+fn optional_handle_is_nullable_in_script() {
+    let out = run_opt(
+        r#"
+fn main() -> int {
+    let c = maybe_counter(7);
+    match c {
+        None => 0,
+        v => v.add(1),
+    }
+}
+"#,
+    );
+    assert_eq!(out, "8");
+}
+
+/// 同一个 `Counter?` 拿到 `None` 时走另一条分支。
+#[test]
+fn optional_handle_reads_none() {
+    let out = run_opt(
+        r#"
+fn main() -> int {
+    let c = maybe_counter(-1);
+    match c {
+        None => 42,
+        v => v.get(),
+    }
+}
+"#,
+    );
+    assert_eq!(out, "42");
+}
+
+/// `array<Counter>`：一组句柄，元素照样能调方法。
+#[test]
+fn array_of_handles_works() {
+    let out = run_opt(
+        r#"
+fn main() -> int {
+    let cs = three_counters();
+    let total = 0;
+    for c in cs {
+        total = total + c.add(10);
+    }
+    total
+}
+"#,
+    );
+    // 每次 add(10) 返回自己的新值：11 + 12 + 13 = 36
+    assert_eq!(out, "36");
+}
+
+/// 句柄当字段：外面是值投影（整条拷），里面那一格仍是引用。
+#[test]
+fn handle_field_inside_a_value_struct() {
+    let out = run_opt(
+        r#"
+fn main() -> int {
+    let cs = three_counters();
+    let s = Session { name: "x", conn: cs[0] };
+    let back = echo_session(s);
+    back.conn.add(5)
+}
+"#,
+    );
+    // `cs[0]` 的 n 是 1，`add(5)` → 6
+    assert_eq!(out, "6");
+}
+
+/// 别的 `Vm` 的句柄必须被拒 —— 槽号是各 VM 自己的下标。
+///
+/// 不校验 `owner` 的话，两个 VM 的第 0 个宿主槽都是真实存在的槽，
+/// `downcast` 又恰好同类型，于是**静默拿到另一个 VM 的对象**：脚本读到的是
+/// 别人的状态，改也改在别人身上。这类错查起来最费时间。
+#[test]
+fn a_handle_from_another_vm_is_refused() {
+    let mut vm1 = Vm::new();
+    let mine = Counter::share_rc(
+        Rc::new(RefCell::new(Counter {
+            n: 1,
+            label: "a".to_string(),
+        })),
+        &mut vm1,
+    );
+
+    let mut vm2 = Vm::new();
+    // vm2 自己的第 0 个槽 —— 和 vm1 那个句柄的槽号撞上。
+    let theirs = Counter::share_rc(
+        Rc::new(RefCell::new(Counter {
+            n: 999,
+            label: "b".to_string(),
+        })),
+        &mut vm2,
+    );
+    let got = <Counter as RuaHandle>::from_handle(&vm2, &theirs)
+        .unwrap()
+        .borrow()
+        .n;
+    assert_eq!(got, 999);
+
+    let err = match <Counter as RuaHandle>::from_handle(&vm2, &mine) {
+        Ok(_) => panic!("跨 VM 的句柄不该取得到"),
+        Err(e) => e,
+    };
+    assert!(
+        err.message.contains("另一个 VM"),
+        "该说清楚是跨 VM，实际：{}",
+        err.message
+    );
+}
