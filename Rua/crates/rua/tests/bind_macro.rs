@@ -88,6 +88,27 @@ fn point_origin() -> Point {
     }
 }
 
+/// trait object 形参的三种写法：脚本侧都是 `dyn Shape`，宿主侧只是换个壳。
+#[rua::interface]
+pub trait Shape {
+    fn area(&self) -> i64;
+}
+
+#[rua::func]
+fn area_of_impl(s: impl Shape) -> i64 {
+    s.area()
+}
+
+#[rua::func]
+fn area_of_box(s: Box<dyn Shape>) -> i64 {
+    s.area()
+}
+
+#[rua::func]
+fn area_of_ref(s: &dyn Shape) -> i64 {
+    s.area()
+}
+
 /// `#[rua::impls]` 的 `&mut self`：改的是**拷贝**，不回写脚本对象。
 #[rua::ty]
 struct Counter {
@@ -777,6 +798,69 @@ fn main() -> int {
         .flat_map(|m| m.diagnostics.iter())
         .any(|d| d.span.line == 3);
     assert!(!in_body, "方法体内部不该有额外报错：{diags:?}");
+}
+
+// ---------------------------------------------------------------------------
+// trait object 形参：`impl T` / `Box<dyn T>` / `&dyn T`
+// ---------------------------------------------------------------------------
+
+#[test]
+fn all_three_trait_object_shapes_accept_a_script_object() {
+    let src = r#"
+struct Sq { side: int }
+
+impl Shape for Sq {
+    fn area(self) -> int { return self.side * self.side; }
+}
+
+fn main() -> int {
+    let s = Sq { side: 3 };
+    return __host_area_of_impl(s) + __host_area_of_box(s) + __host_area_of_ref(s);
+}
+"#;
+    let inner = MemoryLoader::new(vec![("main".to_string(), src.to_string())]);
+    let loader = rua::StdLoader::new(Box::new(inner));
+    let mut ext = rua::ExternalSymbols::default();
+    rua::std::declare(&mut ext);
+    __rua_interface_Shape(&mut ext);
+    let decls = [
+        __RUA_DECL_AREA_OF_IMPL,
+        __RUA_DECL_AREA_OF_BOX,
+        __RUA_DECL_AREA_OF_REF,
+    ];
+    for d in decls {
+        // 脚本侧一律声明成 `dyn Shape`，三种宿主写法在签名上不可区分
+        assert_eq!(d.1, &["dyn Shape"]);
+        ext.declare_host_fn_full(d.0, d.1, d.2);
+    }
+    ext.assume_complete = true;
+
+    let graph = rua::load_module_graph_with("main", &loader, &ext);
+    let diags: Vec<String> = graph
+        .modules
+        .iter()
+        .flat_map(|m| m.diagnostics.iter().map(|d| d.message.clone()))
+        .collect();
+    assert!(diags.is_empty(), "分析阶段不该有错：{diags:?}");
+
+    let mut cc = Compiler::new(Box::new(loader));
+    for h in rua::std::hosts() {
+        cc = cc.with_host(h.name, h.params.len());
+    }
+    for d in decls {
+        cc = cc.with_host(d.0, d.1.len());
+    }
+    let unit = cc.compile_graph(&graph).expect("编译不该失败");
+
+    let mut vm = rua::Vm::new();
+    rua::std::install(&mut vm);
+    __rua_install_area_of_impl(&mut vm);
+    __rua_install_area_of_box(&mut vm);
+    __rua_install_area_of_ref(&mut vm);
+    vm.attach_unit(Arc::clone(&unit));
+
+    let v = vm.call(&unit, "main::main").expect("运行时不该报错");
+    assert_eq!(vm.display_value(&v), "27");
 }
 
 // ---------------------------------------------------------------------------

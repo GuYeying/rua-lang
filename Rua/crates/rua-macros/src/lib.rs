@@ -618,6 +618,42 @@ fn collect_method_entries(items: &[syn::Item], entries: &mut Vec<Ts>) {
 // func：函数导出
 // ---------------------------------------------------------------------------
 
+/// trait object 参数在宿主侧的三种形态。
+#[derive(Clone, Copy)]
+enum TraitWrap {
+    /// `impl Trait` / 泛型 `C: Trait`：单态化，`RuaObj` 直接绑定
+    Direct,
+    /// `Box<dyn Trait>`
+    Boxed,
+    /// `&dyn Trait`
+    Ref,
+}
+
+/// 从 `impl Trait` / `dyn Trait` 的约束列表里取 trait 名。
+fn trait_bound_ident<'a>(
+    bounds: impl Iterator<Item = &'a syn::TypeParamBound>,
+) -> Option<syn::Ident> {
+    bounds.into_iter().find_map(|b| match b {
+        syn::TypeParamBound::Trait(tb) => tb.path.segments.last().map(|s| s.ident.clone()),
+        _ => None,
+    })
+}
+
+/// `Box<dyn Trait>` → 里面的 `TraitObject`；别的类型返回 `None`。
+fn boxed_trait_object(p: &syn::TypePath) -> Option<&syn::TypeTraitObject> {
+    let seg = p.path.segments.last()?;
+    if seg.ident != "Box" {
+        return None;
+    }
+    let syn::PathArguments::AngleBracketed(args) = &seg.arguments else {
+        return None;
+    };
+    args.args.iter().find_map(|a| match a {
+        syn::GenericArgument::Type(syn::Type::TraitObject(to)) => Some(to),
+        _ => None,
+    })
+}
+
 #[proc_macro_attribute]
 pub fn func(attr: TokenStream, item: TokenStream) -> TokenStream {
     let f = syn::parse_macro_input!(item as ItemFn);
@@ -722,25 +758,59 @@ fn expand_func(
         let slot = syn::Index::from(i);
         let at = quote!(&args[#slot]);
 
-        // `impl Trait` 或泛型 `C: Trait` → RuaObj
+        // `impl Trait` / 泛型 `C: Trait` / `Box<dyn Trait>` / `&dyn Trait` → RuaObj
+        //
+        // 三种写法的脚本侧类型都是 `dyn Trait`，区别只在宿主拿到手的样子：
+        // 单态化、装箱、借一层。`RuaObj` 已经 `impl Trait`（见 `#[rua::interface]`），
+        // 所以后两种只是把同一个值换个壳，不需要额外实现。
+        let mut wrap = TraitWrap::Direct;
         let trait_name = match &*t.ty {
-            Type::ImplTrait(it) => it.bounds.iter().find_map(|b| match b {
-                syn::TypeParamBound::Trait(tb) => tb.path.segments.last().map(|s| s.ident.clone()),
-                _ => None,
-            }),
-            Type::Path(p) => p
-                .path
-                .segments
-                .last()
-                .map(|s| s.ident.clone())
-                .and_then(|n| bounds.iter().find(|(g, _)| *g == n).map(|(_, tr)| tr.clone())),
+            Type::ImplTrait(it) => trait_bound_ident(it.bounds.iter()),
+            Type::Reference(r) => {
+                if let Type::TraitObject(to) = &*r.elem {
+                    wrap = TraitWrap::Ref;
+                    trait_bound_ident(to.bounds.iter())
+                } else {
+                    None
+                }
+            }
+            Type::Path(p) => {
+                if let Some(to) = boxed_trait_object(p) {
+                    wrap = TraitWrap::Boxed;
+                    trait_bound_ident(to.bounds.iter())
+                } else {
+                    p.path
+                        .segments
+                        .last()
+                        .map(|s| s.ident.clone())
+                        .and_then(|n| bounds.iter().find(|(g, _)| *g == n).map(|(_, tr)| tr.clone()))
+                }
+            }
             _ => None,
         };
         if let Some(tr) = trait_name {
             rua_params.push(format!("dyn {tr}"));
-            unpack.push(quote! {
-                let #pmut #id = ::rua::bridge::RuaObj::new(vm, args[#slot].clone())?;
-            });
+            match wrap {
+                TraitWrap::Boxed => unpack.push(quote! {
+                    let #pmut #id: ::std::boxed::Box<dyn #tr> =
+                        ::std::boxed::Box::new(::rua::bridge::RuaObj::new(
+                            vm,
+                            args[#slot].clone(),
+                        )?);
+                }),
+                TraitWrap::Ref => {
+                    // 先落到一个具名临时值上：直接 `let x = &RuaObj::new(..)?` 的
+                    // 临时量活不过这条语句，调用点会拿到悬垂引用。
+                    let holder = format_ident!("__rua_obj_{}", i);
+                    unpack.push(quote! {
+                        let #holder = ::rua::bridge::RuaObj::new(vm, args[#slot].clone())?;
+                        let #pmut #id: &dyn #tr = &#holder;
+                    });
+                }
+                TraitWrap::Direct => unpack.push(quote! {
+                    let #pmut #id = ::rua::bridge::RuaObj::new(vm, args[#slot].clone())?;
+                }),
+            }
             call_args.push(quote!(#id));
             continue;
         }
@@ -1271,7 +1341,7 @@ fn expand_impls(imp: &syn::ItemImpl) -> syn::Result<Ts> {
         let Some(FnArg::Receiver(r)) = recv else {
             return Err(syn::Error::new(
                 m.sig.span(),
-                "`#[rua::impls]` 只导出实例方法（第一个参数要 `self`）；关联函数先手写 `#[rua::func]`",
+                "`#[rua::impls]` 只导出实例方法（第一个参数要 `self`）；没有 `self` 的关联函数用 `#[rua::func(name = \"类型::方法名\")]` 单独导出",
             ));
         };
 
