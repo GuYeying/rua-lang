@@ -510,6 +510,51 @@ fn boss_special(phase: int, hp_ratio: float) -> array<int> {
 
 > 脚本改坏了不用等到跑起来：`rua check` 是离线的，内容作者提交前自己就能挡。
 
+### 怎么设计，让玩法改动不用编译
+
+上一节"要编译"那三行不是固定的——它取决于**导出的是"具体功能"还是"机制原语"**。
+
+反例，一个功能一个函数：
+
+```rust
+#[rua::func] fn knockback(id: i64, power: f64) { /* 位移 + 硬直 */ }
+#[rua::func] fn slow(id: i64, pct: f64, secs: f64) { /* 减速 */ }
+```
+
+"击退 + 减速"的组合技 → 得再加一个 `knockback_and_slow` → **编译**。
+
+正例，导出语义级动作，组合留给脚本：
+
+```rust
+#[rua::func] fn damage(id: i64, amount: i64, kind: i64) {}
+#[rua::func] fn heal(id: i64, amount: i64) {}
+#[rua::func] fn push(id: i64, dx: f64, dy: f64) {}
+#[rua::func] fn apply_status(id: i64, status: i64, power: f64, secs: f64) {}
+#[rua::func] fn spawn(prefab: i64, x: f64, y: f64) -> i64 {}
+#[rua::func] fn despawn(id: i64) {}
+```
+
+"击退 + 减速"就是脚本里两行：
+
+```rua
+fn cast_thunder(id: int, power: float) {
+    push(id, 0.0, -power);
+    apply_status(id, 2, 0.3, 3.0);   // 2 = 减速
+}
+```
+
+改数值、改组合、加新效果——都不编译。
+
+**判据：导出"物理/语义动作"（打、推、加状态、生成、销毁），不导出"某个技能的效果"。**
+前者稳定，后者天天变。
+
+规模上有个经验值：一个有战斗的游戏，原语大概 **20–40 个**——伤害、治疗、位移、状态、
+生成、销毁、属性、事件、批量查询、动画、音效、镜头。这组覆盖约 95% 的玩法改动。
+真要加原语的是"游戏里第一次出现这种物理"：绳索、流体、可破坏场景、载具。
+
+**所以"频繁"这个词要限定**：频繁的是**玩法组合**（不编译），不是**机制原语**（编译）。
+如果发现自己每周都在加原语，那不是脚本层的问题，是原语切得太细——把"技能"当成了"机制"。
+
 ---
 
 ## 6. 接线：三条通道
