@@ -303,6 +303,7 @@ fn expand_module(m: &syn::ItemMod, tag: Option<&str>) -> syn::Result<Ts> {
     let tag = tag.map(str::to_string).unwrap_or_else(|| mod_ident.to_string());
     let declare = format_ident!("__rua_{}_declare", tag);
     let install = format_ident!("__rua_{}_install", tag);
+    let methods_manifest = format_ident!("__RUA_METHODS_{}", tag.to_uppercase());
 
     let Some((_, items)) = &m.content else {
         return Err(syn::Error::new(
@@ -313,10 +314,15 @@ fn expand_module(m: &syn::ItemMod, tag: Option<&str>) -> syn::Result<Ts> {
 
     let mut decls = Vec::new();
     let mut calls = Vec::new();
+    let mut entries: Vec<Ts> = Vec::new();
     for it in items {
         match it {
             syn::Item::Fn(f) => {
                 let fid = &f.sig.ident;
+                // `method = "int.abs"`：内建类型上的方法也要进清单
+                if let Some((ty, m)) = func_method_target(&f.attrs) {
+                    entries.push(quote! { (#ty, #m) });
+                }
                 let cfg: Vec<&syn::Attribute> =
                     f.attrs.iter().filter(|a| a.path().is_ident("cfg")).collect();
                 let decl = format_ident!("__RUA_DECL_{}", fid.to_string().to_uppercase());
@@ -373,6 +379,13 @@ fn expand_module(m: &syn::ItemMod, tag: Option<&str>) -> syn::Result<Ts> {
                     i.attrs.iter().filter(|a| a.path().is_ident("cfg")).collect();
                 let inst = format_ident!("__rua_methods_{}", type_ident);
                 let decl = format_ident!("__rua_methods_{}_declare", type_ident);
+                let ty_name = type_ident.to_string();
+                for item in &i.items {
+                    if let syn::ImplItem::Fn(m) = item {
+                        let mname = m.sig.ident.to_string();
+                        entries.push(quote! { (#ty_name, #mname) });
+                    }
+                }
                 decls.push(quote! {
                     #(#cfg)*
                     #mod_ident::#decl(ext);
@@ -400,6 +413,16 @@ fn expand_module(m: &syn::ItemMod, tag: Option<&str>) -> syn::Result<Ts> {
         pub fn #install(vm: &mut ::rua::Vm) {
             #(#calls)*
         }
+
+        /// 整个模块挂的方法清单；喂给 `Compiler::with_type_methods`。
+        ///
+        /// 元素是 AST 里直接写下的名字，**不看 `#[cfg]`** —— 条件编译掉的
+        /// 方法会多留一条名字。代价只是"允许了一个调不到的名字"（运行期报
+        /// 没有该方法），不会误删真需要的；反过来按 `cfg` 筛要在这里求值
+        /// 属性，proc macro 做不到。
+        #[doc(hidden)]
+        #[allow(non_upper_case_globals)]
+        pub const #methods_manifest: &[(&'static str, &'static str)] = &[#(#entries),*];
     })
 }
 
@@ -409,6 +432,32 @@ fn has_rua_attr(attrs: &[syn::Attribute], name: &str) -> bool {
         let segs: Vec<String> = a.path().segments.iter().map(|s| s.ident.to_string()).collect();
         segs.len() >= 2 && segs[segs.len() - 2] == "rua" && segs[segs.len() - 1] == name
     })
+}
+
+/// 从 `#[rua::func(method = "类型.方法名")]` 里取目标；自由函数返回 `None`。
+///
+/// `#[rua::module]` 要用它拼方法清单 —— 它手上只有 AST，没有 `expand_func`
+/// 生成的那个 `__RUA_METHOD_*` 常量值（常量是 `Option`，`const` 上下文里
+/// 没法按条件展开成数组元素）。
+fn func_method_target(attrs: &[syn::Attribute]) -> Option<(String, String)> {
+    let attr = attrs
+        .iter()
+        .find(|a| has_rua_attr(::core::slice::from_ref(a), "func"))?;
+    let list = attr.meta.require_list().ok()?;
+    let mut found: Option<String> = None;
+    let parser = syn::meta::parser(|meta| {
+        if meta.path.is_ident("method") {
+            found = Some(meta.value()?.parse::<syn::LitStr>()?.value());
+        } else if meta.path.is_ident("module") || meta.path.is_ident("name") {
+            // 读掉，但这里只关心 method
+            let _ = meta.value()?.parse::<syn::LitStr>()?;
+        }
+        Ok(())
+    });
+    syn::parse::Parser::parse2(parser, list.tokens.clone()).ok()?;
+    let spec = found?;
+    let (ty, m) = spec.rsplit_once('.')?;
+    Some((ty.to_string(), m.to_string()))
 }
 
 // ---------------------------------------------------------------------------
@@ -572,6 +621,12 @@ fn expand_func(
 
     let params_slice = rua_params.iter().map(|p| quote!(#p)).collect::<Vec<_>>();
     let method_decl = format_ident!("__RUA_METHOD_{}", fname.to_string().to_uppercase());
+    let methods_manifest = format_ident!("__RUA_METHODS_{}", fname.to_string().to_uppercase());
+    // 自由函数是空清单 —— 统一形状，宿主不用分情况写。
+    let methods_entries = match &method_target {
+        Some((ty, m)) => quote!(&[(#ty, #m)]),
+        None => quote!(&[]),
+    };
 
     // `method = "…"`：第一个形参当接收者，`arity` 和声明里的参数都从第二个算起。
     let (method_const, method_install) = match &method_target {
@@ -633,6 +688,11 @@ fn expand_func(
             vm.register(#host_name, #wrapper);
             #method_install
         }
+
+        /// 方法清单（自由函数是空的）；喂给 `Compiler::with_type_methods`。
+        #[doc(hidden)]
+        #[allow(non_upper_case_globals)]
+        pub const #methods_manifest: &[(&'static str, &'static str)] = #methods_entries;
     })
 }
 
@@ -1005,10 +1065,12 @@ fn expand_impls(imp: &syn::ItemImpl) -> syn::Result<Ts> {
 
     let install = format_ident!("__rua_methods_{}", ty_ident);
     let declare = format_ident!("__rua_methods_{}_declare", ty_ident);
+    let manifest = format_ident!("__RUA_METHODS_{}", ty_name.to_uppercase());
 
     let mut wrappers: Vec<Ts> = Vec::new();
     let mut installs: Vec<Ts> = Vec::new();
     let mut declares: Vec<Ts> = Vec::new();
+    let mut entries: Vec<Ts> = Vec::new();
 
     for item in &imp.items {
         let syn::ImplItem::Fn(m) = item else {
@@ -1122,6 +1184,7 @@ fn expand_impls(imp: &syn::ItemImpl) -> syn::Result<Ts> {
 
         let mname_s = mname.to_string();
         let arity = params.len();
+        entries.push(quote! { (#ty_name, #mname_s) });
         installs.push(quote! {
             vm.register_type_method(
                 #ty_name,
@@ -1158,6 +1221,14 @@ fn expand_impls(imp: &syn::ItemImpl) -> syn::Result<Ts> {
         pub fn #declare(ext: &mut ::rua::ExternalSymbols) {
             #(#declares)*
         }
+
+        /// 这个方法列表，喂给 `Compiler::with_type_methods`。
+        ///
+        /// 编译器不知道宿主挂了哪些方法（descriptor 里没有它们），少了这份清单，
+        /// 静态调用点会直接报"`Point` 没有方法 `norm`"而不是降级成动态分派。
+        #[doc(hidden)]
+        #[allow(non_upper_case_globals)]
+        pub const #manifest: &[(&'static str, &'static str)] = &[#(#entries),*];
     })
 }
 

@@ -94,6 +94,19 @@ impl Compiler {
         self
     }
 
+    /// 一次声明一批，直接吃宏生成的清单：
+    ///
+    /// ```ignore
+    /// let cc = cc.with_type_methods(__RUA_METHODS_VEC2);   // #[rua::impls]
+    /// let cc = cc.with_type_methods(__RUA_METHODS_DEMO);   // #[rua::module]
+    /// ```
+    ///
+    /// 清单是 `&'static [(&str, &str)]`，由宏写字面量，不需要手工维护。
+    pub fn with_type_methods(mut self, list: &'static [(&'static str, &'static str)]) -> Self {
+        self.type_methods.extend_from_slice(list);
+        self
+    }
+
     pub fn type_methods(&self) -> &[(&'static str, &'static str)] {
         &self.type_methods
     }

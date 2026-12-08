@@ -70,6 +70,20 @@ fn midpoint(a: Point, b: Point) -> Point {
     }
 }
 
+/// `#[rua::impls]` 的 `&mut self`：改的是**拷贝**，不回写脚本对象。
+#[rua::ty]
+struct Counter {
+    n: i64,
+}
+
+#[rua::impls]
+impl Counter {
+    fn bump(&mut self, by: i64) -> i64 {
+        self.n += by;
+        self.n
+    }
+}
+
 // ---------------------------------------------------------------------------
 // module：一次 declare / 一次 install
 // ---------------------------------------------------------------------------
@@ -84,6 +98,29 @@ mod demo {
     #[rua::func]
     pub fn name_len(s: &str) -> i64 {
         s.chars().count() as i64
+    }
+
+    #[rua::ty]
+    pub struct Vec2 {
+        pub x: f64,
+        pub y: f64,
+    }
+
+    #[rua::impls]
+    impl Vec2 {
+        pub fn scaled(&self, k: f64) -> Vec2 {
+            Vec2 {
+                x: self.x * k,
+                y: self.y * k,
+            }
+        }
+    }
+
+    // 内建类型上的**未登记**方法名：`bitlen` 不在 `BUILTIN_METHODS` 白名单里，
+    // 完全靠宏的声明 + 清单让它可用。
+    #[rua::func(method = "int.bitlen")]
+    pub fn bit_len(x: i64) -> i64 {
+        64 - x.leading_zeros() as i64
     }
 }
 
@@ -299,8 +336,13 @@ fn ty_registers_the_struct_shape() {
 #[test]
 fn module_macro_aggregates_declare_and_install() {
     let src = r#"
+struct Vec2 { x: float, y: float }
+
 fn main() -> int {
-    return __host_twice(21) + __host_name_len("rua!");
+    let v = Vec2 { x: 3.0, y: 4.0 };
+    let w = v.scaled(2.0);
+    let n = 5;
+    return __host_twice(21) + __host_name_len("rua!") + w.x.to_int() + n.bitlen();
 }
 "#;
     let inner = MemoryLoader::new(vec![("main".to_string(), src.to_string())]);
@@ -323,7 +365,9 @@ fn main() -> int {
     }
     cc = cc
         .with_host("__host_twice", 1)
-        .with_host("__host_name_len", 1);
+        .with_host("__host_name_len", 1)
+        // 模块里 `#[rua::impls]` 与 `method = "…"` 的清单，同一条语句吃进去
+        .with_type_methods(__RUA_METHODS_DEMO);
     let unit = cc.compile_graph(&graph).expect("编译不该失败");
 
     let mut vm = rua::Vm::new();
@@ -332,7 +376,17 @@ fn main() -> int {
     __rua_demo_install(&mut vm);
     vm.attach_unit(Arc::clone(&unit));
     let v = vm.call(&unit, "main::main").expect("运行时不该报错");
-    assert_eq!(vm.display_value(&v), "46");
+    // 42 + 4 + 6(=3.0*2) + 3(=bitlen(5))
+    assert_eq!(vm.display_value(&v), "55");
+}
+
+#[test]
+fn module_manifest_lists_every_method() {
+    // 顺序 = 源码里出现的顺序。`Vec2` 的 `#[rua::impls]` 在 `bit_len` 之前。
+    assert_eq!(
+        __RUA_METHODS_DEMO,
+        [("Vec2", "scaled"), ("int", "bitlen")].as_slice()
+    );
 }
 
 #[test]
@@ -424,10 +478,13 @@ fn main() -> int {
     for h in rua::std::hosts() {
         cc = cc.with_host(h.name, h.params.len());
     }
-    // 宿主方法要告诉编译器：静态类型 Vec2 上找不到 descriptor 不算错
-    cc = cc
-        .with_type_method("Vec2", "scaled")
-        .with_type_method("Vec2", "sum_i");
+    // 宿主方法要告诉编译器：静态类型 Vec2 上找不到 descriptor 不算错。
+    // 清单由 `#[rua::impls]` 生成，不用手抄方法名。
+    assert_eq!(
+        __RUA_METHODS_VEC2,
+        [("Vec2", "scaled"), ("Vec2", "sum_i")].as_slice()
+    );
+    cc = cc.with_type_methods(__RUA_METHODS_VEC2);
     let unit = cc.compile_graph(&graph).expect("编译不该失败");
 
     let mut vm = rua::Vm::new();
@@ -438,6 +495,50 @@ fn main() -> int {
     let v = vm.call(&unit, "main::main").expect("运行时不该报错");
     // w = (6, 8) → 6 + 8
     assert_eq!(vm.display_value(&v), "14");
+}
+
+#[test]
+fn impls_mut_self_changes_a_copy_not_the_script_object() {
+    let src = r#"
+struct Counter { n: int }
+
+fn main() -> int {
+    let c = Counter { n: 10 };
+    let r = c.bump(5);
+    // r 是拷贝改完的值（15）；c.n 仍是 10 —— 值语义，不回写
+    return r * 100 + c.n;
+}
+"#;
+    let inner = MemoryLoader::new(vec![("main".to_string(), src.to_string())]);
+    let loader = rua::StdLoader::new(Box::new(inner));
+    let mut ext = rua::ExternalSymbols::default();
+    rua::std::declare(&mut ext);
+    __rua_ty_Counter(&mut ext);
+    __rua_methods_Counter_declare(&mut ext);
+
+    let graph = rua::load_module_graph_with("main", &loader, &ext);
+    let diags: Vec<String> = graph
+        .modules
+        .iter()
+        .flat_map(|m| m.diagnostics.iter().map(|d| d.message.clone()))
+        .collect();
+    assert!(diags.is_empty(), "分析阶段不该有错：{diags:?}");
+
+    let mut cc = Compiler::new(Box::new(loader));
+    for h in rua::std::hosts() {
+        cc = cc.with_host(h.name, h.params.len());
+    }
+    assert_eq!(__RUA_METHODS_COUNTER, [("Counter", "bump")].as_slice());
+    cc = cc.with_type_methods(__RUA_METHODS_COUNTER);
+    let unit = cc.compile_graph(&graph).expect("编译不该失败");
+
+    let mut vm = rua::Vm::new();
+    rua::std::install(&mut vm);
+    __rua_methods_Counter(&mut vm);
+    vm.attach_unit(Arc::clone(&unit));
+
+    let v = vm.call(&unit, "main::main").expect("运行时不该报错");
+    assert_eq!(vm.display_value(&v), "1510");
 }
 
 // ---------------------------------------------------------------------------
@@ -475,6 +576,8 @@ fn main() -> int {
 
     let mut cc = Compiler::new(Box::new(loader));
     cc = cc.with_host(n, p.len());
+    assert_eq!(__RUA_METHODS_INT_MAGNITUDE, [("int", "abs")].as_slice());
+    cc = cc.with_type_methods(__RUA_METHODS_INT_MAGNITUDE);
     let unit = cc.compile_graph(&graph).expect("编译不该失败");
 
     let mut vm = rua::Vm::new();
