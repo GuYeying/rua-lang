@@ -173,7 +173,22 @@ fn tick(w: World, dmg: int) -> None {
 
 "整套系统连主循环都写进 Rua"这个说法里，主循环和 ECS 要分开看——**主循环其实能放**，ECS 不能。
 
-因为主循环不遍历实体，它只按顺序调几个粗函数：
+先说默认形态长什么样。一帧里脚本只出现两次：
+
+```
+input.poll()                  Rust
+physics.step()                Rust ── 遍历全部实体
+combat.resolve()              Rust ── 遍历，命中时调脚本
+   └─ vm.run("on_hit")        ←  接缝，一帧几十次
+ai.decide()                   Rust ── 遍历，决策时调脚本
+   └─ vm.run("decide")        ←  接缝，一帧几十次
+render.submit()               Rust
+swap_buffers()                Rust
+```
+
+除了两个 `└─`，其余全是 Rust。这是默认形态，也是性能最好的形态。
+
+如果想让"一帧做什么"也进脚本，就换成脚本编排：主循环不遍历实体，只按顺序调几个粗函数：
 
 ```rua
 fn tick(dt: float) -> bool {
@@ -190,6 +205,8 @@ fn tick(dt: float) -> bool {
 `#[rua::func]` 导出的——这段单独 `rua check` 会报未知函数，是预期的。）
 
 每帧进一次 VM（158 ns）+ 十来次宿主调用，约 2 µs，占 60 fps 帧预算的 0.01%。**主循环本身不是性能问题，遍历才是。**
+
+注意即使走了这条路，`world_step` 里面**还是** Rust 的遍历——变的是"谁决定顺序"，不是"谁遍历"。ECS 一步都没挪进脚本。
 
 但"节拍"必须留在宿主：
 
