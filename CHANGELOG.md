@@ -2,7 +2,34 @@
 
 ## 未发布
 
-0.3.0 打 tag 之后补的两件 —— 都是 trait 那半边，正好是 0.3.0 自己列在缺口里的那两条。
+0.3.0 打 tag 之后补的三件 —— 前两件是 trait 那半边（正好是 0.3.0 自己列在缺口里的
+两条），第三件把 `#[rua::ty]` 那条缺口也补上了。
+
+### 外部类型不用脚本再声明一份 `struct`
+
+`#[rua::ty]` 的字段表以前只到分析器为止：编译期的 `ClassDescriptor` 仍然只从脚本
+源码里造，脚本不写一份 `mod demo { struct Vec2 { … } }` 就直接报「未知类型 `Vec2`」。
+字段名和字段类型宿主明明已经给过一遍，脚本还得抄一遍，两处不同步就是运行期读到
+错位的字段。
+
+`Compiler::with_externals(&ext)` 把这份字段表交给编译器，由它按脚本对象的同一套规则
+合成 descriptor：偏移按声明顺序、每字段 16 字节、`size = 字段数 × 16`、
+`layout_hash` 与脚本 struct 同一个算法。于是：
+
+```
+fn main() -> float {
+    let v = demo::Vec2 { x: 1.0, y: 2.0 };   // 没有 struct 声明
+    v.scaled(3.0).x
+}
+```
+
+- 只补**脚本里没有**的名字：脚本自己声明了同名 `struct` 就以脚本为准。
+- 分析器与编译器必须吃同一份 `ext` —— 只给编译器，脚本那边连类型名都认不得。
+- 方法表留空是对的：宿主方法不在 `Unit.functions` 里，运行期由 `Vm` 的
+  `type_methods` 接住，编译期走 `is_host_method` → `CallMethodDyn`。
+- 语义没变，还是**值投影**：`to_value` / `from_value` 按字段拷，脚本内部对象共享
+  可变（与脚本 struct 完全一致）。真正的"引用语义宿主对象"需要 `Value` 加一个
+  `Kind::Host`，那是动 ABI 的事，另立一版。
 
 ### trait 名也带模块前缀
 

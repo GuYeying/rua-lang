@@ -61,6 +61,9 @@ pub struct Compiler {
     /// 这些方法没有脚本 `impl`，descriptor 里查不到；编译器知道它们存在，
     /// 才能在静态调用点把"没有这个方法"降级成动态分派而不是报错。
     type_methods: Vec<(&'static str, &'static str)>,
+    /// 宿主导出的结构：`(脚本全名, 字段表)`。给编译器补 descriptor 用 ——
+    /// 有了它，脚本侧不用再手写一份 `struct` 声明。
+    externals: Vec<(String, Vec<rua_analysis::FieldInfo>)>,
 }
 
 impl Compiler {
@@ -71,6 +74,7 @@ impl Compiler {
             cache: None,
             hosts: Vec::new(),
             type_methods: Vec::new(),
+            externals: Vec::new(),
         }
     }
 
@@ -124,6 +128,35 @@ impl Compiler {
         &self.hosts
     }
 
+    /// 把宿主导出的结构交给编译器，脚本侧就不用再写一份 `struct` 声明：
+    ///
+    /// ```ignore
+    /// let mut ext = ExternalSymbols::default();
+    /// demo::__rua_ty_Vec2(&mut ext);          // #[rua::ty]
+    /// let graph = load_module_graph_with("main", &loader, &ext);
+    /// let cc = Compiler::new(loader).with_externals(&ext);
+    /// ```
+    ///
+    /// 合成分 descriptor 时字段偏移、`size`、`layout_hash` 与脚本 struct 同一套
+    /// 规则，所以值语义的那条路（`RuaTy::to_value` / `from_value` 按字段拷）
+    /// 原样成立。
+    ///
+    /// 只取**脚本里没有**的名字：脚本自己声明了同名 `struct` 就以脚本为准，
+    /// 那是它真正的布局来源。
+    ///
+    /// 注意必须传**分析用的同一份** `ext`：类型名、字段表要两边一致，否则分析
+    /// 期认得的类型编译期认不得。
+    pub fn with_externals(mut self, ext: &rua_analysis::ExternalSymbols) -> Self {
+        for (name, fields) in &ext.fields {
+            self.externals.push((name.clone(), fields.clone()));
+        }
+        self
+    }
+
+    pub fn externals(&self) -> &[(String, Vec<rua_analysis::FieldInfo>)] {
+        &self.externals
+    }
+
     pub fn with_cache(mut self, cache: CompileCache) -> Self {
         self.cache = Some(cache);
         self
@@ -157,7 +190,13 @@ impl Compiler {
     /// `compile_graph` 编全程序。两者产出的 `Unit` 都是扁平的函数数组，
     /// 差别只在函数名带不带模块前缀。
     pub fn compile_graph(&self, graph: &ModuleGraph) -> Result<Arc<Unit>, CompileError> {
-        emit::compile_graph_with(graph, &self.hosts, &self.type_methods).map(Arc::new)
+        emit::compile_graph_with_externals(
+            graph,
+            &self.hosts,
+            &self.type_methods,
+            &self.externals,
+        )
+        .map(Arc::new)
     }
 }
 

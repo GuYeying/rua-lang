@@ -625,6 +625,17 @@ pub fn compile_graph_with(
     host_sigs: &[HostSig],
     type_methods: &[(&'static str, &'static str)],
 ) -> Result<Unit, CompileError> {
+    compile_graph_with_externals(graph, host_sigs, type_methods, &[])
+}
+
+/// 带"宿主导出的类型"的版本：`externals` 是 `(脚本全名, 字段表)`，
+/// 补进类型表之后脚本侧 `P { x: 1 }` 能直接构造，不需要再声明一份 `struct`。
+pub fn compile_graph_with_externals(
+    graph: &ModuleGraph,
+    host_sigs: &[HostSig],
+    type_methods: &[(&'static str, &'static str)],
+    externals: &[(String, Vec<rua_analysis::FieldInfo>)],
+) -> Result<Unit, CompileError> {
     let hosts: Vec<&'static str> = host_sigs
         .iter()
         .map(|h| &*Box::leak(h.name.clone().into_boxed_str()))
@@ -681,7 +692,8 @@ pub fn compile_graph_with(
         .iter()
         .map(|m| (m.logical.as_str(), &m.symbols))
         .collect();
-    let (types, mut names) = crate::types::build(&mods, &by_module)?;
+    let (mut types, mut names) = crate::types::build(&mods, &by_module)?;
+    types.add_externals(externals, &mut names);
 
     // 内建方法名先登记：`array` / `dict` 没有 impl，`xs.push(..)` 的方法名
     // 不会出现在任何 impl 里，等编译到那一句再查就晚了（符号表是只读的）。

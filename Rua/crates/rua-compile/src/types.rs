@@ -593,6 +593,72 @@ enum Pending<'a> {
     Enum(&'a rua_analysis::EnumInfo),
 }
 
+impl Types {
+    /// 把宿主导出的结构补进类型表 —— 脚本侧不用再声明一份 `struct`。
+    ///
+    /// 字段偏移、`size`、`layout_hash` 都按脚本对象的规则算（每字段 16 字节，
+    /// 顺序即声明顺序），和 `build` 给脚本 struct 算的完全一样 —— 所以脚本侧
+    /// `P { x: 1 }` 构造出来的对象，宿主 `RuaTy::from_value` 能直接按字段读。
+    ///
+    /// 只补**脚本里没有**的名字：脚本自己声明的优先，那是它真正的布局来源。
+    ///
+    /// 方法表留空：宿主方法不在 `Unit.functions` 里，运行期由 `Vm` 的
+    /// `type_methods` 接住；编译期那条路走 `is_host_method` → `CallMethodDyn`，
+    /// 不查 descriptor。
+    pub(crate) fn add_externals(
+        &mut self,
+        classes: &[(String, Vec<rua_analysis::FieldInfo>)],
+        names: &mut Names,
+    ) {
+        for (name, fields) in classes {
+            let short = name.rsplit("::").next().unwrap_or(name).to_string();
+            if self.index.contains_key(name) || self.index.contains_key(&short) {
+                continue;
+            }
+            // 外部类型没有别名表：`#[rua::ty]` 声明时别名已经展开过。
+            let no_aliases = std::collections::HashMap::new();
+            let descs: Vec<FieldDesc> = fields
+                .iter()
+                .enumerate()
+                .map(|(i, f)| FieldDesc {
+                    name: names.intern(&f.name),
+                    offset: (i as u32) * 16,
+                    kind: kind_of_ty(&rua_analysis::TyRef::resolve(&f.ty, &no_aliases).ty),
+                })
+                .collect();
+            let raw: Vec<(String, String)> = fields
+                .iter()
+                .map(|f| (f.name.clone(), f.ty.name.clone()))
+                .collect();
+            let layout = layout_hash(&raw);
+            let type_id = intern_type_id((name.clone(), layout, 0));
+            let desc = ClassDescriptor {
+                type_id: TypeId(type_id),
+                kind: TypeKind::Struct,
+                name: names.intern(name),
+                size: (descs.len() as u32) * 16,
+                layout_hash: layout,
+                module: ModuleId(0),
+                fields: Box::leak(descs.into_boxed_slice()),
+                variants: &[],
+                methods: &[],
+                traits: &[],
+                gc_layout: GcLayout {
+                    may_cycle: true,
+                    ref_slots: NO_REF_SLOTS,
+                },
+                finalizer: NO_FINALIZER,
+            };
+            let idx = self.descs.len();
+            self.descs.push(Box::leak(Box::new(desc)));
+            self.index.insert(name.clone(), idx);
+            if short != *name {
+                self.index.insert(short, idx);
+            }
+        }
+    }
+}
+
 /// `mod a` 里的 `Point` → `("Point", "a::Point")`。
 fn split_name(logical: &str, name: &str) -> (String, String) {
     let full = if logical.is_empty() {
