@@ -4,7 +4,7 @@
 
 - 作者：**GuYeying** · <https://github.com/GuYeying>
 - 许可：MIT 或 Apache-2.0 双许可
-- 状态：**0.2.0** —— 语言内核完成，三档执行（解释器 / JIT / AOT）可用，
+- 状态：**0.3.0** —— 语言内核完成，三档执行（解释器 / JIT / AOT）可用，
   能当命令行小工具用（参数、退出码、stdin 都有）；标准库仍是小集
   （见 [doc/05-能力边界.md](doc/05-能力边界.md)），变更见 [CHANGELOG.md](CHANGELOG.md)
 
@@ -45,7 +45,7 @@ cargo build --release
 ```powershell
 # 当前会话有效
 $env:PATH = "$PWD\target\release;$env:PATH"
-rua --version        # rua 0.2.0
+rua --version        # rua 0.3.0
 rua --help
 ```
 

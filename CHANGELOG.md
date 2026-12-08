@@ -1,5 +1,77 @@
 # 更新记录
 
+## 0.3.0 — 2026-12-08
+
+**宿主绑定这一层齐了。** 前面几版回答的是"脚本怎么写"，这一版回答"Rust 那边怎么
+把东西交出去"：函数、trait、类型、方法、enum 各有一条路径，写完不用再手抄一遍名字。
+衡量标准就是这一条 —— 宿主侧零手写字符串，脚本侧四种形态都能调。
+
+### 五个属性宏
+
+| 导出什么 | Rust 写法 | 宏 |
+| --- | --- | --- |
+| 自由函数 | `fn f(x: i64) -> i64` | `#[rua::func]` |
+| 关联函数 | `impl Point { fn new(..) }` | `#[rua::impls]`，或 `#[rua::func(name = "Point::new")]` |
+| 自有类型的方法 | `impl Point { fn m(&self) }` | `#[rua::impls]` |
+| 内建类型的方法 | 没有 Rust 类型可挂 | `#[rua::func(method = "int.abs")]` |
+| 脚本对象实现的能力 | `trait Codec` | `#[rua::interface]` |
+| 类型映射 | `struct P` / `enum E` | `#[rua::ty]` |
+| 上面全部的聚合 | `mod demo { … }` | `#[rua::module]` |
+
+- `#[rua::impls]` 从 `impl` 的 self type 推类型名，不用写字符串。带 `self` 的进
+  类型方法表，不带的按关联函数进宿主函数表，脚本名自动拼成 `类型::方法名`。
+- `&mut self` 真的改到脚本侧那个对象（同一个句柄，不是副本）；`Result<T, E>` 的
+  `E` 一律按 `Display` 降成 `string`；`Option<T>` 就是 `T?`。
+- `#[rua::interface]` 在分析器里登记一份 trait 声明，脚本 `impl` 它时逐条核对方法、
+  超 trait、默认方法。`dyn Trait` / `&dyn Trait` / `Box<dyn Trait>` 三种形参写法都接
+  脚本对象。
+
+### 不用手抄名字
+
+- `#[rua::module]` 把一个 `mod` 聚成一对 `__rua_x_declare(ext)` /
+  `__rua_x_install(vm)` + 两份清单：`__RUA_METHODS_X`（只收带 `self` 的，直接喂
+  `Compiler::with_type_methods`）和 `__RUA_HOSTS_X`（自由函数与关联函数，
+  喂 `Compiler::with_hosts`）。
+- 清单里全是常量字面量，宿主侧一条语句吃进去，不可能和 `impl` 块不同步。
+- 成员的 `#[cfg]` 跟着带到调用点，feature 关掉时那几行一起消失。
+- 嵌套 `mod` 支持：层级由每层自己声明，不靠猜。
+
+### 类型名自动带模块前缀
+
+`mod demo` 里的 `Vec2` 导出成 `demo::Vec2`，脚本侧对应 `mod demo { struct Vec2 }`，
+用的时候写 `demo::Vec2 { … }`。两个模块各导出同名类型（`a::P` / `b::P`）天然不冲突，
+同一份脚本里可以各用各的 —— 以前后者会静默盖掉前者的字段表，脚本报
+"`struct P` 没有字段 `x`"，完全指不到病灶。
+
+函数签名里的类型串写末段名（`Vec2`）也认，分析入口按"唯一命中某个全名的末段"归一到
+`demo::Vec2`。真的撞上（同一份脚本名被声明两次）在声明期就 panic，早于脚本加载。
+
+### 明确拒收
+
+- `impl int { … }`：内建类型没有 Rust 类型可挂，报错并指向 `method = "int.abs"`。
+  以前这种情况是"假通过"—— 声明进去了，调用照样落不到实现上。
+- trait 的关联类型、trait 的泛型方法、泛型 trait：`#[rua::interface]` 直接拒收。
+  脚本侧的 trait 没有泛型，静默忽略比报错更难查。
+
+### 下线
+
+- **接口文件 `.ruai` 删掉**。它原本是给 `rua check` 看宿主契约的，代价是要维护一份
+  和 Rust 代码并行的文件，且必然不同步。改成宿主在进程内 `declare`（或宏），
+  `check` 子命令由宿主自己的二进制提供（`rua/examples/host_check`）。
+
+### 例子
+
+- `Rua/examples/host/`：`main.rua` 通过，`bad_impl.rua` 报错。
+- `crates/rua/tests/bind_macro.rs`（26 条）钉住每种形态的宏展开与清单内容；
+  `bind_conflict.rs` 钉住重名与模块前缀。
+
+### 仍然是缺口（留给后续版本）
+
+- `#[rua::interface]` 的 trait 名不带模块前缀（本轮只做了 `#[rua::ty]` /
+  `#[rua::impls]`），所以两个模块各导出一个同名 trait 时，脚本侧只有一个名字。
+- 脚本侧 `impl Trait for T` 仍不能声明宿主 trait 之外的东西；`#[rua::impls]` 遇到
+  `impl Trait for T` 会明确报错。
+
 ## 0.2.0 — 2026-12-07
 
 **第一个"能当命令行小工具用"的版本。** 0.1.0 是语言内核的完成；
