@@ -206,3 +206,36 @@ fn main() -> int {
     let stderr = String::from_utf8_lossy(&out.stderr);
     assert!(stderr.contains("多余的参数"), "{stderr:?}");
 }
+
+#[test]
+fn bench_warms_up_with_the_standard_library_installed() {
+    // 预热轮以前只 `Vm::new()`、不 `install`，于是**任何用 `std` 的脚本**
+    // 都在这里报"宿主函数没注册" —— 看起来像脚本写错了，实际是量不了。
+    // `thread::spawn` 是最狠的一刀：它连宿主注册和池都要有。
+    let path = script(
+        "bench_std",
+        r#"
+use std::thread;
+
+fn tiny(x: int) -> int {
+    return x + 1;
+}
+
+fn main(n: int) -> int {
+    let h = thread::spawn(tiny, [n]);
+    return thread::join(h) as int;
+}
+"#,
+    );
+    let out = rua(&[
+        "bench",
+        path.to_str().unwrap(),
+        "--n",
+        "3",
+        "--iters",
+        "2",
+    ]);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(code(&out), 0, "bench 该跑通，stderr: {stderr}");
+    assert!(!stderr.contains("没有注册"), "预热轮没装标准库：{stderr}");
+}

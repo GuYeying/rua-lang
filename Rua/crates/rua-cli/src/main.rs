@@ -753,8 +753,14 @@ fn bench(args: &[String]) -> ExitCode {
         return ExitCode::from(2);
     }
 
-    // 一轮预热：让 arena / interner 受热，避免第一轮把分配开销算进去
-    if let Err(e) = rua::Vm::new().run(&unit, idx, vec![rua::Value::Int(n)]) {
+    // 一轮预热：让 arena / interner 受热，避免第一轮把分配开销算进去。
+    // 预热必须和正式轮**装同一套东西**：只 `Vm::new()` 的话，任何用 `std` 的脚本
+    // （`math::sqrt`、`thread::spawn`、`io::read_all`）都会在这里报"宿主函数没注册"
+    // —— 而这条错误看起来像脚本写错了，实际上量不了的就是标准库脚本。
+    let mut warm = rua::Vm::new();
+    rua::std::install(&mut warm);
+    warm.attach_unit(unit.clone());
+    if let Err(e) = warm.run(&unit, idx, vec![rua::Value::Int(n)]) {
         eprintln!("运行时错误：{e}");
         return ExitCode::FAILURE;
     }
