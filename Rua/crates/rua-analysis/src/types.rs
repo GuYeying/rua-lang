@@ -2865,12 +2865,14 @@ impl FnScope<'_, '_> {
                     "sort" => (0, 1),
                     // `sort_by(key)`：按键排（ADR-080）
                     "sort_by" => (1, 1),
-                    "push" | "contains" | "remove" | "map" | "filter" => (1, 1),
+                    "push" | "contains" | "remove" | "map" | "filter" | "flat_map" => (1, 1),
+                    // `reduce(init, f)`：`f(累积, 元素)`（ADR-086）
+                    "reduce" => (2, 2),
                     "insert" => (2, 2),
                     _ => {
                         self.owner.error(
                             format!(
-                                "array 没有方法 `{name}`（有：len / push / pop / contains / insert / remove / map / filter / sort / sort_by）"
+                                "array 没有方法 `{name}`（有：len / push / pop / contains / insert / remove / map / filter / flat_map / reduce / sort / sort_by）"
                             ),
                             recv.span,
                         );
@@ -2898,15 +2900,20 @@ impl FnScope<'_, '_> {
                         _ => {}
                     }
                 }
-                // `map` / `filter` / `sort(cmp)` / `sort_by(key)` 要的是函数，别的一律报
-                if matches!(name, "map" | "filter" | "sort" | "sort_by")
-                    && let Some(g) = got.first()
+                // `map` / `filter` / `flat_map` / `sort(cmp)` / `sort_by(key)` /
+                // `reduce(init, f)` 要的是函数，别的一律报。`reduce` 的函数在
+                // 第 1 个参数（第 0 个是初值）。
+                let fpos = if name == "reduce" { 1 } else { 0 };
+                if matches!(
+                    name,
+                    "map" | "filter" | "flat_map" | "sort" | "sort_by" | "reduce"
+                ) && let Some(g) = got.get(fpos)
                     && !matches!(g.ty, Ty::Func(_))
                     && !g.ty.is_dynamic()
                 {
                     self.owner.error(
                         format!("`{name}` 需要函数，这里是 {}", g.ty.display()),
-                        at(0),
+                        at(fpos),
                     );
                     return TyRef::new(Ty::Dynamic);
                 }
@@ -2992,6 +2999,25 @@ impl FnScope<'_, '_> {
                     // `sort_by(key)` 也是原地改，返回 `None`。键函数的返回类型
                     // 静态上不管（`int` / `string` 都行，运行期按类比分）。
                     "sort_by" => TyRef::new(Ty::None),
+                    // `flat_map(f)`：函数返回 `array<E>` 时结果是 `array<E>`，
+                    // 推不出就退成裸 `array`（和 `map` 同一个口径）。
+                    "flat_map" => match got.first().and_then(|g| match &g.ty {
+                        Ty::Func(Some(ft)) => match ft.ret.as_ref() {
+                            Ty::ArrayOf(e) => Some((**e).clone()),
+                            _ => None,
+                        },
+                        _ => None,
+                    }) {
+                        Some(e) => TyRef::new(Ty::ArrayOf(Box::new(e))),
+                        None => TyRef::new(Ty::Array),
+                    },
+                    // `reduce(init, f)` 的结果就是初值类型：函数返回什么静态上
+                    // 不管（它要是能变类型，那也没法标注），初值给了就是它。
+                    // 这也是"必须给初值"的另一个理由 —— 它同时定下了结果类型。
+                    "reduce" => match got.first() {
+                        Some(g) if !g.ty.is_dynamic() => TyRef::new(g.ty.clone()),
+                        _ => TyRef::new(Ty::Dynamic),
+                    },
                     _ => TyRef::new(Ty::Dynamic),
                 }
             }
@@ -3001,14 +3027,14 @@ impl FnScope<'_, '_> {
                     _ => (None, None),
                 };
                 let arity = match name {
-                    "len" | "keys" | "values" => 0,
-                    "has" | "remove" => 1,
+                    "len" | "keys" | "values" | "entries" => 0,
+                    "has" | "remove" | "merge" => 1,
                     // `get(k, default)`：默认值必须给（ADR-080）
                     "get" => 2,
                     _ => {
                         self.owner.error(
                             format!(
-                                "dict 没有方法 `{name}`（有：len / has / keys / values / get / remove）"
+                                "dict 没有方法 `{name}`（有：len / has / keys / values / entries / get / remove / merge）"
                             ),
                             recv.span,
                         );
@@ -3057,6 +3083,39 @@ impl FnScope<'_, '_> {
                     // `keys` / `values` 返回按插入顺序的数组
                     "keys" => TyRef::new(arr_of(&k)),
                     "values" => TyRef::new(arr_of(&v)),
+                    // `entries()`：`array<[键, 值]>`，一项是两元素数组（没有元组）
+                    "entries" => TyRef::new(Ty::ArrayOf(Box::new(Ty::Array))),
+                    // `merge(other)`：原地写，返回 `None`。要求 `other` 是字典；
+                    // 键值类型都已知时逐项验一遍能赋进去（`dict<string, int>`
+                    // 里塞 `dict<string, string>` 是写错了，不该等运行期）。
+                    "merge" => {
+                        if let Some(g) = got.first()
+                            && !g.ty.is_dynamic()
+                        {
+                            match (&g.ty, &k, &v) {
+                                (Ty::DictOf(ok, ov), Some(kk), Some(vv)) => {
+                                    self.check_value(
+                                        &TyRef::new((**ok).clone()),
+                                        &TyRef::new(kk.clone()),
+                                        at(0),
+                                        "合并的键",
+                                    );
+                                    self.check_value(
+                                        &TyRef::new((**ov).clone()),
+                                        &TyRef::new(vv.clone()),
+                                        at(0),
+                                        "合并的值",
+                                    );
+                                }
+                                (Ty::Dict | Ty::DictOf(_, _), _, _) => {}
+                                _ => self.owner.error(
+                                    format!("`dict.merge` 需要 dict，这里是 {}", g.ty.display()),
+                                    at(0),
+                                ),
+                            }
+                        }
+                        TyRef::new(Ty::None)
+                    }
                     // `get(k, default)`：键在给值、不在给默认值，**不插入**。
                     // 默认值是 `None` 时结果可空 —— 那正是"没有就算了"的写法。
                     "get" => match (&v, got.get(1)) {

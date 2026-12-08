@@ -1,0 +1,46 @@
+// 和 `doc/examples/wc.rua` 同一件事，只把数行换成 `string::count`。
+//
+// 留在这里当"零分配原语到底值多少"的对照：`split("\n")` 会为每一行造一个
+// `String`，20 MB / 50 万行就是 50 万次分配；`count` 只在原串上扫一遍。
+//
+//   rua run wc_count.rua big.csv
+
+use std::env;
+use std::io;
+use std::string;
+
+/// 行数：`a\nb\n` 是 2 行，`a\nb` 也是 2 行，空文本是 0 行。
+fn lines_of(text: string) -> int {
+    if text == "" { return 0; }
+    let n = string::count(text, "\n");
+    if string::ends_with(text, "\n") { return n; }
+    return n + 1;
+}
+
+fn report(name: string, text: string) {
+    print("{name}  行 {lines_of(text)}  字符 {text.len()}");
+}
+
+fn main() -> int {
+    let argv = env::args();
+
+    if argv.len() == 0 {
+        report("<stdin>", io::read_all());
+        return 0;
+    }
+
+    let bad = 0;
+    let i = 0;
+    while i < argv.len() {
+        let path = argv[i] as string;
+        match io::read_text(path) {
+            None => {
+                print("wc: 读不到 {path}");
+                bad = 1;
+            }
+            text => report(path, text),
+        }
+        i += 1;
+    }
+    return bad;
+}

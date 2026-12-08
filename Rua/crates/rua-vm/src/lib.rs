@@ -3557,7 +3557,9 @@ impl Vm {
             "sort" => (0, 1),
             // `sort_by(key)`：给每个元素算一个排序键，再按键自然序排（ADR-080）
             "sort_by" => (1, 1),
-            "push" | "contains" | "remove" | "map" | "filter" => (1, 1),
+            "push" | "contains" | "remove" | "map" | "filter" | "flat_map" => (1, 1),
+            // `reduce(init, f)`：`f(累积, 元素)`，空数组直接给 `init`
+            "reduce" => (2, 2),
             "insert" => (2, 2),
             other => {
                 return Err(self.err(
@@ -3565,7 +3567,7 @@ impl Vm {
                     ip,
                     ErrorKind::FieldNotFound,
                     format!(
-                        "array 没有方法 `{other}`（有：len / push / pop / contains / insert / remove / map / filter / sort / sort_by）"
+                        "array 没有方法 `{other}`（有：len / push / pop / contains / insert / remove / map / filter / flat_map / reduce / sort / sort_by）"
                     ),
                 ));
             }
@@ -3710,7 +3712,76 @@ impl Vm {
                 }
                 Ok(Value::Array(self.alloc_array(out)))
             }
-            // `sort`（ADR-044）：**原地**改，返回 `None` —— 和 `push` 同一个约定。
+            // `flat_map(f)`：函数返回一个数组，结果拼成一条（ADR-086）。
+            //
+            // 和 `map(f).flatten()` 的区别只在中间那个嵌套数组不用真的造出来 ——
+            // 但它也不是"顺手"，`split` 类的函数返回的就是数组，串起来读
+            // `lines.flat_map(|l| l.split(","))` 比两步清楚。
+            "flat_map" => {
+                let fv = self.stack[base + 1].clone();
+                let Some((idx, ups)) = self.callable_of(&fv) else {
+                    return Err(self.err(
+                        f,
+                        ip,
+                        ErrorKind::TypeMismatch,
+                        format!(
+                            "`array.flat_map(f)` 需要函数，这里是 {}",
+                            Self::value_type_name(&fv)
+                        ),
+                    ));
+                };
+                let items: Vec<Value> =
+                    self.arrays.get(r).map(|v| v.to_vec()).unwrap_or_default();
+                let mut out: Vec<Value> = Vec::with_capacity(items.len());
+                for it in items {
+                    let got = self.run_nested(unit, idx, &ups, vec![it])?;
+                    match got {
+                        Value::Array(g) => {
+                            if let Some(part) = self.arrays.get(g) {
+                                out.extend(part.iter().cloned());
+                            }
+                        }
+                        other => {
+                            return Err(self.err(
+                                f,
+                                ip,
+                                ErrorKind::TypeMismatch,
+                                format!(
+                                    "`array.flat_map` 的函数要返回 array，这里是 {}",
+                                    Self::value_type_name(&other)
+                                ),
+                            ));
+                        }
+                    }
+                }
+                Ok(Value::Array(self.alloc_array(out)))
+            }
+            // `reduce(init, f)`：`f(累积, 元素)`，累积值可以是任何类型，
+            // 空数组直接返回 `init`（不需要"没有初值"的那个重载）。
+            //
+            // 为什么参数顺序是 `(init, f)` 而不是 `(f, init)`：先给初值再给函数，
+            // 和 `sort(cmp)` 把函数放最后一致，读起来是"从 init 开始，按 f 折"。
+            "reduce" => {
+                let mut acc = self.stack[base + 1].clone();
+                let fv = self.stack[base + 2].clone();
+                let Some((idx, ups)) = self.callable_of(&fv) else {
+                    return Err(self.err(
+                        f,
+                        ip,
+                        ErrorKind::TypeMismatch,
+                        format!(
+                            "`array.reduce(init, f)` 需要函数，这里是 {}",
+                            Self::value_type_name(&fv)
+                        ),
+                    ));
+                };
+                let items: Vec<Value> =
+                    self.arrays.get(r).map(|v| v.to_vec()).unwrap_or_default();
+                for it in items {
+                    acc = self.run_nested(unit, idx, &ups, vec![acc, it])?;
+                }
+                Ok(acc)
+            }
             // 先算出完整的新顺序再一次性写回：半途报错时原数组保持原样。
             "sort" => {
                 let items: Vec<Value> = self.arrays.get(r).map(|v| v.to_vec()).unwrap_or_default();
@@ -3958,8 +4029,8 @@ impl Vm {
         let who = unit.symbol(name);
 
         let want = match who {
-            "len" | "keys" | "values" => 0,
-            "has" | "remove" => 1,
+            "len" | "keys" | "values" | "entries" => 0,
+            "has" | "remove" | "merge" => 1,
             // `get(k, default)`：键不在就给默认值，**不插入**（ADR-080）
             "get" => 2,
             other => {
@@ -3968,7 +4039,7 @@ impl Vm {
                     ip,
                     ErrorKind::FieldNotFound,
                     format!(
-                        "dict 没有方法 `{other}`（有：len / has / keys / values / get / remove）"
+                        "dict 没有方法 `{other}`（有：len / has / keys / values / entries / get / remove / merge）"
                     ),
                 ));
             }
@@ -4039,6 +4110,73 @@ impl Vm {
                 }
                 let arr = self.alloc_array(items);
                 Ok(Value::Array(arr))
+            }
+            // `entries()`：按插入顺序导出成 `[[键, 值], …]`（ADR-086）。
+            //
+            // 没有元组，所以一项就是一个两元素数组。`keys` / `values` 分开取
+            // 要求两边按下标对齐 —— 只要中间有一次 `remove`，那个假设就悄悄错了；
+            // 成对导出把"同一项"这件事交给运行时保证。
+            "entries" => {
+                // 先整体拷出来再分配：`alloc_array` 要 `&mut self`，
+                // 不能和 `dicts` 的不可变借用同时存在。
+                let pairs: Vec<(Value, Value)> = match self.dicts.get(r) {
+                    Some(d) => d.iter().map(|(k, v)| (k.clone(), v.clone())).collect(),
+                    None => return Err(self.err(f, ip, ErrorKind::HostError, "dict 引用已失效")),
+                };
+                let mut items = Vec::with_capacity(pairs.len());
+                for (k, v) in pairs {
+                    let pair = self.alloc_array(vec![k, v]);
+                    items.push(Value::Array(pair));
+                }
+                let arr = self.alloc_array(items);
+                Ok(Value::Array(arr))
+            }
+            // `merge(other)`：**原地**把 `other` 的键写进来，同名的以 `other` 为准，
+            // 返回 `None` —— 和 `push` / `sort` / `insert` 同一个约定。
+            //
+            // 不返回新字典：容器方法在 Rua 里一律原地改，多一个"返回新的"会让
+            // 调用点永远要猜这次到底改没改。
+            "merge" => {
+                let other = self.stack[base + 1].clone();
+                let Value::Dict(o) = other else {
+                    return Err(self.err(
+                        f,
+                        ip,
+                        ErrorKind::TypeMismatch,
+                        format!(
+                            "`dict.merge(other)` 需要 dict，这里是 {}",
+                            Self::value_type_name(&other)
+                        ),
+                    ));
+                };
+                if o == r {
+                    return Ok(Value::None); // 和自己合并等于没做，也免得边遍历边改
+                }
+                // 先整体拷出来：`dicts` 的两份可变借用不能同时存在。
+                let pairs: Vec<(Value, Value)> = match self.dicts.get(o) {
+                    Some(d) => d.iter().map(|(k, v)| (k.clone(), v.clone())).collect(),
+                    None => return Err(self.err(f, ip, ErrorKind::HostError, "dict 引用已失效")),
+                };
+                // 全部插完才算成功：中途某个键类型不合法时，原字典保持原样。
+                let mut staged = match self.dicts.get(r) {
+                    Some(d) => d.clone(),
+                    None => return Err(self.err(f, ip, ErrorKind::HostError, "dict 引用已失效")),
+                };
+                let st = Strings(&self.strings);
+                for (k, v) in pairs {
+                    staged.insert(&st, k, v).map_err(|_| {
+                        self.err(
+                            f,
+                            ip,
+                            ErrorKind::TypeMismatch,
+                            "字典的键只能是 None / bool / int / string（§5.4）",
+                        )
+                    })?;
+                }
+                if let Some(slot) = self.dicts.get_mut(r) {
+                    *slot = staged;
+                }
+                Ok(Value::None)
             }
             _ => unreachable!("want 已经穷举过方法名"),
         }

@@ -192,6 +192,8 @@ const STRING_HOSTS: &[HostDecl] = &[
     // `s.split_lines()`（ADR-044）。`split("\n")` 会把 CRLF 的 `\r` 留在行尾、
     // 还会在末尾多给一个空串 —— 这两件事每个读文件的人都要自己处理一遍。
     HostDecl { name: "__std_string_split_lines", params: &["string"], ret: Some("array<string>") },
+    // `count(s, part)`：**不分配**地数出现次数（ADR-086）。
+    HostDecl { name: "__std_string_count", params: &["string", "string"], ret: Some("int") },
 ];
 
 #[cfg(feature = "std-time")]
@@ -274,6 +276,7 @@ fn string_method_of(host: &str) -> Option<(&'static str, &'static str)> {
         "__std_string_len" => ("string", "len"),
         "__std_string_substr" => ("string", "substr"),
         "__std_string_split_lines" => ("string", "split_lines"),
+        "__std_string_count" => ("string", "count"),
         _ => return None,
     })
 }
@@ -1139,6 +1142,30 @@ fn install_string(vm: &mut Vm) {
         }),
     );
 
+    // `count(s, part)`：数出现次数，**不分配**（ADR-086）。
+    //
+    // 这是 `wc` 那类负载的一处真实差距：`split("x").len()` 会为每一段造一个
+    // `String`（20 MB / 50 万行 = 50 万次分配），实测比 CPython 的 `str.count`
+    // 慢 5× —— 差的是这个原语，不是执行速度。
+    //
+    // 空 `part` 给**字符数**，和 `split("")` 的段数一致（那边特意去掉了首尾
+    // 空串）：同一个问题不该有两个答案。
+    both(
+        vm,
+        "__std_string_count",
+        "count",
+        Rc::new(|vm: &mut Vm, args: &[Value]| {
+            let s = need_str(vm, "string.count", &args[0])?;
+            let p = need_str(vm, "string.count", &args[1])?;
+            let n = if p.is_empty() {
+                s.chars().count() as i64
+            } else {
+                s.matches(p.as_str()).count() as i64
+            };
+            Ok(Value::Int(n))
+        }),
+    );
+
     // **字符**下标，不是字节。`"汉字".index_of("字")` 是 1。
     // 泄漏 UTF-8 字节偏移只会写出"中文错位"的 bug。
     both(
@@ -1453,10 +1480,18 @@ fn io_err(op: &str, path: &str, e: &std::io::Error) -> RuaError {
 /// 第一行字段名带一个看不见的字符，而且只在 Windows 上出错（ADR-084）。
 ///
 /// 只去**开头**一个：中间的 `U+FEFF` 是零宽不换行空格的正常用法，不该动。
+#[cfg(feature = "io")]
 fn strip_utf8_bom(s: &str) -> &str {
     s.strip_prefix('\u{feff}').unwrap_or(s)
 }
 
+/// `io` 的同步实现。
+///
+/// `#[cfg]` 不能少：这个函数调的 `io_err` / `rename_refuses_dir_target` /
+/// `strip_utf8_bom` 都挂在 `io` feature 上，少了这一行就是"关掉 io 之后整个
+/// `rua-std` 编不过" —— 而"关掉文件能力"正是这个 feature 存在的理由（ADR-037）。
+/// 2026-12-08 发现：所有测试都开着 `io` 跑，所以这个组合从没被编译过。
+#[cfg(feature = "io")]
 fn install_io(vm: &mut Vm) {
     use std::fs;
     use std::io::{Read as _, Write};

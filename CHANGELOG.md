@@ -1,5 +1,54 @@
 # 更新记录
 
+## 未发布
+
+补的是"写一个真工具会先碰到的东西"，不是凑数。
+
+### `string::count`：数出现次数，不分配
+
+`split("x").len()` 会为每一段造一个 `String` —— 18 MB / 30 万行的文本就是 30 万次
+分配。`count` 只在原串上扫一遍，两种写法都可用（`string::count(s, p)` / `s.count(p)`）。
+
+实测（`bench/README.md`「2026-12-08 零分配原语」）：数行那一步 119 ms → 27 ms
+（4.4×），`wc` 类负载对 CPython 从"慢 5×"缩到 1.4×（扣掉进程启动）。**归因被证实了
+—— 差的是原语，不是执行速度。**
+
+空 `part` 给字符数，和 `split("")` 的段数一致：同一个问题不该有两个答案。
+
+### `array.reduce` / `array.flat_map`
+
+- `reduce(init, f)`：`f(累积, 元素)`，累积值可以和元素不同类（`["a","b"].reduce("", …)`
+  是 `string`）。空数组直接给 `init` —— 不需要"没有初值"的重载，而初值同时定下了
+  结果类型。
+- `flat_map(f)`：函数返回数组，结果拼成一条。`lines.flat_map(|l| l.split(","))`
+  比 `map` + 展平少造一层中间数组。
+
+### `dict.entries` / `dict.merge`
+
+- `entries()` 给 `[[键, 值], …]`（插入序）。没有元组，一项就是两元素数组。
+  `keys` / `values` 分开取要求两边按下标对齐 —— 中间只要 `remove` 过一次，
+  那个假设就悄悄错了；成对导出把"同一项"交给运行时保证。
+- `merge(other)` **原地**把 `other` 写进来，同名以后者为准，返回 `None`。
+  和 `push` / `sort` / `insert` 同一个约定（容器方法一律原地改，不让调用点猜）。
+  键值类型都已知时逐项验能赋进去，`dict<string, int>` 里合并 `dict<string, string>`
+  是编译错误。
+
+### 修：关掉 `io` 之后 `rua-std` 编不过
+
+`install_io` 少了 `#[cfg(feature = "io")]`，它调的 `io_err` / `rename_refuses_dir_target`
+/ `strip_utf8_bom` 都在 feature 后面 —— 于是 `cargo check -p rua-std`（不带 `io`）
+一片 `E0425`。**所有测试和 CLI 都开着 `io` 跑，这个组合从来没人编译过。**
+
+"关掉文件能力"正是这个 feature 存在的理由（ADR-037），现在 `cargo check -p rua-std`
+和 `--features io` 两条路都干净。
+
+### 记一笔：加一个内建方法要同步四处
+
+这次加 `count` 时踩了：`compile_graph` 的 `BUILTIN_METHODS` 符号预登记、分析器的
+`ExternalSymbols::builtin_methods`（`declare` 填）、分析器的 `container_method`
+复述表（数组/字典）、VM 的 `array_method` / `dict_method`。漏了第一处就是
+"分析过了、编译说 `string` 没有方法 `count`"，而且错误点离真正原因很远。
+
 ## 0.4.0 — 2026-12-08
 
 这一版是**映射模型收口**。宏系统从"把一个类型摊平给脚本看"变成两条完整通道：

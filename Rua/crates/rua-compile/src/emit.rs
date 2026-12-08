@@ -304,6 +304,14 @@ const BUILTIN_METHODS: &[&str] = &[
     "sort_by",
     // `"a\nb".split_lines()`（ADR-044）
     "split_lines",
+    // `s.count(",")`：不分配地数出现次数（ADR-086）
+    "count",
+    // `xs.flat_map(f)` / `xs.reduce(init, f)`（ADR-086）
+    "flat_map",
+    "reduce",
+    // `d.entries()` / `d.merge(other)`（ADR-086）
+    "entries",
+    "merge",
 ];
 
 /// `for` 每轮怎么调 `next`。
