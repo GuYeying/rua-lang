@@ -222,19 +222,41 @@ pub fn load_opts(
         for m in &l.modules {
             known.extend(m.symbols.traits.keys().cloned());
         }
-        let mut seen: Vec<&str> = Vec::new();
-        for (fname, param) in &globals.host_trait_refs {
-            let Some(trait_name) = param.strip_prefix("dyn ") else {
-                continue;
-            };
-            if known.iter().any(|k| k == trait_name) || seen.contains(&trait_name) {
+        let mut seen: Vec<String> = Vec::new();
+        for r in &globals.host_trait_refs {
+            let owner = &r.owner;
+            let slot = &r.slot;
+            // 串本身就不是合法类型（`dyn Codec?`）：先修串，别去查表 —— 否则
+            // 报的是"trait `Codec?` 没有导出"，一个根本不存在、也永远导不出的名字。
+            if let Some(bad) = r.malformed {
+                let key = format!("bad:{}", r.ty);
+                if seen.contains(&key) {
+                    continue;
+                }
+                seen.push(key);
+                l.modules[root_idx].diagnostics.push(
+                    Diagnostic::error(
+                        format!(
+                            "宿主导出 `{owner}` 的{}类型串 `{}` 不是合法类型：`dyn {}` 后面不能跟 `{bad}`",
+                            slot, r.ty, r.trait_name
+                        ),
+                        Span::empty(),
+                    )
+                    .with_note("`?` 只能跟在完整类型后面（`string?`），不能跟在 `dyn X` 后面"),
+                );
                 continue;
             }
-            seen.push(trait_name);
+            let trait_name = r.trait_name.as_str();
+            if known.iter().any(|k| k.as_str() == trait_name)
+                || seen.iter().any(|k| k == trait_name)
+            {
+                continue;
+            }
+            seen.push(trait_name.to_string());
             l.modules[root_idx].diagnostics.push(
                 Diagnostic::error(
                     format!(
-                        "宿主函数 `{fname}` 的参数声明了 `dyn {trait_name}`，但 trait `{trait_name}` 没有导出"
+                        "宿主导出 `{owner}` 的{slot}声明了 `dyn {trait_name}`，但 trait `{trait_name}` 没有导出"
                     ),
                     Span::empty(),
                 )

@@ -411,6 +411,56 @@ pub struct Import {
 
 // ---------------------------------------------------------------- 外部声明
 
+/// 宿主签名里的一个 `dyn Trait` 引用。
+///
+/// 记下它在哪个函数/方法的哪个位置、原串长什么样 —— 报错时才能指回宿主那里，
+/// 而不是落在很远的地方（脚本那边要到 `impl X for ...` 才报"没有 trait X"）。
+#[derive(Debug, Clone)]
+pub struct HostTraitRef {
+    /// `f` / `Point::new` / `int::abs`。
+    pub owner: String,
+    /// `"参数 2"` / `"返回值"`。
+    pub slot: String,
+    /// 出现它的那个类型串原文（`"array<dyn Codec>"`）。
+    pub ty: String,
+    /// 从串里取出来的名字。串写错时也照记，报错时原样展示。
+    pub trait_name: String,
+    /// `dyn X` 后面跟了脚本不接受的字符：串本身就错，不该拿去查表。
+    pub malformed: Option<char>,
+}
+
+/// 从一个类型串里取出所有 `dyn Trait`。
+///
+/// 扫全串而不只看开头：`array<dyn Codec>` / `dict<string, dyn Codec>` /
+/// `Result<dyn Codec, string>` 里的同样是脚本侧必须满足的接口。
+///
+/// `dyn X` 后面合法的只有三种：结束、`>`、`,`（`array<…>` / `dict<…>` 的收尾）。
+/// 别的字符说明宿主给的串脚本根本解析不了 —— `dyn Codec?` 就是这样：Rua 的 `?`
+/// 只能跟在完整类型后面，`dyn Codec?` 连 parser 都过不去。
+fn dyn_trait_refs(s: &str) -> Vec<(String, Option<char>)> {
+    let mut out = Vec::new();
+    let mut rest = s;
+    while let Some(i) = rest.find("dyn ") {
+        let after = &rest[i + 4..];
+        let name: String = after
+            .chars()
+            .take_while(|c| c.is_alphanumeric() || *c == '_' || *c == ':')
+            .collect();
+        if name.is_empty() {
+            rest = after;
+            continue;
+        }
+        let tail = after[name.len()..].trim_start();
+        let bad = match tail.chars().next() {
+            None | Some('>') | Some(',') => None,
+            Some(c) => Some(c),
+        };
+        out.push((name, bad));
+        rest = after;
+    }
+    out
+}
+
 /// 宿主注册的外部声明表。
 ///
 /// 这是"外部 trait / 外部类型"的唯一可查来源。没有它就等于名字未定义：
@@ -420,12 +470,13 @@ pub struct ExternalSymbols {
     pub traits: HashMap<String, TraitInfo>,
     pub structs: HashMap<String, Span>,
     pub fns: HashMap<String, FnSig>,
-    /// 宿主函数签名里出现过的 `dyn Trait` 参数：`(函数名, "dyn Trait")`。
+    /// 宿主函数 / 方法签名里出现过的 `dyn Trait`：参数和返回值都算，容器里
+    /// （`array<dyn X>`）也算。
     ///
     /// 声明顺序不保证 trait 先到（宿主写代码的先后自由），所以这里只记不算账；
     /// 分析入口在全部声明齐了之后核一遍，缺的报出来 —— 否则脚本侧永远满足不了
     /// 这个参数，而报错点会落在很远的地方（`impl X for ...` 才报"没有 trait X"）。
-    pub host_trait_refs: Vec<(String, String)>,
+    pub host_trait_refs: Vec<HostTraitRef>,
     /// 跨模块 struct 字段表（限定名与裸名各一份键）。
     ///
     /// `structs` 只存名字和位置；少了字段类型，`p.x` 在别的模块里推不出类型，
@@ -554,11 +605,27 @@ impl ExternalSymbols {
     /// 类型串写脚本里的样子（`"int"`、`"string?"`、`"Point"`）。宿主类型的
     /// 末段名会按已知表补全成全名（`Point` → `demo::Point`，见 [`Self::resolve_name`]）。
     pub fn declare_host_fn_full(&mut self, name: &str, params: &[&str], ret: Option<&str>) {
-        // 只登记 `dyn Trait` 形态的名称，等分析入口统一核对 trait 是否导出过
-        for p in params {
-            if p.starts_with("dyn ") {
-                self.host_trait_refs
-                    .push((name.to_string(), (*p).to_string()));
+        // 记下每个 `dyn Trait`（参数和返回值都算），等分析入口统一核对导出没导出
+        for (i, p) in params.iter().enumerate() {
+            for (trait_name, malformed) in dyn_trait_refs(p) {
+                self.host_trait_refs.push(HostTraitRef {
+                    owner: name.to_string(),
+                    slot: format!("参数 {}", i + 1),
+                    ty: (*p).to_string(),
+                    trait_name,
+                    malformed,
+                });
+            }
+        }
+        if let Some(r) = ret {
+            for (trait_name, malformed) in dyn_trait_refs(r) {
+                self.host_trait_refs.push(HostTraitRef {
+                    owner: name.to_string(),
+                    slot: "返回值".to_string(),
+                    ty: r.to_string(),
+                    trait_name,
+                    malformed,
+                });
             }
         }
         let params: Vec<ParamSig> = params
@@ -594,6 +661,29 @@ impl ExternalSymbols {
         params: &[&str],
         ret: Option<&str>,
     ) {
+        // 方法参数里的 `dyn Trait` 同样是脚本侧必须满足的接口，跟着核对
+        for (i, p) in params.iter().enumerate() {
+            for (trait_name, malformed) in dyn_trait_refs(p) {
+                self.host_trait_refs.push(HostTraitRef {
+                    owner: format!("{ty}::{name}"),
+                    slot: format!("参数 {}", i + 1),
+                    ty: (*p).to_string(),
+                    trait_name,
+                    malformed,
+                });
+            }
+        }
+        if let Some(r) = ret {
+            for (trait_name, malformed) in dyn_trait_refs(r) {
+                self.host_trait_refs.push(HostTraitRef {
+                    owner: format!("{ty}::{name}"),
+                    slot: "返回值".to_string(),
+                    ty: r.to_string(),
+                    trait_name,
+                    malformed,
+                });
+            }
+        }
         self.builtin_methods.insert(
             (ty.to_string(), name.to_string()),
             FnSig {

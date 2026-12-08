@@ -59,6 +59,18 @@
   和 Rust 代码并行的文件，且必然不同步。改成宿主在进程内 `declare`（或宏），
   `check` 子命令由宿主自己的二进制提供（`rua/examples/host_check`）。
 
+### 修
+
+- **"trait 没导出"的核对只认最窄的一种形态**：以前只看形参类型串是否以 `dyn `
+  开头，于是返回值里的 `dyn X`、容器里的 `array<dyn X>` / `dict<string, dyn X>`、
+  以及 `declare_builtin_method` 的方法参数全漏。放到宏那条路上无所谓（Rust 编译期
+  先报 `RuaObj: X` 不成立），但手工写字符串的入口就没人兜底了。现在扫整条串，
+  报错带位置（`参数 1` / `返回值`），同一个 trait 只报一条。
+- 顺手修掉一处假报错：类型串写成 `dyn Codec?` 时，以前报"trait `Codec?` 没有导出"
+  —— 一个根本不存在、也永远导不出的名字。`?` 在 Rua 里只能跟在完整类型后面
+  （`string?`），`dyn Codec?` 连 parser 都过不去（实测
+  `参数列表：期望 )，实际是 ?`），所以现在先说串不合法。
+
 ### 例子
 
 - `Rua/examples/host/`：`main.rua` 通过，`bad_impl.rua` 报错。
