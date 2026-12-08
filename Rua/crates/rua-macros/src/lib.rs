@@ -382,6 +382,7 @@ fn expand_module(m: &syn::ItemMod, tag: Option<&str>) -> syn::Result<Ts> {
     let declare = format_ident!("__rua_{}_declare", tag);
     let install = format_ident!("__rua_{}_install", tag);
     let methods_manifest = format_ident!("__RUA_METHODS_{}", tag.to_uppercase());
+    let hosts_manifest = format_ident!("__RUA_HOSTS_{}", tag.to_uppercase());
 
     if m.content.is_none() {
         return Err(syn::Error::new(
@@ -498,9 +499,14 @@ fn expand_module(m: &syn::ItemMod, tag: Option<&str>) -> syn::Result<Ts> {
         }
     }
 
-    // 方法清单单独走一趟递归：常量切片没法拼接，只能把子树的条目重新枚举一遍。
+    // 两份清单单独走一趟递归：常量切片没法拼接，只能把子树的条目重新枚举一遍。
+    // 方法清单只收**有 `self`** 的（关联函数不在类型方法表里），宿主函数清单收
+    // 自由函数和关联函数 —— 宿主一句 `with_hosts` 就能全接上。
     let mut entries: Vec<Ts> = Vec::new();
     collect_method_entries(items, &mut entries);
+    let mut host_entries: Vec<Ts> = Vec::new();
+    // 清单生成在 `mod` 外面，条目要穿过这层 `mod` 才能看见成员。
+    collect_host_entries(items, &mut vec![mod_ident.clone()], &mut host_entries);
 
     Ok(quote! {
         #m
@@ -526,10 +532,65 @@ fn expand_module(m: &syn::ItemMod, tag: Option<&str>) -> syn::Result<Ts> {
         #[doc(hidden)]
         #[allow(non_upper_case_globals)]
         pub const #methods_manifest: &[(&'static str, &'static str)] = &[#(#entries),*];
+
+        /// 整个模块的宿主函数清单 `(脚本名, 参数个数)`；喂给 `Compiler::with_hosts`。
+        ///
+        /// 自由函数和关联函数都在这里（方法不进来）。名字一律取成员自己生成的
+        /// `__RUA_DECL_*` 里的那一份，宏不另拼 —— 拼一份就多一个对不上的机会。
+        #[doc(hidden)]
+        #[allow(non_upper_case_globals)]
+        pub const #hosts_manifest: &[(&'static str, usize)] = &[#(#host_entries),*];
     })
 }
 
-/// 这个项上有没有 `#[rua::<name>]`（只看最后一段，`::rua::interface` 也认）。
+/// 宿主函数清单：`#[rua::func]`（`method =` 那种不是宿主函数，跳过）和
+/// `#[rua::impls]` 里没有 `self` 的关联函数。
+///
+/// `path` 是当前所在的 `mod` 链：条目要直接引用成员生成的 `__RUA_DECL_*`，
+/// 嵌套时得带上路径（`tree::leaf::__RUA_DECL_F`），裸名在外层看不见。
+fn collect_host_entries(items: &[syn::Item], path: &mut Vec<syn::Ident>, entries: &mut Vec<Ts>) {
+    for it in items {
+        match it {
+            syn::Item::Fn(f) => {
+                if func_method_target(&f.attrs).is_some() {
+                    continue;
+                }
+                let decl = format_ident!("__RUA_DECL_{}", f.sig.ident.to_string().to_uppercase());
+                entries.push(quote! { (#(#path::)* #decl.0, #(#path::)* #decl.1.len()) });
+            }
+            syn::Item::Impl(i) if has_rua_attr(&i.attrs, "impls") => {
+                let syn::Type::Path(tp) = &*i.self_ty else {
+                    continue;
+                };
+                let Some(seg) = tp.path.segments.last() else {
+                    continue;
+                };
+                let ty_name = seg.ident.to_string();
+                for item in &i.items {
+                    let syn::ImplItem::Fn(m) = item else {
+                        continue;
+                    };
+                    if matches!(m.sig.inputs.first(), Some(syn::FnArg::Receiver(_))) {
+                        continue;
+                    }
+                    let full = format!("{ty_name}::{}", m.sig.ident);
+                    let arity = m.sig.inputs.len();
+                    entries.push(quote! { (#full, #arity) });
+                }
+            }
+            syn::Item::Mod(inner) if has_rua_attr(&inner.attrs, "module") => {
+                if let Some((_, items)) = &inner.content {
+                    path.push(inner.ident.clone());
+                    collect_host_entries(items, path, entries);
+                    path.pop();
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+
 fn has_rua_attr(attrs: &[syn::Attribute], name: &str) -> bool {
     attrs.iter().any(|a| {
         let segs: Vec<String> = a.path().segments.iter().map(|s| s.ident.to_string()).collect();
@@ -676,6 +737,12 @@ fn collect_method_entries(items: &[syn::Item], entries: &mut Vec<Ts>) {
                 let ty_name = seg.ident.to_string();
                 for item in &i.items {
                     if let syn::ImplItem::Fn(m) = item {
+                        // 关联函数（没有 `self`）不是类型方法：它挂在宿主函数表上，
+                        // 脚本名是 `类型::方法名`。
+                        let has_self = matches!(m.sig.inputs.first(), Some(syn::FnArg::Receiver(_)));
+                        if !has_self {
+                            continue;
+                        }
                         let mname = m.sig.ident.to_string();
                         entries.push(quote! { (#ty_name, #mname) });
                     }
