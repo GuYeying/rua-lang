@@ -797,7 +797,16 @@ impl<'a> Infer<'a> {
         let mut params: Vec<LocalTy> = Vec::new();
         for p in &f.params {
             let ty = match (&self_full, p.ty.is_some(), p.name.as_str()) {
-                (Some(full), false, "self") => TyRef::new(Ty::Named(full.clone())),
+                (Some(full), false, "self") => {
+                    // 具名类型保留限定名；内建类型（`impl int`，收集阶段已经报过错）
+                    // 要落回真实类型，否则 `self + self` 一路推成未知，级联出一堆
+                    // "这里推不出类型"的噪音，盖住真正的那条。
+                    let short = full.rsplit("::").next().unwrap_or(full);
+                    TyRef::new(match Ty::from_name(short) {
+                        Ty::Named(_) => Ty::Named(full.clone()),
+                        builtin => builtin,
+                    })
+                }
                 _ => self.resolve_opt(&p.ty),
             };
             params.push(LocalTy {

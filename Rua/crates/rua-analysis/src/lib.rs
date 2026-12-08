@@ -1388,6 +1388,28 @@ impl Analyzer<'_> {
         // 与 `impl P` 指向同一个类型 —— 直接比完整字符串会漏。
         let target = short_name(&i.target).to_string();
         let tr = i.trait_name.as_deref().map(short_name);
+
+        // `impl int { ... }`：内建类型没有 descriptor，方法挂不上去。
+        // 放行的话脚本能过检查、运行期报"没有方法" —— 假通过比直接报错难查，
+        // 所以在收集阶段就拦掉，并指明唯一正路（宿主宏）。
+        if !matches!(Ty::from_name(&target), Ty::Named(_)) {
+            self.error(
+                format!(
+                    "`{target}` 是内建类型，脚本里不能 `impl`：\
+                     内建类型上的方法只能由宿主用 `#[rua::func(method = \"{target}.方法名\")]` 挂"
+                ),
+                i.span,
+            );
+            // 仍然登记：否则方法体里每个 `self` 都推不出类型，一串级联错
+            // （"返回值类型未知…要写 as int"）会盖住真正的那条。
+            self.symbols.impls.push(ImplInfo {
+                trait_name: i.trait_name.clone(),
+                target: i.target.clone(),
+                methods: i.fns.iter().map(MethodSig::of).collect(),
+                span: i.span,
+            });
+            return;
+        }
         let dup = self.symbols.impls.iter().any(|p| {
             short_name(&p.target) == target.as_str()
                 && p.trait_name.as_deref().map(short_name) == tr

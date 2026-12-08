@@ -587,3 +587,50 @@ fn main() -> int {
     let v = vm.call(&unit, "main::main").expect("运行时不该报错");
     assert_eq!(vm.display_value(&v), "7");
 }
+
+// ---------------------------------------------------------------------------
+// 反面：脚本不能自己 `impl` 内建类型 —— 那是宏的领地
+// ---------------------------------------------------------------------------
+
+#[test]
+fn script_cannot_impl_a_builtin_type() {
+    // 这条曾经是**假通过**：`rua check` 说没事，`rua run` 报"没有方法"。
+    // 内建类型没有 descriptor，脚本里的 `impl` 根本挂不上去，只能由宿主宏挂。
+    let src = r#"
+impl int {
+    fn double(self) -> int {
+        return self + self;
+    }
+}
+
+fn main() -> int {
+    return 3.double();
+}
+"#;
+    let inner = MemoryLoader::new(vec![("main".to_string(), src.to_string())]);
+    let loader = rua::StdLoader::new(Box::new(inner));
+    let mut ext = rua::ExternalSymbols::default();
+    rua::std::declare(&mut ext);
+    ext.assume_complete = true;
+
+    let graph = rua::load_module_graph_with("main", &loader, &ext);
+    let diags: Vec<String> = graph
+        .modules
+        .iter()
+        .flat_map(|m| m.diagnostics.iter().map(|d| d.message.clone()))
+        .collect();
+    assert!(
+        diags
+            .iter()
+            .any(|m| m.contains("是内建类型，脚本里不能 `impl`")),
+        "该在收集阶段拦掉：{diags:?}"
+    );
+    // 方法体不该再级联出"`self + self` 推不出类型"（第 3 行）—— 那句会把
+    // 读者引向 `as int` 这种没用处的修法。
+    let in_body = graph
+        .modules
+        .iter()
+        .flat_map(|m| m.diagnostics.iter())
+        .any(|d| d.span.line == 3);
+    assert!(!in_body, "方法体内部不该有额外报错：{diags:?}");
+}
