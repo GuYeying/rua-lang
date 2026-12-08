@@ -342,7 +342,7 @@ dependencies = [
 
 [[package]]
 name = "rua"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "rua-analysis",
  "rua-bytecode",
@@ -356,7 +356,7 @@ dependencies = [
 
 [[package]]
 name = "rua-analysis"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "rua-core",
  "rua-syntax",
@@ -364,7 +364,7 @@ dependencies = [
 
 [[package]]
 name = "rua-aot"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "cranelift-codegen",
  "cranelift-module",
@@ -378,21 +378,21 @@ dependencies = [
 
 [[package]]
 name = "rua-bytecode"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "rua-core",
 ]
 
 [[package]]
 name = "rua-cli"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "rua",
 ]
 
 [[package]]
 name = "rua-codegen"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "cranelift-codegen",
  "cranelift-frontend",
@@ -403,7 +403,7 @@ dependencies = [
 
 [[package]]
 name = "rua-compile"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "rua-analysis",
  "rua-bytecode",
@@ -413,11 +413,11 @@ dependencies = [
 
 [[package]]
 name = "rua-core"
-version = "0.3.0"
+version = "0.4.0"
 
 [[package]]
 name = "rua-macros"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "proc-macro2",
  "quote",
@@ -426,7 +426,7 @@ dependencies = [
 
 [[package]]
 name = "rua-std"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "rua-analysis",
  "rua-bytecode",
@@ -436,14 +436,14 @@ dependencies = [
 
 [[package]]
 name = "rua-syntax"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "rua-core",
 ]
 
 [[package]]
 name = "rua-vm"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "cranelift-codegen",
  "cranelift-frontend",
