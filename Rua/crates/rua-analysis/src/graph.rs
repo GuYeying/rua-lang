@@ -122,6 +122,9 @@ enum Dep {
 
 struct Loader<'a> {
     loader: &'a dyn ModuleLoader,
+    /// 宿主注册的外部声明。`use demo::Codec;` 里的 `demo` 是宿主模块（没有源码）
+    /// 还是脚本模块，靠这里的 `modules` 分。
+    globals: &'a ExternalSymbols,
     opts: LoadOptions,
     /// 入口模块的逻辑名（`main`）。crate 根作用域与"根模块"靠它对应。
     root: String,
@@ -183,6 +186,7 @@ pub fn load_opts(
 ) -> ModuleGraph {
     let mut l = Loader {
         loader,
+        globals,
         opts,
         root: entry.to_string(),
         parse_ns: 0,
@@ -222,6 +226,32 @@ pub fn load_opts(
         for m in &l.modules {
             known.extend(m.symbols.traits.keys().cloned());
         }
+        known.sort();
+        known.dedup();
+        // 签名里写的是末段名（`dyn Codec`），声明里是带模块前缀的全名
+        // （`demo::Codec`）。按"精确命中，否则唯一末段"归一 —— 和类型名同一条规则。
+        let resolve = |name: &str| -> Option<String> {
+            let full = globals.resolve_name(name);
+            if known.iter().any(|k| *k == full) {
+                return Some(full);
+            }
+            if name.contains("::") {
+                return None;
+            }
+            let suffix = format!("::{name}");
+            let mut hit: Option<&String> = None;
+            for k in &known {
+                if !k.ends_with(&suffix) {
+                    continue;
+                }
+                if hit.is_some() {
+                    return None; // 歧义：两个模块各导出一个同名 trait
+                }
+                hit = Some(k);
+            }
+            hit.cloned()
+        };
+
         let mut seen: Vec<String> = Vec::new();
         for r in &globals.host_trait_refs {
             let owner = &r.owner;
@@ -247,9 +277,10 @@ pub fn load_opts(
                 continue;
             }
             let trait_name = r.trait_name.as_str();
-            if known.iter().any(|k| k.as_str() == trait_name)
-                || seen.iter().any(|k| k == trait_name)
-            {
+            if resolve(trait_name).is_some() {
+                continue;
+            }
+            if seen.iter().any(|k| k == trait_name) {
                 continue;
             }
             seen.push(trait_name.to_string());
@@ -781,6 +812,13 @@ impl Loader<'_> {
         let src = match self.loader.load(logical) {
             Ok(s) => s,
             Err(rua_core::LoaderError::NotFound) => {
+                // 宿主模块（`#[rua::module(name = "demo")]`）：没有脚本源码，但
+                // `use demo::Codec;` 是合法引用 —— 名字都在宿主注册表里，不需要
+                // 也不能去加载文件。算"已解析"，不建节点。
+                if self.globals.has_module(logical) {
+                    self.state.insert(logical.to_string(), State::Done);
+                    return Dep::Resolved;
+                }
                 if let Some(i) = importer {
                     let rel = logical.replace('.', "/");
                     let path = format!("{rel}.rua");

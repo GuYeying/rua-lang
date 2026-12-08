@@ -38,15 +38,19 @@ use syn::{
 // ---------------------------------------------------------------------------
 
 #[proc_macro_attribute]
-pub fn interface(_attr: TokenStream, item: TokenStream) -> TokenStream {
+pub fn interface(attr: TokenStream, item: TokenStream) -> TokenStream {
     let tr = syn::parse_macro_input!(item as ItemTrait);
-    match expand_interface(&tr) {
+    let module = match parse_module_opt(attr, "#[rua::interface]") {
+        Ok(m) => m,
+        Err(e) => return e.to_compile_error().into(),
+    };
+    match expand_interface(&tr, module.as_deref()) {
         Ok(ts) => ts.into(),
         Err(e) => e.to_compile_error().into(),
     }
 }
 
-fn expand_interface(tr: &ItemTrait) -> syn::Result<Ts> {
+fn expand_interface(tr: &ItemTrait, module: Option<&str>) -> syn::Result<Ts> {
     let name = &tr.ident;
     let reg_name = format_ident!("__rua_interface_{}", name);
 
@@ -82,9 +86,11 @@ fn expand_interface(tr: &ItemTrait) -> syn::Result<Ts> {
             ));
         };
         if let Some(seg) = tb.path.segments.last() {
-            // 只取末段：`crate::A` / `super::A` 在 Rua 侧都写成裸名
-            let name = seg.ident.to_string();
-            super_lits.push(syn::LitStr::new(&name, proc_macro2::Span::call_site()));
+            // 只取末段：`crate::A` / `super::A` 在 Rua 侧都写成裸名。
+            // 模块内的超 trait 跟着带前缀（`demo::B`）—— `#[rua::module]` 给这个
+            // trait 自己也加了前缀，两头不齐的话静态核对会找不到 super。
+            let sname = script_type_name(module, &seg.ident.to_string());
+            super_lits.push(syn::LitStr::new(&sname, proc_macro2::Span::call_site()));
         }
     }
 
@@ -194,7 +200,7 @@ fn expand_interface(tr: &ItemTrait) -> syn::Result<Ts> {
         impl_methods.push(impl_method(name, mname, recv, &params, &m.sig.output)?);
     }
 
-    let name_s = name.to_string();
+    let name_s = script_type_name(module, &name.to_string());
 
     Ok(quote! {
         #tr
@@ -401,6 +407,12 @@ fn expand_module(m: &syn::ItemMod, tag: Option<&str>) -> syn::Result<Ts> {
 
     let (_, items) = m.content.as_ref().expect("上面刚检查过");
 
+    // 注册分两组：类型与 trait 先，函数与 impl 后。
+    //
+    // 函数签名里写的是末段名（`Point`、`dyn Codec`），分析侧靠"末段 → 唯一全名"
+    // 归一到 `demo::Point` / `demo::Codec`。归一发生在声明那一刻，所以类型必须
+    // 已经登记过 —— 否则结论取决于用户在 `mod` 里把谁写在前面，那种脆弱不该有。
+    let mut pre = Vec::new();
     let mut decls = Vec::new();
     let mut calls = Vec::new();
     for it in items {
@@ -436,7 +448,7 @@ fn expand_module(m: &syn::ItemMod, tag: Option<&str>) -> syn::Result<Ts> {
                 let reg = format_ident!("__rua_interface_{}", t.ident);
                 let cfg: Vec<&syn::Attribute> =
                     t.attrs.iter().filter(|a| a.path().is_ident("cfg")).collect();
-                decls.push(quote! {
+                pre.push(quote! {
                     #(#cfg)*
                     #mod_ident::#reg(ext);
                 });
@@ -445,12 +457,22 @@ fn expand_module(m: &syn::ItemMod, tag: Option<&str>) -> syn::Result<Ts> {
                 let reg = format_ident!("__rua_ty_{}", s.ident);
                 let cfg: Vec<&syn::Attribute> =
                     s.attrs.iter().filter(|a| a.path().is_ident("cfg")).collect();
-                decls.push(quote! {
+                pre.push(quote! {
                     #(#cfg)*
                     #mod_ident::#reg(ext);
                 });
             }
-            // `#[rua::impls] impl Point { ... }` 的注册/安装函数同样按类型名推
+            syn::Item::Enum(e) if has_rua_attr(&e.attrs, "ty") => {
+                let reg = format_ident!("__rua_ty_{}", e.ident);
+                let cfg: Vec<&syn::Attribute> =
+                    e.attrs.iter().filter(|a| a.path().is_ident("cfg")).collect();
+                pre.push(quote! {
+                    #(#cfg)*
+                    #mod_ident::#reg(ext);
+                });
+            }
+            // `#[rua::impls] impl Point { ... }` / `impl Codec for Point { ... }`
+            // 的注册/安装函数同样按类型名（trait impl 再加 trait 后缀）推
             syn::Item::Impl(i) if has_rua_attr(&i.attrs, "impls") => {
                 let syn::Type::Path(tp) = &*i.self_ty else {
                     continue;
@@ -459,10 +481,16 @@ fn expand_module(m: &syn::ItemMod, tag: Option<&str>) -> syn::Result<Ts> {
                     continue;
                 };
                 let type_ident = seg.ident.clone();
+                let suffix = i
+                    .trait_
+                    .as_ref()
+                    .and_then(|(_, p, _)| p.segments.last())
+                    .map(|s| format!("_{}", s.ident))
+                    .unwrap_or_default();
                 let cfg: Vec<&syn::Attribute> =
                     i.attrs.iter().filter(|a| a.path().is_ident("cfg")).collect();
-                let inst = format_ident!("__rua_methods_{}", type_ident);
-                let decl = format_ident!("__rua_methods_{}_declare", type_ident);
+                let inst = format_ident!("__rua_methods_{}{}", type_ident, suffix);
+                let decl = format_ident!("__rua_methods_{}{}_declare", type_ident, suffix);
                 decls.push(quote! {
                     #(#cfg)*
                     #mod_ident::#decl(ext);
@@ -486,7 +514,8 @@ fn expand_module(m: &syn::ItemMod, tag: Option<&str>) -> syn::Result<Ts> {
                 // 内层的 `__rua_<tag>_declare` 生在内层 `mod` 的**父层**（属性宏展开在
                 // 属性所在位置，和 `#[rua::module] mod hlp` 一样），所以是
                 // `tree::__rua_leaf_declare`，不是 `tree::leaf::__rua_leaf_declare`。
-                decls.push(quote! {
+                // 内层注册出来的类型也可能是外层签名的末段名，一并提前。
+                pre.push(quote! {
                     #(#cfg)*
                     #mod_ident::#inner_declare(ext);
                 });
@@ -514,6 +543,7 @@ fn expand_module(m: &syn::ItemMod, tag: Option<&str>) -> syn::Result<Ts> {
         #[doc(hidden)]
         #[allow(non_snake_case, unused_variables)]
         pub fn #declare(ext: &mut ::rua::ExternalSymbols) {
+            #(#pre)*
             #(#decls)*
         }
 
@@ -700,6 +730,13 @@ fn apply_module_prefix(items: &mut [syn::Item], prefix: &str) {
             syn::Item::Impl(i) if has_rua_attr(&i.attrs, "impls") => {
                 if let Some(idx) = bare_rua_attr(&i.attrs, "impls") {
                     i.attrs[idx] = syn::parse_quote! { #[rua::impls(module = #lit)] };
+                }
+            }
+            // trait 同理：脚本侧 `impl demo::Codec for P` 里的 `demo::Codec`，
+            // 与宿主导出时登记的名字必须是一个。
+            syn::Item::Trait(t) if has_rua_attr(&t.attrs, "interface") => {
+                if let Some(idx) = bare_rua_attr(&t.attrs, "interface") {
+                    t.attrs[idx] = syn::parse_quote! { #[rua::interface(module = #lit)] };
                 }
             }
             // 内层自己也标了 `#[rua::module]`：路径加深，接着往下写
@@ -1800,12 +1837,6 @@ pub fn impls(attr: TokenStream, item: TokenStream) -> TokenStream {
 /// **值语义**：`self` 从脚本对象拷一份进去（`RuaTy::from_value`），
 /// 方法里改字段不回写脚本对象。要改脚本对象请走 `#[rua::interface]`。
 fn expand_impls(imp: &syn::ItemImpl, module: Option<&str>) -> syn::Result<Ts> {
-    if let Some((_, path, _)) = &imp.trait_ {
-        return Err(syn::Error::new(
-            path.span(),
-            "`#[rua::impls]` 只用于固有 impl（`impl Point { ... }`）；trait impl 用 `#[rua::interface]`",
-        ));
-    }
     if !imp.generics.params.is_empty() {
         return Err(syn::Error::new(
             imp.generics.span(),
@@ -1828,9 +1859,19 @@ fn expand_impls(imp: &syn::ItemImpl, module: Option<&str>) -> syn::Result<Ts> {
     let script_ty = script_type_name(module, &ty_name);
     let ty_ty = &*imp.self_ty;
 
-    let install = format_ident!("__rua_methods_{}", ty_ident);
-    let declare = format_ident!("__rua_methods_{}_declare", ty_ident);
-    let manifest = format_ident!("__RUA_METHODS_{}", ty_name.to_uppercase());
+    // `impl Codec for Point` 也要能导出方法：Rust 侧已经写了一份实现，没必要再
+    // 抄一遍固有 `impl`。方法挂到的还是 `Point`（脚本侧 `p.encode()`），trait 名
+    // 只用来选调用形式（`<Point as Codec>::encode`）和区分生成的标识符 —— 同一
+    // 类型既有固有 impl 又有 trait impl 时，两个宏各自生成的函数不能同名。
+    let trait_path = imp.trait_.as_ref().map(|(_, p, _)| p);
+    let trait_suffix = trait_path
+        .and_then(|p| p.segments.last())
+        .map(|s| format!("_{}", s.ident))
+        .unwrap_or_default();
+
+    let install = format_ident!("__rua_methods_{}{}", ty_ident, trait_suffix);
+    let declare = format_ident!("__rua_methods_{}{}_declare", ty_ident, trait_suffix);
+    let manifest = format_ident!("__RUA_METHODS_{}{}", ty_name.to_uppercase(), trait_suffix.to_uppercase());
 
     let mut wrappers: Vec<Ts> = Vec::new();
     let mut installs: Vec<Ts> = Vec::new();
@@ -1838,7 +1879,7 @@ fn expand_impls(imp: &syn::ItemImpl, module: Option<&str>) -> syn::Result<Ts> {
     let mut entries: Vec<Ts> = Vec::new();
     // 关联函数 `(脚本名, 参数个数)`：喂给 `Compiler::with_hosts`，宿主不用手抄。
     let mut assoc: Vec<Ts> = Vec::new();
-    let hosts_manifest = format_ident!("__RUA_HOSTS_{}", ty_name.to_uppercase());
+    let hosts_manifest = format_ident!("__RUA_HOSTS_{}{}", ty_name.to_uppercase(), trait_suffix.to_uppercase());
 
     for item in &imp.items {
         let syn::ImplItem::Fn(m) = item else {
@@ -1882,6 +1923,14 @@ fn expand_impls(imp: &syn::ItemImpl, module: Option<&str>) -> syn::Result<Ts> {
         let by_mut = recv.is_some_and(|r| r.reference.is_some() && r.mutability.is_some());
         // 关联函数没有接收者：`args[0]` 就是第一个显式参数。
         let base: usize = if recv.is_some() { 1 } else { 0 };
+        if trait_path.is_some() && recv.is_none() {
+            // trait 的方法一定有 `self`；写成关联函数只可能是想导出一个普通函数，
+            // 那该用 `#[rua::func]` 或固有 `impl` —— 别在这里猜。
+            return Err(syn::Error::new(
+                m.sig.span(),
+                "trait impl 里的方法必须有 `self`；要导出关联函数请用固有 `impl` 或 `#[rua::func]`",
+            ));
+        }
         let bind = if recv.is_none() {
             quote!()
         } else if by_mut {
@@ -1913,10 +1962,12 @@ fn expand_impls(imp: &syn::ItemImpl, module: Option<&str>) -> syn::Result<Ts> {
         }
 
         // 关联函数没有接收者，调用里就不能留 `#give_self` 那个占位（会多一个逗号）。
-        let call = if recv.is_some() {
-            quote!(#ty_ty::#mname(#give_self #(, #call_args)*))
-        } else {
-            quote!(#ty_ty::#mname(#(#call_args),*))
+        let call = match trait_path {
+            // trait 方法走全限定形式：`Point::m` 只在内联可见且不歧义时成立，
+            // `<Point as Codec>::m` 永远指向这一份实现。
+            Some(path) => quote!(<#ty_ty as #path>::#mname(#give_self #(, #call_args)*)),
+            None if recv.is_some() => quote!(#ty_ty::#mname(#give_self #(, #call_args)*)),
+            None => quote!(#ty_ty::#mname(#(#call_args),*)),
         };
 
         let ret = ret_ty(&m.sig.output)?;
@@ -1945,7 +1996,7 @@ fn expand_impls(imp: &syn::ItemImpl, module: Option<&str>) -> syn::Result<Ts> {
         let wrapper = if is_assoc {
             format_ident!("__rua_assoc_{}_{}", ty_ident, mname)
         } else {
-            format_ident!("__rua_method_{}_{}", ty_ident, mname)
+            format_ident!("__rua_method_{}_{}{}", ty_ident, mname, trait_suffix)
         };
         wrappers.push(quote! {
             #[doc(hidden)]

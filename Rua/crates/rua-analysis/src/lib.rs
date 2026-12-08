@@ -551,6 +551,45 @@ pub struct ModuleExports {
 }
 
 impl ExternalSymbols {
+    /// 登记一个宿主模块名（`#[rua::module(name = "demo")]` 展开时调）。
+    ///
+    /// 它让脚本能 `use demo;` / `use demo::Codec;` —— 这些名字在脚本里没有源码，
+    /// 只有宿主注册过的东西；不登记的话 `use` 会去找 `demo.rua` 然后报"模块未找到"。
+    ///
+    /// 导出面从已经声明的名字里按前缀收（`demo::Codec` → `Codec`），所以要放在
+    /// 成员声明之后调 —— `#[rua::module]` 生成的 `declare` 就是这么排的。
+    pub fn declare_module(&mut self, name: &str) {
+        self.modules.insert(name.to_string());
+        let prefix = format!("{name}::");
+        let mut names: Vec<String> = Vec::new();
+        for k in self
+            .traits
+            .keys()
+            .chain(self.structs.keys())
+            .chain(self.fns.keys())
+        {
+            if let Some(rest) = k.strip_prefix(&prefix) {
+                names.push(rest.to_string());
+            }
+        }
+        let face = self.exports.entry(name.to_string()).or_default();
+        face.names.extend(names);
+    }
+
+    /// 这个逻辑名是不是宿主模块 —— 显式登记过（[`Self::declare_module`]），
+    /// 或者有带该前缀的声明（`demo::Codec` 里能看出有 `demo`）。
+    pub fn has_module(&self, name: &str) -> bool {
+        if self.modules.contains(name) {
+            return true;
+        }
+        let prefix = format!("{name}::");
+        self.traits
+            .keys()
+            .chain(self.structs.keys())
+            .chain(self.fns.keys())
+            .any(|k| k.starts_with(&prefix))
+    }
+
     /// 声明一个宿主函数：名字 + 参数个数，其余一律"未标注"。
     ///
     /// `ty = None` / `ret = None` 在这里是**故意的**：宿主函数的签名由嵌入方
@@ -709,7 +748,7 @@ impl ExternalSymbols {
     ///
     /// 这不是猜：脚本自己在 `mod demo` 里写 `Vec2` 也是这么逐级找到 `demo::Vec2`
     /// 的（`qualify_type_name`）。歧义时宁可不认，也不挑一个顺眼的。
-    fn resolve_name(&self, name: &str) -> String {
+    pub fn resolve_name(&self, name: &str) -> String {
         if name.is_empty() || name.contains("::") {
             return name.to_string();
         }
@@ -1945,7 +1984,7 @@ impl Analyzer<'_> {
         self.external_visible(name)
             && self
                 .external_name(short, name)
-                .is_some_and(|orig| self.external.structs.contains_key(orig))
+                .is_some_and(|orig| self.external.structs.contains_key(&orig))
     }
 
     /// 名字是否被显式引入（`use a::Shape`，或 `use a;` 之后写 `a::Shape`）。
@@ -1959,22 +1998,29 @@ impl Analyzer<'_> {
     /// 本地写法 → 模块里的原名。
     ///
     /// * prelude 的名字原样返回
-    /// * `use a::Shape as Form` → `Form` 映射到 `Shape`
-    /// * `use a;` + `a::Shape` → 限定名，原名就是最后一段
-    fn external_name<'a>(&'a self, local: &'a str, full: &'a str) -> Option<&'a str> {
+    /// * `use a::Shape as Form` → `Form` 映射到 `a::Shape`（带限定，宿主表里是那个键）
+    /// * `use a;` + `a::Shape` → 限定名本身
+    fn external_name(&self, local: &str, full: &str) -> Option<String> {
         if self.external.prelude.contains(local) {
-            return Some(local);
+            return Some(local.to_string());
         }
-        if let Some((_, orig)) = self
+        if let Some((module, orig)) = self
             .symbols
             .imports
             .iter()
-            .find_map(|i| i.names.iter().find(|(l, _)| l == local))
+            .find_map(|i| i.names.iter().find(|(l, _)| l == local).map(|(_, o)| (&i.module, o)))
         {
-            return Some(orig.as_str());
+            // 拼上模块路径：`use demo::Codec;` 的 `orig` 只有末段，而宿主表里
+            // 那条键是 `demo::Codec` —— 不拼就永远查不到。
+            if module.is_empty() {
+                return Some(orig.clone());
+            }
+            return Some(format!("{}::{orig}", module.join("::")));
         }
         if self.qualifier_bound(full) {
-            return Some(local);
+            // 限定名自带出处（`use demo;` 之后写 `demo::Codec`）：查表要用全名。
+            // 返回末段的话，宿主表里那条键是 `demo::Codec`，永远查不到。
+            return Some(full.to_string());
         }
         None
     }
@@ -2018,7 +2064,7 @@ impl Analyzer<'_> {
         }
         if self.external_visible(name) {
             if let Some(orig) = self.external_name(short, name) {
-                if let Some(t) = self.external.traits.get(orig) {
+                if let Some(t) = self.external.traits.get(&orig) {
                     return Some(t.clone());
                 }
             }

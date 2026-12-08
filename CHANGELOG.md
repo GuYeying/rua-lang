@@ -1,5 +1,40 @@
 # 更新记录
 
+## 未发布
+
+0.3.0 打 tag 之后补的两件 —— 都是 trait 那半边，正好是 0.3.0 自己列在缺口里的那两条。
+
+### trait 名也带模块前缀
+
+`#[rua::module]` 里的 `#[rua::interface] trait Codec` 现在导出成 `demo::Codec`，
+和 `#[rua::ty]` 的 `demo::Vec2` 对齐。两个模块各导出一个 `Codec` 不再互相覆盖，
+脚本侧各 `impl` 各的。
+
+脚本引用这套名字要经过 `use`：`use demo;` 之后写 `demo::Codec`，或
+`use demo::Codec;` 之后写裸 `Codec`。`demo` 是**宿主模块**（没有 `demo.rua`），
+`use` 能解析到它：`ExternalSymbols` 加了 `declare_module` / `has_module`，
+`Loader` 碰到宿主模块名不再去加载文件。裸名仍然认，但只在"末段名唯一命中某个
+导出"时算数 —— 两个模块同名就成了歧义，必须 `use` 指明。
+
+### `#[rua::impls] impl Trait for T`
+
+Rust 侧已经写好的 `impl Codec for Enc` 直接导出成 `Enc` 的方法，不用再抄一遍固有
+impl（两份实现迟早对不上）。脚本侧还是 `e.encode("x")`；调用形式是
+`<Enc as Codec>::encode`，不依赖 `Enc::encode` 的内联可见性。
+
+同一类型可以既有固有 impl 又有 trait impl：注册函数、安装函数、清单都带 trait
+后缀（`__RUA_METHODS_ENC_CODEC`），不会撞。
+
+### 顺带
+
+- **模块里的 `#[rua::ty] enum` 以前根本不会被 `#[rua::module]` 注册** ——
+  `expand_module` 只认 `Struct`，`Enum` 落进了 `_ => {}`。整类类型在模块里是隐形的。
+- `#[rua::module]` 的 declare 分两组：类型与 trait 先注册，函数与 impl 后。
+  签名里写末段名（`dyn Codec`、`Point`）时的归一发生在声明那一刻，结论不该取决于
+  用户把谁写在 `mod` 前面。
+- `ExternalSymbols::resolve_name` 公开；`external_name` 对 `use a::X` 返回带限定的
+  全名 —— 以前只返回末段，而宿主表里的键是 `a::X`，永远查不到。
+
 ## 0.3.0 — 2026-12-08
 
 **宿主绑定这一层齐了。** 前面几版回答的是"脚本怎么写"，这一版回答"Rust 那边怎么
@@ -79,10 +114,10 @@
 
 ### 仍然是缺口（留给后续版本）
 
-- `#[rua::interface]` 的 trait 名不带模块前缀（本轮只做了 `#[rua::ty]` /
-  `#[rua::impls]`），所以两个模块各导出一个同名 trait 时，脚本侧只有一个名字。
-- 脚本侧 `impl Trait for T` 仍不能声明宿主 trait 之外的东西；`#[rua::impls]` 遇到
-  `impl Trait for T` 会明确报错。
+- ~~`#[rua::interface]` 的 trait 名不带模块前缀~~ —— 见「未发布」。
+- ~~`#[rua::impls]` 遇到 `impl Trait for T` 会明确报错~~ —— 见「未发布」。
+- 脚本侧 `impl Trait for T` 只能实现宿主导出过（或脚本自己声明）的 trait，
+  不能凭空造一个 trait 名——trait 的声明与实现是两件事，前者只在声明处。
 
 ## 0.2.0 — 2026-12-07
 
