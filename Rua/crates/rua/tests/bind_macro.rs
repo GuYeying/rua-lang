@@ -827,6 +827,118 @@ fn main() -> int {
 }
 
 // ---------------------------------------------------------------------------
+// `#[rua::ty] enum`：三种变体形态，双向
+// ---------------------------------------------------------------------------
+
+#[rua::ty]
+pub enum Shape2 {
+    Empty,
+    Rect(i64, i64),
+    Labeled { text: String },
+}
+
+#[rua::func]
+fn shape_empty() -> Shape2 {
+    Shape2::Empty
+}
+
+#[rua::func]
+fn shape_rect(w: i64, h: i64) -> Shape2 {
+    Shape2::Rect(w, h)
+}
+
+#[rua::func]
+fn shape_labeled(t: String) -> Shape2 {
+    Shape2::Labeled { text: t }
+}
+
+/// 脚本 → 宿主：`from_value` 把三种形态都解一遍
+#[rua::func]
+fn shape_area(s: Shape2) -> i64 {
+    match s {
+        Shape2::Empty => -1,
+        Shape2::Rect(w, h) => w * h,
+        Shape2::Labeled { text } => text.len() as i64,
+    }
+}
+
+#[test]
+fn ty_enum_crosses_both_ways() {
+    let src = r#"
+enum Shape2 { Empty, Rect(int, int), Labeled { text: string } }
+
+fn main() -> int {
+    let a = __host_shape_empty();
+    let b = __host_shape_rect(3, 4);
+    let c = __host_shape_labeled("abcd");
+
+    // 宿主 → 脚本：tag 按声明顺序 0/1/2，载荷落在 $0/$1 和具名字段上
+    let ta = reflect::get(a, "$tag") as int;
+    let tb = reflect::get(b, "$tag") as int;
+    let tc = reflect::get(c, "$tag") as int;
+    let area = (reflect::get(b, "$0") as int) * (reflect::get(b, "$1") as int);
+    let len = reflect::get(c, "text");
+
+    // 脚本 → 宿主：三个变体各解一次
+    let e = __host_shape_area(Shape2::Empty);
+    let r = __host_shape_area(Shape2::Rect(5, 6));
+    let l = __host_shape_area(Shape2::Labeled { text: "xy" });
+
+    return ta + tb * 10 + tc * 100 + area * 1000 + e + r * 10 + l * 1000;
+}
+"#;
+    let inner = MemoryLoader::new(vec![("main".to_string(), src.to_string())]);
+    let loader = rua::StdLoader::new(Box::new(inner));
+    let mut ext = rua::ExternalSymbols::default();
+    rua::std::declare(&mut ext);
+    __rua_ty_Shape2(&mut ext);
+    // 形状进了表，脚本才能构造和 match
+    let info = ext.enums.get("Shape2").expect("enum 应已进表");
+    assert_eq!(info.variants.len(), 3);
+    assert_eq!(info.variants[0].name, "Empty");
+    assert_eq!(info.variants[1].tag, 1);
+    let decls = [
+        __RUA_DECL_SHAPE_EMPTY,
+        __RUA_DECL_SHAPE_RECT,
+        __RUA_DECL_SHAPE_LABELED,
+        __RUA_DECL_SHAPE_AREA,
+    ];
+    for d in decls {
+        ext.declare_host_fn_full(d.0, d.1, d.2);
+    }
+    ext.assume_complete = true;
+
+    let graph = rua::load_module_graph_with("main", &loader, &ext);
+    let diags: Vec<String> = graph
+        .modules
+        .iter()
+        .flat_map(|m| m.diagnostics.iter().map(|d| d.message.clone()))
+        .collect();
+    assert!(diags.is_empty(), "分析阶段不该有错：{diags:?}");
+
+    let mut cc = Compiler::new(Box::new(loader));
+    for h in rua::std::hosts() {
+        cc = cc.with_host(h.name, h.params.len());
+    }
+    for d in decls {
+        cc = cc.with_host(d.0, d.1.len());
+    }
+    let unit = cc.compile_graph(&graph).expect("编译不该失败");
+
+    let mut vm = rua::Vm::new();
+    rua::std::install(&mut vm);
+    __rua_install_shape_empty(&mut vm);
+    __rua_install_shape_rect(&mut vm);
+    __rua_install_shape_labeled(&mut vm);
+    __rua_install_shape_area(&mut vm);
+    vm.attach_unit(Arc::clone(&unit));
+
+    // 0 + 10 + 200 + 12000 + (-1) + 300 + 2000 = 14509
+    let v = vm.call(&unit, "main::main").expect("运行时不该报错");
+    assert_eq!(vm.display_value(&v), "14509");
+}
+
+// ---------------------------------------------------------------------------
 // 超 trait：只做静态检查，运行期不查
 // ---------------------------------------------------------------------------
 

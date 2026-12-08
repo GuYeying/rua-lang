@@ -1582,6 +1582,23 @@ impl Vm {
         variant: &str,
         payload: Option<Value>,
     ) -> Result<Value, RuaError> {
+        match payload {
+            None => self.make_enum_fields(type_name, variant, &[]),
+            // 单载荷落到 `$0`：元组变体只有一个字段时就是它
+            Some(p) => self.make_enum_fields(type_name, variant, &[("$0", p)]),
+        }
+    }
+
+    /// 带完整载荷的版本：`payload` 按 `VariantShape::field_name` 给的字段名
+    /// （元组变体 `$0` / `$1`，具名变体是源码里的字段名）。
+    ///
+    /// `make_enum` 只够单载荷用；`#[rua::ty]` 导出多字段变体走这条。
+    pub fn make_enum_fields(
+        &mut self,
+        type_name: &str,
+        variant: &str,
+        payload: &[(&str, Value)],
+    ) -> Result<Value, RuaError> {
         let desc = self.find_type_desc(type_name)?;
         let unit = self.unit.clone().expect("`find_type_desc` 已经确认过");
         let tag = desc
@@ -1594,7 +1611,7 @@ impl Vm {
                 )
             })?;
 
-        let mut fields = vec![Value::None; desc.fields.len()];
+        let mut slots = vec![Value::None; desc.fields.len()];
         let tag_idx = desc
             .fields
             .iter()
@@ -1606,23 +1623,26 @@ impl Vm {
                     Span::empty(),
                 )
             })?;
-        fields[tag_idx] = Value::Int(i64::from(tag));
-        if let Some(p) = payload {
+        slots[tag_idx] = Value::Int(i64::from(tag));
+        for (fname, v) in payload {
             let idx = desc
                 .fields
                 .iter()
-                .position(|f| unit.symbol(f.name) == "$0")
+                .position(|f| unit.symbol(f.name) == *fname)
                 .ok_or_else(|| {
                     RuaError::new(
                         ErrorKind::HostError,
-                        format!("`{}` 没有 `$0` 载荷槽", unit.symbol(desc.name)),
+                        format!(
+                            "`{}` 的变体 `{variant}` 没有载荷字段 `{fname}`",
+                            unit.symbol(desc.name)
+                        ),
                         Span::empty(),
                     )
                 })?;
-            fields[idx] = p;
+            slots[idx] = v.clone();
         }
         let name = unit.symbol(desc.name);
-        let r = self.alloc_object(Object { desc, name, fields });
+        let r = self.alloc_object(Object { desc, name, fields: slots });
         Ok(Value::Object(r))
     }
 

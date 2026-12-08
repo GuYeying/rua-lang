@@ -1167,11 +1167,199 @@ fn pack_ret(m: &Map, v: &Ts) -> Ts {
 
 #[proc_macro_attribute]
 pub fn ty(_attr: TokenStream, item: TokenStream) -> TokenStream {
-    let s = syn::parse_macro_input!(item as syn::ItemStruct);
-    match expand_ty(&s) {
+    let it = syn::parse_macro_input!(item as syn::Item);
+    let r = match &it {
+        syn::Item::Struct(s) => expand_ty(s),
+        syn::Item::Enum(e) => expand_ty_enum(e),
+        other => Err(syn::Error::new(
+            other.span(),
+            "`#[rua::ty]` 只支持 struct 和 enum",
+        )),
+    };
+    match r {
         Ok(ts) => ts.into(),
         Err(e) => e.to_compile_error().into(),
     }
+}
+
+/// `enum Color { Red, Rgb(i64, i64, i64), Named { tag: String } }` →
+/// 交给分析器的 enum 形状 + `impl RuaTy for Color`。
+///
+/// **tag 按声明顺序从 0 编**，和脚本侧同一条规则（声明顺序即 ABI，重排变体
+/// 等于改契约）。三种变体形态对应脚本侧的三种载荷：单元、`$0`/`$1` 位置、
+/// 源码字段名。
+fn expand_ty_enum(e: &syn::ItemEnum) -> syn::Result<Ts> {
+    let name = &e.ident;
+    let reg_name = format_ident!("__rua_ty_{}", name);
+    if !e.generics.params.is_empty() {
+        return Err(syn::Error::new(
+            e.generics.span(),
+            "`#[rua::ty]` 不支持泛型：Rua 的类型参数只有 array/dict/Result 三种写法",
+        ));
+    }
+
+    let mut specs: Vec<Ts> = Vec::new();
+    let mut to_arms: Vec<Ts> = Vec::new();
+    let mut from_arms: Vec<Ts> = Vec::new();
+
+    for (idx, v) in e.variants.iter().enumerate() {
+        let vident = &v.ident;
+        let vname = vident.to_string();
+        let tag = idx as u32;
+        // match 上的 tag 是 i64（`$tag` 存的是 `Value::Int`）
+        let tag_i = idx as i64;
+
+        match &v.fields {
+            syn::Fields::Unit => {
+                specs.push(quote!((#vname, #tag, &[] as &[&str])));
+                to_arms.push(quote! {
+                    Self::#vident => vm.make_enum(
+                        <Self as ::rua::bridge::RuaTy>::NAME,
+                        #vname,
+                        ::core::option::Option::None,
+                    )?,
+                });
+                from_arms.push(quote!(#tag_i => Self::#vident,));
+            }
+            syn::Fields::Unnamed(u) => {
+                let mut ty_strs: Vec<String> = Vec::new();
+                let mut binds: Vec<syn::Ident> = Vec::new();
+                let mut payload: Vec<Ts> = Vec::new();
+                let mut unpack: Vec<Ts> = Vec::new();
+                for (i, f) in u.unnamed.iter().enumerate() {
+                    let m = map_ty(&f.ty)?;
+                    ty_strs.push(rua_ty(&m));
+                    let b = format_ident!("__v{}", i);
+                    binds.push(b.clone());
+                    let slot = syn::LitStr::new(&format!("${i}"), proc_macro2::Span::call_site());
+                    let packed = pack_field(&m, &quote!(*#b), &f.ty)?;
+                    payload.push(quote!(__f.push((#slot, #packed));));
+                    let got = quote!(__get(#slot)?);
+                    unpack.push(unpack_field(&m, &got, name, &f.ty)?);
+                }
+                specs.push(quote!((#vname, #tag, &[#(#ty_strs),*] as &[&str])));
+                to_arms.push(quote! {
+                    Self::#vident(#(#binds),*) => {
+                        // 先收进 Vec 再调：`pack_field` 里的 `host_string` 要 `&mut vm`，
+                        // 直接写在实参里会和 `make_enum_fields` 的接收者借用打架
+                        let mut __f: ::std::vec::Vec<(&'static str, ::rua::Value)> =
+                            ::std::vec::Vec::new();
+                        #(#payload)*
+                        vm.make_enum_fields(
+                            <Self as ::rua::bridge::RuaTy>::NAME,
+                            #vname,
+                            &__f,
+                        )?
+                    }
+                });
+                from_arms.push(quote!(#tag_i => Self::#vident(#(#unpack),*),));
+            }
+            syn::Fields::Named(n) => {
+                let mut ty_strs: Vec<String> = Vec::new();
+                let mut fids: Vec<syn::Ident> = Vec::new();
+                let mut binds: Vec<syn::Ident> = Vec::new();
+                let mut payload: Vec<Ts> = Vec::new();
+                let mut unpack: Vec<Ts> = Vec::new();
+                for f in n.named.iter() {
+                    let fid = f.ident.as_ref().expect("具名字段");
+                    let m = map_ty(&f.ty)?;
+                    ty_strs.push(format!("{}:{}", fid, rua_ty(&m)));
+                    let b = format_ident!("__v_{}", fid);
+                    fids.push(fid.clone());
+                    binds.push(b.clone());
+                    let slot = syn::LitStr::new(&fid.to_string(), proc_macro2::Span::call_site());
+                    let packed = pack_field(&m, &quote!(*#b), &f.ty)?;
+                    payload.push(quote!(__f.push((#slot, #packed));));
+                    let got = quote!(__get(#slot)?);
+                    let u = unpack_field(&m, &got, name, &f.ty)?;
+                    unpack.push(quote!(#fid: #u));
+                }
+                specs.push(quote!((#vname, #tag, &[#(#ty_strs),*] as &[&str])));
+                to_arms.push(quote! {
+                    Self::#vident { #(#fids: #binds),* } => {
+                        let mut __f: ::std::vec::Vec<(&'static str, ::rua::Value)> =
+                            ::std::vec::Vec::new();
+                        #(#payload)*
+                        vm.make_enum_fields(
+                            <Self as ::rua::bridge::RuaTy>::NAME,
+                            #vname,
+                            &__f,
+                        )?
+                    }
+                });
+                from_arms.push(quote!(#tag_i => Self::#vident { #(#unpack),* },));
+            }
+        }
+    }
+
+    Ok(quote! {
+        #e
+
+        /// 把 enum 的形状交给分析器：变体名、tag、载荷类型。
+        #[doc(hidden)]
+        #[allow(non_snake_case)]
+        pub fn #reg_name(ext: &mut ::rua::ExternalSymbols) {
+            ext.declare_enum(::std::stringify!(#name), &[#(#specs),*]);
+        }
+
+        impl ::rua::bridge::RuaTy for #name {
+            const NAME: &'static str = ::std::stringify!(#name);
+
+            fn to_value(
+                &self,
+                vm: &mut ::rua::Vm,
+            ) -> ::std::result::Result<::rua::Value, ::rua::RuaError> {
+                ::std::result::Result::Ok(match self {
+                    #(#to_arms)*
+                })
+            }
+
+            fn from_value(
+                vm: &::rua::Vm,
+                v: &::rua::Value,
+            ) -> ::std::result::Result<Self, ::rua::RuaError> {
+                let __get = |field: &str| {
+                    vm.get_field(v, field).ok_or_else(|| {
+                        ::rua::RuaError::new(
+                            ::rua::ErrorKind::TypeMismatch,
+                            ::std::format!(
+                                "`{}` 需要字段 `{field}`，拿到 {:?}",
+                                <Self as ::rua::bridge::RuaTy>::NAME,
+                                v.kind()
+                            ),
+                            ::rua::Span::empty(),
+                        )
+                    })
+                };
+                let __tag = match vm.get_field(v, "$tag") {
+                    ::core::option::Option::Some(::rua::Value::Int(t)) => t,
+                    _ => {
+                        return ::std::result::Result::Err(::rua::RuaError::new(
+                            ::rua::ErrorKind::TypeMismatch,
+                            ::std::format!(
+                                "`{}` 的 `$tag` 缺失或不是 int",
+                                <Self as ::rua::bridge::RuaTy>::NAME
+                            ),
+                            ::rua::Span::empty(),
+                        ));
+                    }
+                };
+                ::std::result::Result::Ok(match __tag {
+                    #(#from_arms)*
+                    other => {
+                        return ::std::result::Result::Err(::rua::RuaError::new(
+                            ::rua::ErrorKind::TypeMismatch,
+                            ::std::format!(
+                                "`{}` 没有 tag 为 {other} 的变体",
+                                <Self as ::rua::bridge::RuaTy>::NAME
+                            ),
+                            ::rua::Span::empty(),
+                        ));
+                    }
+                })
+            }
+        }
+    })
 }
 
 /// `struct Point { x: i64, y: i64 }` →

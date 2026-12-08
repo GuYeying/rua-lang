@@ -685,6 +685,57 @@ impl ExternalSymbols {
         );
         self.prelude.insert(name.to_string());
     }
+
+    /// 宿主导出 enum 的形状。
+    ///
+    /// `variants` 每项是 `(变体名, tag, 载荷)`，`tag` 由宿主给 —— 脚本侧的
+    /// `$tag` 按声明顺序从 0 编，宿主跟着写同一个数就行（声明顺序即 ABI）。
+    ///
+    /// 载荷用一串字符串表示，三种形态靠它区分：
+    /// - `&[]` —— 单元变体（`Red`）
+    /// - `&["int", "string"]` —— 元组载荷（`Rgb(int, int, int)`）
+    /// - `&["x:int", "y:int"]` —— 具名字段（`Pt { x: int }`），带冒号就是具名
+    pub fn declare_enum(&mut self, name: &str, variants: &[(&str, u32, &[&str])]) {
+        let mut out = Vec::new();
+        for (vname, tag, payload) in variants {
+            let shape = if payload.is_empty() {
+                VariantShape::Unit
+            } else if payload.iter().all(|p| !p.contains(':')) {
+                VariantShape::Tuple(
+                    payload
+                        .iter()
+                        .filter_map(|p| type_ref_from_str(p))
+                        .collect(),
+                )
+            } else {
+                VariantShape::Struct(
+                    payload
+                        .iter()
+                        .filter_map(|p| {
+                            let (n, t) = p.split_once(':')?;
+                            Some((n.trim().to_string(), type_ref_from_str(t.trim())?))
+                        })
+                        .collect(),
+                )
+            };
+            out.push(VariantInfo {
+                name: vname.to_string(),
+                tag: *tag,
+                shape,
+                span: Span::empty(),
+            });
+        }
+        self.enums.insert(
+            name.to_string(),
+            EnumInfo {
+                variants: out,
+                span: Span::empty(),
+            },
+        );
+        // `structs` 里也登记一份名字：`is_struct` 认它，`Point::A` 的构造路径才走得通
+        self.structs.insert(name.to_string(), Span::empty());
+        self.prelude.insert(name.to_string());
+    }
 }
 
 // ---------------------------------------------------------------- 入口
