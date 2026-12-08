@@ -71,10 +71,18 @@ fn cell_peek(c: Cell) -> Option<i64> {
     }
 }
 
-/// `#[rua::interface]` 的方法参数也能收 `Option`（`Result` 不行：要 `&mut Vm` 造对象）。
+/// `#[rua::interface]` 的方法：参数和返回值跟普通函数一样，`Option` / `Result` /
+/// 宿主类型都能过（`RuaObj` 手里有 `vm` 指针，造对象不要额外的 `&mut Vm`）。
 #[rua::interface]
 trait Tagger {
     fn tag(&self, hint: Option<i64>) -> String;
+}
+
+/// `Result` 双向 + 宿主类型双向。
+#[rua::interface]
+trait Vault {
+    fn put(&self, r: Result<i64, String>) -> Result<i64, String>;
+    fn round_trip(&self, s: Slot) -> Slot;
 }
 
 #[rua::func]
@@ -85,6 +93,33 @@ fn tag_some(x: impl Tagger) -> String {
 #[rua::func]
 fn tag_none(x: impl Tagger) -> String {
     x.tag(None)
+}
+
+#[rua::func]
+fn vault_put(x: impl Vault, ok: bool) -> String {
+    let r: Result<i64, String> = if ok {
+        Ok(7)
+    } else {
+        Err("no".to_string())
+    };
+    match x.put(r) {
+        Ok(v) => format!("ok:{v}"),
+        Err(e) => format!("err:{e}"),
+    }
+}
+
+#[rua::func]
+fn vault_round_trip(x: impl Vault) -> i64 {
+    let s = Slot {
+        maybe: Some(5),
+        res: Ok(9),
+    };
+    let back = x.round_trip(s);
+    back.maybe.unwrap_or(0)
+        + match back.res {
+            Ok(v) => v,
+            Err(_) => 0,
+        }
 }
 
 // ---------------------------------------------------------------------------
@@ -99,6 +134,7 @@ fn run(src: &str) -> String {
     __rua_ty_Slot(&mut ext);
     __rua_ty_Cell(&mut ext);
     __rua_interface_Tagger(&mut ext);
+    __rua_interface_Vault(&mut ext);
     for d in [
         __RUA_DECL_TAG_OF,
         __RUA_DECL_VERDICT,
@@ -107,6 +143,8 @@ fn run(src: &str) -> String {
         __RUA_DECL_CELL_PEEK,
         __RUA_DECL_TAG_SOME,
         __RUA_DECL_TAG_NONE,
+        __RUA_DECL_VAULT_PUT,
+        __RUA_DECL_VAULT_ROUND_TRIP,
     ] {
         ext.declare_host_fn_full(d.0, d.1, d.2);
     }
@@ -132,6 +170,8 @@ fn run(src: &str) -> String {
         __RUA_DECL_CELL_PEEK,
         __RUA_DECL_TAG_SOME,
         __RUA_DECL_TAG_NONE,
+        __RUA_DECL_VAULT_PUT,
+        __RUA_DECL_VAULT_ROUND_TRIP,
     ] {
         cc = cc.with_host(n, p.len());
     }
@@ -146,10 +186,49 @@ fn run(src: &str) -> String {
     __rua_install_cell_peek(&mut vm);
     __rua_install_tag_some(&mut vm);
     __rua_install_tag_none(&mut vm);
+    __rua_install_vault_put(&mut vm);
+    __rua_install_vault_round_trip(&mut vm);
     vm.attach_unit(Arc::clone(&unit));
 
     let v = vm.call(&unit, "main::main").expect("运行时不该报错");
     vm.display_value(&v)
+}
+
+#[test]
+fn result_and_host_types_across_trait_methods() {
+    // trait 方法跟普通函数同一套口径：`Result` 双向、宿主类型双向。
+    // 之前这两样在 `#[rua::interface]` 上是硬拒的 —— 理由（"impl 里只有 &self，
+    // 造不出对象"）站不住：`RuaObj` 手里本来就存着 `vm` 指针。
+    let out = run(r#"
+struct Slot { maybe: int?, res: Result<int, string> }
+
+trait Vault {
+    fn put(self, r: Result<int, string>) -> Result<int, string>
+    fn round_trip(self, s: Slot) -> Slot
+}
+
+struct Gate { n: int }
+impl Vault for Gate {
+    fn put(self, r: Result<int, string>) -> Result<int, string> {
+        return match r {
+            Ok(v) => Ok(v * 2),
+            Err(e) => Err("got:" + e),
+        };
+    }
+    fn round_trip(self, s: Slot) -> Slot {
+        return Slot { maybe: s.maybe, res: Ok(1) };
+    }
+}
+
+fn main() -> string {
+    let g = Gate { n: 0 };
+    let a: string = __host_vault_put(g, true);
+    let b: string = __host_vault_put(g, false);
+    let c: int = __host_vault_round_trip(g);
+    return a + "|" + b + "|" + to_string(c);
+}
+"#);
+    assert_eq!(out, "ok:14|err:got:no|6");
 }
 
 #[test]

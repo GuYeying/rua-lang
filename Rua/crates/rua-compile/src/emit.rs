@@ -875,7 +875,14 @@ fn compile_fn<'a>(
         //
         // 这条指令同时是 `type_meta.checked_at` 的落点：JIT 从它之后可以
         // 无条件信任这个槽（ADR-004 §11.1 的"第 2 级真值"）。
-        if c.entry_checks && !st.ty.is_dynamic() && !st.nullable && st.ty != rua_analysis::Ty::None
+        if c.entry_checks
+            && !st.ty.is_dynamic()
+            && !st.nullable
+            && st.ty != rua_analysis::Ty::None
+            // 同 `emit_check`：`Result<T, E>` 是纯静态事实（运行期只有 `$tag`），
+            // `type_id()` 落到 0。发这条 `CheckType` 等于拿 `#0` 去比，任何实参都
+            // 通不过 —— `fn f(r: Result<int, string>)` 一调就炸。
+            && !matches!(st.ty, rua_analysis::Ty::ResultOf(..))
         {
             let ip = c.code.len() as u32;
             c.emit(

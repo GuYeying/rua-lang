@@ -4829,6 +4829,46 @@ fn main() -> int {
     assert_eq!(n, 64);
 }
 
+/// `Result<T, E>` 当形参：置标是真的承诺，运行期那条入口检查不能拿 `type_id()=0`
+/// 去比。
+///
+/// 以前 `check` 全过、`run` 一调就报"标注是 `#0`，实际是 `std.result::Result`" ——
+/// 因为 `Result` 的载荷是纯静态事实，没有运行期 descriptor id。
+#[test]
+fn result_param_does_not_trip_the_entry_check() {
+    let ok = run_graph_int(
+        "\
+fn take(r: Result<int, string>) -> int {
+    match r {
+        Ok(v) => v,
+        Err(_) => 0,
+    }
+}
+
+fn main() -> int {
+    take(Ok(42))
+}
+",
+    );
+    assert_eq!(ok, 42, "Ok 侧该拿到 42");
+
+    let err = run_graph_int(
+        "\
+fn take(r: Result<int, string>) -> int {
+    match r {
+        Ok(v) => v,
+        Err(e) => e.len(),
+    }
+}
+
+fn main() -> int {
+    take(Err(\"abc\"))
+}
+",
+    );
+    assert_eq!(err, 3, "Err 侧该把载荷还原成 string");
+}
+
 /// `for i in a..b`：区间当循环语法用，不物化成值。
 ///
 /// 顺带钉住"元素类型是 `int`"：`t = t + i` 以前把 `t` 拖成 `any`，

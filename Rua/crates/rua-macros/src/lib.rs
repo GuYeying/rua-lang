@@ -212,6 +212,21 @@ fn expand_interface(tr: &ItemTrait) -> syn::Result<Ts> {
     })
 }
 
+/// `Option<Option<T>>` 这类嵌套在绑定里没有对应写法：脚本只有一层 `T?`，
+/// `Result` 也只有一层。展开期就拒，别让它落到 `pack_one` 的运行期 panic。
+fn reject_nested(m: &Map, span: proc_macro2::Span) -> syn::Result<()> {
+    let (Map::Opt(inner) | Map::Res(inner)) = m else {
+        return Ok(());
+    };
+    if matches!(**inner, Map::Opt(_) | Map::Res(_)) {
+        return Err(syn::Error::new(
+            span,
+            "`Option` / `Result` 不支持嵌套：脚本侧只有一层 `T?`，`Result` 也只有一层",
+        ));
+    }
+    reject_nested(inner, span)
+}
+
 fn impl_method(
     tr: &syn::Ident,
     mname: &syn::Ident,
@@ -224,20 +239,7 @@ fn impl_method(
     for (id, ty) in params {
         sig_inputs.push(quote!(#id: #ty));
         let m = map_ty(ty)?;
-        if let Map::Ty(_) = m {
-            return Err(syn::Error::new(
-                ty.span(),
-                "`#[rua::interface]` 的方法参数不支持宿主类型：`RuaTy` 的 `to_value` 要 `&mut Vm`，而 impl 里只有 `&self`",
-            ));
-        }
-        // `Option` 能就地拼（`None` 是 `Value::None`），`Result` 不行：
-        // 脚本侧的 `Result` 是个对象，造它要 `&mut Vm`。
-        if let Map::Res(_) = m {
-            return Err(syn::Error::new(
-                ty.span(),
-                "`#[rua::interface]` 的方法参数不支持 `Result`：脚本侧的 `Result` 是对象，造它要 `&mut Vm`，impl 里只有 `&self`。`#[rua::func]` 的普通函数没这个限制",
-            ));
-        }
+        reject_nested(&m, syn::spanned::Spanned::span(ty))?;
         pack.push(pack_arg(&m, id));
     }
     // 返回类型照抄 trait 声明 —— impl 的签名必须和 trait 逐字一致。
@@ -246,17 +248,8 @@ fn impl_method(
         ReturnType::Type(_, t) => quote!(#t),
     };
     let ret_m = ret_ty(output)?;
-    if let Some(Map::Res(_)) = ret_m {
-        return Err(syn::Error::new(
-            output.span(),
-            "trait 方法不支持返回 `Result`：`impl` 的签名必须和 trait 逐字一致，`Err` 转不成任意 `E`",
-        ));
-    }
-    if let Some(Map::Ty(_)) = ret_m {
-        return Err(syn::Error::new(
-            output.span(),
-            "trait 方法不支持返回宿主类型：`RuaTy` 的 `from_value` 要 `&Vm`，impl 里借不到",
-        ));
+    if let Some(m) = &ret_m {
+        reject_nested(m, syn::spanned::Spanned::span(output))?;
     }
     let unpack = match &ret_m {
         None => quote!(let _ = __out;),
@@ -306,6 +299,7 @@ fn unpack_expr(m: &Map, tr: &syn::Ident, mn: &syn::Ident) -> Ts {
                     quote!(::rua::Value::Str(_) => Some(self.expect_text(&__out).unwrap()))
                 }
                 Map::Value => quote!(v => Some(v.clone())),
+                Map::Ty(ty) => quote!(v => Some(self.unpack_of::<#ty>(v))),
                 _ => quote!(v => panic!("trait 方法的嵌套 Option 暂不支持")),
             };
             quote!(match &__out {
@@ -314,8 +308,39 @@ fn unpack_expr(m: &Map, tr: &syn::Ident, mn: &syn::Ident) -> Ts {
                 other => panic!("{}不是 {}?，拿到 {:?}", #msg, #want, other.kind()),
             })
         }
-        Map::Res(_) => quote!(panic!("trait 方法返回 Result 暂不支持（错误即 panic）")),
-        Map::Ty(_) => quote!(panic!("trait 方法的宿主类型返回值暂不支持")),
+        // 脚本侧的 `Result` 是普通 enum：`$tag` 0=Ok、1=Err，载荷在 `$0`。
+        // `Err` 只有字符串，`E` 靠 `From<String>` 还原（和普通函数同一条口径）。
+        Map::Res(t) => {
+            let inner = match &**t {
+                Map::Int => quote!(::rua::Value::Int(i) => *i),
+                Map::Float => quote!(::rua::Value::Float(f) => *f),
+                Map::Bool => quote!(::rua::Value::Bool(b) => *b),
+                Map::OwnedStr | Map::Str => {
+                    quote!(::rua::Value::Str(_) => self.expect_text(&__p).unwrap())
+                }
+                Map::Value => quote!(v => v.clone()),
+                Map::Ty(ty) => quote!(v => self.unpack_of::<#ty>(v)),
+                _ => quote!(v => panic!("trait 方法的嵌套 Result 暂不支持")),
+            };
+            quote!({
+                let __tag = self.field_of(&__out, "$tag");
+                let __p = self
+                    .field_of(&__out, "$0")
+                    .unwrap_or_else(|| panic!("{}不是 Result（没有 `$0`）", #msg));
+                if let ::core::option::Option::Some(::rua::Value::Int(0)) = __tag {
+                    ::std::result::Result::Ok(match &__p {
+                        #inner,
+                        other => panic!("{}的 Ok 载荷类型不对，拿到 {:?}", #msg, other.kind()),
+                    })
+                } else if let ::core::option::Option::Some(::rua::Value::Int(1)) = __tag {
+                    let __e = self.expect_text(&__p).unwrap_or_default();
+                    ::std::result::Result::Err(::std::convert::From::from(__e))
+                } else {
+                    panic!("{}不是 Result（`$tag` 不对）", #msg)
+                }
+            })
+        }
+        Map::Ty(t) => quote!(self.unpack_of::<#t>(&__out)),
     }
 }
 
@@ -1088,6 +1113,22 @@ fn type_short(t: &Type) -> String {
     }
 }
 
+/// 拆 `Option<T>` / `Result<T, E>` 的内层 Rust 值，`v` 是内层绑定名（`&T`）。
+fn pack_one(t: &Map, v: &syn::Ident) -> Ts {
+    match t {
+        Map::Int => quote!(::rua::Value::Int(*#v)),
+        Map::Float => quote!(::rua::Value::Float(*#v)),
+        Map::Bool => quote!(::rua::Value::Bool(*#v)),
+        Map::Str => quote!(self.str_value(*#v)),
+        Map::OwnedStr => quote!(self.str_value(#v)),
+        Map::Value => quote!(#v.clone()),
+        Map::Ty(ty) => quote!(self.pack_of::<#ty>(#v)),
+        _ => quote!(panic!(
+            "trait 方法的 `Option<T>` / `Result<T, _>` 内层只支持基础类型、`any` 和 `#[rua::ty]` 类型"
+        )),
+    }
+}
+
 /// Rust 实参 → `Value`（trait impl 里用，`self` 是 `RuaObj`）。
 fn pack_arg(m: &Map, id: &syn::Ident) -> Ts {
     match m {
@@ -1097,28 +1138,29 @@ fn pack_arg(m: &Map, id: &syn::Ident) -> Ts {
         Map::Str => quote!(self.str_value(#id)),
         Map::OwnedStr => quote!(self.str_value(&#id)),
         Map::Value => quote!(#id.clone()),
-        // `Option<T>` 参数就地拼：`None` 就是 `Value::None`，不需要 `&mut Vm`。
-        // `Result` 由 `impl_method` 在展开期就拒掉（要造对象）。
+        // `Option<T>` 就地拼：`None` 就是 `Value::None`。
         Map::Opt(t) => {
             let v = format_ident!("__v");
-            let one = match &**t {
-                Map::Int => quote!(::rua::Value::Int(*#v)),
-                Map::Float => quote!(::rua::Value::Float(*#v)),
-                Map::Bool => quote!(::rua::Value::Bool(*#v)),
-                Map::Str => quote!(self.str_value(*#v)),
-                Map::OwnedStr => quote!(self.str_value(#v)),
-                Map::Value => quote!(#v.clone()),
-                _ => quote!(panic!(
-                    "trait 方法参数里的 `Option<T>` 只支持 int / float / bool / string / any"
-                )),
-            };
+            let one = pack_one(t, &v);
             quote!(match &#id {
                 ::core::option::Option::Some(#v) => #one,
                 ::core::option::Option::None => ::rua::Value::None,
             })
         }
-        Map::Res(_) => quote!(panic!("trait 方法的 Result 参数不支持（展开期该已拒掉）")),
-        Map::Ty(_) => quote!(panic!("trait 方法的宿主类型参数暂不支持")),
+        // `Result<T, E>` 要造对象 —— `RuaObj` 手里有 `vm` 指针，`result_value` 就够了。
+        Map::Res(t) => {
+            let v = format_ident!("__v");
+            let one = pack_one(t, &v);
+            quote!(match &#id {
+                ::std::result::Result::Ok(#v) => self.result_value(true, #one),
+                ::std::result::Result::Err(e) => {
+                    let __s = ::std::format!("{e}");
+                    let __m = self.str_value(&__s);
+                    self.result_value(false, __m)
+                }
+            })
+        }
+        Map::Ty(t) => quote!(self.pack_of::<#t>(&#id)),
     }
 }
 

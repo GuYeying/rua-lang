@@ -97,6 +97,40 @@ impl RuaObj {
         vm.host_text(v).map(str::to_string)
     }
 
+    /// 造一个脚本侧的 `Result`（生成的方法体里打包 `Result` 实参 / 返回值用）。
+    ///
+    /// `Result` 是 VM 启动时注册的内建 enum（`std.result`），拿不到就说明宿主没装
+    /// 标准库 —— 那时调这个方法本身就没有意义，直接 panic 比返回个 `None` 好定位。
+    pub fn result_value(&self, ok: bool, payload: Value) -> Value {
+        // SAFETY：只在构造实参时短暂借用，同 `str_value`。
+        let vm = unsafe { &mut *self.vm };
+        vm.make_enum("Result", if ok { "Ok" } else { "Err" }, Some(payload))
+            .unwrap_or_else(|e| panic!("造 `Result` 失败（宿主装了 `std.result` 吗？）：{e}"))
+    }
+
+    /// 读对象字段（生成的方法体里拆 `Result` 用）。
+    pub fn field_of(&self, v: &Value, name: &str) -> Option<Value> {
+        let vm = unsafe { &*self.vm };
+        vm.get_field(v, name)
+    }
+
+    /// 宿主类型装箱（生成的方法体里传 `Point` 这种实参用）。
+    ///
+    /// `to_value` 要 `&mut Vm`，而 `impl` 里只有 `&self` —— 但 `RuaObj` 手里本来就
+    /// 存着 `vm` 指针（`str_value` 同一条路），所以这层限制不存在。
+    pub fn pack_of<T: RuaTy>(&self, v: &T) -> Value {
+        // SAFETY：构造实参时短暂借用，重入交给 VM 的 `run_nested`。
+        let vm = unsafe { &mut *self.vm };
+        T::to_value(v, vm).unwrap_or_else(|e| panic!("宿主类型装箱失败：{e}"))
+    }
+
+    /// 宿主类型拆箱（生成的方法体里收 `Point` 这种返回值用）。
+    pub fn unpack_of<T: RuaTy>(&self, v: &Value) -> T {
+        // SAFETY：同上，只读借用。
+        let vm = unsafe { &*self.vm };
+        T::from_value(vm, v).unwrap_or_else(|e| panic!("宿主类型拆箱失败：{e}"))
+    }
+
     /// 按名解析方法下标：先查缓存，再走 descriptor 的方法表。
     fn resolve(&self, method: &str) -> Result<usize, RuaError> {
         if let Some((_, i)) = self.cache.borrow().iter().find(|(n, _)| n == method) {
