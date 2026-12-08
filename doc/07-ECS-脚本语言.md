@@ -169,6 +169,42 @@ fn tick(w: World, dmg: int) -> None {
 
 中间这一层不是"可有可无的胶水"，也不是"Rust 的替代品"。它是**同一套 ECS 的第二类作者**：引擎作者写"怎么遍历"，内容作者写"每个实体怎么表现"。
 
+### 主循环放哪：内容可以，节拍不行
+
+"整套系统连主循环都写进 Rua"这个说法里，主循环和 ECS 要分开看——**主循环其实能放**，ECS 不能。
+
+因为主循环不遍历实体，它只按顺序调几个粗函数：
+
+```rua
+fn tick(dt: float) -> bool {
+    poll_input();
+    world_step(dt);        // 宿主里跑：遍历、物理、动画
+    let ev = drain_events();
+    handle_events(ev);     // 规则在脚本里
+    render();
+    should_continue()
+}
+```
+
+（`poll_input` / `world_step` / `drain_events` / `render` / `should_continue` 都是宿主用
+`#[rua::func]` 导出的——这段单独 `rua check` 会报未知函数，是预期的。）
+
+每帧进一次 VM（158 ns）+ 十来次宿主调用，约 2 µs，占 60 fps 帧预算的 0.01%。**主循环本身不是性能问题，遍历才是。**
+
+但"节拍"必须留在宿主：
+
+```rust
+loop {
+    let done = vm.run(&unit, tick_idx, vec![Value::Float(dt)])?;
+    if matches!(done, Value::Bool(true)) { break; }
+    // 帧同步、垂直同步、GC、事件泵都在这一层
+}
+```
+
+三条原因：帧之间要能提交渲染命令和等垂直同步；GC 要在帧边界跑；`vm.run` 一旦进去就不回来，宿主拿不回控制权。
+
+所以准确表述是：**"一帧做什么"可以写在 Rua，"什么时候开始下一帧"必须在宿主。** 前者是内容，后者是节拍。
+
 ### 为什么 component 的形状必须由 Rust 持有
 
 三条，任一条都够：
