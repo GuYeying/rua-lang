@@ -1,12 +1,16 @@
 //! 过程宏：把 Rust 函数、trait、类型导出成脚本能用的绑定。
 //!
-//! 四个入口：
-//! - `#[rua::func]`：函数 → 宿主包装 + 声明三元组 + `install(vm)`。
+//! 五个入口：
+//! - `#[rua::func]`：自由函数 → 宿主包装 + 声明三元组 + `install(vm)`。
 //!   参数写成 `impl Trait` 或 `C: Trait` 时，包装里换成 `RuaObj`，
 //!   由 `interface` 生成的 impl 接住。
+//! - `#[rua::func(method = "int.abs")]`：同一个函数**额外**挂成某个类型的方法。
+//!   只给内建类型用 —— `int` / `string` 这些没有 Rust 类型可写 `impl`。
 //! - `#[rua::interface]`：trait → `__rua_interface_<Trait>(ext)`（交给分析器的形状）
 //!   + `impl Trait for RuaObj`（让脚本对象能当 Rust 侧的 `T: Trait` 用）。
 //! - `#[rua::ty]`：struct → `__rua_ty_<Name>(ext)` + `impl RuaTy`（字段双向映射）。
+//! - `#[rua::impls]`：固有 `impl` 块 → `__rua_methods_<Type>` / `…_declare`。
+//!   类型从 `impl` 的 self type 推，不用手写字符串。
 //! - `#[rua::module]`：一组绑定 → 一对 `declare(ext)` / `install(vm)`。
 //!
 //! **没有接口文件**：形状由 `declare_trait` / `declare_struct` / `declare_host_fn_full`
@@ -316,12 +320,19 @@ fn expand_module(m: &syn::ItemMod, tag: Option<&str>) -> syn::Result<Ts> {
                 let cfg: Vec<&syn::Attribute> =
                     f.attrs.iter().filter(|a| a.path().is_ident("cfg")).collect();
                 let decl = format_ident!("__RUA_DECL_{}", fid.to_string().to_uppercase());
+                let method_decl = format_ident!("__RUA_METHOD_{}", fid.to_string().to_uppercase());
                 let inst = format_ident!("__rua_install_{}", fid);
                 decls.push(quote! {
                     #(#cfg)*
                     {
                         let (n, p, r) = #mod_ident::#decl;
                         ext.declare_host_fn_full(n, p, r);
+                        // `method = "int.abs"` 形态：同一个实现还要多一条方法声明
+                        if let ::core::option::Option::Some((ty, name, params, ret)) =
+                            #mod_ident::#method_decl
+                        {
+                            ext.declare_builtin_method(ty, name, params, ret);
+                        }
                     }
                 });
                 calls.push(quote! {
@@ -347,6 +358,28 @@ fn expand_module(m: &syn::ItemMod, tag: Option<&str>) -> syn::Result<Ts> {
                 decls.push(quote! {
                     #(#cfg)*
                     #mod_ident::#reg(ext);
+                });
+            }
+            // `#[rua::impls] impl Point { ... }` 的注册/安装函数同样按类型名推
+            syn::Item::Impl(i) if has_rua_attr(&i.attrs, "impls") => {
+                let syn::Type::Path(tp) = &*i.self_ty else {
+                    continue;
+                };
+                let Some(seg) = tp.path.segments.last() else {
+                    continue;
+                };
+                let type_ident = seg.ident.clone();
+                let cfg: Vec<&syn::Attribute> =
+                    i.attrs.iter().filter(|a| a.path().is_ident("cfg")).collect();
+                let inst = format_ident!("__rua_methods_{}", type_ident);
+                let decl = format_ident!("__rua_methods_{}_declare", type_ident);
+                decls.push(quote! {
+                    #(#cfg)*
+                    #mod_ident::#decl(ext);
+                });
+                calls.push(quote! {
+                    #(#cfg)*
+                    #mod_ident::#inst(vm);
                 });
             }
             _ => {}
@@ -387,6 +420,7 @@ pub fn func(attr: TokenStream, item: TokenStream) -> TokenStream {
     let f = syn::parse_macro_input!(item as ItemFn);
     let mut module: Option<String> = None;
     let mut rename: Option<String> = None;
+    let mut method: Option<String> = None;
     let parser = syn::meta::parser(|meta| {
         if meta.path.is_ident("module") {
             module = Some(meta.value()?.parse::<syn::LitStr>()?.value());
@@ -394,25 +428,56 @@ pub fn func(attr: TokenStream, item: TokenStream) -> TokenStream {
         } else if meta.path.is_ident("name") {
             rename = Some(meta.value()?.parse::<syn::LitStr>()?.value());
             Ok(())
+        } else if meta.path.is_ident("method") {
+            method = Some(meta.value()?.parse::<syn::LitStr>()?.value());
+            Ok(())
         } else {
-            Err(meta.error("未知选项（支持 module / name）"))
+            Err(meta.error("未知选项（支持 module / name / method）"))
         }
     });
     if let Err(e) = syn::parse::Parser::parse(parser, attr) {
         return e.to_compile_error().into();
     }
-    match expand_func(&f, module.as_deref(), rename.as_deref()) {
+    match expand_func(&f, module.as_deref(), rename.as_deref(), method.as_deref()) {
         Ok(ts) => ts.into(),
         Err(e) => e.to_compile_error().into(),
     }
 }
 
-fn expand_func(f: &ItemFn, module: Option<&str>, rename: Option<&str>) -> syn::Result<Ts> {
+fn expand_func(
+    f: &ItemFn,
+    module: Option<&str>,
+    rename: Option<&str>,
+    method: Option<&str>,
+) -> syn::Result<Ts> {
     let fname = &f.sig.ident;
     let script_name = rename.map(str::to_string).unwrap_or_else(|| fname.to_string());
-    let host_name = match module {
-        Some(m) => format!("__host_{m}_{script_name}"),
-        None => format!("__host_{script_name}"),
+
+    // `method = "int.abs"`：内建类型没有 Rust 类型可写 `impl`，只能显式指定目标。
+    let method_target = match method {
+        None => None,
+        Some(spec) => {
+            let Some((ty, m)) = spec.rsplit_once('.') else {
+                return Err(syn::Error::new(
+                    proc_macro2::Span::call_site(),
+                    "`method` 要写成 `类型.方法名`，例如 `int.abs`",
+                ));
+            };
+            if ty.is_empty() || m.is_empty() {
+                return Err(syn::Error::new(
+                    proc_macro2::Span::call_site(),
+                    "`method` 要写成 `类型.方法名`，例如 `int.abs`",
+                ));
+            }
+            Some((ty.to_string(), m.to_string()))
+        }
+    };
+
+    let host_name = match (module, rename, &method_target) {
+        (Some(m), _, _) => format!("__host_{m}_{script_name}"),
+        (None, Some(n), _) => format!("__host_{n}"),
+        (None, None, Some((ty, m))) => format!("__host_{ty}_{m}"),
+        (None, None, None) => format!("__host_{script_name}"),
     };
 
     let wrapper = format_ident!("__rua_{}", fname);
@@ -506,6 +571,34 @@ fn expand_func(f: &ItemFn, module: Option<&str>, rename: Option<&str>) -> syn::R
     };
 
     let params_slice = rua_params.iter().map(|p| quote!(#p)).collect::<Vec<_>>();
+    let method_decl = format_ident!("__RUA_METHOD_{}", fname.to_string().to_uppercase());
+
+    // `method = "…"`：第一个形参当接收者，`arity` 和声明里的参数都从第二个算起。
+    let (method_const, method_install) = match &method_target {
+        None => (
+            quote!(::core::option::Option::<
+                (&'static str, &'static str, &'static [&'static str], Option<&'static str>),
+            >::None),
+            quote!(),
+        ),
+        Some((ty, mname)) => {
+            let rest = rua_params.iter().skip(1).map(|p| quote!(#p)).collect::<Vec<_>>();
+            let arity = rua_params.len().saturating_sub(1);
+            (
+                quote!(::core::option::Option::Some((
+                    #ty, #mname, &[#(#rest),*], #ret_decl
+                ))),
+                quote! {
+                    vm.register_type_method(
+                        #ty,
+                        #mname,
+                        #arity,
+                        ::std::rc::Rc::new(#wrapper),
+                    );
+                },
+            )
+        }
+    };
 
     Ok(quote! {
         #f
@@ -514,6 +607,16 @@ fn expand_func(f: &ItemFn, module: Option<&str>, rename: Option<&str>) -> syn::R
         #[allow(non_upper_case_globals)]
         pub const #decl: (&'static str, &'static [&'static str], Option<&'static str>) =
             (#host_name, &[#(#params_slice),*], #ret_decl);
+
+        /// 方法形态的声明（`(类型, 方法名, 显式参数, 返回类型)`）；自由函数是 `None`。
+        #[doc(hidden)]
+        #[allow(non_upper_case_globals)]
+        pub const #method_decl: Option<(
+            &'static str,
+            &'static str,
+            &'static [&'static str],
+            Option<&'static str>,
+        )> = #method_const;
 
         #[doc(hidden)]
         #[allow(non_snake_case, unused_mut)]
@@ -528,6 +631,7 @@ fn expand_func(f: &ItemFn, module: Option<&str>, rename: Option<&str>) -> syn::R
         #[doc(hidden)]
         pub fn #install(vm: &mut ::rua::Vm) {
             vm.register(#host_name, #wrapper);
+            #method_install
         }
     })
 }
@@ -847,6 +951,212 @@ fn expand_ty(s: &syn::ItemStruct) -> syn::Result<Ts> {
                 };
                 ::std::result::Result::Ok(#name { #(#build),* })
             }
+        }
+    })
+}
+
+// ---------------------------------------------------------------------------
+// impls：`impl Point { fn norm(&self) }` 里的方法导出成 `Point.norm`
+// ---------------------------------------------------------------------------
+
+#[proc_macro_attribute]
+pub fn impls(_attr: TokenStream, item: TokenStream) -> TokenStream {
+    let imp = syn::parse_macro_input!(item as syn::ItemImpl);
+    match expand_impls(&imp) {
+        Ok(ts) => ts.into(),
+        Err(e) => e.to_compile_error().into(),
+    }
+}
+
+/// 作用在固有 `impl` 块上，把每个方法挂成脚本侧的 `Point.norm`。
+///
+/// 类型从 `impl` 的 self type 推出来，不用手写字符串 —— 这是它和
+/// `#[rua::func(method = "…")]` 的分工：有 Rust 类型可挂就走这里。
+///
+/// **值语义**：`self` 从脚本对象拷一份进去（`RuaTy::from_value`），
+/// 方法里改字段不回写脚本对象。要改脚本对象请走 `#[rua::interface]`。
+fn expand_impls(imp: &syn::ItemImpl) -> syn::Result<Ts> {
+    if let Some((_, path, _)) = &imp.trait_ {
+        return Err(syn::Error::new(
+            path.span(),
+            "`#[rua::impls]` 只用于固有 impl（`impl Point { ... }`）；trait impl 用 `#[rua::interface]`",
+        ));
+    }
+    if !imp.generics.params.is_empty() {
+        return Err(syn::Error::new(
+            imp.generics.span(),
+            "`#[rua::impls]` 不支持泛型 impl：Rua 的类型参数只有 array/dict/Result 三种写法",
+        ));
+    }
+    let syn::Type::Path(tp) = &*imp.self_ty else {
+        return Err(syn::Error::new(
+            imp.self_ty.span(),
+            "`#[rua::impls]` 的 self 类型要写成简单路径（`impl Point`）",
+        ));
+    };
+    let ty_ident = tp
+        .path
+        .segments
+        .last()
+        .map(|s| s.ident.clone())
+        .ok_or_else(|| syn::Error::new(imp.self_ty.span(), "空类型路径"))?;
+    let ty_name = ty_ident.to_string();
+    let ty_ty = &*imp.self_ty;
+
+    let install = format_ident!("__rua_methods_{}", ty_ident);
+    let declare = format_ident!("__rua_methods_{}_declare", ty_ident);
+
+    let mut wrappers: Vec<Ts> = Vec::new();
+    let mut installs: Vec<Ts> = Vec::new();
+    let mut declares: Vec<Ts> = Vec::new();
+
+    for item in &imp.items {
+        let syn::ImplItem::Fn(m) = item else {
+            return Err(syn::Error::new(
+                item.span(),
+                "`#[rua::impls]` 只支持方法，不支持关联常量 / 类型",
+            ));
+        };
+        if !m.sig.generics.params.is_empty() {
+            return Err(syn::Error::new(
+                m.sig.generics.span(),
+                "`#[rua::impls]` 不支持泛型方法：Rua 的方法没有类型参数",
+            ));
+        }
+        let mname = &m.sig.ident;
+
+        // 接收者三种形态，决定 `self` 怎么交给方法
+        let mut recv: Option<&syn::FnArg> = None;
+        let mut params: Vec<(syn::Ident, Type, Option<syn::token::Mut>)> = Vec::new();
+        for (i, arg) in m.sig.inputs.iter().enumerate() {
+            match arg {
+                FnArg::Receiver(r) => {
+                    if i != 0 {
+                        return Err(syn::Error::new(r.span(), "`self` 必须是第一个参数"));
+                    }
+                    recv = Some(arg);
+                }
+                FnArg::Typed(t) => {
+                    let Pat::Ident(pi) = &*t.pat else {
+                        return Err(syn::Error::new(
+                            t.pat.span(),
+                            "参数要写成 `名字: 类型`（不支持模式解构）",
+                        ));
+                    };
+                    params.push((pi.ident.clone(), (*t.ty).clone(), pi.mutability));
+                }
+            }
+        }
+        let Some(FnArg::Receiver(r)) = recv else {
+            return Err(syn::Error::new(
+                m.sig.span(),
+                "`#[rua::impls]` 只导出实例方法（第一个参数要 `self`）；关联函数先手写 `#[rua::func]`",
+            ));
+        };
+
+        let by_mut = r.reference.is_some() && r.mutability.is_some();
+        let bind = if by_mut {
+            quote!(let mut __self_ = <#ty_ty as ::rua::bridge::RuaTy>::from_value(vm, &args[0])?;)
+        } else {
+            quote!(let __self_ = <#ty_ty as ::rua::bridge::RuaTy>::from_value(vm, &args[0])?;)
+        };
+        let give_self = if r.reference.is_none() {
+            quote!(__self_)
+        } else if by_mut {
+            quote!(&mut __self_)
+        } else {
+            quote!(&__self_)
+        };
+
+        let mut rua_params: Vec<String> = Vec::new();
+        let mut unpack: Vec<Ts> = Vec::new();
+        let mut call_args: Vec<Ts> = Vec::new();
+        for (i, (id, ty, pmut)) in params.iter().enumerate() {
+            let slot = syn::Index::from(i + 1);
+            let at = quote!(&args[#slot]);
+            let mp = map_ty(ty)?;
+            rua_params.push(rua_ty(&mp));
+            unpack.push(unpack_arg(&mp, id, pmut.as_ref(), &at)?);
+            call_args.push(if let Map::Str = mp {
+                quote!(&#id)
+            } else {
+                quote!(#id)
+            });
+        }
+
+        let ret = ret_ty(&m.sig.output)?;
+        let (ret_decl, finish) = match &ret {
+            None => (
+                quote!(::core::option::Option::<&str>::None),
+                quote! {
+                    #ty_ty::#mname(#give_self #(, #call_args)*);
+                    Ok(::rua::Value::None)
+                },
+            ),
+            Some(mp) => {
+                let r = rua_ty(mp);
+                let packed = pack_ret(mp, &quote!(__out));
+                (
+                    quote!(::core::option::Option::Some(#r)),
+                    quote! {
+                        let __out = #ty_ty::#mname(#give_self #(, #call_args)*);
+                        Ok(#packed)
+                    },
+                )
+            }
+        };
+
+        let wrapper = format_ident!("__rua_method_{}_{}", ty_ident, mname);
+        wrappers.push(quote! {
+            #[doc(hidden)]
+            #[allow(non_snake_case, unused_mut)]
+            fn #wrapper(
+                vm: &mut ::rua::Vm,
+                args: &[::rua::Value],
+            ) -> ::std::result::Result<::rua::Value, ::rua::RuaError> {
+                #bind
+                #(#unpack)*
+                #finish
+            }
+        });
+
+        let mname_s = mname.to_string();
+        let arity = params.len();
+        installs.push(quote! {
+            vm.register_type_method(
+                #ty_name,
+                #mname_s,
+                #arity,
+                ::std::rc::Rc::new(#wrapper),
+            );
+        });
+        declares.push(quote! {
+            ext.declare_builtin_method(
+                #ty_name,
+                #mname_s,
+                &[#(#rua_params),*],
+                #ret_decl,
+            );
+        });
+    }
+
+    Ok(quote! {
+        #imp
+
+        #(#wrappers)*
+
+        /// 挂上类型方法：脚本里 `p.norm()` 走的就是这里。
+        #[doc(hidden)]
+        #[allow(non_snake_case)]
+        pub fn #install(vm: &mut ::rua::Vm) {
+            #(#installs)*
+        }
+
+        /// 把方法签名交给分析器（`declare_builtin_method`，参数不含接收者）。
+        #[doc(hidden)]
+        #[allow(non_snake_case)]
+        pub fn #declare(ext: &mut ::rua::ExternalSymbols) {
+            #(#declares)*
         }
     })
 }

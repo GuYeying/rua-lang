@@ -2145,7 +2145,26 @@ impl Vm {
                         self.stack[r!(a)] = v?;
                         continue;
                     }
-                    let idx = self.resolve_method(unit, r!(a), argc, name, &func, ip)?;
+                    // 脚本自己的 `impl` 优先；没有再看宿主挂在类型上的方法
+                    // （`#[rua::impls]` 生的 `register_type_method`）。
+                    let idx = match self.resolve_method(unit, r!(a), argc, name, &func, ip) {
+                        Ok(idx) => idx,
+                        Err(e) => match self.method_host_on_object(
+                            frame_base,
+                            r!(a),
+                            argc,
+                            name,
+                            unit,
+                            &func,
+                            ip,
+                        ) {
+                            Some(v) => {
+                                self.stack[r!(a)] = v?;
+                                continue;
+                            }
+                            None => return Err(e),
+                        },
+                    };
                     let callee = Arc::clone(&unit.functions[idx]);
                     let new_base = (frame_base + a + 1) as u32;
                     self.ensure(new_base as usize + callee.frame_slots as usize);
@@ -4487,6 +4506,46 @@ impl Vm {
             ));
         }
         None
+    }
+
+    /// 宿主挂在**具名类型**上的方法（`#[rua::impls]` 生成的 `register_type_method`）。
+    ///
+    /// descriptor 里没有这份 —— 它是宿主的，脚本源码看不见。只做兜底：
+    /// 脚本自己的 `impl` 优先，找不到才往这里走。
+    fn method_host_on_object(
+        &mut self,
+        frame_base: usize,
+        a: usize,
+        argc: usize,
+        name: SymbolId,
+        unit: &Unit,
+        f: &Function,
+        ip: usize,
+    ) -> Option<Result<Value, RuaError>> {
+        let recv = a + 1;
+        let Value::Object(r) = self.stack[recv].clone() else {
+            return None;
+        };
+        let desc = self.objects.get(r)?.desc;
+        let ty = unit.symbol(desc.name);
+        // descriptor 里的名字可能带模块前缀（`main::Vec2`），注册用的是裸名
+        let short = ty.rsplit("::").next().unwrap_or(ty);
+        let key = if self.type_methods.contains_key(ty) {
+            ty
+        } else if self.type_methods.contains_key(short) {
+            short
+        } else {
+            return None;
+        };
+        let hooked = self
+            .type_methods
+            .get(key)
+            .is_some_and(|m| m.contains_key(unit.symbol(name)));
+        if !hooked {
+            return None;
+        }
+        let rel = a - frame_base;
+        Some(self.builtin_type_method(key, frame_base, rel, argc - 1, name, unit, f, ip))
     }
 
     /// 对象方法的目标函数下标。找不到 / 参数个数不对就抛。

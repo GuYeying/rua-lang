@@ -56,6 +56,11 @@ pub struct Compiler {
     cache: Option<CompileCache>,
     /// 宿主函数声明。空表 = 纯脚本，调用点解析不到就走"未知函数"。
     hosts: Vec<HostSig>,
+    /// 宿主挂在具名类型上的方法 `(类型, 方法名)`（`#[rua::impls]`）。
+    ///
+    /// 这些方法没有脚本 `impl`，descriptor 里查不到；编译器知道它们存在，
+    /// 才能在静态调用点把"没有这个方法"降级成动态分派而不是报错。
+    type_methods: Vec<(&'static str, &'static str)>,
 }
 
 impl Compiler {
@@ -65,6 +70,7 @@ impl Compiler {
             loader,
             cache: None,
             hosts: Vec::new(),
+            type_methods: Vec::new(),
         }
     }
 
@@ -76,6 +82,20 @@ impl Compiler {
     pub fn with_host(mut self, name: impl Into<String>, arity: usize) -> Self {
         self.hosts.push(HostSig::new(name, arity));
         self
+    }
+
+    /// 声明一个宿主方法 `(类型, 方法名)`，对应 `#[rua::impls]` 或
+    /// `#[rua::func(method = "…")]` 生成的那一份。
+    ///
+    /// 和 `with_host` 分开是因为它不加名字到 `hosts`（方法的实现走
+    /// `register_type_method`，不是自由函数），只影响静态调用点要不要报错。
+    pub fn with_type_method(mut self, ty: &'static str, name: &'static str) -> Self {
+        self.type_methods.push((ty, name));
+        self
+    }
+
+    pub fn type_methods(&self) -> &[(&'static str, &'static str)] {
+        &self.type_methods
     }
 
     pub fn hosts(&self) -> &[HostSig] {
@@ -106,7 +126,7 @@ impl Compiler {
     /// 把已分析的产物编译成字节码。诊断已在前一阶段产出，这里只报后端错误
     /// （槽数超 255、跳转越界、尚未支持的结构）。
     pub fn compile(&self, program: &AnalyzedProgram) -> Result<Arc<Unit>, CompileError> {
-        emit::compile_program_with(program, &self.hosts).map(Arc::new)
+        emit::compile_program_with(program, &self.hosts, &self.type_methods).map(Arc::new)
     }
 
     /// 编译整个模块图：跨模块调用、`use` 解析后的联合编译。
@@ -115,7 +135,7 @@ impl Compiler {
     /// `compile_graph` 编全程序。两者产出的 `Unit` 都是扁平的函数数组，
     /// 差别只在函数名带不带模块前缀。
     pub fn compile_graph(&self, graph: &ModuleGraph) -> Result<Arc<Unit>, CompileError> {
-        emit::compile_graph_with(graph, &self.hosts).map(Arc::new)
+        emit::compile_graph_with(graph, &self.hosts, &self.type_methods).map(Arc::new)
     }
 }
 

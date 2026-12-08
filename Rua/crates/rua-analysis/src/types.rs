@@ -2033,6 +2033,27 @@ impl FnScope<'_, '_> {
                     }
                     return self.owner.resolve_opt(&sig.ret);
                 }
+                // 宿主挂在具名类型上的方法（`#[rua::impls]`）：脚本里没有 `impl`，
+                // `method_sig` 查不到。签名在 `builtin_methods` 里，键是
+                // `(类型名, 方法名)`。限定名与短名都试 —— `declare_builtin_method`
+                // 只知道 `Vec2`，而这里的 `Ty::Named` 可能带模块前缀。
+                if let Some(target) = target {
+                    let short = target.rsplit("::").next().unwrap_or(target);
+                    let hit = self
+                        .owner
+                        .external
+                        .builtin_methods
+                        .get(&(target.to_string(), name.to_string()))
+                        .or_else(|| {
+                            self.owner
+                                .external
+                                .builtin_methods
+                                .get(&(short.to_string(), name.to_string()))
+                        });
+                    if let Some(sig) = hit {
+                        return self.call_sig(sig, name, args, &arg_tys, e.span);
+                    }
+                }
                 TyRef::new(Ty::Dynamic)
             }
 

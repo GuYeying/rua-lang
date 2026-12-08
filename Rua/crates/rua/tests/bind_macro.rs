@@ -369,3 +369,118 @@ fn main() -> int {
     // `c.n` 从脚本侧读也是 4：`&mut self` 真的改到了同一个对象。
     assert_eq!(vm.display_value(&v), "404", "`&mut self` 没改到脚本对象");
 }
+
+// ---------------------------------------------------------------------------
+// `#[rua::impls]`：impl 块里的方法 → 脚本侧的 `Point.norm`
+// ---------------------------------------------------------------------------
+
+#[rua::ty]
+struct Vec2 {
+    x: f64,
+    y: f64,
+}
+
+#[rua::impls]
+impl Vec2 {
+    fn scaled(&self, k: f64) -> Vec2 {
+        Vec2 {
+            x: self.x * k,
+            y: self.y * k,
+        }
+    }
+
+    fn sum_i(&self) -> i64 {
+        self.x as i64 + self.y as i64
+    }
+}
+
+#[test]
+fn impls_infers_the_type_from_the_impl_block() {
+    let src = r#"
+struct Vec2 { x: float, y: float }
+
+fn main() -> int {
+    let v = Vec2 { x: 3.0, y: 4.0 };
+    let w = v.scaled(2.0);
+    return w.sum_i();
+}
+"#;
+    let inner = MemoryLoader::new(vec![("main".to_string(), src.to_string())]);
+    let loader = rua::StdLoader::new(Box::new(inner));
+    let mut ext = rua::ExternalSymbols::default();
+    rua::std::declare(&mut ext);
+    __rua_ty_Vec2(&mut ext);
+    __rua_methods_Vec2_declare(&mut ext);
+
+    let graph = rua::load_module_graph_with("main", &loader, &ext);
+    let diags: Vec<String> = graph
+        .modules
+        .iter()
+        .flat_map(|m| m.diagnostics.iter().map(|d| d.message.clone()))
+        .collect();
+    assert!(diags.is_empty(), "分析阶段不该有错：{diags:?}");
+
+    let mut cc = Compiler::new(Box::new(loader));
+    for h in rua::std::hosts() {
+        cc = cc.with_host(h.name, h.params.len());
+    }
+    // 宿主方法要告诉编译器：静态类型 Vec2 上找不到 descriptor 不算错
+    cc = cc
+        .with_type_method("Vec2", "scaled")
+        .with_type_method("Vec2", "sum_i");
+    let unit = cc.compile_graph(&graph).expect("编译不该失败");
+
+    let mut vm = rua::Vm::new();
+    rua::std::install(&mut vm);
+    __rua_methods_Vec2(&mut vm);
+    vm.attach_unit(Arc::clone(&unit));
+
+    let v = vm.call(&unit, "main::main").expect("运行时不该报错");
+    // w = (6, 8) → 6 + 8
+    assert_eq!(vm.display_value(&v), "14");
+}
+
+// ---------------------------------------------------------------------------
+// `#[rua::func(method = "int.abs")]`：内建类型没有 Rust 类型可挂
+// ---------------------------------------------------------------------------
+
+#[rua::func(method = "int.abs")]
+fn int_magnitude(x: i64) -> i64 {
+    x.abs()
+}
+
+#[test]
+fn method_option_hangs_on_a_builtin_type() {
+    let src = r#"
+fn main() -> int {
+    let n = 0 - 7;
+    return n.abs();
+}
+"#;
+    let inner = MemoryLoader::new(vec![("main".to_string(), src.to_string())]);
+    let loader = rua::StdLoader::new(Box::new(inner));
+    let mut ext = rua::ExternalSymbols::default();
+    let (n, p, r) = __RUA_DECL_INT_MAGNITUDE;
+    ext.declare_host_fn_full(n, p, r);
+    let (ty, name, params, ret) = __RUA_METHOD_INT_MAGNITUDE.expect("method 形态该有方法声明");
+    ext.declare_builtin_method(ty, name, params, ret);
+
+    let graph = rua::load_module_graph_with("main", &loader, &ext);
+    let diags: Vec<String> = graph
+        .modules
+        .iter()
+        .flat_map(|m| m.diagnostics.iter().map(|d| d.message.clone()))
+        .collect();
+    assert!(diags.is_empty(), "分析阶段不该有错：{diags:?}");
+
+    let mut cc = Compiler::new(Box::new(loader));
+    cc = cc.with_host(n, p.len());
+    let unit = cc.compile_graph(&graph).expect("编译不该失败");
+
+    let mut vm = rua::Vm::new();
+    __rua_install_int_magnitude(&mut vm);
+    vm.attach_unit(Arc::clone(&unit));
+
+    let v = vm.call(&unit, "main::main").expect("运行时不该报错");
+    assert_eq!(vm.display_value(&v), "7");
+}

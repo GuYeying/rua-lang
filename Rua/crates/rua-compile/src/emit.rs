@@ -127,7 +127,7 @@ impl FnIndex {
 
 /// 编译整个模块（单模块入口，保持既有行为）。
 pub fn compile_program(program: &AnalyzedProgram) -> Result<Unit, CompileError> {
-    compile_program_with(program, &[])
+    compile_program_with(program, &[], &[])
 }
 
 /// 带宿主函数表的单模块编译。
@@ -138,6 +138,7 @@ pub fn compile_program(program: &AnalyzedProgram) -> Result<Unit, CompileError> 
 pub fn compile_program_with(
     program: &AnalyzedProgram,
     host_sigs: &[HostSig],
+    type_methods: &[(&'static str, &'static str)],
 ) -> Result<Unit, CompileError> {
     let hosts: Vec<&'static str> = host_sigs
         .iter()
@@ -182,6 +183,9 @@ pub fn compile_program_with(
     }
     let (types, mut names) = crate::types::build(&[("", &program.symbols)], &by_module)?;
     intern_builtin_methods(&mut names);
+    for (_, m) in type_methods {
+        names.intern(m);
+    }
 
     let escaped = scan_value_paths(decls.iter().map(|(n, d, hs)| (n.as_str(), *d, *hs)));
     let needs_entry = |name: &str, has_self: bool| {
@@ -208,6 +212,7 @@ pub fn compile_program_with(
             &program.symbols,
             &program.symbols.aliases,
             host_sigs,
+            type_methods,
         )?;
         let base = decls.len() + lambda_buffer.len();
         for (cidx, k) in fixups {
@@ -613,11 +618,12 @@ fn capture_block(b: &Block, out: &mut std::collections::BTreeSet<String>) {
 }
 
 pub fn compile_graph(graph: &ModuleGraph) -> Result<Unit, CompileError> {
-    compile_graph_with(graph, &[])
+    compile_graph_with(graph, &[], &[])
 }/// 带宿主函数表的全程序编译（见 [`compile_program_with`]）。
 pub fn compile_graph_with(
     graph: &ModuleGraph,
     host_sigs: &[HostSig],
+    type_methods: &[(&'static str, &'static str)],
 ) -> Result<Unit, CompileError> {
     let hosts: Vec<&'static str> = host_sigs
         .iter()
@@ -680,6 +686,11 @@ pub fn compile_graph_with(
     // 内建方法名先登记：`array` / `dict` 没有 impl，`xs.push(..)` 的方法名
     // 不会出现在任何 impl 里，等编译到那一句再查就晚了（符号表是只读的）。
     intern_builtin_methods(&mut names);
+    // 宿主方法名同理：`#[rua::impls]` 的方法没有脚本 `impl` 声明，
+    // 名字也得在这里进符号表，否则静态调用点连 `CallMethodDyn` 都发不出去。
+    for (_, m) in type_methods {
+        names.intern(m);
+    }
 
     // 3. 每个模块编译时只看"它自己 + 它 use 进来的"
     let escaped = scan_value_paths(
@@ -776,6 +787,7 @@ pub fn compile_graph_with(
             &job.module.symbols,
             &job.module.symbols.aliases,
             host_sigs,
+            type_methods,
         )?;
         // 回填匿名函数的真实下标：具名函数占 `0..jobs.len()`，其余按出现顺序排在后面
         let base = jobs.len() + lambda_buffer.len();
@@ -813,8 +825,17 @@ fn compile_fn<'a>(
     symbols: &'a rua_analysis::Symbols,
     aliases: &'a HashMap<String, rua_analysis::TypeAliasInfo>,
     host_sigs: &'a [HostSig],
+    type_methods: &'a [(&'static str, &'static str)],
 ) -> Result<(Function, Vec<Function>, Vec<(u32, usize)>), CompileError> {
-    let mut c = FnCompiler::new(index, types, names, symbols, aliases, host_sigs);
+    let mut c = FnCompiler::new(
+        index,
+        types,
+        names,
+        symbols,
+        aliases,
+        host_sigs,
+        type_methods,
+    );
     c.fn_name = name.to_string();
     c.entry_checks = entry_checks;
     c.types_table = Some(types_table);
@@ -1016,6 +1037,11 @@ struct FnCompiler<'a> {
     /// 宿主函数表（名字 + 参数个数）。编译期只做名字解析和参数个数检查，
     /// 实现挂在 `Vm` 上 —— 后端不需要知道宿主那边长什么样。
     hosts: &'a [HostSig],
+    /// 宿主挂在具名类型上的方法 `(类型, 方法名)`（`#[rua::impls]`）。
+    ///
+    /// 这些方法不在脚本的 `impl` 里，descriptor 的 `methods` 看不到，所以
+    /// 静态调用点找不到时不能当错误 —— 要退到 `CallMethodDyn` 让运行期查。
+    type_methods: &'a [(&'static str, &'static str)],
     /// 本函数里出现的匿名函数编译结果（ADR-008）。由 `compile_fn` 收集，
     /// 统一 append 到函数表尾部。
     lambdas: Vec<Function>,
@@ -1043,6 +1069,7 @@ impl<'a> FnCompiler<'a> {
         symbols: &'a rua_analysis::Symbols,
         aliases: &'a HashMap<String, rua_analysis::TypeAliasInfo>,
         hosts: &'a [HostSig],
+        type_methods: &'a [(&'static str, &'static str)],
     ) -> Self {
         Self {
             index,
@@ -1051,6 +1078,7 @@ impl<'a> FnCompiler<'a> {
             symbols,
             aliases,
             hosts,
+            type_methods,
             fn_name: String::new(),
             self_ty: None,
             types_table: None,
@@ -2606,6 +2634,7 @@ impl<'a> FnCompiler<'a> {
                     self.symbols,
                     self.aliases,
                     self.hosts,
+                    self.type_methods,
                 );
                 sub.fn_name = lname.clone();
                 // 闭包看得见外层的 `self`：把"我属于哪个类型"一起带过去，
@@ -3500,6 +3529,16 @@ impl<'a> FnCompiler<'a> {
     ///
     /// 平凡路径永远是前者：脚本里绝大多数方法调用的接收者类型编译期就定，
     /// 每个调用都过 vtbl 等于白扔单态化的机会。
+    /// 宿主有没有在 `ty` 上挂 `name` 这个方法（`#[rua::impls]` / `method = "…"`）。
+    ///
+    /// 只有它能让"静态类型是具名 struct、descriptor 里却没有这个方法"
+    /// 从编译错误降级成动态分派。
+    fn is_host_method(&self, ty: &str, name: &str) -> bool {
+        self.type_methods
+            .iter()
+            .any(|(t, n)| *t == ty && *n == name)
+    }
+
     fn method_call(
         &mut self,
         dst: u8,
@@ -3625,13 +3664,31 @@ impl<'a> FnCompiler<'a> {
             return Ok(());
         };
         let desc = self.types.descs[ti];
-        let m = desc
+        let m = match desc
             .methods
             .iter()
             .find(|m| self.names.name_of(m.name) == Some(name))
-            .ok_or_else(|| {
-                CompileError::new(format!("`{short}` 没有方法 `{name}`（impl 里没写？）"))
-            })?;
+        {
+            Some(m) => m,
+            None if self.is_host_method(&short, name) => {
+                // 宿主挂在类型上的方法（`#[rua::impls]`）：descriptor 里没有，
+                // 运行期由 `Vm` 的 `type_methods` 接住。名字已经 intern 过。
+                let sid = self
+                    .names
+                    .get(name)
+                    .ok_or_else(|| CompileError::new(format!("方法名 `{name}` 不在符号表里")))?;
+                self.emit(
+                    Instr::new(Op::CallMethodDyn, dst, args.len() as u8 + 1, 0, sid.0),
+                    span,
+                );
+                return Ok(());
+            }
+            None => {
+                return Err(CompileError::new(format!(
+                    "`{short}` 没有方法 `{name}`（impl 里没写？）"
+                )));
+            }
+        };
         if !m.has_self {
             return Err(CompileError::new(format!(
                 "`{short}::{name}` 是关联函数（没有 `self`），不能当方法调：\

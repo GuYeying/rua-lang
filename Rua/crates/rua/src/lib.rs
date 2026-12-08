@@ -27,7 +27,7 @@ pub use rua_vm::{HostFn, JobState, Vm};
 ///
 /// 和 `rua::bridge::RuaObj` 配套：`interface` 为 trait 生成 `impl ... for RuaObj`，
 /// `func` 把 `impl Trait` / `C: Trait` 参数换成一个 `RuaObj`。
-pub use rua_macros::{func, interface, module, ty};
+pub use rua_macros::{func, impls, interface, module, ty};
 /// 脚本对象 → Rust trait 的桥。
 pub use rua_vm::bridge;
 
