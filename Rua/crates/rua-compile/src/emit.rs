@@ -3680,7 +3680,7 @@ impl<'a> FnCompiler<'a> {
             .find(|m| self.names.name_of(m.name) == Some(name))
         {
             Some(m) => m,
-            None if self.is_host_method(&short, name) => {
+            None if self.is_host_method(&type_name, name) || self.is_host_method(&short, name) => {
                 // 宿主挂在类型上的方法（`#[rua::impls]`）：descriptor 里没有，
                 // 运行期由 `Vm` 的 `type_methods` 接住。名字已经 intern 过。
                 let sid = self

@@ -173,21 +173,21 @@ fn expand_interface(tr: &ItemTrait) -> syn::Result<Ts> {
         };
 
         // 分析器那张表要的形状：`(方法名, 参数类型串, 返回类型串)`，接收者占第一个位置
-        let mut param_strs = vec!["self".to_string()];
+        let mut param_strs: Vec<Ts> = vec![quote!("self")];
         for (_, ty) in &params {
-            param_strs.push(rua_ty(&map_ty(ty)?));
+            param_strs.push(ty_str_expr(&map_ty(ty)?));
         }
         let ret_expr = match ret_ty(&m.sig.output)? {
             None => quote!(::core::option::Option::<&str>::None),
             Some(r) => {
-                let s = rua_ty(&r);
+                let s = ty_str_expr(&r);
                 quote!(::core::option::Option::Some(#s))
             }
         };
         let mname_s = mname.to_string();
         decl_entries.push(quote!((
             #mname_s,
-            &[#(#param_strs),*] as &[&str],
+            (&[#(#param_strs),*]) as &[&str],
             #ret_expr
         )));
 
@@ -505,8 +505,8 @@ fn expand_module(m: &syn::ItemMod, tag: Option<&str>) -> syn::Result<Ts> {
     let mut entries: Vec<Ts> = Vec::new();
     collect_method_entries(items, &mut entries);
     let mut host_entries: Vec<Ts> = Vec::new();
-    // 清单生成在 `mod` 外面，条目要穿过这层 `mod` 才能看见成员。
-    collect_host_entries(items, &mut vec![mod_ident.clone()], &mut host_entries);
+    // 清单生成在 `mod` 外面，名字都由成员自己的属性算出来，不需要穿过 `mod`。
+    collect_host_entries(items, &mut host_entries);
 
     Ok(quote! {
         #m
@@ -546,17 +546,26 @@ fn expand_module(m: &syn::ItemMod, tag: Option<&str>) -> syn::Result<Ts> {
 /// 宿主函数清单：`#[rua::func]`（`method =` 那种不是宿主函数，跳过）和
 /// `#[rua::impls]` 里没有 `self` 的关联函数。
 ///
-/// `path` 是当前所在的 `mod` 链：条目要直接引用成员生成的 `__RUA_DECL_*`，
-/// 嵌套时得带上路径（`tree::leaf::__RUA_DECL_F`），裸名在外层看不见。
-fn collect_host_entries(items: &[syn::Item], path: &mut Vec<syn::Ident>, entries: &mut Vec<Ts>) {
+/// 名字全在**宏期**拼得出来：`#[rua::module]` 已经把自己的路径写进成员的
+/// `module` 属性（`tree::leaf`），所以不用再传一层路径。
+fn collect_host_entries(items: &[syn::Item], entries: &mut Vec<Ts>) {
     for it in items {
         match it {
             syn::Item::Fn(f) => {
                 if func_method_target(&f.attrs).is_some() {
                     continue;
                 }
-                let decl = format_ident!("__RUA_DECL_{}", f.sig.ident.to_string().to_uppercase());
-                entries.push(quote! { (#(#path::)* #decl.0, #(#path::)* #decl.1.len()) });
+                // 名字按 `expand_func` 的同一条规则拼：`name` 覆盖 > `module` 前缀 >
+                // `__host_` 兜底。成员自己那个 declare 函数要运行期才能求出类型串，
+                // const 上下文读不到它的名字，只能在这里抄一份规则。
+                let base = f.sig.ident.to_string();
+                let host = match (func_opt(&f.attrs, "name"), func_opt(&f.attrs, "module")) {
+                    (Some(n), _) => n,
+                    (None, Some(m)) => format!("{m}::{base}"),
+                    (None, None) => format!("__host_{base}"),
+                };
+                let arity = f.sig.inputs.len();
+                entries.push(quote! { (#host, #arity) });
             }
             syn::Item::Impl(i) if has_rua_attr(&i.attrs, "impls") => {
                 let syn::Type::Path(tp) = &*i.self_ty else {
@@ -565,7 +574,10 @@ fn collect_host_entries(items: &[syn::Item], path: &mut Vec<syn::Ident>, entries
                 let Some(seg) = tp.path.segments.last() else {
                     continue;
                 };
-                let ty_name = seg.ident.to_string();
+                let ty_name = script_type_name(
+                    module_of_attr(&i.attrs, "impls").as_deref(),
+                    &seg.ident.to_string(),
+                );
                 for item in &i.items {
                     let syn::ImplItem::Fn(m) = item else {
                         continue;
@@ -580,9 +592,7 @@ fn collect_host_entries(items: &[syn::Item], path: &mut Vec<syn::Ident>, entries
             }
             syn::Item::Mod(inner) if has_rua_attr(&inner.attrs, "module") => {
                 if let Some((_, items)) = &inner.content {
-                    path.push(inner.ident.clone());
-                    collect_host_entries(items, path, entries);
-                    path.pop();
+                    collect_host_entries(items, entries);
                 }
             }
             _ => {}
@@ -654,6 +664,7 @@ fn module_tag_attr(attrs: &[syn::Attribute]) -> Option<String> {
 /// 就带类型前缀）、已经带 `module =`（由外层递归传下来的完整路径，内层再用自己
 /// 那段前缀去叠会变成 `leaf::tree::leaf`）。
 fn apply_module_prefix(items: &mut [syn::Item], prefix: &str) {
+    let lit = syn::LitStr::new(prefix, proc_macro2::Span::call_site());
     for it in items.iter_mut() {
         match it {
             syn::Item::Fn(f) => {
@@ -663,13 +674,32 @@ fn apply_module_prefix(items: &mut [syn::Item], prefix: &str) {
                 {
                     continue;
                 }
-                let lit = syn::LitStr::new(prefix, proc_macro2::Span::call_site());
                 if let Some(idx) = f
                     .attrs
                     .iter()
                     .position(|a| has_rua_attr(::core::slice::from_ref(a), "func"))
                 {
                     f.attrs[idx] = syn::parse_quote! { #[rua::func(module = #lit)] };
+                }
+            }
+            // 类型也要前缀：脚本侧 `mod a { struct P }` 本来就叫 `a::P`，宿主跟着
+            // 走才对齐。不注入的话两个 mod 的 `P` 都会声明成裸 `P`，后者盖掉
+            // 前者的字段表。
+            syn::Item::Struct(s) if has_rua_attr(&s.attrs, "ty") => {
+                if let Some(idx) = bare_rua_attr(&s.attrs, "ty") {
+                    s.attrs[idx] = syn::parse_quote! { #[rua::ty(module = #lit)] };
+                }
+            }
+            syn::Item::Enum(e) if has_rua_attr(&e.attrs, "ty") => {
+                if let Some(idx) = bare_rua_attr(&e.attrs, "ty") {
+                    e.attrs[idx] = syn::parse_quote! { #[rua::ty(module = #lit)] };
+                }
+            }
+            // `#[rua::impls]` 也得知道前缀，否则方法挂到裸类型名上，和 `#[rua::ty]`
+            // 声明的 `a::P` 对不上，脚本里 `p.m()` 找不到。
+            syn::Item::Impl(i) if has_rua_attr(&i.attrs, "impls") => {
+                if let Some(idx) = bare_rua_attr(&i.attrs, "impls") {
+                    i.attrs[idx] = syn::parse_quote! { #[rua::impls(module = #lit)] };
                 }
             }
             // 内层自己也标了 `#[rua::module]`：路径加深，接着往下写
@@ -686,7 +716,69 @@ fn apply_module_prefix(items: &mut [syn::Item], prefix: &str) {
     }
 }
 
-/// 读 `#[rua::func(键 = "值")]` 里的一个字符串选项。
+/// `#[rua::<name>]`（不带参数）在这个属性列表里的下标。
+///
+/// 带参数的（`#[rua::ty(module = "x")]`）返回 `None` —— 用户已经指定了前缀，
+/// 外层 `#[rua::module]` 不该覆盖。
+fn bare_rua_attr(attrs: &[syn::Attribute], name: &str) -> Option<usize> {
+    attrs.iter().position(|a| {
+        has_rua_attr(::core::slice::from_ref(a), name)
+            && matches!(a.meta, syn::Meta::Path(_))
+    })
+}
+
+/// 从属性宏自己的参数里读 `module = "geo"`（`#[rua::ty(module = "geo")]`）。
+///
+/// 用 `attr` 而不是 `item.attrs`：属性宏的参数已经被剥进 `attr`，`item` 里没有。
+fn parse_module_opt(attr: TokenStream, what: &str) -> syn::Result<Option<String>> {
+    if attr.is_empty() {
+        return Ok(None);
+    }
+    let mut found: Option<String> = None;
+    let parser = syn::meta::parser(|meta| {
+        if meta.path.is_ident("module") {
+            found = Some(meta.value()?.parse::<syn::LitStr>()?.value());
+            Ok(())
+        } else {
+            Err(meta.error(::std::format!("{what} 未知选项（支持 module）")))
+        }
+    });
+    syn::parse::Parser::parse2(parser, proc_macro2::TokenStream::from(attr))?;
+    Ok(found)
+}
+
+/// 从已经写在 AST 里的属性读 `module` —— `#[rua::module]` 注入之后，清单那趟
+/// 遍历要按同一个前缀算类型名。
+fn module_of_attr(attrs: &[syn::Attribute], macro_name: &str) -> Option<String> {
+    let attr = attrs
+        .iter()
+        .find(|a| has_rua_attr(::core::slice::from_ref(a), macro_name))?;
+    let list = attr.meta.require_list().ok()?;
+    let mut found: Option<String> = None;
+    let parser = syn::meta::parser(|meta| {
+        if meta.path.is_ident("module") {
+            found = Some(meta.value()?.parse::<syn::LitStr>()?.value());
+        } else if meta.path.is_ident("name") || meta.path.is_ident("method") {
+            let _ = meta.value()?.parse::<syn::LitStr>()?;
+        }
+        Ok(())
+    });
+    syn::parse::Parser::parse2(parser, list.tokens.clone()).ok()?;
+    found
+}
+
+/// 脚本里的类型名：有前缀就 `geo::Point`，没有就 `Point`。
+///
+/// 和脚本自己的 `mod a { struct P }` 同一条规则（`flatten_mods` 也拼 `::`），
+/// 两边的名字才对得上。
+fn script_type_name(prefix: Option<&str>, rust_name: &str) -> String {
+    match prefix {
+        Some(m) if !m.is_empty() => ::std::format!("{m}::{rust_name}"),
+        _ => rust_name.to_string(),
+    }
+}
+
+
 fn func_opt(attrs: &[syn::Attribute], key: &str) -> Option<String> {
     let attr = attrs
         .iter()
@@ -734,7 +826,10 @@ fn collect_method_entries(items: &[syn::Item], entries: &mut Vec<Ts>) {
                 let Some(seg) = tp.path.segments.last() else {
                     continue;
                 };
-                let ty_name = seg.ident.to_string();
+                let ty_name = script_type_name(
+                    module_of_attr(&i.attrs, "impls").as_deref(),
+                    &seg.ident.to_string(),
+                );
                 for item in &i.items {
                     if let syn::ImplItem::Fn(m) = item {
                         // 关联函数（没有 `self`）不是类型方法：它挂在宿主函数表上，
@@ -856,11 +951,13 @@ fn expand_func(
         }
     };
 
-    // 脚本侧的名字：**显式给的就是最终名字**，不加前缀。
+    // 脚本侧的名字：模块前缀 > 显式 `name` > `__host_` 兜底。
     //
     // `name = "Vec2::new"` 声明宿主关联函数（脚本写 `Vec2::new(..)`，走
-    // `Op::Call` 直调 `Vec2::new` 这条函数）；`module = "geo"` 拼成模块限定名。
+    // `Op::Call` 直调 `Vec2::new` 这条函数）；在 `#[rua::module]` 里前缀照样加在
+    // 前面，变成 `demo::Vec2::new`，和类型表的 `demo::Vec2` 对得上。
     // 都不写才落到 `__host_`：那是兜底，防止和脚本 / 标准库撞名，不是给用户看的。
+    // `method = "int.bitlen"` 不走这里 —— 它进方法清单，不生成独立宿主函数。
     let host_name = match (module, rename, &method_target) {
         (Some(m), _, _) => format!("{m}::{script_name}"),
         (None, Some(n), _) => (*n).to_string(),
@@ -1167,6 +1264,17 @@ fn rua_ty(m: &Map) -> String {
     }
 }
 
+/// 类型串的字面量 token（`&'static str`）。
+///
+/// 宿主类型只写**末段名**（`Type::Path` 的最后一段），和 [`rua_ty`] 完全一致 ——
+/// 分析器按 `ExternalSymbols` 里的表把它归一成带模块前缀的全名
+/// （`Vec2` → `demo::Vec2`）。宏期不知道那个前缀：`#[rua::ty(module = …)]`
+/// 是另一个宏展开的，`#[rua::impls]` 看不到。
+fn ty_str_expr(m: &Map) -> Ts {
+    let s = rua_ty(m);
+    quote!(#s)
+}
+
 /// 类型的末段名：`crate::geo::Point` → `Point`。
 fn type_short(t: &Type) -> String {
     match t {
@@ -1381,11 +1489,15 @@ fn pack_ret(m: &Map, v: &Ts) -> Ts {
 // ---------------------------------------------------------------------------
 
 #[proc_macro_attribute]
-pub fn ty(_attr: TokenStream, item: TokenStream) -> TokenStream {
+pub fn ty(attr: TokenStream, item: TokenStream) -> TokenStream {
     let it = syn::parse_macro_input!(item as syn::Item);
+    let module = match parse_module_opt(attr, "`#[rua::ty]`") {
+        Ok(m) => m,
+        Err(e) => return e.into_compile_error().into(),
+    };
     let r = match &it {
-        syn::Item::Struct(s) => expand_ty(s),
-        syn::Item::Enum(e) => expand_ty_enum(e),
+        syn::Item::Struct(s) => expand_ty(s, module.as_deref()),
+        syn::Item::Enum(e) => expand_ty_enum(e, module.as_deref()),
         other => Err(syn::Error::new(
             other.span(),
             "`#[rua::ty]` 只支持 struct 和 enum",
@@ -1403,8 +1515,9 @@ pub fn ty(_attr: TokenStream, item: TokenStream) -> TokenStream {
 /// **tag 按声明顺序从 0 编**，和脚本侧同一条规则（声明顺序即 ABI，重排变体
 /// 等于改契约）。三种变体形态对应脚本侧的三种载荷：单元、`$0`/`$1` 位置、
 /// 源码字段名。
-fn expand_ty_enum(e: &syn::ItemEnum) -> syn::Result<Ts> {
+fn expand_ty_enum(e: &syn::ItemEnum, module: Option<&str>) -> syn::Result<Ts> {
     let name = &e.ident;
+    let script_name = script_type_name(module, &name.to_string());
     let reg_name = format_ident!("__rua_ty_{}", name);
     if !e.generics.params.is_empty() {
         return Err(syn::Error::new(
@@ -1426,7 +1539,7 @@ fn expand_ty_enum(e: &syn::ItemEnum) -> syn::Result<Ts> {
 
         match &v.fields {
             syn::Fields::Unit => {
-                specs.push(quote!((#vname, #tag, &[] as &[&str])));
+                specs.push(quote!((#vname, #tag, (&[]) as &[&str])));
                 to_arms.push(quote! {
                     Self::#vident => vm.make_enum(
                         <Self as ::rua::bridge::RuaTy>::NAME,
@@ -1437,13 +1550,13 @@ fn expand_ty_enum(e: &syn::ItemEnum) -> syn::Result<Ts> {
                 from_arms.push(quote!(#tag_i => Self::#vident,));
             }
             syn::Fields::Unnamed(u) => {
-                let mut ty_strs: Vec<String> = Vec::new();
+                let mut ty_strs: Vec<Ts> = Vec::new();
                 let mut binds: Vec<syn::Ident> = Vec::new();
                 let mut payload: Vec<Ts> = Vec::new();
                 let mut unpack: Vec<Ts> = Vec::new();
                 for (i, f) in u.unnamed.iter().enumerate() {
                     let m = map_ty(&f.ty)?;
-                    ty_strs.push(rua_ty(&m));
+                    ty_strs.push(ty_str_expr(&m));
                     let b = format_ident!("__v{}", i);
                     binds.push(b.clone());
                     let slot = syn::LitStr::new(&format!("${i}"), proc_macro2::Span::call_site());
@@ -1452,7 +1565,7 @@ fn expand_ty_enum(e: &syn::ItemEnum) -> syn::Result<Ts> {
                     let got = quote!(__get(#slot)?);
                     unpack.push(unpack_field(&m, &got, name, &f.ty)?);
                 }
-                specs.push(quote!((#vname, #tag, &[#(#ty_strs),*] as &[&str])));
+                specs.push(quote!((#vname, #tag, (&[#(#ty_strs),*]) as &[&str])));
                 to_arms.push(quote! {
                     Self::#vident(#(#binds),*) => {
                         // 先收进 Vec 再调：`pack_field` 里的 `host_string` 要 `&mut vm`，
@@ -1470,7 +1583,7 @@ fn expand_ty_enum(e: &syn::ItemEnum) -> syn::Result<Ts> {
                 from_arms.push(quote!(#tag_i => Self::#vident(#(#unpack),*),));
             }
             syn::Fields::Named(n) => {
-                let mut ty_strs: Vec<String> = Vec::new();
+                let mut ty_strs: Vec<Ts> = Vec::new();
                 let mut fids: Vec<syn::Ident> = Vec::new();
                 let mut binds: Vec<syn::Ident> = Vec::new();
                 let mut payload: Vec<Ts> = Vec::new();
@@ -1478,7 +1591,8 @@ fn expand_ty_enum(e: &syn::ItemEnum) -> syn::Result<Ts> {
                 for f in n.named.iter() {
                     let fid = f.ident.as_ref().expect("具名字段");
                     let m = map_ty(&f.ty)?;
-                    ty_strs.push(format!("{}:{}", fid, rua_ty(&m)));
+                    let s = format!("{}:{}", fid, rua_ty(&m));
+                    ty_strs.push(quote!(#s));
                     let b = format_ident!("__v_{}", fid);
                     fids.push(fid.clone());
                     binds.push(b.clone());
@@ -1489,7 +1603,7 @@ fn expand_ty_enum(e: &syn::ItemEnum) -> syn::Result<Ts> {
                     let u = unpack_field(&m, &got, name, &f.ty)?;
                     unpack.push(quote!(#fid: #u));
                 }
-                specs.push(quote!((#vname, #tag, &[#(#ty_strs),*] as &[&str])));
+                specs.push(quote!((#vname, #tag, (&[#(#ty_strs),*]) as &[&str])));
                 to_arms.push(quote! {
                     Self::#vident { #(#fids: #binds),* } => {
                         let mut __f: ::std::vec::Vec<(&'static str, ::rua::Value)> =
@@ -1514,11 +1628,11 @@ fn expand_ty_enum(e: &syn::ItemEnum) -> syn::Result<Ts> {
         #[doc(hidden)]
         #[allow(non_snake_case)]
         pub fn #reg_name(ext: &mut ::rua::ExternalSymbols) {
-            ext.declare_enum(::std::stringify!(#name), &[#(#specs),*]);
+            ext.declare_enum(#script_name, &[#(#specs),*]);
         }
 
         impl ::rua::bridge::RuaTy for #name {
-            const NAME: &'static str = ::std::stringify!(#name);
+            const NAME: &'static str = #script_name;
 
             fn to_value(
                 &self,
@@ -1581,8 +1695,9 @@ fn expand_ty_enum(e: &syn::ItemEnum) -> syn::Result<Ts> {
 /// 交给分析器的 `struct Point { x: int, y: int }` + `impl RuaTy for Point`。
 ///
 /// **值语义**：`to_value` 拷字段，`from_value` 拷回来。脚本改字段不回写 Rust。
-fn expand_ty(s: &syn::ItemStruct) -> syn::Result<Ts> {
+fn expand_ty(s: &syn::ItemStruct, module: Option<&str>) -> syn::Result<Ts> {
     let name = &s.ident;
+    let script_name = script_type_name(module, &name.to_string());
     let reg_name = format_ident!("__rua_ty_{}", name);
     let syn::Fields::Named(named) = &s.fields else {
         return Err(syn::Error::new(
@@ -1603,7 +1718,7 @@ fn expand_ty(s: &syn::ItemStruct) -> syn::Result<Ts> {
     for f in named.named.iter() {
         let fid = f.ident.as_ref().expect("具名字段");
         let m = map_ty(&f.ty)?;
-        let ty_s = rua_ty(&m);
+        let ty_s = ty_str_expr(&m);
         field_strs.push(quote!((::std::stringify!(#fid), #ty_s)));
 
         let packed = pack_field(&m, &quote!(self.#fid), &f.ty)?;
@@ -1621,11 +1736,11 @@ fn expand_ty(s: &syn::ItemStruct) -> syn::Result<Ts> {
         #[doc(hidden)]
         #[allow(non_snake_case)]
         pub fn #reg_name(ext: &mut ::rua::ExternalSymbols) {
-            ext.declare_struct(::std::stringify!(#name), &[#(#field_strs),*]);
+            ext.declare_struct(#script_name, &[#(#field_strs),*]);
         }
 
         impl ::rua::bridge::RuaTy for #name {
-            const NAME: &'static str = ::std::stringify!(#name);
+            const NAME: &'static str = #script_name;
 
             fn to_value(
                 &self,
@@ -1665,9 +1780,13 @@ fn expand_ty(s: &syn::ItemStruct) -> syn::Result<Ts> {
 // ---------------------------------------------------------------------------
 
 #[proc_macro_attribute]
-pub fn impls(_attr: TokenStream, item: TokenStream) -> TokenStream {
+pub fn impls(attr: TokenStream, item: TokenStream) -> TokenStream {
     let imp = syn::parse_macro_input!(item as syn::ItemImpl);
-    match expand_impls(&imp) {
+    let module = match parse_module_opt(attr, "`#[rua::impls]`") {
+        Ok(m) => m,
+        Err(e) => return e.into_compile_error().into(),
+    };
+    match expand_impls(&imp, module.as_deref()) {
         Ok(ts) => ts.into(),
         Err(e) => e.to_compile_error().into(),
     }
@@ -1680,7 +1799,7 @@ pub fn impls(_attr: TokenStream, item: TokenStream) -> TokenStream {
 ///
 /// **值语义**：`self` 从脚本对象拷一份进去（`RuaTy::from_value`），
 /// 方法里改字段不回写脚本对象。要改脚本对象请走 `#[rua::interface]`。
-fn expand_impls(imp: &syn::ItemImpl) -> syn::Result<Ts> {
+fn expand_impls(imp: &syn::ItemImpl, module: Option<&str>) -> syn::Result<Ts> {
     if let Some((_, path, _)) = &imp.trait_ {
         return Err(syn::Error::new(
             path.span(),
@@ -1706,6 +1825,7 @@ fn expand_impls(imp: &syn::ItemImpl) -> syn::Result<Ts> {
         .map(|s| s.ident.clone())
         .ok_or_else(|| syn::Error::new(imp.self_ty.span(), "空类型路径"))?;
     let ty_name = ty_ident.to_string();
+    let script_ty = script_type_name(module, &ty_name);
     let ty_ty = &*imp.self_ty;
 
     let install = format_ident!("__rua_methods_{}", ty_ident);
@@ -1776,14 +1896,14 @@ fn expand_impls(imp: &syn::ItemImpl) -> syn::Result<Ts> {
             Some(_) => quote!(&__self_),
         };
 
-        let mut rua_params: Vec<String> = Vec::new();
+        let mut rua_params: Vec<Ts> = Vec::new();
         let mut unpack: Vec<Ts> = Vec::new();
         let mut call_args: Vec<Ts> = Vec::new();
         for (i, (id, ty, pmut)) in params.iter().enumerate() {
             let slot = syn::Index::from(i + base);
             let at = quote!(&args[#slot]);
             let mp = map_ty(ty)?;
-            rua_params.push(rua_ty(&mp));
+            rua_params.push(ty_str_expr(&mp));
             unpack.push(unpack_arg(&mp, id, pmut.as_ref(), &at)?);
             call_args.push(if let Map::Str = mp {
                 quote!(&#id)
@@ -1809,7 +1929,7 @@ fn expand_impls(imp: &syn::ItemImpl) -> syn::Result<Ts> {
                 },
             ),
             Some(mp) => {
-                let r = rua_ty(mp);
+                let r = ty_str_expr(mp);
                 let packed = pack_ret(mp, &quote!(__out));
                 (
                     quote!(::core::option::Option::Some(#r)),
@@ -1844,29 +1964,39 @@ fn expand_impls(imp: &syn::ItemImpl) -> syn::Result<Ts> {
         let arity = params.len();
         if is_assoc {
             // 关联函数进宿主函数表（`Point::origin` 就是它的脚本名），不进类型方法表。
-            let full = format!("{ty_name}::{mname}");
+            let full = format!("{script_ty}::{mname}");
             assoc.push(quote! { (#full, #arity) });
             installs.push(quote!(vm.register(#full, #wrapper);));
             declares.push(quote! {
-                ext.declare_host_fn_full(#full, &[#(#rua_params),*], #ret_decl);
+                {
+                    let __ps: ::std::vec::Vec<&str> =
+                        ::std::vec![#(#rua_params),*];
+                    let __ret: ::core::option::Option<&str> = #ret_decl;
+                    ext.declare_host_fn_full(#full, &__ps, __ret.as_deref());
+                }
             });
         } else {
-            entries.push(quote! { (#ty_name, #mname_s) });
+            entries.push(quote! { (#script_ty, #mname_s) });
             installs.push(quote! {
                 vm.register_type_method(
-                    #ty_name,
+                    #script_ty,
                     #mname_s,
                     #arity,
                     ::std::rc::Rc::new(#wrapper),
                 );
             });
             declares.push(quote! {
-                ext.declare_builtin_method(
-                    #ty_name,
-                    #mname_s,
-                    &[#(#rua_params),*],
-                    #ret_decl,
-                );
+                {
+                    let __ps: ::std::vec::Vec<&str> =
+                        ::std::vec![#(#rua_params),*];
+                    let __ret: ::core::option::Option<&str> = #ret_decl;
+                    ext.declare_builtin_method(
+                        #script_ty,
+                        #mname_s,
+                        &__ps,
+                        __ret.as_deref(),
+                    );
+                }
             });
         }
     }

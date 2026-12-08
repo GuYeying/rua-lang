@@ -423,7 +423,7 @@ fn ty_registers_the_struct_shape() {
 #[test]
 fn module_macro_aggregates_declare_and_install() {
     let src = r#"
-struct Vec2 { x: float, y: float }
+mod demo { struct Vec2 { x: float, y: float } }
 
 trait Sink { fn push(self, item: int) }
 
@@ -433,9 +433,9 @@ impl Sink for Bucket {
 }
 
 fn main() -> int {
-    let v = Vec2 { x: 3.0, y: 4.0 };
+    let v = demo::Vec2 { x: 3.0, y: 4.0 };
     let w = v.scaled(2.0);
-    let z = Vec2::new(2.0, 9.0);   // impls 里的关联函数
+    let z = demo::Vec2::new(2.0, 9.0);   // impls 里的关联函数
     let n = 5;
     let b = Bucket { total: 0 };
     demo::drain(b, 4);        // 0 + 1 + 2 + 3，写回 b.total
@@ -481,11 +481,12 @@ fn main() -> int {
 #[test]
 fn module_manifest_lists_every_method() {
     // 顺序 = 源码里出现的顺序。`Vec2` 的 `#[rua::impls]` 在 `bit_len` 之前。
+    // 类型名带模块前缀（`demo::Vec2`），和脚本侧 `mod demo { struct Vec2 }` 对齐。
     // `Vec2::new` 没有 `self`，不在方法表里 —— 混进来会让编译器以为
     // `Vec2` 有方法 `new`，`v.new(..)` 这种调用会判成合法。
     assert_eq!(
         __RUA_METHODS_DEMO,
-        [("Vec2", "scaled"), ("int", "bitlen")].as_slice()
+        [("demo::Vec2", "scaled"), ("int", "bitlen")].as_slice()
     );
 }
 
@@ -496,7 +497,7 @@ fn module_manifest_lists_host_functions_and_assoc() {
         [
             ("demo::twice", 1),
             ("demo::name_len", 1),
-            ("Vec2::new", 2),
+            ("demo::Vec2::new", 2),
             ("demo::drain", 2),
         ]
         .as_slice()

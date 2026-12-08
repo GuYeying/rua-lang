@@ -550,6 +550,9 @@ impl ExternalSymbols {
     ///
     /// 解析不出结构（尖括号不配对）的参数按"未标注"处理：那是嵌入方写错了类型串，
     /// 报错的位置也不在脚本里，静默退化成不检查比让程序起不来更合适。
+    ///
+    /// 类型串写脚本里的样子（`"int"`、`"string?"`、`"Point"`）。宿主类型的
+    /// 末段名会按已知表补全成全名（`Point` → `demo::Point`，见 [`Self::resolve_name`]）。
     pub fn declare_host_fn_full(&mut self, name: &str, params: &[&str], ret: Option<&str>) {
         // 只登记 `dyn Trait` 形态的名称，等分析入口统一核对 trait 是否导出过
         for p in params {
@@ -558,18 +561,20 @@ impl ExternalSymbols {
                     .push((name.to_string(), (*p).to_string()));
             }
         }
+        let params: Vec<ParamSig> = params
+            .iter()
+            .enumerate()
+            .map(|(i, p)| ParamSig {
+                name: format!("a{i}"),
+                ty: self.ty_ref(p),
+            })
+            .collect();
+        let ret = ret.and_then(|r| self.ty_ref(r));
         self.fns.insert(
             name.to_string(),
             FnSig {
-                params: params
-                    .iter()
-                    .enumerate()
-                    .map(|(i, p)| ParamSig {
-                        name: format!("a{i}"),
-                        ty: type_ref_from_str(p),
-                    })
-                    .collect(),
-                ret: ret.and_then(type_ref_from_str),
+                params,
+                ret,
                 has_body: false,
                 is_async: false,
                 span: Span::empty(),
@@ -597,15 +602,70 @@ impl ExternalSymbols {
                     .enumerate()
                     .map(|(i, p)| ParamSig {
                         name: format!("a{i}"),
-                        ty: type_ref_from_str(p),
+                        ty: self.ty_ref(p.as_ref()),
                     })
                     .collect(),
-                ret: ret.and_then(type_ref_from_str),
+                ret: ret.and_then(|r| self.ty_ref(r)),
                 has_body: false,
                 is_async: false,
                 span: Span::empty(),
             },
         );
+    }
+
+    /// 宿主签名里写的类型名只有末段（`Vec2`），导出的名字可能带模块前缀
+    /// （`demo::Vec2` —— `#[rua::module]` 注入的）。精确命中优先；否则找唯一一条
+    /// `*::Vec2`；找不到或有多条就原样返回（下游当"未标注"处理，和以前一样）。
+    ///
+    /// 这不是猜：脚本自己在 `mod demo` 里写 `Vec2` 也是这么逐级找到 `demo::Vec2`
+    /// 的（`qualify_type_name`）。歧义时宁可不认，也不挑一个顺眼的。
+    fn resolve_name(&self, name: &str) -> String {
+        if name.is_empty() || name.contains("::") {
+            return name.to_string();
+        }
+        if self.structs.contains_key(name) || self.traits.contains_key(name) {
+            return name.to_string();
+        }
+        let suffix = format!("::{name}");
+        let mut hit: Option<&str> = None;
+        for k in self.structs.keys().chain(self.traits.keys()) {
+            if !k.ends_with(&suffix) {
+                continue;
+            }
+            if hit.is_some() {
+                return name.to_string();
+            }
+            hit = Some(k.as_str());
+        }
+        match hit {
+            Some(k) => k.to_string(),
+            None => name.to_string(),
+        }
+    }
+
+    fn normalize_ref(&self, t: rua_syntax::ast::TypeRef) -> rua_syntax::ast::TypeRef {
+        rua_syntax::ast::TypeRef {
+            name: self.resolve_name(&t.name),
+            nullable: t.nullable,
+            is_dyn: t.is_dyn,
+            args: t
+                .args
+                .into_iter()
+                .map(|a| self.normalize_ref(a))
+                .collect(),
+            fn_sig: t.fn_sig.map(|f| {
+                Box::new(rua_syntax::ast::FnTypeRef {
+                    params: f.params.into_iter().map(|p| self.normalize_ref(p)).collect(),
+                    ret: f.ret.map(|r| self.normalize_ref(r)),
+                })
+            }),
+            span: t.span,
+        }
+    }
+
+    /// 解析类型串并按已知类型补全名字 —— 所有 `declare_*` 都走这里。
+    fn ty_ref(&self, s: &str) -> Option<rua_syntax::ast::TypeRef> {
+        type_ref_from_str(s).map(|t| self.normalize_ref(t))
     }
 
     /// 一个脚本名只能对应一个类型。
@@ -655,6 +715,9 @@ impl ExternalSymbols {
     ///
     /// 超 trait 只参与静态检查 —— `impl A for X` 要求 X 也实现每个 super。
     /// 运行期不做任何检查（`has` / `as` / 方法调用都只按方法名走，`any` 更不查）。
+    ///
+    /// 类型串和返回串都泛型化：宏生成的签名里宿主类型名来自 `<T as RuaTy>::NAME`，
+    /// 拼出来是运行期的 `String`。
     #[track_caller]
     pub fn declare_trait_with_supers(
         &mut self,
@@ -675,9 +738,9 @@ impl ExternalSymbols {
                     params: params
                         .iter()
                         .skip(skip)
-                        .map(|p| type_ref_from_str(p))
+                        .map(|p| self.ty_ref(p))
                         .collect(),
-                    ret: ret.and_then(type_ref_from_str),
+                    ret: ret.and_then(|r| self.ty_ref(r)),
                 }
             })
             .collect();
@@ -704,19 +767,17 @@ impl ExternalSymbols {
     pub fn declare_struct(&mut self, name: &str, fields: &[(&str, &str)]) {
         self.claim(name, "struct");
         self.structs.insert(name.to_string(), Span::empty());
-        self.fields.insert(
-            name.to_string(),
-            fields
-                .iter()
-                .filter_map(|(f, t)| {
-                    Some(FieldInfo {
-                        name: f.to_string(),
-                        ty: type_ref_from_str(t)?,
-                        span: Span::empty(),
-                    })
+        let parsed: Vec<FieldInfo> = fields
+            .iter()
+            .filter_map(|(f, t)| {
+                Some(FieldInfo {
+                    name: f.to_string(),
+                    ty: self.ty_ref(t)?,
+                    span: Span::empty(),
                 })
-                .collect(),
-        );
+            })
+            .collect();
+        self.fields.insert(name.to_string(), parsed);
         self.prelude.insert(name.to_string());
     }
 
@@ -740,7 +801,7 @@ impl ExternalSymbols {
                 VariantShape::Tuple(
                     payload
                         .iter()
-                        .filter_map(|p| type_ref_from_str(p))
+                        .filter_map(|p| self.ty_ref(p))
                         .collect(),
                 )
             } else {
@@ -749,7 +810,7 @@ impl ExternalSymbols {
                         .iter()
                         .filter_map(|p| {
                             let (n, t) = p.split_once(':')?;
-                            Some((n.trim().to_string(), type_ref_from_str(t.trim())?))
+                            Some((n.trim().to_string(), self.ty_ref(t.trim())?))
                         })
                         .collect(),
                 )
