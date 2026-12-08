@@ -70,6 +70,7 @@ pub fn access(i: &Instr) -> (Vec<u16>, Vec<u16>) {
         | Op::ArrayLen
         | Op::DictLen
         | Op::GetFieldDyn
+        | Op::LoadField
         | Op::LoadMember => (vec![b], vec![a]),
 
         // 挂起点：`b` 是被等的东西，`a` 是结果落点

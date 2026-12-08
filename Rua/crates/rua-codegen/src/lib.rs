@@ -102,6 +102,7 @@ pub const HELPERS: &[&str] = &[
     "rua_h_new_object",
     "rua_h_init_field",
     "rua_h_get_field",
+    "rua_h_load_field",
     "rua_h_set_field",
     "rua_h_to_string",
     "rua_h_to_int",
@@ -170,6 +171,7 @@ pub fn supported(op: Op) -> bool {
             | Op::NewObject
             | Op::InitField
             | Op::GetFieldDyn
+            | Op::LoadField
             | Op::SetFieldDyn
             | Op::NewArray
             | Op::ArrayGet

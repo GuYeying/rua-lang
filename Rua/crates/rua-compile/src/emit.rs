@@ -1568,6 +1568,47 @@ impl<'a> FnCompiler<'a> {
         }
     }
 
+    /// 静态布局：静态类型确定、能定位到 descriptor、且字段名在下标表里
+    /// → `(类型下标, 字段下标)`。
+    ///
+    /// 返回 `None` 就走 `GetFieldDyn`。**这不是兜底，是权威路径**：`GetFieldDyn`
+    /// 按名字查，永远是对的；静态下标只是它的快路。所以判不准就退回，判错才
+    /// 是 bug —— `any` / 接口 / 宿主句柄（`#[rua::handle]`，没有 descriptor）
+    /// 都天然落进 `None`。
+    ///
+    /// `#[rua::ty]` 的外部类型**会命中**：它们的 descriptor 与脚本 struct 按
+    /// 同一套规则生成（字段 16 字节一格、顺序即声明序），所以 `Vec2` / `Color`
+    /// 这类宿主类型在脚本里读字段也走快路。
+    fn field_layout(&self, ty: Option<&rua_analysis::Ty>, name: &str) -> Option<(u32, u8)> {
+        let Some(rua_analysis::Ty::Named(n)) = ty else {
+            return None;
+        };
+        let ti = self.types.by_name(n)?;
+        let desc = self.types.descs.get(ti)?;
+        let sym = self.names.get(name)?;
+        let idx = desc.fields.iter().position(|x| x.name == sym)?;
+        Some((u32::try_from(ti).ok()?, u8::try_from(idx).ok()?))
+    }
+
+    /// 读一个字段到 `dst`：静态布局已知发 `LoadField`，否则 `GetFieldDyn`。
+    ///
+    /// `sid` 由调用方先经 `field_sym` / `symbol` 取到 —— 那里同时负责"这个
+    /// 类型根本没有这个字段"的编译期报错，快路不该绕过它。
+    fn read_field(
+        &mut self,
+        dst: u8,
+        obj: u8,
+        name: &str,
+        ty: Option<&rua_analysis::Ty>,
+        sid: rua_core::span::SymbolId,
+        span: Span,
+    ) {
+        match self.field_layout(ty, name) {
+            Some((ti, index)) => self.emit(Instr::new(Op::LoadField, dst, obj, index, ti), span),
+            None => self.emit(Instr::new(Op::GetFieldDyn, dst, obj, 0, sid.0), span),
+        }
+    }
+
     // ------------------------------------------------------------ 槽与作用域
 
     fn alloc(&mut self) -> Result<u8, CompileError> {
@@ -1839,7 +1880,14 @@ impl<'a> FnCompiler<'a> {
                         .slot_ty(v)
                         .or(from)
                         .or_else(|| self.proven_ty(&l.value));
-                    self.emit_check(slot, &want, vty, l.span);
+                    self.emit_check(slot, &want, vty.clone(), l.span);
+                    // 变量槽也记一份静态类型：`let p = P { … }` 之后 `p.x`
+                    // 要靠它才认得 `p` 是 `P`（否则只剩临时槽有类型，绑到
+                    // 变量上就丢了）。变量没有 `let mut`，类型不会变，记一次
+                    // 就够了。
+                    if let Some(t) = vty {
+                        self.expr_tys.insert(slot, t);
+                    }
                     self.bind(l.name.clone(), slot);
                     self.slot_types.push((slot, l.name.clone(), want));
                     self.free_to(slot + 1);
@@ -2107,14 +2155,19 @@ impl<'a> FnCompiler<'a> {
                 if let ExprKind::Field { obj, name, .. } = &target.kind {
                     // 左值先求值：`+=` 也要复用它，顺手拿到静态类型给字段名兜底
                     let o = self.expr(obj)?;
-                    let ty = self.expr_tys.get(&o).cloned();
+                    // `slot_ty` 比 `expr_tys.get` 多两条腿：槽就是变量时反查声明
+                    // 类型（参数槽从没进过 `expr_tys`），以及 `static_ty_of` 认得出
+                    // 的构造表达式。少了这条，`p.x` 的接收者若命中 `operand` 快路径
+                    // （直接返回变量槽、不写 `expr_tys`）就拿不到类型，静默退回
+                    // `GetFieldDyn` —— 编译过了、值也对，只是白丢一次静态下标。
+                    let ty = self.slot_ty(o).or_else(|| self.static_ty_of(obj));
                     let sid = self.field_sym(name, ty.as_ref())?;
                     if *op != rua_syntax::ast::AssignOp::Assign {
                         // 脱糖成 读 → 算 → 写，`obj` 只求值一次：
                         // `a.b.c += 1` 里 `a.b` 求两次既多一次字段读，也会让
                         // 带副作用的表达式（`f().n += 1`）跑两遍。
                         let cur = self.alloc()?;
-                        self.emit(Instr::new(Op::GetFieldDyn, cur, o, 0, sid.0), e.span);
+                        self.read_field(cur, o, name, ty.as_ref(), sid, e.span);
                         let v = self.expr(value)?;
                         let r = self.alloc()?;
                         self.emit(Instr::three(assign_op(*op), r, cur, v), e.span);
@@ -2471,9 +2524,11 @@ impl<'a> FnCompiler<'a> {
                     self.expr(obj)?
                 };
                 self.check_not_none(o, obj, e.span);
-                let ty = self.expr_tys.get(&o).cloned();
+                // 接收者常常直接命中变量槽（`pure_operand` 快路径不写 `expr_tys`），
+                // 所以类型这一侧必须走 `slot_ty` 的完整反查，否则静态下标发不出去。
+                let ty = self.slot_ty(o).or_else(|| self.static_ty_of(obj));
                 let sid = self.field_sym(name, ty.as_ref())?;
-                self.emit(Instr::new(Op::GetFieldDyn, dst, o, 0, sid.0), e.span);
+                self.read_field(dst, o, name, ty.as_ref(), sid, e.span);
             }
             ExprKind::MethodCall {
                 recv, name, args, ..

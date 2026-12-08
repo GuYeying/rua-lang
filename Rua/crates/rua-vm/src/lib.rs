@@ -2383,6 +2383,9 @@ impl Vm {
                 Op::NewObject => self.op_new_object(unit, r!(a), aux, &func, ip)?,
                 Op::InitField => self.op_init_field(unit, r!(a), r!(b), aux, &func, ip)?,
                 Op::GetFieldDyn => self.op_get_field(unit, r!(a), r!(b), aux, &func, ip)?,
+                Op::LoadField => {
+                    self.op_load_field(unit, r!(a), r!(b), c as usize, aux, &func, ip)?;
+                }
                 Op::SetFieldDyn => self.op_set_field(unit, r!(a), r!(b), aux, &func, ip)?,
 
                 other => {
@@ -4741,6 +4744,73 @@ impl Vm {
                 ));
             }
         }
+        Ok(())
+    }
+
+    /// `LoadField`：按静态下标取字段。
+    ///
+    /// 比 `op_get_field` 少的就是那个 `position` 扫描 —— 编译期已经把
+    /// `(类型, 字段名)` 折成 `(desc 下标, 字段下标)`。
+    ///
+    /// **省下的量随字段数走**（`bench/README.md`「2026-12-08 字段读」实测，
+    /// 8 字段结构体读最后两个、2000 万次）：解释器侧每次约 4.8 ns，AOT 侧
+    /// 约 2.6 ns。名字扫描的代价就是字段数 —— 2 字段时只有不到 1 ns。
+    /// 对象表示没动（还是 `Vec<Value>`），所以 arena 查表那一份成本还在。
+    ///
+    /// 校验还是留着：`obj.desc` 必须是 `unit.types[ti]` 那一份。静态类型已经
+    /// 保证这一点（同一个 `Ty::Named` 只映射到一个 `ti`），但"保证"和"检查"
+    /// 差的是**错了会不会静默**——下标错位读到的是别人的字段，那种值不会崩，
+    /// 只会在很远的地方算错，最难查。
+    fn op_load_field(
+        &mut self,
+        unit: &Unit,
+        a: usize,
+        b: usize,
+        index: usize,
+        ti: u32,
+        f: &Function,
+        ip: usize,
+    ) -> Result<(), RuaError> {
+        let Value::Object(r) = self.stack[b].clone() else {
+            return Err(self.err(f, ip, ErrorKind::TypeMismatch, "字段访问需要对象"));
+        };
+        let Some(obj) = self.objects.get(r) else {
+            return Err(self.err(f, ip, ErrorKind::HostError, "对象引用已失效"));
+        };
+        let Some(desc) = unit.types.get(ti as usize) else {
+            return Err(self.err(
+                f,
+                ip,
+                ErrorKind::HostError,
+                format!("`LoadField` 的类型下标 {ti} 超出类型表"),
+            ));
+        };
+        if !std::ptr::eq(obj.desc, *desc) {
+            return Err(self.err(
+                f,
+                ip,
+                ErrorKind::HostError,
+                format!(
+                    "`LoadField` 的类型对不上：编译期认的是 `{}`，手上这个是 `{}`",
+                    unit.symbol(desc.name),
+                    obj.name
+                ),
+            ));
+        }
+        let Some(v) = obj.fields.get(index) else {
+            return Err(self.err(
+                f,
+                ip,
+                ErrorKind::HostError,
+                format!(
+                    "`LoadField` 的字段下标 {index} 超出 `{}` 的 {} 个字段",
+                    obj.name,
+                    obj.fields.len()
+                ),
+            ));
+        };
+        let v = v.clone();
+        self.stack[a] = v;
         Ok(())
     }
 

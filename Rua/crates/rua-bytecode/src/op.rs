@@ -77,6 +77,18 @@ pub enum Op {
     /// 按接收者描述符找方法再调。`a`=返回值槽，`b`=argc（含接收者），
     /// `aux`=方法名 `SymbolId`；接收者必须已经在 `a+1`。
     CallMethodDyn = 0x65,
+    /// 按**静态下标**取字段：`a`=目标槽，`b`=对象，`c`=字段下标，`aux`=类型下标。
+    ///
+    /// `GetFieldDyn` 要在 `desc.fields` 里线性找名字（每次两次 `u32` 比较起步），
+    /// 这条直接按下标取。只在编译期**静态类型确定、且布局与运行期同一个
+    /// descriptor** 时才发射（`rua-compile` 的 `field_layout`），其余一律退回
+    /// `GetFieldDyn` —— 所以这里的 `aux` 是可校验的，不是承诺。
+    ///
+    /// VM 仍然校验 `obj.desc` 与 `unit.types[aux]` 是同一份（指针相等）。校验
+    /// 失败说明"编译期认定的类型"与"手上这个对象"对不上，那是产物与运行时不
+    /// 配套的问题，直接报错而不是猜一个下标 —— 猜出来的字段值静默错，比报错
+    /// 难查得多。
+    LoadField = 0x66,
 
     // ── 0x70–0x7F 数组与字典 ──
     NewArray = 0x70,
@@ -168,6 +180,7 @@ impl Op {
             Op::SetFieldDyn => "SetFieldDyn",
             Op::CheckLayout => "CheckLayout",
             Op::CallMethodDyn => "CallMethodDyn",
+            Op::LoadField => "LoadField",
             Op::NewArray => "NewArray",
             Op::ArrayGet => "ArrayGet",
             Op::ArraySet => "ArraySet",
@@ -270,6 +283,7 @@ pub fn from_u8(b: u8) -> Option<Op> {
         0x63 => Some(Op::SetFieldDyn),
         0x64 => Some(Op::CheckLayout),
         0x65 => Some(Op::CallMethodDyn),
+        0x66 => Some(Op::LoadField),
         0x70 => Some(Op::NewArray),
         0x71 => Some(Op::ArrayGet),
         0x72 => Some(Op::ArraySet),
@@ -317,6 +331,6 @@ mod tests {
                 assert_eq!(op as u8, b as u8, "编号必须回到原处");
             }
         }
-        assert_eq!(seen, 65, "操作码总数变了就要一起改这个数");
+        assert_eq!(seen, 66, "操作码总数变了就要一起改这个数");
     }
 }

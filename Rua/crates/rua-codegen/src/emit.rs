@@ -945,7 +945,15 @@ pub fn emit<M: Module>(
                     check!(st, next);
                 }
                 Op::GetFieldDyn => {
-                    let st = hcall!("rua_h_get_field", ip_after, a, bb, 0, aux);
+                    let st = hcall!("rua_h_get_field", ip_after, a, bb, cslot, aux);
+                    check!(st, next);
+                }
+                // 静态下标这条路在 AOT 上仍是 helper：对象字段住在 `Vm` 的
+                // arena 里，codegen 拿不到那条索引路径（容器/对象的指令一律
+                // 不进内联集合）。差别只在 helper 里少一次按名字的线性扫。
+                // 真正省成一条 `mov` 要等"字段内联进对象"那一步。
+                Op::LoadField => {
+                    let st = hcall!("rua_h_load_field", ip_after, a, bb, cslot, aux);
                     check!(st, next);
                 }
                 Op::SetFieldDyn => {

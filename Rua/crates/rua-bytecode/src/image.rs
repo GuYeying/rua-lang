@@ -450,6 +450,23 @@ fn check_unit(unit: &Unit) -> Result<()> {
                         )));
                     }
                 }
+                // `LoadField` 的两个下标都能在这里查实：类型表里有 descriptor，
+                // descriptor 里有字段数。坏镜像不该等到运行期才崩。
+                Op::LoadField => {
+                    if i.aux >= type_max {
+                        return Err(ImageError::new(format!(
+                            "{}:{} 的 `LoadField` 类型下标 {} 超出类型表（{}）",
+                            f.name, ip, i.aux, type_max
+                        )));
+                    }
+                    let n = unit.types[i.aux as usize].fields.len();
+                    if i.c as usize >= n {
+                        return Err(ImageError::new(format!(
+                            "{}:{} 的 `LoadField` 字段下标 {} 超出类型 #{} 的字段数（{}）",
+                            f.name, ip, i.c, i.aux, n
+                        )));
+                    }
+                }
                 // 只校验"确实会生成、且 aux 语义已定"的那几条。
                 // `LoadGlobal` / `StoreGlobal` / `LoadMember` / `LoadModule` / `Closure`
                 // 在 v1 的 VM 里没有 arm（不生成），校验它们只会把未来的产物误判成坏镜像。

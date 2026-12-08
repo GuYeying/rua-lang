@@ -852,6 +852,34 @@ extern "C" fn h_get_field(
     }
 }
 
+#[unsafe(export_name = "rua_h_load_field")]
+extern "C" fn h_load_field(
+    p: u64,
+    base: u64,
+    ip: u64,
+    func: u64,
+    a: u64,
+    b: u64,
+    c: u64,
+    aux: u64,
+) -> u64 {
+    let vm = unsafe { vm_of(p) };
+    let unit = unsafe { unit_of(vm) };
+    let f = &unit.functions[func as usize];
+    match vm.op_load_field(
+        unit,
+        (base + a) as usize,
+        (base + b) as usize,
+        c as usize,
+        aux as u32,
+        f,
+        ip as usize,
+    ) {
+        Ok(()) => OK,
+        Err(e) => thrown!(vm, e),
+    }
+}
+
 #[unsafe(export_name = "rua_h_set_field")]
 extern "C" fn h_set_field(
     p: u64,
@@ -1119,6 +1147,7 @@ const HELPERS: &[(&str, Helper)] = &[
     ("rua_h_new_object", h_new_object),
     ("rua_h_init_field", h_init_field),
     ("rua_h_get_field", h_get_field),
+    ("rua_h_load_field", h_load_field),
     ("rua_h_set_field", h_set_field),
     ("rua_h_to_string", h_to_string),
     ("rua_h_to_int", h_to_int),
