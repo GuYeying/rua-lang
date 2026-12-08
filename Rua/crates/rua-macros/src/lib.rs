@@ -59,6 +59,14 @@ fn expand_interface(tr: &ItemTrait) -> syn::Result<Ts> {
             "`#[rua::interface]` 不支持泛型 trait：Rua 的类型参数只有 array/dict/Result 三种写法",
         ));
     }
+    // `where` 单独出现时上面的 `params` 是空的，得单独拦 —— 否则会被静默忽略，
+    // 宿主以为自己约束生效了。
+    if let Some(w) = &tr.generics.where_clause {
+        return Err(syn::Error::new(
+            syn::spanned::Spanned::span(w),
+            "`#[rua::interface]` 不支持 `where` 子句：Rua 的 trait 只有方法",
+        ));
+    }
 
     let mut decl_entries = Vec::new();
     let mut impl_methods = Vec::new();
@@ -81,11 +89,28 @@ fn expand_interface(tr: &ItemTrait) -> syn::Result<Ts> {
     }
 
     for item in &tr.items {
-        let TraitItem::Fn(m) = item else {
-            return Err(syn::Error::new(
-                item.span(),
-                "`#[rua::interface]` 只支持方法，不支持常量 / 类型项",
-            ));
+        let m = match item {
+            TraitItem::Fn(m) => m,
+            // 关联类型 / 关联常量：Rua 的 trait 只有方法，早点点名比让生成的 impl
+            // 报一句"associated type 没定义"好读。
+            TraitItem::Type(t) => {
+                return Err(syn::Error::new(
+                    t.span(),
+                    "`#[rua::interface]` 不支持关联类型：Rua 的 trait 只有方法",
+                ));
+            }
+            TraitItem::Const(c) => {
+                return Err(syn::Error::new(
+                    c.span(),
+                    "`#[rua::interface]` 不支持关联常量：Rua 的 trait 只有方法",
+                ));
+            }
+            other => {
+                return Err(syn::Error::new(
+                    other.span(),
+                    "`#[rua::interface]` 只支持方法",
+                ));
+            }
         };
         // 默认方法不进脚本契约：实现在 Rust 侧，`impl Trait for RuaObj` 靠 trait
         // 默认体自动拿到，不需要也不该让脚本去实现。脚本侧看不到这个方法；
@@ -99,6 +124,12 @@ fn expand_interface(tr: &ItemTrait) -> syn::Result<Ts> {
             return Err(syn::Error::new(
                 m.sig.generics.span(),
                 "`#[rua::interface]` 不支持泛型方法：Rua 的 trait 方法没有类型参数",
+            ));
+        }
+        if let Some(w) = &m.sig.generics.where_clause {
+            return Err(syn::Error::new(
+                syn::spanned::Spanned::span(w),
+                "`#[rua::interface]` 不支持方法上的 `where` 子句：Rua 的 trait 方法没有类型参数",
             ));
         }
 
@@ -197,6 +228,14 @@ fn impl_method(
             return Err(syn::Error::new(
                 ty.span(),
                 "`#[rua::interface]` 的方法参数不支持宿主类型：`RuaTy` 的 `to_value` 要 `&mut Vm`，而 impl 里只有 `&self`",
+            ));
+        }
+        // `Option` 能就地拼（`None` 是 `Value::None`），`Result` 不行：
+        // 脚本侧的 `Result` 是个对象，造它要 `&mut Vm`。
+        if let Map::Res(_) = m {
+            return Err(syn::Error::new(
+                ty.span(),
+                "`#[rua::interface]` 的方法参数不支持 `Result`：脚本侧的 `Result` 是对象，造它要 `&mut Vm`，impl 里只有 `&self`。`#[rua::func]` 的普通函数没这个限制",
             ));
         }
         pack.push(pack_arg(&m, id));
@@ -1058,7 +1097,27 @@ fn pack_arg(m: &Map, id: &syn::Ident) -> Ts {
         Map::Str => quote!(self.str_value(#id)),
         Map::OwnedStr => quote!(self.str_value(&#id)),
         Map::Value => quote!(#id.clone()),
-        Map::Opt(_) | Map::Res(_) => quote!(panic!("trait 方法的 Option/Result 参数暂不支持")),
+        // `Option<T>` 参数就地拼：`None` 就是 `Value::None`，不需要 `&mut Vm`。
+        // `Result` 由 `impl_method` 在展开期就拒掉（要造对象）。
+        Map::Opt(t) => {
+            let v = format_ident!("__v");
+            let one = match &**t {
+                Map::Int => quote!(::rua::Value::Int(*#v)),
+                Map::Float => quote!(::rua::Value::Float(*#v)),
+                Map::Bool => quote!(::rua::Value::Bool(*#v)),
+                Map::Str => quote!(self.str_value(*#v)),
+                Map::OwnedStr => quote!(self.str_value(#v)),
+                Map::Value => quote!(#v.clone()),
+                _ => quote!(panic!(
+                    "trait 方法参数里的 `Option<T>` 只支持 int / float / bool / string / any"
+                )),
+            };
+            quote!(match &#id {
+                ::core::option::Option::Some(#v) => #one,
+                ::core::option::Option::None => ::rua::Value::None,
+            })
+        }
+        Map::Res(_) => quote!(panic!("trait 方法的 Result 参数不支持（展开期该已拒掉）")),
         Map::Ty(_) => quote!(panic!("trait 方法的宿主类型参数暂不支持")),
     }
 }
@@ -1090,6 +1149,53 @@ fn unpack_arg(
             let #pmut #id: #t = <#t as ::rua::bridge::RuaTy>::from_value(vm, #at)?;
         });
     }
+    // `Option<T>` 形参：脚本侧 `T?`，`None` 就是 `Value::None`。
+    // 用 `if let` 判空、内层仍按原来的 `&Value` 解，免得多一层 `match` 的绑定层级。
+    if let Map::Opt(t) = m {
+        let inner = unpack_arg(t, id, pmut, at)?;
+        return Ok(quote! {
+            let #pmut #id = if let ::rua::Value::None = #at {
+                ::core::option::Option::None
+            } else {
+                ::core::option::Option::Some({ #inner #id })
+            };
+        });
+    }
+    // `Result<T, E>` 形参：脚本侧的 Result 是普通 enum（`$tag` 0=Ok、1=Err），
+    // `Err` 的载荷是字符串，`E` 靠 `From<String>` 还原。
+    if let Map::Res(t) = m {
+        let inner = unpack_arg(t, id, pmut, &quote!(&__p))?;
+        return Ok(quote! {
+            let #pmut #id = {
+                let __r = #at;
+                let __tag = match vm.get_field(__r, "$tag") {
+                    ::core::option::Option::Some(::rua::Value::Int(t)) => t,
+                    _ => return Err(::rua::RuaError::new(
+                        ::rua::ErrorKind::TypeMismatch,
+                        ::std::format!(
+                            "参数 `{}` 不是 Result（没有 `$tag`）",
+                            ::std::stringify!(#id)
+                        ),
+                        ::rua::Span::empty(),
+                    )),
+                };
+                let __p = vm.get_field(__r, "$0").ok_or_else(|| ::rua::RuaError::new(
+                    ::rua::ErrorKind::TypeMismatch,
+                    ::std::format!(
+                        "参数 `{}` 的 Result 没有载荷 `$0`",
+                        ::std::stringify!(#id)
+                    ),
+                    ::rua::Span::empty(),
+                ))?;
+                if __tag == 0 {
+                    ::std::result::Result::Ok({ #inner #id })
+                } else {
+                    let __e = vm.host_text(&__p).unwrap_or_default().to_string();
+                    ::std::result::Result::Err(::std::convert::From::from(__e))
+                }
+            };
+        });
+    }
     let (pat, want) = match m {
         Map::Int => (quote!(::rua::Value::Int), "int"),
         Map::Float => (quote!(::rua::Value::Float), "float"),
@@ -1097,7 +1203,7 @@ fn unpack_arg(
         _ => {
             return Err(syn::Error::new(
                 proc_macro2::Span::call_site(),
-                "参数暂不支持 Option / Result（原型只支持返回值）",
+                "参数不支持这个类型写法",
             ));
         }
     };
@@ -1677,11 +1783,29 @@ fn pack_field(m: &Map, v: &Ts, ty: &Type) -> syn::Result<Ts> {
                 "字段用 `String`：`&str` 借不到自己身上",
             ));
         }
-        Map::Opt(_) | Map::Res(_) => {
-            return Err(syn::Error::new(
-                ty.span(),
-                "字段暂不支持 `Option` / `Result`（原型只做平铺字段）",
-            ));
+        // 取引用再 `match`：`v` 可能是 `self.field`（借出去的字段），不能 move
+        Map::Opt(t) => {
+            let inner = pack_field(t, &quote!(*x), ty)?;
+            quote!(match &#v {
+                ::std::option::Option::Some(x) => #inner,
+                ::std::option::Option::None => ::rua::Value::None,
+            })
+        }
+        // `Result<T, E>` 到脚本侧是 `std.result` 的那个普通 enum：`Ok(x)` / `Err(消息)`。
+        // `E` 只借 `Display`（和返回值的口径一致）。
+        Map::Res(t) => {
+            let inner = pack_field(t, &quote!(*x), ty)?;
+            quote!(match &#v {
+                ::std::result::Result::Ok(x) => {
+                    let __p = #inner;
+                    vm.make_enum("Result", "Ok", ::core::option::Option::Some(__p))?
+                }
+                ::std::result::Result::Err(e) => {
+                    let __s = ::std::format!("{e}");
+                    let __m = vm.host_string(&__s);
+                    vm.make_enum("Result", "Err", ::core::option::Option::Some(__m))?
+                }
+            })
         }
     })
 }
@@ -1724,10 +1848,47 @@ fn unpack_field(m: &Map, got: &Ts, tyname: &syn::Ident, ty: &Type) -> syn::Resul
             .to_string()),
         Map::Value => quote!(#got),
         Map::Ty(t) => quote!(<#t as ::rua::bridge::RuaTy>::from_value(vm, &#got)?),
-        Map::Str | Map::Opt(_) | Map::Res(_) => {
+        Map::Opt(t) => {
+            let inner = unpack_field(t, &quote!(__v), tyname, ty)?;
+            quote!(match #got {
+                ::rua::Value::None => ::core::option::Option::None,
+                __v => ::core::option::Option::Some(#inner),
+            })
+        }
+        // 脚本侧的 `Result` 是普通 enum（`$tag` 0=Ok、1=Err，载荷在 `$0`）。
+        // `Ok` 里的值按内层类型解；`Err` 是字符串，靠 `E: From<String>` 还原 ——
+        // 宿主自己的错误类型不满足这条时会在 Rust 编译期报，比运行期猜要好。
+        Map::Res(t) => {
+            let inner = unpack_field(t, &quote!(__v), tyname, ty)?;
+            quote!(match #got {
+                __r => {
+                    let __tag = match vm.get_field(&__r, "$tag") {
+                        ::core::option::Option::Some(::rua::Value::Int(t)) => t,
+                        _ => return ::std::result::Result::Err(::rua::RuaError::new(
+                            ::rua::ErrorKind::TypeMismatch,
+                            ::std::format!("{}不是 Result（没有 `$tag`）", #msg),
+                            ::rua::Span::empty(),
+                        )),
+                    };
+                    let __p = vm.get_field(&__r, "$0").ok_or_else(|| ::rua::RuaError::new(
+                        ::rua::ErrorKind::TypeMismatch,
+                        ::std::format!("{}的 Result 没有载荷 `$0`", #msg),
+                        ::rua::Span::empty(),
+                    ))?;
+                    if __tag == 0 {
+                        let __v = __p;
+                        ::std::result::Result::Ok(#inner)
+                    } else {
+                        let __e = vm.host_text(&__p).unwrap_or_default().to_string();
+                        ::std::result::Result::Err(::std::convert::From::from(__e))
+                    }
+                }
+            })
+        }
+        Map::Str => {
             return Err(syn::Error::new(
                 ty.span(),
-                "字段暂不支持 `&str` / `Option` / `Result`",
+                "字段暂不支持 `&str`（借不到自己身上，用 `String`）",
             ));
         }
     })
