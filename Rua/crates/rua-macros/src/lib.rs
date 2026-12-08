@@ -299,18 +299,29 @@ pub fn module(attr: TokenStream, item: TokenStream) -> TokenStream {
 /// （`__RUA_DECL_X` / `__rua_install_x`）—— 内层属性会在本宏之后展开。
 /// 成员的 `#[cfg]` 原样带到调用点，`feature` 关掉时那一行跟着消失。
 fn expand_module(m: &syn::ItemMod, tag: Option<&str>) -> syn::Result<Ts> {
-    let mod_ident = &m.ident;
+    let mut m = m.clone();
+    let mod_ident = m.ident.clone();
     let tag = tag.map(str::to_string).unwrap_or_else(|| mod_ident.to_string());
     let declare = format_ident!("__rua_{}_declare", tag);
     let install = format_ident!("__rua_{}_install", tag);
     let methods_manifest = format_ident!("__RUA_METHODS_{}", tag.to_uppercase());
 
-    let Some((_, items)) = &m.content else {
+    if m.content.is_none() {
         return Err(syn::Error::new(
             m.span(),
             "`#[rua::module]` 要跟内联 `mod x { ... }`：`mod x;` 的内容在别的文件里，宏看不到成员",
         ));
-    };
+    }
+
+    // 作用域在**这里**注入：`#[rua::func]` 自己看不到父 `mod`（proc macro 拿不到
+    // 调用位置），只能由外层 `#[rua::module]` 把本层名字写进它的属性里。
+    // 这样 `mod a { #[rua::func] fn f }` 在脚本里就是 `a::f`，两个 mod 里的 `f`
+    // 各归各家，不会撞成同一个宿主函数名。
+    if let Some((_, ref mut items)) = m.content {
+        apply_module_prefix(items, &tag);
+    }
+
+    let (_, items) = m.content.as_ref().expect("上面刚检查过");
 
     let mut decls = Vec::new();
     let mut calls = Vec::new();
@@ -488,6 +499,75 @@ fn module_tag_attr(attrs: &[syn::Attribute]) -> Option<String> {
     let parser = syn::meta::parser(|meta| {
         if meta.path.is_ident("name") {
             found = Some(meta.value()?.parse::<syn::LitStr>()?.value());
+        }
+        Ok(())
+    });
+    syn::parse::Parser::parse2(parser, list.tokens.clone()).ok()?;
+    found
+}
+
+/// 把 `mod` 的路径写进成员 `#[rua::func]` 的 `module = "..."` 里。
+///
+/// `#[rua::func]` 是作用在 `fn` 上的属性宏，拿不到自己所在的 `mod` —— 没有这个
+/// 注入，`mod a { #[rua::func] fn f }` 和 `mod b { #[rua::func] fn f }` 会各自
+/// 声成 `__host_f`，后一个把前一个盖掉。
+///
+/// 三条不碰：写了 `name =`（显式最终名）、写了 `method =`（内建类型方法，本来
+/// 就带类型前缀）、已经带 `module =`（由外层递归传下来的完整路径，内层再用自己
+/// 那段前缀去叠会变成 `leaf::tree::leaf`）。
+fn apply_module_prefix(items: &mut [syn::Item], prefix: &str) {
+    for it in items.iter_mut() {
+        match it {
+            syn::Item::Fn(f) => {
+                if func_opt(&f.attrs, "name").is_some()
+                    || func_opt(&f.attrs, "method").is_some()
+                    || func_opt(&f.attrs, "module").is_some()
+                {
+                    continue;
+                }
+                let lit = syn::LitStr::new(prefix, proc_macro2::Span::call_site());
+                if let Some(idx) = f
+                    .attrs
+                    .iter()
+                    .position(|a| has_rua_attr(::core::slice::from_ref(a), "func"))
+                {
+                    f.attrs[idx] = syn::parse_quote! { #[rua::func(module = #lit)] };
+                }
+            }
+            // 内层自己也标了 `#[rua::module]`：路径加深，接着往下写
+            syn::Item::Mod(inner) if has_rua_attr(&inner.attrs, "module") => {
+                let inner_tag =
+                    module_tag_attr(&inner.attrs).unwrap_or_else(|| inner.ident.to_string());
+                let deeper = format!("{prefix}::{inner_tag}");
+                if let Some((_, items)) = &mut inner.content {
+                    apply_module_prefix(items, &deeper);
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+/// 读 `#[rua::func(键 = "值")]` 里的一个字符串选项。
+fn func_opt(attrs: &[syn::Attribute], key: &str) -> Option<String> {
+    let attr = attrs
+        .iter()
+        .find(|a| has_rua_attr(::core::slice::from_ref(a), "func"))?;
+    let list = attr.meta.require_list().ok()?;
+    let wanted = key.to_string();
+    let mut found: Option<String> = None;
+    let parser = syn::meta::parser(|meta| {
+        if meta.path.is_ident("module")
+            || meta.path.is_ident("name")
+            || meta.path.is_ident("method")
+        {
+            let Some(key) = meta.path.get_ident().map(|i| i.to_string()) else {
+                return Ok(());
+            };
+            let value = meta.value()?.parse::<syn::LitStr>()?.value();
+            if key == wanted {
+                found = Some(value);
+            }
         }
         Ok(())
     });

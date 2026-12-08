@@ -385,8 +385,8 @@ fn main() -> int {
     let w = v.scaled(2.0);
     let n = 5;
     let b = Bucket { total: 0 };
-    __host_drain(b, 4);        // 0 + 1 + 2 + 3，写回 b.total
-    return __host_twice(21) + __host_name_len("rua!") + w.x.to_int() + n.bitlen() + b.total;
+    demo::drain(b, 4);        // 0 + 1 + 2 + 3，写回 b.total
+    return demo::twice(21) + demo::name_len("rua!") + w.x.to_int() + n.bitlen() + b.total;
 }
 "#;
     let inner = MemoryLoader::new(vec![("main".to_string(), src.to_string())]);
@@ -408,9 +408,11 @@ fn main() -> int {
         cc = cc.with_host(h.name, h.params.len());
     }
     cc = cc
-        .with_host("__host_twice", 1)
-        .with_host("__host_name_len", 1)
-        .with_host("__host_drain", 2)
+        // 名字从宏声明的常量里取，不手抄 —— `#[rua::module]` 会把 `mod` 路径
+        // 写进成员的声明名（`demo::twice`），手抄一份必然对不上
+        .with_host(demo::__RUA_DECL_TWICE.0, demo::__RUA_DECL_TWICE.1.len())
+        .with_host(demo::__RUA_DECL_NAME_LEN.0, demo::__RUA_DECL_NAME_LEN.1.len())
+        .with_host(demo::__RUA_DECL_DRAIN.0, demo::__RUA_DECL_DRAIN.1.len())
         // 模块里 `#[rua::impls]` 与 `method = "…"` 的清单，同一条语句吃进去
         .with_type_methods(__RUA_METHODS_DEMO);
     let unit = cc.compile_graph(&graph).expect("编译不该失败");
@@ -690,7 +692,7 @@ fn main() -> int {
 fn a_file_module_wraps_its_own_inline_mod() {
     let src = r#"
 fn main() -> int {
-    return __host_triple(4);
+    return hlp::triple(4);
 }
 "#;
     let inner = MemoryLoader::new(vec![("main".to_string(), src.to_string())]);
@@ -712,7 +714,10 @@ fn main() -> int {
         cc = cc.with_host(h.name, h.params.len());
     }
     cc = cc
-        .with_host("__host_triple", 1)
+        .with_host(
+            helper::hlp::__RUA_DECL_TRIPLE.0,
+            helper::hlp::__RUA_DECL_TRIPLE.1.len(),
+        )
         .with_type_methods(helper::__RUA_METHODS_HLP);
     // 这一组没有类型方法，清单是空的 —— 形状统一，宿主不用分情况判断
     assert!(helper::__RUA_METHODS_HLP.is_empty());
