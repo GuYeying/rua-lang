@@ -209,6 +209,40 @@ pub fn load_opts(
     l.order = l.topological_order();
     l.analyze_all(globals);
 
+    // 宿主签名里写了 `dyn X`，但 `X` 从没导出过：脚本侧永远满足不了这个参数
+    // （`impl X for ...` 会先在别处报"没有 trait X"）。那条错误的落点离真正的
+    // 原因 —— 宿主那一行声明 —— 很远，所以在入口模块上把指针拨回去。
+    // 声明顺序不管：`declare_host_fn_full` 只记录，这里才核对。
+    //
+    // 脚本自己定义的 `trait X` 也算数：宿主签名可以引用脚本侧的接口
+    // （`an_object_that_does_not_implement_the_trait_is_rejected_at_analysis`
+    // 就是这种用法）。
+    if let Some(&root_idx) = l.index.get(entry) {
+        let mut known: Vec<String> = globals.traits.keys().cloned().collect();
+        for m in &l.modules {
+            known.extend(m.symbols.traits.keys().cloned());
+        }
+        let mut seen: Vec<&str> = Vec::new();
+        for (fname, param) in &globals.host_trait_refs {
+            let Some(trait_name) = param.strip_prefix("dyn ") else {
+                continue;
+            };
+            if known.iter().any(|k| k == trait_name) || seen.contains(&trait_name) {
+                continue;
+            }
+            seen.push(trait_name);
+            l.modules[root_idx].diagnostics.push(
+                Diagnostic::error(
+                    format!(
+                        "宿主函数 `{fname}` 的参数声明了 `dyn {trait_name}`，但 trait `{trait_name}` 没有导出"
+                    ),
+                    Span::empty(),
+                )
+                .with_note("用 `#[rua::interface]` 导出它，或 `ExternalSymbols::declare_trait` 手写声明"),
+            );
+        }
+    }
+
     if std::env::var_os("RUA_TRACE_TIME").is_some() {
         let ms = |ns: u128| ns as f64 / 1e6;
         eprintln!(

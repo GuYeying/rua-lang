@@ -74,11 +74,11 @@ fn expand_interface(tr: &ItemTrait) -> syn::Result<Ts> {
                 "`#[rua::interface]` 只支持方法，不支持常量 / 类型项",
             ));
         };
+        // 默认方法不进脚本契约：实现在 Rust 侧，`impl Trait for RuaObj` 靠 trait
+        // 默认体自动拿到，不需要也不该让脚本去实现。脚本侧看不到这个方法；
+        // 宿主调 `self.hello()` 时走默认体，默认体里再回调脚本已实现的方法。
         if m.default.is_some() {
-            return Err(syn::Error::new(
-                m.span(),
-                "`#[rua::interface]` 暂不支持默认方法（Rua 侧的 trait 还没有默认实现语义）",
-            ));
+            continue;
         }
         let mname = &m.sig.ident;
 

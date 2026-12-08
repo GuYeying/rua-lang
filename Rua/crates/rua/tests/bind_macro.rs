@@ -109,6 +109,21 @@ fn area_of_ref(s: &dyn Shape) -> i64 {
     s.area()
 }
 
+/// 带默认方法的 interface：`hello` 的实现在 Rust 侧，不进脚本契约。
+#[rua::interface]
+pub trait Greet {
+    fn name(&self) -> String;
+    fn hello(&self) -> String {
+        format!("hi {}", self.name())
+    }
+}
+
+#[rua::func]
+fn greet_hello(g: impl Greet) -> String {
+    // 走 trait 默认体；默认体里再回调脚本实现的 `name`
+    g.hello()
+}
+
 /// `#[rua::impls]` 的 `&mut self`：改的是**拷贝**，不回写脚本对象。
 #[rua::ty]
 struct Counter {
@@ -798,6 +813,95 @@ fn main() -> int {
         .flat_map(|m| m.diagnostics.iter())
         .any(|d| d.span.line == 3);
     assert!(!in_body, "方法体内部不该有额外报错：{diags:?}");
+}
+
+// ---------------------------------------------------------------------------
+// 默认方法：实现在 Rust 侧，不进脚本契约
+// ---------------------------------------------------------------------------
+
+#[test]
+fn a_default_method_runs_on_the_rust_side_and_calls_back() {
+    let src = r#"
+struct P { n: string }
+
+impl Greet for P {
+    fn name(self) -> string { return self.n; }
+}
+
+fn main() -> string {
+    let p = P { n: "rua" };
+    return __host_greet_hello(p);
+}
+"#;
+    let inner = MemoryLoader::new(vec![("main".to_string(), src.to_string())]);
+    let loader = rua::StdLoader::new(Box::new(inner));
+    let mut ext = rua::ExternalSymbols::default();
+    rua::std::declare(&mut ext);
+    __rua_interface_Greet(&mut ext);
+    ext.declare_host_fn_full(
+        __RUA_DECL_GREET_HELLO.0,
+        __RUA_DECL_GREET_HELLO.1,
+        __RUA_DECL_GREET_HELLO.2,
+    );
+    // 默认方法不进 trait 形状：脚本只该看到 `name`
+    let shape: Vec<&str> = ext.traits["Greet"]
+        .methods
+        .iter()
+        .map(|m| m.name.as_str())
+        .collect();
+    assert_eq!(shape, vec!["name"]);
+    ext.assume_complete = true;
+
+    let graph = rua::load_module_graph_with("main", &loader, &ext);
+    let diags: Vec<String> = graph
+        .modules
+        .iter()
+        .flat_map(|m| m.diagnostics.iter().map(|d| d.message.clone()))
+        .collect();
+    assert!(diags.is_empty(), "分析阶段不该有错：{diags:?}");
+
+    let mut cc = Compiler::new(Box::new(loader));
+    for h in rua::std::hosts() {
+        cc = cc.with_host(h.name, h.params.len());
+    }
+    cc = cc.with_host(__RUA_DECL_GREET_HELLO.0, __RUA_DECL_GREET_HELLO.1.len());
+    let unit = cc.compile_graph(&graph).expect("编译不该失败");
+
+    let mut vm = rua::Vm::new();
+    rua::std::install(&mut vm);
+    __rua_install_greet_hello(&mut vm);
+    vm.attach_unit(Arc::clone(&unit));
+
+    let v = vm.call(&unit, "main::main").expect("运行时不该报错");
+    assert_eq!(vm.display_value(&v), "hi rua");
+}
+
+// ---------------------------------------------------------------------------
+// 宿主声明了没导出的 trait：分析入口拦
+// ---------------------------------------------------------------------------
+
+#[test]
+fn a_dyn_param_of_an_undeclared_trait_is_reported_at_load() {
+    let src = "fn main() -> int { return 0; }";
+    let inner = MemoryLoader::new(vec![("main".to_string(), src.to_string())]);
+    let loader = rua::StdLoader::new(Box::new(inner));
+    let mut ext = rua::ExternalSymbols::default();
+    rua::std::declare(&mut ext);
+    // 手工声明一个 `dyn Display` 形参，却从不 declare_trait("Display", ..)
+    ext.declare_host_fn_full("host_show", &["dyn Display"], Some("string"));
+    ext.assume_complete = true;
+
+    let graph = rua::load_module_graph_with("main", &loader, &ext);
+    let msgs: Vec<String> = graph
+        .modules
+        .iter()
+        .flat_map(|m| m.diagnostics.iter().map(|d| d.message.clone()))
+        .collect();
+    assert!(
+        msgs.iter().any(|m| m.contains("`dyn Display`")
+            && m.contains("trait `Display` 没有导出")),
+        "该在加载阶段点名：{msgs:?}"
+    );
 }
 
 // ---------------------------------------------------------------------------

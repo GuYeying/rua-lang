@@ -414,6 +414,12 @@ pub struct ExternalSymbols {
     pub traits: HashMap<String, TraitInfo>,
     pub structs: HashMap<String, Span>,
     pub fns: HashMap<String, FnSig>,
+    /// 宿主函数签名里出现过的 `dyn Trait` 参数：`(函数名, "dyn Trait")`。
+    ///
+    /// 声明顺序不保证 trait 先到（宿主写代码的先后自由），所以这里只记不算账；
+    /// 分析入口在全部声明齐了之后核一遍，缺的报出来 —— 否则脚本侧永远满足不了
+    /// 这个参数，而报错点会落在很远的地方（`impl X for ...` 才报"没有 trait X"）。
+    pub host_trait_refs: Vec<(String, String)>,
     /// 跨模块 struct 字段表（限定名与裸名各一份键）。
     ///
     /// `structs` 只存名字和位置；少了字段类型，`p.x` 在别的模块里推不出类型，
@@ -539,6 +545,13 @@ impl ExternalSymbols {
     /// 解析不出结构（尖括号不配对）的参数按"未标注"处理：那是嵌入方写错了类型串，
     /// 报错的位置也不在脚本里，静默退化成不检查比让程序起不来更合适。
     pub fn declare_host_fn_full(&mut self, name: &str, params: &[&str], ret: Option<&str>) {
+        // 只登记 `dyn Trait` 形态的名称，等分析入口统一核对 trait 是否导出过
+        for p in params {
+            if p.starts_with("dyn ") {
+                self.host_trait_refs
+                    .push((name.to_string(), (*p).to_string()));
+            }
+        }
         self.fns.insert(
             name.to_string(),
             FnSig {
