@@ -15,6 +15,11 @@ use std::sync::Arc;
 use rua::core::MemoryLoader;
 use rua::Compiler;
 
+/// 文件模块（`tests/bind_macro/helper.rs`）。`tests/*.rs` 都是独立的 crate root，
+/// 子模块得显式给路径。
+#[path = "bind_macro/helper.rs"]
+mod helper;
+
 // ---------------------------------------------------------------------------
 // 被导出的 Rust 侧
 // ---------------------------------------------------------------------------
@@ -586,6 +591,51 @@ fn main() -> int {
 
     let v = vm.call(&unit, "main::main").expect("运行时不该报错");
     assert_eq!(vm.display_value(&v), "7");
+}
+
+// ---------------------------------------------------------------------------
+// 文件模块：`mod helper;` 里自己包一层内联 `mod`
+// ---------------------------------------------------------------------------
+
+#[test]
+fn a_file_module_wraps_its_own_inline_mod() {
+    let src = r#"
+fn main() -> int {
+    return __host_triple(4);
+}
+"#;
+    let inner = MemoryLoader::new(vec![("main".to_string(), src.to_string())]);
+    let loader = rua::StdLoader::new(Box::new(inner));
+    let mut ext = rua::ExternalSymbols::default();
+    rua::std::declare(&mut ext);
+    helper::__rua_hlp_declare(&mut ext);
+
+    let graph = rua::load_module_graph_with("main", &loader, &ext);
+    let diags: Vec<String> = graph
+        .modules
+        .iter()
+        .flat_map(|m| m.diagnostics.iter().map(|d| d.message.clone()))
+        .collect();
+    assert!(diags.is_empty(), "分析阶段不该有错：{diags:?}");
+
+    let mut cc = Compiler::new(Box::new(loader));
+    for h in rua::std::hosts() {
+        cc = cc.with_host(h.name, h.params.len());
+    }
+    cc = cc
+        .with_host("__host_triple", 1)
+        .with_type_methods(helper::__RUA_METHODS_HLP);
+    // 这一组没有类型方法，清单是空的 —— 形状统一，宿主不用分情况判断
+    assert!(helper::__RUA_METHODS_HLP.is_empty());
+    let unit = cc.compile_graph(&graph).expect("编译不该失败");
+
+    let mut vm = rua::Vm::new();
+    rua::std::install(&mut vm);
+    helper::__rua_hlp_install(&mut vm);
+    vm.attach_unit(Arc::clone(&unit));
+
+    let v = vm.call(&unit, "main::main").expect("运行时不该报错");
+    assert_eq!(vm.display_value(&v), "12");
 }
 
 // ---------------------------------------------------------------------------
