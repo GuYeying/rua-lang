@@ -831,10 +831,12 @@ fn claim_ident(script_ty: &str) -> syn::Ident {
     let mut sep = true;
     for c in script_ty.chars() {
         if c.is_ascii_alphanumeric() {
+            if sep {
+                out.push('_');
+                sep = false;
+            }
             out.push(c.to_ascii_uppercase());
-            sep = false;
-        } else if !sep {
-            out.push('_');
+        } else {
             sep = true;
         }
     }
@@ -1937,13 +1939,8 @@ pub fn handle(attr: TokenStream, item: TokenStream) -> TokenStream {
         Ok(m) => m,
         Err(e) => return e.into_compile_error().into(),
     };
-    if imp.trait_.is_some() {
-        return syn::Error::new(
-            imp.span(),
-            "`#[rua::handle]` 只标固有 impl；trait impl 请配合 `#[rua::interface]` 使用",
-        )
-        .to_compile_error()
-        .into();
+    if imp.generics.params.is_empty() {
+        // 泛型 impl 与 `#[rua::impls]` 一样不支持，下面的展开会报。
     }
     match expand_impls_as(&imp, module.as_deref(), SelfMode::Handle) {
         Ok(ts) => ts.into(),
@@ -2006,24 +2003,31 @@ fn expand_impls_as(
 
     // 句柄：多一份 `RuaHandle` 实现，并在分析器里登记"这是个句柄类型"
     // （不是 struct —— 脚本不能 `File { … }` 造一个出来）。
+    //
+    // `impl RuaHandle` 与脚本名占位常量**只由固有 impl 生成**：同一个类型可以有
+    // 好几个标了 `#[rua::handle]` 的 impl（固有 + 若干 trait impl），每个都生成
+    // 一份就成了"重复实现"/"重复定义"。固有 impl 是注册点，trait impl 只挂方法。
+    // `declare_handle` 两边都调（幂等），这样只写 trait impl 也能让脚本认得类型名。
     let claim = claim_ident(&script_ty);
-    let (handle_impl, handle_declare) = if mode == SelfMode::Handle {
-        (
-            quote! {
-                /// 脚本名占位，与 `#[rua::ty]` 生成的是同一个名字 ——
-                /// 两者撞上就是编译期的"重复定义"，见 `#[rua::ty]` 那处注释。
-                #[doc(hidden)]
-                #[allow(non_upper_case_globals)]
-                const #claim: () = ();
+    let handle_impl = if mode == SelfMode::Handle && imp.trait_.is_none() {
+        quote! {
+            /// 脚本名占位，与 `#[rua::ty]` 生成的是同一个名字 ——
+            /// 两者撞上就是编译期的"重复定义"，见 `#[rua::ty]` 那处注释。
+            #[doc(hidden)]
+            #[allow(non_upper_case_globals)]
+            const #claim: () = ();
 
-                impl ::rua::bridge::RuaHandle for #ty_ty {
-                    const NAME: &'static str = #script_ty;
-                }
-            },
-            quote!(ext.declare_handle(#script_ty);),
-        )
+            impl ::rua::bridge::RuaHandle for #ty_ty {
+                const NAME: &'static str = #script_ty;
+            }
+        }
     } else {
-        (quote!(), quote!())
+        quote!()
+    };
+    let handle_declare = if mode == SelfMode::Handle {
+        quote!(ext.declare_handle(#script_ty);)
+    } else {
+        quote!()
     };
 
     // `impl Codec for Point` 也要能导出方法：Rust 侧已经写了一份实现，没必要再

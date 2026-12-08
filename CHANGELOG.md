@@ -88,8 +88,12 @@ impl（两份实现迟早对不上）。脚本侧还是 `e.encode("x")`；调用
 - `RuaHandle` trait：`NAME`、`into_handle` / `share` / `share_rc`（交出去）、
   `from_handle`（取回同一个 `Rc<RefCell<T>>`）。对象用 `RefCell` 包，`&mut self`
   的方法才能真改到它。
-- `#[rua::handle]` 标在**固有 impl** 上：`self` 从宿主槽里借（`try_borrow_mut`；
+- `#[rua::handle]` 标在 `impl` 上：`self` 从宿主槽里借（`try_borrow_mut`；
   `self` 按值取走编译期拒收），参数与返回值和 `#[rua::impls]` 完全一样。
+  固有 impl 和 trait impl 都能标（`<T as Trait>::m`），**固有 impl 是注册点**
+  —— `impl RuaHandle` 与脚本名占位常量只由它生成。
+- 相等性比"是不是同一个对象"（`Rc::ptr_eq`），不比槽号。同一对象落到两个槽里
+  `==` 仍是 `true`；两个长得一样的宿主对象永远不等。
   生成 `__rua_methods_<T>` 那套同名符号，宿主照旧 `install` + `with_type_methods` +
   `declare`。
 - 分析器：`ExternalSymbols::handles` + `declare_handle`，句柄因此能当类型名写；

@@ -3191,6 +3191,16 @@ impl Vm {
                     _ => false,
                 }
             }
+            // 句柄：同一个对象就是相等，不按槽号 —— `new_counter()` 调两次会
+            // 落到两个槽里，但它俩指的是同一个实体。反过来，"长得一样"的两个
+            // 宿主对象（比如两个各开一份的文件）绝不能相等，所以只能比指针。
+            (Value::Host(x), Value::Host(y)) => match (
+                self.host_slots.get(*x),
+                self.host_slots.get(*y),
+            ) {
+                (Some(p), Some(q)) => std::rc::Rc::ptr_eq(&p.obj, &q.obj),
+                _ => x == y,
+            },
             // 其余一律按引用：函数、类型、字典、Future
             (x, y) => x.gc_ref().is_some() && x.gc_ref() == y.gc_ref(),
         }
@@ -4023,9 +4033,17 @@ impl Vm {
             (Value::Array(x), Value::Array(y)) => x == y,
             (Value::Dict(x), Value::Dict(y)) => x == y,
             (Value::Object(x), Value::Object(y)) => x == y,
-            // 句柄按"同一个槽"比：两个句柄指向同一个对象就是相等，
-            // 不比内容 —— 内容根本不在脚本侧。
-            (Value::Host(x), Value::Host(y)) => x == y,
+            // 句柄按"是不是同一个对象"比，不按槽 —— 同一个 `Rc` 交给脚本两次会
+            // 落到两个槽里，比槽号的话 `new_counter() == new_counter()` 是 false，
+            // 而它俩指的明明是同一个东西（`array.index_of` / dict 键都靠这一条）。
+            (Value::Host(x), Value::Host(y)) => match (
+                self.host_slots.get(*x),
+                self.host_slots.get(*y),
+            ) {
+                (Some(a), Some(b)) => std::rc::Rc::ptr_eq(&a.obj, &b.obj),
+                // 槽已经被 GC 收走：退回比槽号（两个都失效时才是同一个）。
+                _ => x == y,
+            },
             (Value::Type(x), Value::Type(y)) => x == y,
             _ => false,
         }

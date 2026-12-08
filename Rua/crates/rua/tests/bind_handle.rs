@@ -44,9 +44,27 @@ impl Counter {
     }
 }
 
+/// 句柄也能按 trait impl 导出：Rust 侧写好的实现不该为脚本再抄一遍。
+///
+/// 值投影那边（`#[rua::impls] impl Trait for T`）一直可以，句柄这边以前拒收 ——
+/// 不对称。调用形式都是 `<T as Trait>::m`，差别只在 `self` 从哪来。
+#[rua::interface]
+pub trait Sink {
+    fn write(&mut self, s: String) -> i64;
+}
+
+#[rua::handle]
+impl Sink for Counter {
+    fn write(&mut self, s: String) -> i64 {
+        self.label = s;
+        self.label.len() as i64
+    }
+}
+
 fn declare(ext: &mut ExternalSymbols) {
     rua::std::declare(ext);
     __rua_methods_Counter_declare(ext);
+    __rua_methods_Counter_Sink_declare(ext);
     // 造一个句柄给脚本：宿主函数返回 `Counter`（句柄类型名）。
     ext.declare_host_fn_full("new_counter", &[], Some("Counter"));
 }
@@ -75,7 +93,7 @@ fn run(src: &str) -> (String, Rc<RefCell<Counter>>) {
     }
     cc = cc.with_host("new_counter", 0);
     let unit = cc
-        .with_type_methods(__RUA_METHODS_COUNTER)
+        .with_type_methods(__RUA_METHODS_COUNTER).with_type_methods(__RUA_METHODS_COUNTER_SINK)
         .with_externals(&ext)
         .compile_graph(&graph)
         .unwrap_or_else(|e| panic!("编译失败：{}", e.message));
@@ -83,6 +101,7 @@ fn run(src: &str) -> (String, Rc<RefCell<Counter>>) {
     let mut vm = Vm::new();
     rua::std::install(&mut vm);
     __rua_methods_Counter(&mut vm);
+    __rua_methods_Counter_Sink(&mut vm);
     let give = Rc::clone(&shared);
     vm.register("new_counter", move |vm: &mut Vm, _args: &[Value]| {
         Ok(<Counter as RuaHandle>::share_rc(Rc::clone(&give), vm))
@@ -215,7 +234,7 @@ fn main() -> int {
     }
     cc = cc.with_host("new_counter", 0).with_host("probe", 0);
     let unit = cc
-        .with_type_methods(__RUA_METHODS_COUNTER)
+        .with_type_methods(__RUA_METHODS_COUNTER).with_type_methods(__RUA_METHODS_COUNTER_SINK)
         .with_externals(&ext)
         .compile_graph(&graph)
         .unwrap_or_else(|e| panic!("编译失败：{}", e.message));
@@ -223,6 +242,7 @@ fn main() -> int {
     let mut vm = Vm::new();
     rua::std::install(&mut vm);
     __rua_methods_Counter(&mut vm);
+    __rua_methods_Counter_Sink(&mut vm);
     let give = Rc::clone(&shared);
     vm.register("new_counter", move |vm: &mut Vm, _args: &[Value]| {
         Ok(<Counter as RuaHandle>::share_rc(Rc::clone(&give), vm))
@@ -322,4 +342,37 @@ fn main() -> int {
     assert_eq!(vm.display_value(&v), "10");
     // 值那一半是快照（改不到宿主），句柄那一半改的就是这一个。
     assert_eq!(shared.borrow().v, 3);
+}
+
+/// 同一个对象交出去两次：两个槽，但 `==` 必须说它们相等。
+///
+/// 比槽号会给出 `false` —— 而它俩指的明明是同一个东西，`array.index_of`、
+/// `dict` 的键、`match` 都跟着错。所以相等性比指针（`Rc::ptr_eq`），不比槽。
+#[test]
+fn the_same_object_is_equal_even_across_two_slots() {
+    let (out, _s) = run(
+        r#"
+fn main() -> bool {
+    let a = new_counter();
+    let b = new_counter();
+    a == b
+}
+"#,
+    );
+    assert_eq!(out, "true");
+}
+
+/// 句柄的 trait impl 也能导出成类型方法（`<Counter as Sink>::write`）。
+#[test]
+fn handle_trait_impl_method_is_exported() {
+    let (out, shared) = run(
+        r#"
+fn main() -> int {
+    let c = new_counter();
+    c.write("hello")
+}
+"#,
+    );
+    assert_eq!(out, "5");
+    assert_eq!(shared.borrow().label, "hello");
 }
