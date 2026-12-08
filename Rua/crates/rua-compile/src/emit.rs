@@ -3122,9 +3122,12 @@ impl<'a> FnCompiler<'a> {
             // 宿主函数：编译期只知道名字和参数个数，实现挂在 `Vm` 上。
             // 排在 `resolve` 之后 —— 脚本自己定义了同名函数就以脚本为准，
             // 否则"注册一个宿主函数"会悄悄改掉已有程序的行为。
-            if path.segments.len() == 1
-                && let Some(hi) = self.hosts.iter().position(|h| h.name == path.last())
-            {
+            //
+            // 查表用**完整路径**拼出来的名字：宿主的关联函数声明成 `Vec2::new`，
+            // 脚本写 `Vec2::new(..)` 才能命中。宿主是外来的，没有模块解析可言，
+            // 字面量相等就是全部规则；单段名拼出来就是它自己，行为不变。
+            let host_key = path.segments.join("::");
+            if let Some(hi) = self.hosts.iter().position(|h| h.name == host_key) {
                 let sig = &self.hosts[hi];
                 if sig.arity != args.len() {
                     return Err(CompileError::new(format!(

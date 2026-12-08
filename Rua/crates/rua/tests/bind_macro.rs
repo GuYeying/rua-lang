@@ -75,6 +75,19 @@ fn midpoint(a: Point, b: Point) -> Point {
     }
 }
 
+/// 宿主侧的**关联函数**：`name = "Point::origin"` 让脚本写 `Point::origin()`。
+///
+/// 关联函数在 Rua 里就是普通函数（`Op::Call` 直调），只是名字带类型前缀；
+/// 宿主把名字声明成完整路径，编译期就能命中 —— 前提是不加 `__host_` 前缀。
+#[rua::func(name = "Point::origin")]
+fn point_origin() -> Point {
+    Point {
+        x: 5,
+        y: 6,
+        tag: "o".to_string(),
+    }
+}
+
 /// `#[rua::impls]` 的 `&mut self`：改的是**拷贝**，不回写脚本对象。
 #[rua::ty]
 struct Counter {
@@ -571,6 +584,55 @@ fn main() -> int {
 
     let v = vm.call(&unit, "main::main").expect("运行时不该报错");
     assert_eq!(vm.display_value(&v), "1510");
+}
+
+// ---------------------------------------------------------------------------
+// 宿主关联函数：`Vec2::new(..)` 这种写法（不是 `Vec2.new(..)`）
+// ---------------------------------------------------------------------------
+
+#[test]
+fn assoc_function_on_a_host_type() {
+    let src = r#"
+struct Point { x: int, y: int, tag: string }
+
+fn main() -> int {
+    let p = Point::origin();
+    return p.x + p.y + 1;
+}
+"#;
+    let inner = MemoryLoader::new(vec![("main".to_string(), src.to_string())]);
+    let loader = rua::StdLoader::new(Box::new(inner));
+    let mut ext = rua::ExternalSymbols::default();
+    rua::std::declare(&mut ext);
+    __rua_ty_Point(&mut ext);
+    let (n, p, r) = __RUA_DECL_POINT_ORIGIN;
+    // 脚本可见名就是完整路径，没有 `__host_` 前缀
+    assert_eq!(n, "Point::origin");
+    ext.declare_host_fn_full(n, p, r);
+    ext.assume_complete = true;
+
+    let graph = rua::load_module_graph_with("main", &loader, &ext);
+    let diags: Vec<String> = graph
+        .modules
+        .iter()
+        .flat_map(|m| m.diagnostics.iter().map(|d| d.message.clone()))
+        .collect();
+    assert!(diags.is_empty(), "分析阶段不该有错：{diags:?}");
+
+    let mut cc = Compiler::new(Box::new(loader));
+    for h in rua::std::hosts() {
+        cc = cc.with_host(h.name, h.params.len());
+    }
+    cc = cc.with_host(n, p.len());
+    let unit = cc.compile_graph(&graph).expect("编译不该失败");
+
+    let mut vm = rua::Vm::new();
+    rua::std::install(&mut vm);
+    __rua_install_point_origin(&mut vm);
+    vm.attach_unit(Arc::clone(&unit));
+
+    let v = vm.call(&unit, "main::main").expect("运行时不该报错");
+    assert_eq!(vm.display_value(&v), "12");
 }
 
 // ---------------------------------------------------------------------------

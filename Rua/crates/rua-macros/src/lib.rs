@@ -522,9 +522,14 @@ fn expand_func(
         }
     };
 
+    // 脚本侧的名字：**显式给的就是最终名字**，不加前缀。
+    //
+    // `name = "Vec2::new"` 声明宿主关联函数（脚本写 `Vec2::new(..)`，走
+    // `Op::Call` 直调 `Vec2::new` 这条函数）；`module = "geo"` 拼成模块限定名。
+    // 都不写才落到 `__host_`：那是兜底，防止和脚本 / 标准库撞名，不是给用户看的。
     let host_name = match (module, rename, &method_target) {
-        (Some(m), _, _) => format!("__host_{m}_{script_name}"),
-        (None, Some(n), _) => format!("__host_{n}"),
+        (Some(m), _, _) => format!("{m}::{script_name}"),
+        (None, Some(n), _) => (*n).to_string(),
         (None, None, Some((ty, m))) => format!("__host_{ty}_{m}"),
         (None, None, None) => format!("__host_{script_name}"),
     };
