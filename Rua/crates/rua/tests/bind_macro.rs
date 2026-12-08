@@ -773,3 +773,98 @@ fn main() -> int {
         .any(|d| d.span.line == 3);
     assert!(!in_body, "方法体内部不该有额外报错：{diags:?}");
 }
+
+// ---------------------------------------------------------------------------
+// 嵌套 `mod`：层级关系由每一层自己声明
+// ---------------------------------------------------------------------------
+
+/// 两层都标了 `#[rua::module]`：外层调内层的 declare/install，方法清单也合并。
+#[rua::module]
+mod tree {
+    #[rua::module(name = "leaf")]
+    pub mod leaf {
+        #[rua::func(method = "int.mod3")]
+        pub fn mod3(x: i64) -> i64 {
+            x % 3
+        }
+    }
+}
+
+/// 内层**没标** `#[rua::module]`：外层不跟进，成员留在根命名空间。
+#[rua::module]
+mod loose {
+    pub mod stray {
+        #[rua::func]
+        pub fn solo(x: i64) -> i64 {
+            x + 100
+        }
+    }
+}
+
+#[test]
+fn nested_module_reaches_the_inner_module_macro() {
+    // 内层自己那份清单（`name = "leaf"` 决定 `__RUA_METHODS_LEAF` 这个名字）
+    assert_eq!(tree::__RUA_METHODS_LEAF.len(), 1);
+    // 外层合并了内层的条目（常量切片拼不了，是重新枚举出来的）
+    assert_eq!(__RUA_METHODS_TREE, &[("int", "mod3")]);
+
+    let src = "fn main() -> int { return (10).mod3(); }";
+    let inner = MemoryLoader::new(vec![("main".to_string(), src.to_string())]);
+    let loader = rua::StdLoader::new(Box::new(inner));
+    let mut ext = rua::ExternalSymbols::default();
+    rua::std::declare(&mut ext);
+    // 只调外层：内层那条由它自己带进来
+    __rua_tree_declare(&mut ext);
+
+    let graph = rua::load_module_graph_with("main", &loader, &ext);
+    let diags: Vec<String> = graph
+        .modules
+        .iter()
+        .flat_map(|m| m.diagnostics.iter().map(|d| d.message.clone()))
+        .collect();
+    assert!(diags.is_empty(), "分析阶段不该有错：{diags:?}");
+
+    let mut cc = Compiler::new(Box::new(loader));
+    for h in rua::std::hosts() {
+        cc = cc.with_host(h.name, h.params.len());
+    }
+    cc = cc.with_type_methods(__RUA_METHODS_TREE);
+    let unit = cc.compile_graph(&graph).expect("编译不该失败");
+
+    let mut vm = rua::Vm::new();
+    rua::std::install(&mut vm);
+    __rua_tree_install(&mut vm);
+    vm.attach_unit(Arc::clone(&unit));
+
+    let v = vm.call(&unit, "main::main").expect("运行时不该报错");
+    assert_eq!(vm.display_value(&v), "1");
+}
+
+#[test]
+fn a_nested_mod_without_its_own_macro_is_not_taken_over() {
+    // 成员自己的名字还是根命名空间下那个，外层没有替它改名
+    assert_eq!(loose::stray::__RUA_DECL_SOLO.0, "__host_solo");
+
+    let src = "fn main() -> int { return __host_solo(1); }";
+    let inner = MemoryLoader::new(vec![("main".to_string(), src.to_string())]);
+    let loader = rua::StdLoader::new(Box::new(inner));
+    let mut ext = rua::ExternalSymbols::default();
+    rua::std::declare(&mut ext);
+    __rua_loose_declare(&mut ext);
+
+    let graph = rua::load_module_graph_with("main", &loader, &ext);
+    let mut cc = Compiler::new(Box::new(loader));
+    for h in rua::std::hosts() {
+        cc = cc.with_host(h.name, h.params.len());
+    }
+    // 外层不该替没声明层级的内层登记成员 —— 编译期必须看得见这个缺口
+    let err = match cc.compile_graph(&graph) {
+        Ok(_) => panic!("外层不该越权登记 `stray::solo`"),
+        Err(e) => e,
+    };
+    assert!(
+        format!("{err:?}").contains("__host_solo"),
+        "错误里该点到这个名字：{err:?}"
+    );
+}
+

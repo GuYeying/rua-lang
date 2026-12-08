@@ -314,15 +314,10 @@ fn expand_module(m: &syn::ItemMod, tag: Option<&str>) -> syn::Result<Ts> {
 
     let mut decls = Vec::new();
     let mut calls = Vec::new();
-    let mut entries: Vec<Ts> = Vec::new();
     for it in items {
         match it {
             syn::Item::Fn(f) => {
                 let fid = &f.sig.ident;
-                // `method = "int.abs"`：内建类型上的方法也要进清单
-                if let Some((ty, m)) = func_method_target(&f.attrs) {
-                    entries.push(quote! { (#ty, #m) });
-                }
                 let cfg: Vec<&syn::Attribute> =
                     f.attrs.iter().filter(|a| a.path().is_ident("cfg")).collect();
                 let decl = format_ident!("__RUA_DECL_{}", fid.to_string().to_uppercase());
@@ -379,13 +374,6 @@ fn expand_module(m: &syn::ItemMod, tag: Option<&str>) -> syn::Result<Ts> {
                     i.attrs.iter().filter(|a| a.path().is_ident("cfg")).collect();
                 let inst = format_ident!("__rua_methods_{}", type_ident);
                 let decl = format_ident!("__rua_methods_{}_declare", type_ident);
-                let ty_name = type_ident.to_string();
-                for item in &i.items {
-                    if let syn::ImplItem::Fn(m) = item {
-                        let mname = m.sig.ident.to_string();
-                        entries.push(quote! { (#ty_name, #mname) });
-                    }
-                }
                 decls.push(quote! {
                     #(#cfg)*
                     #mod_ident::#decl(ext);
@@ -395,9 +383,36 @@ fn expand_module(m: &syn::ItemMod, tag: Option<&str>) -> syn::Result<Ts> {
                     #mod_ident::#inst(vm);
                 });
             }
+            // 内层 `mod` **自己也标了 `#[rua::module]`** 才跟进：调它那层的
+            // declare/install，层级关系靠每一层自己声明。没标的 `mod` 不碰 ——
+            // 它的成员留在根命名空间（`__host_*`），外层不越权重命名。
+            syn::Item::Mod(inner) if has_rua_attr(&inner.attrs, "module") => {
+                let iident = &inner.ident;
+                let inner_tag =
+                    module_tag_attr(&inner.attrs).unwrap_or_else(|| iident.to_string());
+                let inner_declare = format_ident!("__rua_{}_declare", inner_tag);
+                let inner_install = format_ident!("__rua_{}_install", inner_tag);
+                let cfg: Vec<&syn::Attribute> =
+                    inner.attrs.iter().filter(|a| a.path().is_ident("cfg")).collect();
+                // 内层的 `__rua_<tag>_declare` 生在内层 `mod` 的**父层**（属性宏展开在
+                // 属性所在位置，和 `#[rua::module] mod hlp` 一样），所以是
+                // `tree::__rua_leaf_declare`，不是 `tree::leaf::__rua_leaf_declare`。
+                decls.push(quote! {
+                    #(#cfg)*
+                    #mod_ident::#inner_declare(ext);
+                });
+                calls.push(quote! {
+                    #(#cfg)*
+                    #mod_ident::#inner_install(vm);
+                });
+            }
             _ => {}
         }
     }
+
+    // 方法清单单独走一趟递归：常量切片没法拼接，只能把子树的条目重新枚举一遍。
+    let mut entries: Vec<Ts> = Vec::new();
+    collect_method_entries(items, &mut entries);
 
     Ok(quote! {
         #m
@@ -458,6 +473,65 @@ fn func_method_target(attrs: &[syn::Attribute]) -> Option<(String, String)> {
     let spec = found?;
     let (ty, m) = spec.rsplit_once('.')?;
     Some((ty.to_string(), m.to_string()))
+}
+
+/// 从 `#[rua::module(name = "..")]` 取 tag；没写 `name` 返回 `None`（用 mod 标识符）。
+///
+/// 读的是**属性自己的 token**，不是 `expand_module` 的入参 —— 嵌套时外层宏看到
+/// 的内层 `mod` 还带着未展开的属性，只能从那里取。
+fn module_tag_attr(attrs: &[syn::Attribute]) -> Option<String> {
+    let attr = attrs
+        .iter()
+        .find(|a| has_rua_attr(::core::slice::from_ref(a), "module"))?;
+    let list = attr.meta.require_list().ok()?;
+    let mut found: Option<String> = None;
+    let parser = syn::meta::parser(|meta| {
+        if meta.path.is_ident("name") {
+            found = Some(meta.value()?.parse::<syn::LitStr>()?.value());
+        }
+        Ok(())
+    });
+    syn::parse::Parser::parse2(parser, list.tokens.clone()).ok()?;
+    found
+}
+
+/// 递归枚举一棵 `mod` 子树里所有「要进方法清单」的条目。
+///
+/// 只跟进**自己也标了 `#[rua::module]`** 的内层 `mod`，和外层 `expand_module`
+/// 的取舍一致：层级由每层自己声明，没声明的 `mod` 不归这层管。
+fn collect_method_entries(items: &[syn::Item], entries: &mut Vec<Ts>) {
+    for it in items {
+        match it {
+            // `#[rua::func(method = "int.abs")]`：内建类型上的方法
+            syn::Item::Fn(f) => {
+                if let Some((ty, m)) = func_method_target(&f.attrs) {
+                    entries.push(quote! { (#ty, #m) });
+                }
+            }
+            // `#[rua::impls] impl Point { ... }`：块里每个方法
+            syn::Item::Impl(i) if has_rua_attr(&i.attrs, "impls") => {
+                let syn::Type::Path(tp) = &*i.self_ty else {
+                    continue;
+                };
+                let Some(seg) = tp.path.segments.last() else {
+                    continue;
+                };
+                let ty_name = seg.ident.to_string();
+                for item in &i.items {
+                    if let syn::ImplItem::Fn(m) = item {
+                        let mname = m.sig.ident.to_string();
+                        entries.push(quote! { (#ty_name, #mname) });
+                    }
+                }
+            }
+            syn::Item::Mod(inner) if has_rua_attr(&inner.attrs, "module") => {
+                if let Some((_, items)) = &inner.content {
+                    collect_method_entries(items, entries);
+                }
+            }
+            _ => {}
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------
