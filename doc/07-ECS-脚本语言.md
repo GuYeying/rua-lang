@@ -193,6 +193,52 @@ fn player_process(node: Node, dt: float) {
 → 节点树。两者可以在同一个引擎里并存（Godot 自己也是场景树 + 内部服务器），只是别让同一批对象
 两边各存一份。
 
+### 两种模型差在哪：有没有"类"
+
+常见的对比是"ECS 让你从零实现类型，节点树给你现成类型"。这只说了一半——ECS 里一个组件
+就是五行 `struct` 加一个 derive，谈不上"实现一套类型"。
+
+真正的差别是**有没有固定的身份**：
+节点树里 `Slime` 是一个**类型**，它永远是 Slime；ECS 里**根本没有 `Slime` 这个类**，
+它只是"挂着 `Health` + `SlimeAI` + `Transform` 的那一堆实体"。
+
+```rua
+// 节点树：类型承载一切
+struct Slime {
+    hp: int,
+    cooldown: float,
+}
+
+impl Slime {
+    fn on_hit(self, dmg: int) {
+        self.hp = self.hp - dmg;
+    }
+}
+```
+
+```rust
+// ECS：没有 Slime，只有组件组合
+#[derive(Component)] struct Health { hp: i64 }
+#[derive(Component)] struct SlimeAI { cooldown: f64 }
+
+fn on_hit(q: Query<&mut Health, With<SlimeAI>>) { /* ... */ }
+```
+
+差别在"临时状态"上最明显。让一只怪进入燃烧：
+
+- 节点树：加一个 `burning: bool` 字段，之后所有相关逻辑都要 `if burning { ... }`；
+- ECS：挂一个 `Burning` 组件，system 只匹配有它的实体——**不烧的实体一次都不进循环**。
+
+| | 节点树 | ECS |
+| --- | --- | --- |
+| 加一种新怪 | 新类型，或新预制件 | 组合已有组件，不写代码 |
+| 临时状态（燃烧、眩晕） | 加字段 + `if` 判断 | 挂组件，摘掉即恢复 |
+| 行为挂在哪 | 类型自己（方法） | 外部（system） |
+
+顺带一个同构关系：**预制件 ≈ archetype**。两者都在解决"这一组固定的东西，批量创建"，
+差别只在组里放的是**节点**还是**组件**。这也说明：一旦用上预制件，节点树和 ECS 的差距
+就小了很多，剩下的主要是"对象有没有固定类型"和"行为挂在哪"。
+
 
 ---
 
