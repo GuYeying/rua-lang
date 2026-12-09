@@ -1678,6 +1678,402 @@ impl FnScope<'_, '_> {
         TyRef::new(Ty::Dynamic)
     }
 
+    /// `a + b` 这类二元运算：先看运算符是否由 trait 提供。
+    fn expr_binary(&mut self, e: &Expr) -> TyRef {
+        let ExprKind::Binary { op, lhs, rhs } = &e.kind else {
+            unreachable!("expr_binary 只处理 Binary")
+        };
+        use rua_syntax::ast::BinOp as B;
+        let l = self.expr(lhs);
+        let r = self.expr(rhs);
+        match op {
+            B::Add | B::Sub | B::Mul | B::Div | B::Rem => {
+                // 左操作数实现了对应的运算符 trait（`impl Add for Vec2`）
+                // 时，结果就是它自己 —— 这就是运算符重载的静态面。
+                let tr = match op {
+                    B::Add => "Add",
+                    B::Sub => "Sub",
+                    B::Mul => "Mul",
+                    B::Div => "Div",
+                    _ => "Rem",
+                };
+                if let Ty::Named(n) = &l.ty {
+                    let short = n.rsplit("::").next().unwrap_or(n);
+                    // 全图 impl 表：`impl` 写在别的模块也算数。签名早就由
+                    // `check_one_impl` 按 trait 契约比过了，这里只认名字对。
+                    let hit = self.owner.impls.iter().any(|(t, target)| {
+                        t.as_deref().map(last_seg) == Some(tr) && last_seg(target) == short
+                    });
+                    if hit {
+                        return TyRef::new(Ty::Named(n.clone()));
+                    }
+                }
+                self.arithmetic(*op, &l, &r, e.span);
+                if l.ty.is_dynamic() || r.ty.is_dynamic() {
+                    return TyRef::new(Ty::Dynamic);
+                }
+                if *op == B::Add && l.ty == Ty::Str && r.ty == Ty::Str {
+                    return TyRef::new(Ty::Str);
+                }
+                if l.ty == Ty::Float || r.ty == Ty::Float || l.ty == Ty::Number || r.ty == Ty::Number
+                {
+                    TyRef::new(Ty::Float)
+                } else {
+                    TyRef::new(Ty::Int)
+                }
+            }
+            B::And | B::Or => {
+                self.expect_bool(&l, lhs.span, "`&&` / `||` 的操作数");
+                self.expect_bool(&r, rhs.span, "`&&` / `||` 的操作数");
+                TyRef::new(Ty::Bool)
+            }
+            // 位运算只认 int（ADR-042）：`& | ^ << >>` 对 float 没有
+            // 意义，也不做隐式截断 —— 那会把一个明确的类型错误变成
+            // 一个悄悄丢掉小数的结果。
+            B::BitAnd | B::BitOr | B::BitXor | B::Shl | B::Shr => {
+                if !l.ty.is_dynamic() && l.ty != Ty::Int {
+                    self.owner.error(
+                        format!("`{}` 的左操作数要是 int，这里是 {}", op.as_str(), l.ty.display()),
+                        lhs.span,
+                    );
+                }
+                if !r.ty.is_dynamic() && r.ty != Ty::Int {
+                    self.owner.error(
+                        format!("`{}` 的右操作数要是 int，这里是 {}", op.as_str(), r.ty.display()),
+                        rhs.span,
+                    );
+                }
+                if l.ty.is_dynamic() || r.ty.is_dynamic() {
+                    TyRef::new(Ty::Dynamic)
+                } else {
+                    TyRef::new(Ty::Int)
+                }
+            }
+            _ => {
+                self.comparable(&l, &r, *op, lhs.span);
+                TyRef::new(Ty::Bool)
+            }
+        }
+    }
+
+    /// `recv.name(args)`：内建方法、impl 方法、结构化容器三路分派。
+    fn expr_method_call(&mut self, e: &Expr) -> TyRef {
+        let ExprKind::MethodCall { recv, name, args, .. } = &e.kind else {
+            unreachable!("expr_method_call 只处理 MethodCall")
+        };
+        let r = self.expr(recv);
+        let arg_tys: Vec<TyRef> = args.iter().map(|a| self.expr(a)).collect();
+        // 内建类型上由 std 挂的方法（`"a,b".split(",")`、`parts.join("-")`）。
+        //
+        // 查表要放在 `container_method` **之前**：数组的 `join` 也是 std
+        // 挂的，而 `container_method` 对表外的方法名会直接报"没有方法"。
+        // 签名只能来自 `ExternalSymbols::builtin_methods`（`rua-std` 的
+        // `declare` 填）；查不到就退回下面的老路径 —— 方法名写错由运行期
+        // 报"没有这个方法"，和 array / dict 的分工一致。
+        if let Some(ty_name) = builtin_ty_name(&r.ty)
+            && let Some(sig) = self
+                .owner
+                .external
+                .builtin_methods
+                .get(&(ty_name.to_string(), name.to_string()))
+        {
+            return self.call_sig(sig, name, args, &arg_tys, e.span);
+        }
+        // 内建容器没有 descriptor，方法契约写在 VM 里，这边按元素/键值
+        // 类型复述一份 —— `a.push("x")` 到 `array<int>` 要当场报。
+        if matches!(
+            r.ty,
+            Ty::Array | Ty::ArrayOf(_) | Ty::Dict | Ty::DictOf(_, _)
+        ) {
+            return self.container_method(name, &arg_tys, args, recv, &r.ty);
+        }
+        // `string` / `int` 的方法**全部**由 std 挂（VM 里没有硬编码），
+        // 走到这里就是"这个类型没有这个方法"。必须当场报：方法名是全局
+        // 符号（`abs` 也是 `int` 的方法名），编译器那边认得出名字、
+        // 认不出类型，放过去只会变成运行期的"宿主没挂这个实现"。
+        if let Some(ty_name) = builtin_ty_name(&r.ty) {
+            self.owner
+                .error(format!("`{ty_name}` 没有方法 `{name}`"), e.span);
+            return TyRef::new(Ty::Dynamic);
+        }
+        // 接收者类型已知就查方法签名：返回类型与**实参**都能查。
+        //
+        // 实参这一半是补上的：以前只取返回类型，`a.add("x")`（`add` 要 `int`）
+        // 一声不响地过。trait 声明里明明写了参数类型，就是契约。
+        // `Result<T, E>` 的方法（`Display` 的 `fmt`、`to_string`）挂在
+        // `Result` 那个 enum 上，载荷参数不参与查表。
+        let target_owned;
+        let target: Option<&str> = match &r.ty {
+            Ty::Named(t) => Some(t),
+            Ty::ResultOf(..) => {
+                target_owned = "Result".to_string();
+                Some(&target_owned)
+            }
+            _ => None,
+        };
+        if let Some(target) = target
+            && let Some(sig) = self.owner.method_sig(target, name)
+        {
+            if arg_tys.len() != sig.arity {
+                let span = args.last().map(|a| a.span).unwrap_or(recv.span);
+                self.owner.error(
+                    format!(
+                        "`{name}` 需要 {} 个参数，实际传了 {} 个",
+                        sig.arity,
+                        arg_tys.len()
+                    ),
+                    span,
+                );
+            } else {
+                for (i, got) in arg_tys.iter().enumerate() {
+                    let Some(pt) = &sig.params[i] else { continue };
+                    if pt.is_dyn {
+                        self.impl_bound(&pt.name, got, args[i].span);
+                    } else {
+                        let al = self.owner.aliases;
+                        let want = TyRef::resolve(pt, al);
+                        let got = self.adopt_empty_literal(got, &args[i], &want);
+                        self.check_value(&got, &want, args[i].span, "参数");
+                    }
+                }
+            }
+            return self.owner.resolve_opt(&sig.ret);
+        }
+        // 宿主挂在具名类型上的方法（`#[rua::impls]`）：脚本里没有 `impl`，
+        // `method_sig` 查不到。签名在 `builtin_methods` 里，键是
+        // `(类型名, 方法名)`。限定名与短名都试 —— `declare_builtin_method`
+        // 只知道 `Vec2`，而这里的 `Ty::Named` 可能带模块前缀。
+        if let Some(target) = target {
+            let short = target.rsplit("::").next().unwrap_or(target);
+            let hit = self
+                .owner
+                .external
+                .builtin_methods
+                .get(&(target.to_string(), name.to_string()))
+                .or_else(|| {
+                    self.owner
+                        .external
+                        .builtin_methods
+                        .get(&(short.to_string(), name.to_string()))
+                });
+            if let Some(sig) = hit {
+                return self.call_sig(sig, name, args, &arg_tys, e.span);
+            }
+        }
+        TyRef::new(Ty::Dynamic)
+    }
+
+    /// `Point { x: 1 }` / `Msg::Move { .. }`：字段逐个对类型。
+    fn expr_struct_lit(&mut self, e: &Expr) -> TyRef {
+        let ExprKind::StructLit { path, fields } = &e.kind else {
+            unreachable!("expr_struct_lit 只处理 StructLit")
+        };
+        // `Msg::Move { x: 1 }`：enum 的结构变体。
+        //
+        // 必须先于"把路径当类型名"那一步：`qualify("Msg::Move")` 会
+        // 得到一个不存在的类型名，`struct_field_tys` 查不到，于是静默
+        // 放行成 `Ty::Named("Msg::Move")` —— 那个类型的值永远造不出来。
+        if let Some((en, v)) = variant_ref(path) {
+            let hit = self
+                .owner
+                .enum_variant(&en, v)
+                .map(|(f, v)| (f, v.name, v.shape));
+            if let Some((en_full, vname, shape)) = hit {
+                if let VariantShape::Struct(fs) = &shape {
+                    for f in fields {
+                        let v = self.expr(&f.value);
+                        match fs.iter().find(|(n, _)| n == &f.name) {
+                            Some((_, want)) => {
+                                let want = TyRef::resolve(want, self.owner.aliases);
+                                let v = self.adopt_empty_literal(&v, &f.value, &want);
+                                self.check_value(&v, &want, f.value.span, "字段");
+                            }
+                            None => self.owner.error(
+                                format!("enum 变体 `{en}::{vname}` 没有字段 `{}`", f.name),
+                                f.span,
+                            ),
+                        }
+                    }
+                    let missing: Vec<String> = fs
+                        .iter()
+                        .map(|(n, _)| n.clone())
+                        .filter(|n| !fields.iter().any(|f| &f.name == n))
+                        .collect();
+                    if !missing.is_empty() {
+                        self.owner.error(
+                            format!(
+                                "enum 变体 `{en}::{vname}` 缺少字段 {}",
+                                missing.join(", ")
+                            ),
+                            e.span,
+                        );
+                    }
+                } else {
+                    self.owner.error(
+                        format!(
+                            "enum 变体 `{en}::{vname}` 不是结构变体，要用 `(...)` 构造"
+                        ),
+                        e.span,
+                    );
+                }
+                return TyRef::new(Ty::Named(en_full));
+            }
+        }
+        // 限定名：`mod a` 里写 `Point` 要能落到 `a::Point`（ADR-023）
+        let name = self.owner.qualify(&path.segments.join("::"));
+        let shown = last_seg(&name).to_string();
+        if let Some(decl) = self.owner.struct_field_tys(&name) {
+            for f in fields {
+                let v = self.expr(&f.value);
+                match decl.iter().find(|(n, _)| n == &f.name) {
+                    Some((_, want)) => {
+                        let v = self.adopt_empty_literal(&v, &f.value, want);
+                        self.check_value(&v, want, f.value.span, "字段");
+                    }
+                    None => self.owner.error(
+                        format!("struct `{shown}` 没有字段 `{}`", f.name),
+                        f.span,
+                    ),
+                }
+            }
+        } else if self.owner.is_handle(&shown) {
+            // 句柄：对象在 Rust 那边，脚本手里只有一个引用 ——
+            // 字面量构造出来的是个"没有实体"的空壳，不能放行。
+            self.owner.error(
+                format!(
+                    "`{shown}` 是宿主句柄，脚本造不出来：它由宿主对象支撑，\
+                     只能用宿主给的函数拿到（比如返回 `{shown}` 的那个）"
+                ),
+                e.span,
+            );
+            for f in fields {
+                self.expr(&f.value);
+            }
+        } else {
+            for f in fields {
+                self.expr(&f.value);
+            }
+        }
+        TyRef::new(Ty::Named(name))
+    }
+
+    /// `match` 表达式：所有分支类型的公共上界。
+    fn expr_match(&mut self, e: &Expr) -> TyRef {
+        let ExprKind::Match { scrutinee, arms } = &e.kind else {
+            unreachable!("expr_match 只处理 Match")
+        };
+        let s = self.expr(scrutinee);
+        // 必须穷尽。漏一个分支是真正的 bug，静默退回 `None` 会把
+        // 报错点推到几行之外别处（那里只会说"拿到的不是 int"）。
+        // `Point { .. }` / `Point { x, y }` 这种不带常量的解构也算覆盖。
+        let covered = arms
+            .iter()
+            .any(|a| a.guard.is_none() && is_catch_all(&a.pattern));
+        if !covered {
+            // enum 的变体集合是编译期封闭的：把变体列全就不用写 `_`。
+            // 但 `Msg?` 不行 —— 它可能是 `None`，那是变体表之外的另一个值；
+            // `any` 更不行，静态根本不知道里头是什么。
+            let target = match (&s.ty, s.nullable) {
+                (Ty::Named(n), false) => self.owner.enum_info(n).map(|e| {
+                    let vs: Vec<(String, u32)> =
+                        e.variants.iter().map(|v| (v.name.clone(), v.tag)).collect();
+                    (n.clone(), vs)
+                }),
+                // `Result<T>` 的运行期就是那个 enum：变体集合照旧是 `Ok`/`Err`，
+                // 载荷参数不影响穷尽性。
+                (Ty::ResultOf(..), false) => self.owner.enum_info("Result").map(|e| {
+                    let vs: Vec<(String, u32)> =
+                        e.variants.iter().map(|v| (v.name.clone(), v.tag)).collect();
+                    ("Result".to_string(), vs)
+                }),
+                _ => None,
+            };
+            match target {
+                Some((enum_name, vs)) => {
+                    self.check_enum_exhaustive(arms, &enum_name, &vs, scrutinee.span)
+                }
+                None => {
+                    let at = arms.last().map(|a| a.span).unwrap_or(scrutinee.span);
+                    self.owner.error(
+                        "`match` 不穷尽：补一个 `_ => ...` 或 `v => ...` 兜住剩下的情况"
+                            .to_string(),
+                        at,
+                    );
+                }
+            }
+        }
+        // 分支合并：`(类型, 有没有哪支给了 None)`。
+        //
+        // 带上"可空"这一位，是因为 `match q { None => None, … => v }`
+        // 结果本来就该是 `T?`。以前这里只合并 `Ty`，两种情况都错：
+        // `None` 与具体类型被判成"分支类型不一致"，而 `T?` 与 `T`
+        // 又丢掉可空性（结果变成非空，等于替脚本担保了它没担保的事）。
+        let mut out: Option<(Ty, bool)> = None;
+        // 可空收窄（与 `if x != None` 同一条思路，ADR-030）：
+        // `match x { None => …, v => … }` 里，走到 `v` 那支时 `x`
+        // 一定**不是** None。以前 `v` 仍按 `T?` 绑，于是
+        // `v => Ok(v)` 报"载荷类型可能为 None"、`v as string` 成了唯一出路。
+        //
+        // 只在 `None` 臂**之后**才收窄：`match x { v => …, None => … }`
+        // 的第一个 `v` 拿到的可能还是 None，收窄就是撒谎。
+        let mut past_none = false;
+        for arm in arms {
+            let mut arm_ty = s.clone();
+            let arm_is_none = arm.guard.is_none()
+                && matches!(
+                    arm.pattern.kind,
+                    PatternKind::Lit(rua_syntax::lexer::Lit::None)
+                );
+            if past_none && s.nullable && !arm_is_none {
+                arm_ty.nullable = false;
+            }
+            self.push();
+            self.pattern(&arm.pattern, &arm_ty, Some(scrutinee));
+            let t = self.expr(&arm.body);
+            self.pop();
+            if arm_is_none {
+                past_none = true;
+            }
+            out = Some(match out {
+                None => (t.ty.clone(), t.nullable || t.ty == Ty::None),
+                Some((prev, null)) => {
+                    let null = null || t.nullable || t.ty == Ty::None;
+                    if t.ty == Ty::Never {
+                        // 这一支不落空（`return` / `break` / `panic`），
+                        // 不参与合并 —— 否则整个 `match` 会被推成 never。
+                        (prev, null)
+                    } else if prev == Ty::Never {
+                        (t.ty, null)
+                    } else if prev == Ty::None || t.ty == Ty::None {
+                        // `None` 臂和别的分支合并 = 那个类型 + 可空
+                        let other = if prev == Ty::None { t.ty.clone() } else { prev };
+                        (other, true)
+                    } else if prev.compatible(&t.ty) {
+                        if prev.is_dynamic() {
+                            (prev, null)
+                        } else {
+                            (t.ty, null)
+                        }
+                    } else {
+                        self.owner.error(
+                            format!(
+                                "`match` 分支类型不一致：{} / {}",
+                                prev.display(),
+                                t.ty.display()
+                            ),
+                            arm.span,
+                        );
+                        (Ty::Dynamic, null)
+                    }
+                }
+            });
+        }
+        let (ty, nullable) = out.unwrap_or((Ty::None, false));
+        let mut r = TyRef::new(ty);
+        r.nullable = nullable;
+        r
+    }
+
     fn expr(&mut self, e: &Expr) -> TyRef {
         match &e.kind {
             ExprKind::Int(_) => TyRef::new(Ty::Int),
@@ -1832,79 +2228,7 @@ impl FnScope<'_, '_> {
                 }
             }
 
-            ExprKind::Binary { op, lhs, rhs } => {
-                use rua_syntax::ast::BinOp as B;
-                let l = self.expr(lhs);
-                let r = self.expr(rhs);
-                match op {
-                    B::Add | B::Sub | B::Mul | B::Div | B::Rem => {
-                        // 左操作数实现了对应的运算符 trait（`impl Add for Vec2`）
-                        // 时，结果就是它自己 —— 这就是运算符重载的静态面。
-                        let tr = match op {
-                            B::Add => "Add",
-                            B::Sub => "Sub",
-                            B::Mul => "Mul",
-                            B::Div => "Div",
-                            _ => "Rem",
-                        };
-                        if let Ty::Named(n) = &l.ty {
-                            let short = n.rsplit("::").next().unwrap_or(n);
-                            // 全图 impl 表：`impl` 写在别的模块也算数。签名早就由
-                            // `check_one_impl` 按 trait 契约比过了，这里只认名字对。
-                            let hit = self.owner.impls.iter().any(|(t, target)| {
-                                t.as_deref().map(last_seg) == Some(tr) && last_seg(target) == short
-                            });
-                            if hit {
-                                return TyRef::new(Ty::Named(n.clone()));
-                            }
-                        }
-                        self.arithmetic(*op, &l, &r, e.span);
-                        if l.ty.is_dynamic() || r.ty.is_dynamic() {
-                            return TyRef::new(Ty::Dynamic);
-                        }
-                        if *op == B::Add && l.ty == Ty::Str && r.ty == Ty::Str {
-                            return TyRef::new(Ty::Str);
-                        }
-                        if l.ty == Ty::Float || r.ty == Ty::Float || l.ty == Ty::Number || r.ty == Ty::Number
-                        {
-                            TyRef::new(Ty::Float)
-                        } else {
-                            TyRef::new(Ty::Int)
-                        }
-                    }
-                    B::And | B::Or => {
-                        self.expect_bool(&l, lhs.span, "`&&` / `||` 的操作数");
-                        self.expect_bool(&r, rhs.span, "`&&` / `||` 的操作数");
-                        TyRef::new(Ty::Bool)
-                    }
-                    // 位运算只认 int（ADR-042）：`& | ^ << >>` 对 float 没有
-                    // 意义，也不做隐式截断 —— 那会把一个明确的类型错误变成
-                    // 一个悄悄丢掉小数的结果。
-                    B::BitAnd | B::BitOr | B::BitXor | B::Shl | B::Shr => {
-                        if !l.ty.is_dynamic() && l.ty != Ty::Int {
-                            self.owner.error(
-                                format!("`{}` 的左操作数要是 int，这里是 {}", op.as_str(), l.ty.display()),
-                                lhs.span,
-                            );
-                        }
-                        if !r.ty.is_dynamic() && r.ty != Ty::Int {
-                            self.owner.error(
-                                format!("`{}` 的右操作数要是 int，这里是 {}", op.as_str(), r.ty.display()),
-                                rhs.span,
-                            );
-                        }
-                        if l.ty.is_dynamic() || r.ty.is_dynamic() {
-                            TyRef::new(Ty::Dynamic)
-                        } else {
-                            TyRef::new(Ty::Int)
-                        }
-                    }
-                    _ => {
-                        self.comparable(&l, &r, *op, lhs.span);
-                        TyRef::new(Ty::Bool)
-                    }
-                }
-            }
+            ExprKind::Binary { .. } => self.expr_binary(e),
 
             ExprKind::Assign { target, value, .. } => {
                 let v = self.expr(value);
@@ -1980,198 +2304,9 @@ impl FnScope<'_, '_> {
 
             ExprKind::Call { callee, args } => self.expr_call(callee, args, e.span),
 
-            ExprKind::MethodCall { recv, name, args, .. } => {
-                let r = self.expr(recv);
-                let arg_tys: Vec<TyRef> = args.iter().map(|a| self.expr(a)).collect();
-                // 内建类型上由 std 挂的方法（`"a,b".split(",")`、`parts.join("-")`）。
-                //
-                // 查表要放在 `container_method` **之前**：数组的 `join` 也是 std
-                // 挂的，而 `container_method` 对表外的方法名会直接报"没有方法"。
-                // 签名只能来自 `ExternalSymbols::builtin_methods`（`rua-std` 的
-                // `declare` 填）；查不到就退回下面的老路径 —— 方法名写错由运行期
-                // 报"没有这个方法"，和 array / dict 的分工一致。
-                if let Some(ty_name) = builtin_ty_name(&r.ty)
-                    && let Some(sig) = self
-                        .owner
-                        .external
-                        .builtin_methods
-                        .get(&(ty_name.to_string(), name.to_string()))
-                {
-                    return self.call_sig(sig, name, args, &arg_tys, e.span);
-                }
-                // 内建容器没有 descriptor，方法契约写在 VM 里，这边按元素/键值
-                // 类型复述一份 —— `a.push("x")` 到 `array<int>` 要当场报。
-                if matches!(
-                    r.ty,
-                    Ty::Array | Ty::ArrayOf(_) | Ty::Dict | Ty::DictOf(_, _)
-                ) {
-                    return self.container_method(name, &arg_tys, args, recv, &r.ty);
-                }
-                // `string` / `int` 的方法**全部**由 std 挂（VM 里没有硬编码），
-                // 走到这里就是"这个类型没有这个方法"。必须当场报：方法名是全局
-                // 符号（`abs` 也是 `int` 的方法名），编译器那边认得出名字、
-                // 认不出类型，放过去只会变成运行期的"宿主没挂这个实现"。
-                if let Some(ty_name) = builtin_ty_name(&r.ty) {
-                    self.owner
-                        .error(format!("`{ty_name}` 没有方法 `{name}`"), e.span);
-                    return TyRef::new(Ty::Dynamic);
-                }
-                // 接收者类型已知就查方法签名：返回类型与**实参**都能查。
-                //
-                // 实参这一半是补上的：以前只取返回类型，`a.add("x")`（`add` 要 `int`）
-                // 一声不响地过。trait 声明里明明写了参数类型，就是契约。
-                // `Result<T, E>` 的方法（`Display` 的 `fmt`、`to_string`）挂在
-                // `Result` 那个 enum 上，载荷参数不参与查表。
-                let target_owned;
-                let target: Option<&str> = match &r.ty {
-                    Ty::Named(t) => Some(t),
-                    Ty::ResultOf(..) => {
-                        target_owned = "Result".to_string();
-                        Some(&target_owned)
-                    }
-                    _ => None,
-                };
-                if let Some(target) = target
-                    && let Some(sig) = self.owner.method_sig(target, name)
-                {
-                    if arg_tys.len() != sig.arity {
-                        let span = args.last().map(|a| a.span).unwrap_or(recv.span);
-                        self.owner.error(
-                            format!(
-                                "`{name}` 需要 {} 个参数，实际传了 {} 个",
-                                sig.arity,
-                                arg_tys.len()
-                            ),
-                            span,
-                        );
-                    } else {
-                        for (i, got) in arg_tys.iter().enumerate() {
-                            let Some(pt) = &sig.params[i] else { continue };
-                            if pt.is_dyn {
-                                self.impl_bound(&pt.name, got, args[i].span);
-                            } else {
-                                let al = self.owner.aliases;
-                                let want = TyRef::resolve(pt, al);
-                                let got = self.adopt_empty_literal(got, &args[i], &want);
-                                self.check_value(&got, &want, args[i].span, "参数");
-                            }
-                        }
-                    }
-                    return self.owner.resolve_opt(&sig.ret);
-                }
-                // 宿主挂在具名类型上的方法（`#[rua::impls]`）：脚本里没有 `impl`，
-                // `method_sig` 查不到。签名在 `builtin_methods` 里，键是
-                // `(类型名, 方法名)`。限定名与短名都试 —— `declare_builtin_method`
-                // 只知道 `Vec2`，而这里的 `Ty::Named` 可能带模块前缀。
-                if let Some(target) = target {
-                    let short = target.rsplit("::").next().unwrap_or(target);
-                    let hit = self
-                        .owner
-                        .external
-                        .builtin_methods
-                        .get(&(target.to_string(), name.to_string()))
-                        .or_else(|| {
-                            self.owner
-                                .external
-                                .builtin_methods
-                                .get(&(short.to_string(), name.to_string()))
-                        });
-                    if let Some(sig) = hit {
-                        return self.call_sig(sig, name, args, &arg_tys, e.span);
-                    }
-                }
-                TyRef::new(Ty::Dynamic)
-            }
+            ExprKind::MethodCall { .. } => self.expr_method_call(e),
 
-            ExprKind::StructLit { path, fields } => {
-                // `Msg::Move { x: 1 }`：enum 的结构变体。
-                //
-                // 必须先于"把路径当类型名"那一步：`qualify("Msg::Move")` 会
-                // 得到一个不存在的类型名，`struct_field_tys` 查不到，于是静默
-                // 放行成 `Ty::Named("Msg::Move")` —— 那个类型的值永远造不出来。
-                if let Some((en, v)) = variant_ref(path) {
-                    let hit = self
-                        .owner
-                        .enum_variant(&en, v)
-                        .map(|(f, v)| (f, v.name, v.shape));
-                    if let Some((en_full, vname, shape)) = hit {
-                        if let VariantShape::Struct(fs) = &shape {
-                            for f in fields {
-                                let v = self.expr(&f.value);
-                                match fs.iter().find(|(n, _)| n == &f.name) {
-                                    Some((_, want)) => {
-                                        let want = TyRef::resolve(want, self.owner.aliases);
-                                        let v = self.adopt_empty_literal(&v, &f.value, &want);
-                                        self.check_value(&v, &want, f.value.span, "字段");
-                                    }
-                                    None => self.owner.error(
-                                        format!("enum 变体 `{en}::{vname}` 没有字段 `{}`", f.name),
-                                        f.span,
-                                    ),
-                                }
-                            }
-                            let missing: Vec<String> = fs
-                                .iter()
-                                .map(|(n, _)| n.clone())
-                                .filter(|n| !fields.iter().any(|f| &f.name == n))
-                                .collect();
-                            if !missing.is_empty() {
-                                self.owner.error(
-                                    format!(
-                                        "enum 变体 `{en}::{vname}` 缺少字段 {}",
-                                        missing.join(", ")
-                                    ),
-                                    e.span,
-                                );
-                            }
-                        } else {
-                            self.owner.error(
-                                format!(
-                                    "enum 变体 `{en}::{vname}` 不是结构变体，要用 `(...)` 构造"
-                                ),
-                                e.span,
-                            );
-                        }
-                        return TyRef::new(Ty::Named(en_full));
-                    }
-                }
-                // 限定名：`mod a` 里写 `Point` 要能落到 `a::Point`（ADR-023）
-                let name = self.owner.qualify(&path.segments.join("::"));
-                let shown = last_seg(&name).to_string();
-                if let Some(decl) = self.owner.struct_field_tys(&name) {
-                    for f in fields {
-                        let v = self.expr(&f.value);
-                        match decl.iter().find(|(n, _)| n == &f.name) {
-                            Some((_, want)) => {
-                                let v = self.adopt_empty_literal(&v, &f.value, want);
-                                self.check_value(&v, want, f.value.span, "字段");
-                            }
-                            None => self.owner.error(
-                                format!("struct `{shown}` 没有字段 `{}`", f.name),
-                                f.span,
-                            ),
-                        }
-                    }
-                } else if self.owner.is_handle(&shown) {
-                    // 句柄：对象在 Rust 那边，脚本手里只有一个引用 ——
-                    // 字面量构造出来的是个"没有实体"的空壳，不能放行。
-                    self.owner.error(
-                        format!(
-                            "`{shown}` 是宿主句柄，脚本造不出来：它由宿主对象支撑，\
-                             只能用宿主给的函数拿到（比如返回 `{shown}` 的那个）"
-                        ),
-                        e.span,
-                    );
-                    for f in fields {
-                        self.expr(&f.value);
-                    }
-                } else {
-                    for f in fields {
-                        self.expr(&f.value);
-                    }
-                }
-                TyRef::new(Ty::Named(name))
-            }
+            ExprKind::StructLit { .. } => self.expr_struct_lit(e),
 
             ExprKind::Array(items) => {
                 // 字面量按元素推类型：`[3, 1]` 就是 `array<int>`，下标出来是 int。
@@ -2224,118 +2359,7 @@ impl FnScope<'_, '_> {
                 TyRef::new(t.ty)
             }
 
-            ExprKind::Match { scrutinee, arms } => {
-                let s = self.expr(scrutinee);
-                // 必须穷尽。漏一个分支是真正的 bug，静默退回 `None` 会把
-                // 报错点推到几行之外别处（那里只会说"拿到的不是 int"）。
-                // `Point { .. }` / `Point { x, y }` 这种不带常量的解构也算覆盖。
-                let covered = arms
-                    .iter()
-                    .any(|a| a.guard.is_none() && is_catch_all(&a.pattern));
-                if !covered {
-                    // enum 的变体集合是编译期封闭的：把变体列全就不用写 `_`。
-                    // 但 `Msg?` 不行 —— 它可能是 `None`，那是变体表之外的另一个值；
-                    // `any` 更不行，静态根本不知道里头是什么。
-                    let target = match (&s.ty, s.nullable) {
-                        (Ty::Named(n), false) => self.owner.enum_info(n).map(|e| {
-                            let vs: Vec<(String, u32)> =
-                                e.variants.iter().map(|v| (v.name.clone(), v.tag)).collect();
-                            (n.clone(), vs)
-                        }),
-                        // `Result<T>` 的运行期就是那个 enum：变体集合照旧是 `Ok`/`Err`，
-                        // 载荷参数不影响穷尽性。
-                        (Ty::ResultOf(..), false) => self.owner.enum_info("Result").map(|e| {
-                            let vs: Vec<(String, u32)> =
-                                e.variants.iter().map(|v| (v.name.clone(), v.tag)).collect();
-                            ("Result".to_string(), vs)
-                        }),
-                        _ => None,
-                    };
-                    match target {
-                        Some((enum_name, vs)) => {
-                            self.check_enum_exhaustive(arms, &enum_name, &vs, scrutinee.span)
-                        }
-                        None => {
-                            let at = arms.last().map(|a| a.span).unwrap_or(scrutinee.span);
-                            self.owner.error(
-                                "`match` 不穷尽：补一个 `_ => ...` 或 `v => ...` 兜住剩下的情况"
-                                    .to_string(),
-                                at,
-                            );
-                        }
-                    }
-                }
-                // 分支合并：`(类型, 有没有哪支给了 None)`。
-                //
-                // 带上"可空"这一位，是因为 `match q { None => None, … => v }`
-                // 结果本来就该是 `T?`。以前这里只合并 `Ty`，两种情况都错：
-                // `None` 与具体类型被判成"分支类型不一致"，而 `T?` 与 `T`
-                // 又丢掉可空性（结果变成非空，等于替脚本担保了它没担保的事）。
-                let mut out: Option<(Ty, bool)> = None;
-                // 可空收窄（与 `if x != None` 同一条思路，ADR-030）：
-                // `match x { None => …, v => … }` 里，走到 `v` 那支时 `x`
-                // 一定**不是** None。以前 `v` 仍按 `T?` 绑，于是
-                // `v => Ok(v)` 报"载荷类型可能为 None"、`v as string` 成了唯一出路。
-                //
-                // 只在 `None` 臂**之后**才收窄：`match x { v => …, None => … }`
-                // 的第一个 `v` 拿到的可能还是 None，收窄就是撒谎。
-                let mut past_none = false;
-                for arm in arms {
-                    let mut arm_ty = s.clone();
-                    let arm_is_none = arm.guard.is_none()
-                        && matches!(
-                            arm.pattern.kind,
-                            PatternKind::Lit(rua_syntax::lexer::Lit::None)
-                        );
-                    if past_none && s.nullable && !arm_is_none {
-                        arm_ty.nullable = false;
-                    }
-                    self.push();
-                    self.pattern(&arm.pattern, &arm_ty, Some(scrutinee));
-                    let t = self.expr(&arm.body);
-                    self.pop();
-                    if arm_is_none {
-                        past_none = true;
-                    }
-                    out = Some(match out {
-                        None => (t.ty.clone(), t.nullable || t.ty == Ty::None),
-                        Some((prev, null)) => {
-                            let null = null || t.nullable || t.ty == Ty::None;
-                            if t.ty == Ty::Never {
-                                // 这一支不落空（`return` / `break` / `panic`），
-                                // 不参与合并 —— 否则整个 `match` 会被推成 never。
-                                (prev, null)
-                            } else if prev == Ty::Never {
-                                (t.ty, null)
-                            } else if prev == Ty::None || t.ty == Ty::None {
-                                // `None` 臂和别的分支合并 = 那个类型 + 可空
-                                let other = if prev == Ty::None { t.ty.clone() } else { prev };
-                                (other, true)
-                            } else if prev.compatible(&t.ty) {
-                                if prev.is_dynamic() {
-                                    (prev, null)
-                                } else {
-                                    (t.ty, null)
-                                }
-                            } else {
-                                self.owner.error(
-                                    format!(
-                                        "`match` 分支类型不一致：{} / {}",
-                                        prev.display(),
-                                        t.ty.display()
-                                    ),
-                                    arm.span,
-                                );
-                                (Ty::Dynamic, null)
-                            }
-                        }
-                    });
-                }
-                let (ty, nullable) = out.unwrap_or((Ty::None, false));
-                let mut r = TyRef::new(ty);
-                r.nullable = nullable;
-                r
-            }
+            ExprKind::Match { .. } => self.expr_match(e),
 
             ExprKind::While { cond, body } => {
                 let c = self.expr(cond);
