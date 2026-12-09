@@ -3625,6 +3625,230 @@ impl Vm {
     /// 没有 `ClassDescriptor`，也不该为它造一个 —— 它的"方法"其实是语言运行时
     /// 的一部分，和 `print` 同级。
     #[allow(clippy::too_many_arguments)]
+    /// `array.map_filter` —— 见 `array_method` 的分派表。
+    fn array_map_filter(&mut self, r: GcRef, base: usize, who: &str, unit: &Unit, f: &Function, ip: usize) -> Result<Value, RuaError> {
+        let fv = self.stack[base + 1].clone();
+        let Some((idx, ups)) = self.callable_of(&fv) else {
+            return Err(self.err(
+                f,
+                ip,
+                ErrorKind::TypeMismatch,
+                format!(
+                    "`array.{who}(f)` 需要函数，这里是 {}",
+                    Self::value_type_name(&fv)
+                ),
+            ));
+        };
+        // 元素先整体拷出来：`run_nested` 要 `&mut self`，而 `arrays`
+        // 的不可变借用不能跨过它。`Value` 是 16 字节标签，拷贝很便宜。
+        let items: Vec<Value> = self.arrays.get(r).map(|v| v.to_vec()).unwrap_or_default();
+        let mut out: Vec<Value> = Vec::with_capacity(items.len());
+        for it in items {
+            let got = self.run_nested(unit, idx, &ups, vec![it.clone()])?;
+            if who == "filter" {
+                match got {
+                    Value::Bool(true) => out.push(it),
+                    Value::Bool(false) => {}
+                    other => {
+                        return Err(self.err(
+                            f,
+                            ip,
+                            ErrorKind::TypeMismatch,
+                            format!(
+                                "`array.filter` 的函数要返回 bool，这里是 {}",
+                                Self::value_type_name(&other)
+                            ),
+                        ));
+                    }
+                }
+            } else {
+                out.push(got);
+            }
+        }
+        Ok(Value::Array(self.alloc_array(out)))
+    }
+
+    /// `array.flat_map` —— 见 `array_method` 的分派表。
+    fn array_flat_map(&mut self, r: GcRef, base: usize, unit: &Unit, f: &Function, ip: usize) -> Result<Value, RuaError> {
+        let fv = self.stack[base + 1].clone();
+        let Some((idx, ups)) = self.callable_of(&fv) else {
+            return Err(self.err(
+                f,
+                ip,
+                ErrorKind::TypeMismatch,
+                format!(
+                    "`array.flat_map(f)` 需要函数，这里是 {}",
+                    Self::value_type_name(&fv)
+                ),
+            ));
+        };
+        let items: Vec<Value> =
+            self.arrays.get(r).map(|v| v.to_vec()).unwrap_or_default();
+        let mut out: Vec<Value> = Vec::with_capacity(items.len());
+        for it in items {
+            let got = self.run_nested(unit, idx, &ups, vec![it])?;
+            match got {
+                Value::Array(g) => {
+                    if let Some(part) = self.arrays.get(g) {
+                        out.extend(part.iter().cloned());
+                    }
+                }
+                other => {
+                    return Err(self.err(
+                        f,
+                        ip,
+                        ErrorKind::TypeMismatch,
+                        format!(
+                            "`array.flat_map` 的函数要返回 array，这里是 {}",
+                            Self::value_type_name(&other)
+                        ),
+                    ));
+                }
+            }
+        }
+        Ok(Value::Array(self.alloc_array(out)))
+    }
+
+    /// `array.sort` —— 见 `array_method` 的分派表。
+    fn array_sort(&mut self, r: GcRef, base: usize, argc: usize, unit: &Unit, f: &Function, ip: usize) -> Result<Value, RuaError> {
+        let items: Vec<Value> = self.arrays.get(r).map(|v| v.to_vec()).unwrap_or_default();
+        let sorted = if argc == 0 {
+            self.natural_sort(items, f, ip)?
+        } else {
+            let fv = self.stack[base + 1].clone();
+            let Some((idx, ups)) = self.callable_of(&fv) else {
+                return Err(self.err(
+                    f,
+                    ip,
+                    ErrorKind::TypeMismatch,
+                    format!(
+                        "`array.sort(cmp)` 需要函数，这里是 {}",
+                        Self::value_type_name(&fv)
+                    ),
+                ));
+            };
+            // 二分**插入**排序：比较要进 VM 跑脚本，`sort_by` 的闭包
+            // 里拿不到 `&mut self`。比较次数 O(n log n)，移动 O(n²)，
+            // 但移动的是 16 字节的 `Value`，比一次解释器调用便宜得多。
+            let mut sorted: Vec<Value> = Vec::with_capacity(items.len());
+            for v in items {
+                let (mut lo, mut hi) = (0usize, sorted.len());
+                while lo < hi {
+                    let mid = (lo + hi) / 2;
+                    let c = self.call_cmp(unit, idx, &ups, &v, &sorted[mid], f, ip)?;
+                    // 相等时插到后面 —— 这样是稳定排序
+                    if c < 0 {
+                        hi = mid;
+                    } else {
+                        lo = mid + 1;
+                    }
+                }
+                sorted.insert(lo, v);
+            }
+            sorted
+        };
+        match self.arrays.get_mut(r) {
+            Some(vec) => {
+                *vec = sorted;
+                Ok(Value::None)
+            }
+            None => Err(self.err(f, ip, ErrorKind::HostError, "array 引用已失效")),
+        }
+    }
+
+    /// `array.sort_by` —— 见 `array_method` 的分派表。
+    fn array_sort_by(&mut self, r: GcRef, base: usize, unit: &Unit, f: &Function, ip: usize) -> Result<Value, RuaError> {
+        let items: Vec<Value> = self.arrays.get(r).map(|v| v.to_vec()).unwrap_or_default();
+        let fv = self.stack[base + 1].clone();
+        let Some((idx, ups)) = self.callable_of(&fv) else {
+            return Err(self.err(
+                f,
+                ip,
+                ErrorKind::TypeMismatch,
+                format!(
+                    "`array.sort_by(key)` 需要函数，这里是 {}",
+                    Self::value_type_name(&fv)
+                ),
+            ));
+        };
+        let mut keyed: Vec<(SortKey, Value)> = Vec::with_capacity(items.len());
+        for it in items {
+            let kv = self.run_nested(unit, idx, &ups, vec![it.clone()])?;
+            let k = self.sort_key(&kv, f, ip, "`array.sort_by(key)` 的键函数")?;
+            keyed.push((k, it));
+        }
+        let keys: Vec<SortKey> = keyed.iter().map(|(k, _)| k.clone()).collect();
+        self.check_one_class(&keys, f, ip, "`array.sort_by(key)`")?;
+        // 稳定排序：键相同的元素保持原来的先后
+        keyed.sort_by(|(a, _), (b, _)| Self::cmp_sort_key(a, b));
+        let sorted: Vec<Value> = keyed.into_iter().map(|(_, v)| v).collect();
+        match self.arrays.get_mut(r) {
+            Some(vec) => {
+                *vec = sorted;
+                Ok(Value::None)
+            }
+            None => Err(self.err(f, ip, ErrorKind::HostError, "array 引用已失效")),
+        }
+    }
+
+    /// `array.insert` —— 见 `array_method` 的分派表。
+    fn array_insert(&mut self, r: GcRef, base: usize, f: &Function, ip: usize) -> Result<Value, RuaError> {
+        let at = self.stack[base + 1].clone();
+        let v = self.stack[base + 2].clone();
+        let Value::Int(i) = at else {
+            return Err(self.err(
+                f,
+                ip,
+                ErrorKind::TypeMismatch,
+                "`insert` 的位置必须是 int",
+            ));
+        };
+        // 先量长度、判越界，再拿可变借用：借用一旦活到 `self.err` 就冲突。
+        let len = self.arrays.get(r).map(|v| v.len()).unwrap_or(0);
+        if i < 0 || i as usize > len {
+            return Err(self.err(
+                f,
+                ip,
+                ErrorKind::IndexOutOfBounds,
+                format!("插入位置 {i} 越界（长度 {len}）"),
+            ));
+        }
+        match self.arrays.get_mut(r) {
+            Some(vec) => {
+                // 允许插在末尾（`i == len`），这与 `push` 等价
+                vec.insert(i as usize, v);
+                Ok(Value::None)
+            }
+            None => Err(self.err(f, ip, ErrorKind::HostError, "array 引用已失效")),
+        }
+    }
+
+    /// `array.remove` —— 见 `array_method` 的分派表。
+    fn array_remove(&mut self, r: GcRef, base: usize, f: &Function, ip: usize) -> Result<Value, RuaError> {
+        let at = self.stack[base + 1].clone();
+        let Value::Int(i) = at else {
+            return Err(self.err(
+                f,
+                ip,
+                ErrorKind::TypeMismatch,
+                "`remove` 的位置必须是 int",
+            ));
+        };
+        let len = self.arrays.get(r).map(|v| v.len()).unwrap_or(0);
+        if i < 0 || i as usize >= len {
+            return Err(self.err(
+                f,
+                ip,
+                ErrorKind::IndexOutOfBounds,
+                format!("删除位置 {i} 越界（长度 {len}）"),
+            ));
+        }
+        match self.arrays.get_mut(r) {
+            Some(vec) => Ok(vec.remove(i as usize)),
+            None => Err(self.err(f, ip, ErrorKind::HostError, "array 引用已失效")),
+        }
+    }
+
     fn array_method(
         &mut self,
         frame_base: usize,
@@ -3642,6 +3866,10 @@ impl Vm {
         let who = unit.symbol(name);
 
         // 先做参数个数检查，再动手 —— 半途改了一半才发现参数错是最难查的。
+        //
+        // 这张表和下面的 `match who` 是两张独立的表，新增方法要两处都加：
+        // 只加在下面会被这里的 `other` 挡成"没有这个方法"，只加在这里则会撞到
+        // 下面那个 `_ => unreachable!`。
         let want: (usize, usize) = match who {
             "len" | "pop" => (0, 0),
             // `sort()` 自然序，`sort(cmp)` 自定义比较器（ADR-044）
@@ -3702,151 +3930,21 @@ impl Vm {
                     None => Err(self.err(f, ip, ErrorKind::HostError, "array 引用已失效")),
                 }
             }
-            "insert" => {
-                let at = self.stack[base + 1].clone();
-                let v = self.stack[base + 2].clone();
-                let Value::Int(i) = at else {
-                    return Err(self.err(
-                        f,
-                        ip,
-                        ErrorKind::TypeMismatch,
-                        "`insert` 的位置必须是 int",
-                    ));
-                };
-                // 先量长度、判越界，再拿可变借用：借用一旦活到 `self.err` 就冲突。
-                let len = self.arrays.get(r).map(|v| v.len()).unwrap_or(0);
-                if i < 0 || i as usize > len {
-                    return Err(self.err(
-                        f,
-                        ip,
-                        ErrorKind::IndexOutOfBounds,
-                        format!("插入位置 {i} 越界（长度 {len}）"),
-                    ));
-                }
-                match self.arrays.get_mut(r) {
-                    Some(vec) => {
-                        // 允许插在末尾（`i == len`），这与 `push` 等价
-                        vec.insert(i as usize, v);
-                        Ok(Value::None)
-                    }
-                    None => Err(self.err(f, ip, ErrorKind::HostError, "array 引用已失效")),
-                }
-            }
-            "remove" => {
-                let at = self.stack[base + 1].clone();
-                let Value::Int(i) = at else {
-                    return Err(self.err(
-                        f,
-                        ip,
-                        ErrorKind::TypeMismatch,
-                        "`remove` 的位置必须是 int",
-                    ));
-                };
-                let len = self.arrays.get(r).map(|v| v.len()).unwrap_or(0);
-                if i < 0 || i as usize >= len {
-                    return Err(self.err(
-                        f,
-                        ip,
-                        ErrorKind::IndexOutOfBounds,
-                        format!("删除位置 {i} 越界（长度 {len}）"),
-                    ));
-                }
-                match self.arrays.get_mut(r) {
-                    Some(vec) => Ok(vec.remove(i as usize)),
-                    None => Err(self.err(f, ip, ErrorKind::HostError, "array 引用已失效")),
-                }
-            }
+            "insert" => return self.array_insert(r, base, f, ip),
+            "remove" => return self.array_remove(r, base, f, ip),
             // `map` / `filter`（ADR-044）：元素一个个喂给脚本函数。
             //
             // 走 `run_nested`（VM 自己的重入路径，`print` 调 `fmt` 用的就是它），
             // 不是宿主回调 —— 宿主函数那条路拿 `&mut Vm` 时没法再进解释器，
             // 要做得先把 `Vm` 包进 `Rc<RefCell<_>>`，等于给每次方法调用加一层
             // 运行期借用检查。
-            "map" | "filter" => {
-                let fv = self.stack[base + 1].clone();
-                let Some((idx, ups)) = self.callable_of(&fv) else {
-                    return Err(self.err(
-                        f,
-                        ip,
-                        ErrorKind::TypeMismatch,
-                        format!(
-                            "`array.{who}(f)` 需要函数，这里是 {}",
-                            Self::value_type_name(&fv)
-                        ),
-                    ));
-                };
-                // 元素先整体拷出来：`run_nested` 要 `&mut self`，而 `arrays`
-                // 的不可变借用不能跨过它。`Value` 是 16 字节标签，拷贝很便宜。
-                let items: Vec<Value> = self.arrays.get(r).map(|v| v.to_vec()).unwrap_or_default();
-                let mut out: Vec<Value> = Vec::with_capacity(items.len());
-                for it in items {
-                    let got = self.run_nested(unit, idx, &ups, vec![it.clone()])?;
-                    if who == "filter" {
-                        match got {
-                            Value::Bool(true) => out.push(it),
-                            Value::Bool(false) => {}
-                            other => {
-                                return Err(self.err(
-                                    f,
-                                    ip,
-                                    ErrorKind::TypeMismatch,
-                                    format!(
-                                        "`array.filter` 的函数要返回 bool，这里是 {}",
-                                        Self::value_type_name(&other)
-                                    ),
-                                ));
-                            }
-                        }
-                    } else {
-                        out.push(got);
-                    }
-                }
-                Ok(Value::Array(self.alloc_array(out)))
-            }
+            "map" | "filter" => return self.array_map_filter(r, base, who, unit, f, ip),
             // `flat_map(f)`：函数返回一个数组，结果拼成一条（ADR-086）。
             //
             // 和 `map(f).flatten()` 的区别只在中间那个嵌套数组不用真的造出来 ——
             // 但它也不是"顺手"，`split` 类的函数返回的就是数组，串起来读
             // `lines.flat_map(|l| l.split(","))` 比两步清楚。
-            "flat_map" => {
-                let fv = self.stack[base + 1].clone();
-                let Some((idx, ups)) = self.callable_of(&fv) else {
-                    return Err(self.err(
-                        f,
-                        ip,
-                        ErrorKind::TypeMismatch,
-                        format!(
-                            "`array.flat_map(f)` 需要函数，这里是 {}",
-                            Self::value_type_name(&fv)
-                        ),
-                    ));
-                };
-                let items: Vec<Value> =
-                    self.arrays.get(r).map(|v| v.to_vec()).unwrap_or_default();
-                let mut out: Vec<Value> = Vec::with_capacity(items.len());
-                for it in items {
-                    let got = self.run_nested(unit, idx, &ups, vec![it])?;
-                    match got {
-                        Value::Array(g) => {
-                            if let Some(part) = self.arrays.get(g) {
-                                out.extend(part.iter().cloned());
-                            }
-                        }
-                        other => {
-                            return Err(self.err(
-                                f,
-                                ip,
-                                ErrorKind::TypeMismatch,
-                                format!(
-                                    "`array.flat_map` 的函数要返回 array，这里是 {}",
-                                    Self::value_type_name(&other)
-                                ),
-                            ));
-                        }
-                    }
-                }
-                Ok(Value::Array(self.alloc_array(out)))
-            }
+            "flat_map" => return self.array_flat_map(r, base, unit, f, ip),
             // `reduce(init, f)`：`f(累积, 元素)`，累积值可以是任何类型，
             // 空数组直接返回 `init`（不需要"没有初值"的那个重载）。
             //
@@ -3874,89 +3972,13 @@ impl Vm {
                 Ok(acc)
             }
             // 先算出完整的新顺序再一次性写回：半途报错时原数组保持原样。
-            "sort" => {
-                let items: Vec<Value> = self.arrays.get(r).map(|v| v.to_vec()).unwrap_or_default();
-                let sorted = if argc == 0 {
-                    self.natural_sort(items, f, ip)?
-                } else {
-                    let fv = self.stack[base + 1].clone();
-                    let Some((idx, ups)) = self.callable_of(&fv) else {
-                        return Err(self.err(
-                            f,
-                            ip,
-                            ErrorKind::TypeMismatch,
-                            format!(
-                                "`array.sort(cmp)` 需要函数，这里是 {}",
-                                Self::value_type_name(&fv)
-                            ),
-                        ));
-                    };
-                    // 二分**插入**排序：比较要进 VM 跑脚本，`sort_by` 的闭包
-                    // 里拿不到 `&mut self`。比较次数 O(n log n)，移动 O(n²)，
-                    // 但移动的是 16 字节的 `Value`，比一次解释器调用便宜得多。
-                    let mut sorted: Vec<Value> = Vec::with_capacity(items.len());
-                    for v in items {
-                        let (mut lo, mut hi) = (0usize, sorted.len());
-                        while lo < hi {
-                            let mid = (lo + hi) / 2;
-                            let c = self.call_cmp(unit, idx, &ups, &v, &sorted[mid], f, ip)?;
-                            // 相等时插到后面 —— 这样是稳定排序
-                            if c < 0 {
-                                hi = mid;
-                            } else {
-                                lo = mid + 1;
-                            }
-                        }
-                        sorted.insert(lo, v);
-                    }
-                    sorted
-                };
-                match self.arrays.get_mut(r) {
-                    Some(vec) => {
-                        *vec = sorted;
-                        Ok(Value::None)
-                    }
-                    None => Err(self.err(f, ip, ErrorKind::HostError, "array 引用已失效")),
-                }
-            }
+            "sort" => return self.array_sort(r, base, argc, unit, f, ip),
             // `sort_by(key)`（ADR-080）：给每个元素算一个键，再按键的自然序排。
             //
             // 和 `sort(cmp)` 的分工：`sort` 让脚本自己判两个元素的大小，
             // `sort_by` 只需要"这个元素排第几类"。**键算完、验完才动数组** ——
             // 半途报错时原数组保持原样。
-            "sort_by" => {
-                let items: Vec<Value> = self.arrays.get(r).map(|v| v.to_vec()).unwrap_or_default();
-                let fv = self.stack[base + 1].clone();
-                let Some((idx, ups)) = self.callable_of(&fv) else {
-                    return Err(self.err(
-                        f,
-                        ip,
-                        ErrorKind::TypeMismatch,
-                        format!(
-                            "`array.sort_by(key)` 需要函数，这里是 {}",
-                            Self::value_type_name(&fv)
-                        ),
-                    ));
-                };
-                let mut keyed: Vec<(SortKey, Value)> = Vec::with_capacity(items.len());
-                for it in items {
-                    let kv = self.run_nested(unit, idx, &ups, vec![it.clone()])?;
-                    let k = self.sort_key(&kv, f, ip, "`array.sort_by(key)` 的键函数")?;
-                    keyed.push((k, it));
-                }
-                let keys: Vec<SortKey> = keyed.iter().map(|(k, _)| k.clone()).collect();
-                self.check_one_class(&keys, f, ip, "`array.sort_by(key)`")?;
-                // 稳定排序：键相同的元素保持原来的先后
-                keyed.sort_by(|(a, _), (b, _)| Self::cmp_sort_key(a, b));
-                let sorted: Vec<Value> = keyed.into_iter().map(|(_, v)| v).collect();
-                match self.arrays.get_mut(r) {
-                    Some(vec) => {
-                        *vec = sorted;
-                        Ok(Value::None)
-                    }
-                    None => Err(self.err(f, ip, ErrorKind::HostError, "array 引用已失效")),
-                }
-            }
+            "sort_by" => return self.array_sort_by(r, base, unit, f, ip),
             _ => unreachable!("want 已经穷举过方法名"),
         }
     }
