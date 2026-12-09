@@ -578,8 +578,10 @@ impl ExternalSymbols {
     /// 明确不搬的两类，解构里逐个写 `_` 而不是用 `..`：
     /// - 模块图专属（`modules` / `private_modules` / `root` / `private` / `exports`），
     ///   globals 上没有意义；
-    /// - 全程序状态（`assume_complete` / `impls` / `host_trait_refs`），
-    ///   由 `analyze_all` 之后统一核，不从 globals 分发。
+    /// - 全程序状态，不从 globals 分发：
+    ///   `host_trait_refs` 由 `graph.rs` 直接在 `globals` 上核一遍（不经过模块表），
+    ///   `impls` 目前只有模块自己的 `symbols.impls` 写入，`ExternalSymbols` 上
+    ///   没有宿主的写入口（`external.impls` 只作全程序汇总的起点）。
     pub fn absorb_globals(&mut self, from: &ExternalSymbols) {
         let ExternalSymbols {
             // 能力表：合并。已有的不覆盖 —— globals 是"补"，不是"盖"。

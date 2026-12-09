@@ -1493,6 +1493,191 @@ impl FnScope<'_, '_> {
         last
     }
 
+    /// `f(args)` / `mod::f(args)` / `Msg::Move(args)` 的返回类型。
+    ///
+    /// 从 `expr` 里抽出来（原来 180 行）。这里只依赖"调用点能推出什么"的规则，
+    /// 与其它表达式形式不共享局部状态 —— 抽出来之后，改调用规则不必在千行的
+    /// `match` 里找位置。
+    fn expr_call(&mut self, callee: &Expr, args: &[Expr], span: Span) -> TyRef {
+        let arg_tys: Vec<TyRef> = args.iter().map(|a| self.expr(a)).collect();
+        // 静态调用：多段是 `mod::f` 或 `类型::方法`，单段是函数/函数值/可调用对象
+        let ExprKind::Path(p) = &callee.kind else {
+            self.expr(callee);
+            return TyRef::new(Ty::Dynamic);
+        };
+        if p.segments.len() >= 2 {
+            // `mod` 内联后函数名就是 `math::double`，先按全名查函数表 ——
+            // 以前一律当方法查 impl 表，`mod` 里的函数全落成动态。
+            let full = p.segments.join("::");
+            if let Some(sig) = self.resolve_fn(&full) {
+                return self.call_sig(&sig, &full, args, &arg_tys, span);
+            }
+            // `Msg::Move(1, 2)`：enum 的载荷变体构造。
+            //
+            // 放在函数之后：用户真写了个 `mod Msg { fn Move }` 时，
+            // 函数优先（和 `reflect::name` 的优先级规则一致）。
+            if let Some((en, v)) = variant_path(p) {
+                let hit = self
+                    .owner
+                    .enum_variant(&en, v)
+                    .map(|(f, v)| (f, v.name, v.shape));
+                if let Some((en_full, vname, shape)) = hit {
+                    let q = format!("{en}::{vname}");
+                    match &shape {
+                        VariantShape::Unit => self.owner.error(
+                            format!("`{q}` 是 enum 变体，不是函数：去掉括号直接写 `{q}`"),
+                            span,
+                        ),
+                        VariantShape::Struct(_) => self.owner.error(
+                            format!("`{q}` 是结构变体，要用 `{q} {{ ... }}` 构造"),
+                            span,
+                        ),
+                        VariantShape::Tuple(_) => {
+                            if shape.arity() != args.len() {
+                                self.owner.error(
+                                    format!(
+                                        "`{q}` 需要 {} 个载荷，实际传了 {} 个",
+                                        shape.arity(),
+                                        args.len()
+                                    ),
+                                    span,
+                                );
+                            } else {
+                                for i in 0..shape.arity() {
+                                    let Some(t) = shape.field_ty(i) else { continue };
+                                    let want = TyRef::resolve(t, self.owner.aliases);
+                                    self.check_value(
+                                        &arg_tys[i], &want, args[i].span, "载荷",
+                                    );
+                                }
+                            }
+                        }
+                    }
+                    return TyRef::new(Ty::Named(en_full));
+                }
+            }
+            let method = p.last().to_string();
+            let target = p.segments[p.segments.len() - 2].clone();
+            if let Some(sig) = self.owner.method_sig(&target, &method) {
+                // 带 self 的方法用 `类型::方法(接收者, ...)` 调用，
+                // 所以显式实参数量要加上接收者
+                let need = sig.arity + sig.has_self as usize;
+                if need != args.len() {
+                    self.owner.error(
+                        format!(
+                            "`{target}::{method}` 需要 {need} 个参数，实际传了 {} 个",
+                            args.len()
+                        ),
+                        span,
+                    );
+                    return TyRef::new(Ty::Dynamic);
+                }
+                return TyRef::from_opt(&sig.ret);
+            }
+            // 内建：`reflect::name(x)` 是路径名，但返回类型固定
+            if let Some(t) = builtin_path_ret(&full) {
+                return TyRef::new(t);
+            }
+            return TyRef::new(Ty::Dynamic);
+        }
+        let name = p.last();
+        // 局部变量里的函数值：`let f = |x| x + 1; f(1)` —— 形状是有的，
+        // 就按形状查实参、取返回，别再当动态。
+        let local_ft = match &self.lookup(name).ty {
+            Ty::Func(Some(ft)) => Some(ft.clone()),
+            _ => None,
+        };
+        if let Some(ft) = local_ft {
+            if ft.params.len() != args.len() {
+                self.owner.error(
+                    format!(
+                        "`{name}` 需要 {} 个参数，实际传了 {} 个",
+                        ft.params.len(),
+                        args.len()
+                    ),
+                    span,
+                );
+                return TyRef::new(Ty::Dynamic);
+            }
+            for (i, a) in args.iter().enumerate() {
+                let want = TyRef::new(ft.params[i].clone());
+                self.check_value(&arg_tys[i], &want, a.span, "参数");
+            }
+            return TyRef::new((*ft.ret).clone());
+        }
+        // 内建函数的返回类型是固定的（`to_int` 永远给 int）。
+        // 少了这张表，`to_string(x)` 一路 `any`，外面每层检查都赔进去。
+        // `Ok(v)` / `Err(e)`：`Result` 的两个变体，写裸名（prelude 里的名字）。
+        //
+        // 与 `Result::Ok(v)` 完全同构 —— 载荷检查、返回类型都走同一套，
+        // 否则 `Ok(1)` 与 `Result::Ok(1)` 会推成两种类型。
+        if let Some((full, info)) = self.owner.enum_variant("Result", name) {
+            match &info.shape {
+                VariantShape::Tuple(tys) if tys.len() == args.len() => {
+                    for (i, t) in tys.iter().enumerate() {
+                        let want = TyRef::resolve(t, self.owner.aliases);
+                        let got = self.adopt_empty_literal(&arg_tys[i], &args[i], &want);
+                        self.check_value(&got, &want, args[i].span, "载荷");
+                    }
+                }
+                VariantShape::Tuple(tys) => self.owner.error(
+                    format!(
+                        "`{name}` 需要 {} 个载荷，实际传了 {} 个",
+                        tys.len(),
+                        args.len()
+                    ),
+                    span,
+                ),
+                _ => self.owner.error(
+                    format!("`{name}` 是 enum 变体，不是函数：去掉括号直接写 `{name}`"),
+                    span,
+                ),
+            }
+            // 返回类型带上载荷：`Ok(3)` 静态就是 `Result<int>`、
+            // `Err("x")` 就是 `Result<动态, string>`，于是 `match` 绑出来的
+            // 载荷不用 `as`。另一侧不知道就留 `动态`。
+            if short_name(&full) == "Result" {
+                let payload = match arg_tys.first() {
+                    Some(t) if !t.ty.is_dynamic() => t.ty.clone(),
+                    _ => Ty::Dynamic,
+                };
+                let (ok, err) = if name == "Ok" {
+                    (payload, Ty::Dynamic)
+                } else {
+                    (Ty::Dynamic, payload)
+                };
+                return TyRef::new(Ty::ResultOf(Box::new(ok), Box::new(err)));
+            }
+            return TyRef::new(Ty::Named(full));
+        }
+        if let Some(t) = builtin_call_ret(name) {
+            return TyRef::new(t);
+        }
+        if let Some(sig) = self.resolve_fn(name) {
+            return self.call_sig(&sig, name, args, &arg_tys, span);
+        }
+        // 可调用对象：`obj(...)` 编译成 `call` 方法调用，按它取返回类型
+        if let Ty::Named(t) = self.lookup(name).ty.clone() {
+            if let Some(sig) = self.owner.method_sig(&t, "call") {
+                // 接收者是 `name` 自己，不占实参
+                if sig.arity != args.len() {
+                    self.owner.error(
+                        format!(
+                            "`{name}()` 需要 {} 个参数，实际传了 {} 个",
+                            sig.arity,
+                            args.len()
+                        ),
+                        span,
+                    );
+                    return TyRef::new(Ty::Dynamic);
+                }
+                return TyRef::from_opt(&sig.ret);
+            }
+        }
+        // 内建 / 导入函数：不猜
+        TyRef::new(Ty::Dynamic)
+    }
+
     fn expr(&mut self, e: &Expr) -> TyRef {
         match &e.kind {
             ExprKind::Int(_) => TyRef::new(Ty::Int),
@@ -1793,185 +1978,7 @@ impl FnScope<'_, '_> {
                 }
             }
 
-            ExprKind::Call { callee, args } => {
-                let arg_tys: Vec<TyRef> = args.iter().map(|a| self.expr(a)).collect();
-                // 静态调用：多段是 `mod::f` 或 `类型::方法`，单段是函数/函数值/可调用对象
-                let ExprKind::Path(p) = &callee.kind else {
-                    self.expr(callee);
-                    return TyRef::new(Ty::Dynamic);
-                };
-                if p.segments.len() >= 2 {
-                    // `mod` 内联后函数名就是 `math::double`，先按全名查函数表 ——
-                    // 以前一律当方法查 impl 表，`mod` 里的函数全落成动态。
-                    let full = p.segments.join("::");
-                    if let Some(sig) = self.resolve_fn(&full) {
-                        return self.call_sig(&sig, &full, args, &arg_tys, e.span);
-                    }
-                    // `Msg::Move(1, 2)`：enum 的载荷变体构造。
-                    //
-                    // 放在函数之后：用户真写了个 `mod Msg { fn Move }` 时，
-                    // 函数优先（和 `reflect::name` 的优先级规则一致）。
-                    if let Some((en, v)) = variant_path(p) {
-                        let hit = self
-                            .owner
-                            .enum_variant(&en, v)
-                            .map(|(f, v)| (f, v.name, v.shape));
-                        if let Some((en_full, vname, shape)) = hit {
-                            let q = format!("{en}::{vname}");
-                            match &shape {
-                                VariantShape::Unit => self.owner.error(
-                                    format!("`{q}` 是 enum 变体，不是函数：去掉括号直接写 `{q}`"),
-                                    e.span,
-                                ),
-                                VariantShape::Struct(_) => self.owner.error(
-                                    format!("`{q}` 是结构变体，要用 `{q} {{ ... }}` 构造"),
-                                    e.span,
-                                ),
-                                VariantShape::Tuple(_) => {
-                                    if shape.arity() != args.len() {
-                                        self.owner.error(
-                                            format!(
-                                                "`{q}` 需要 {} 个载荷，实际传了 {} 个",
-                                                shape.arity(),
-                                                args.len()
-                                            ),
-                                            e.span,
-                                        );
-                                    } else {
-                                        for i in 0..shape.arity() {
-                                            let Some(t) = shape.field_ty(i) else { continue };
-                                            let want = TyRef::resolve(t, self.owner.aliases);
-                                            self.check_value(
-                                                &arg_tys[i], &want, args[i].span, "载荷",
-                                            );
-                                        }
-                                    }
-                                }
-                            }
-                            return TyRef::new(Ty::Named(en_full));
-                        }
-                    }
-                    let method = p.last().to_string();
-                    let target = p.segments[p.segments.len() - 2].clone();
-                    if let Some(sig) = self.owner.method_sig(&target, &method) {
-                        // 带 self 的方法用 `类型::方法(接收者, ...)` 调用，
-                        // 所以显式实参数量要加上接收者
-                        let need = sig.arity + sig.has_self as usize;
-                        if need != args.len() {
-                            self.owner.error(
-                                format!(
-                                    "`{target}::{method}` 需要 {need} 个参数，实际传了 {} 个",
-                                    args.len()
-                                ),
-                                e.span,
-                            );
-                            return TyRef::new(Ty::Dynamic);
-                        }
-                        return TyRef::from_opt(&sig.ret);
-                    }
-                    // 内建：`reflect::name(x)` 是路径名，但返回类型固定
-                    if let Some(t) = builtin_path_ret(&full) {
-                        return TyRef::new(t);
-                    }
-                    return TyRef::new(Ty::Dynamic);
-                }
-                let name = p.last();
-                // 局部变量里的函数值：`let f = |x| x + 1; f(1)` —— 形状是有的，
-                // 就按形状查实参、取返回，别再当动态。
-                let local_ft = match &self.lookup(name).ty {
-                    Ty::Func(Some(ft)) => Some(ft.clone()),
-                    _ => None,
-                };
-                if let Some(ft) = local_ft {
-                    if ft.params.len() != args.len() {
-                        self.owner.error(
-                            format!(
-                                "`{name}` 需要 {} 个参数，实际传了 {} 个",
-                                ft.params.len(),
-                                args.len()
-                            ),
-                            e.span,
-                        );
-                        return TyRef::new(Ty::Dynamic);
-                    }
-                    for (i, a) in args.iter().enumerate() {
-                        let want = TyRef::new(ft.params[i].clone());
-                        self.check_value(&arg_tys[i], &want, a.span, "参数");
-                    }
-                    return TyRef::new((*ft.ret).clone());
-                }
-                // 内建函数的返回类型是固定的（`to_int` 永远给 int）。
-                // 少了这张表，`to_string(x)` 一路 `any`，外面每层检查都赔进去。
-                // `Ok(v)` / `Err(e)`：`Result` 的两个变体，写裸名（prelude 里的名字）。
-                //
-                // 与 `Result::Ok(v)` 完全同构 —— 载荷检查、返回类型都走同一套，
-                // 否则 `Ok(1)` 与 `Result::Ok(1)` 会推成两种类型。
-                if let Some((full, info)) = self.owner.enum_variant("Result", name) {
-                    match &info.shape {
-                        VariantShape::Tuple(tys) if tys.len() == args.len() => {
-                            for (i, t) in tys.iter().enumerate() {
-                                let want = TyRef::resolve(t, self.owner.aliases);
-                                let got = self.adopt_empty_literal(&arg_tys[i], &args[i], &want);
-                                self.check_value(&got, &want, args[i].span, "载荷");
-                            }
-                        }
-                        VariantShape::Tuple(tys) => self.owner.error(
-                            format!(
-                                "`{name}` 需要 {} 个载荷，实际传了 {} 个",
-                                tys.len(),
-                                args.len()
-                            ),
-                            e.span,
-                        ),
-                        _ => self.owner.error(
-                            format!("`{name}` 是 enum 变体，不是函数：去掉括号直接写 `{name}`"),
-                            e.span,
-                        ),
-                    }
-                    // 返回类型带上载荷：`Ok(3)` 静态就是 `Result<int>`、
-                    // `Err("x")` 就是 `Result<动态, string>`，于是 `match` 绑出来的
-                    // 载荷不用 `as`。另一侧不知道就留 `动态`。
-                    if short_name(&full) == "Result" {
-                        let payload = match arg_tys.first() {
-                            Some(t) if !t.ty.is_dynamic() => t.ty.clone(),
-                            _ => Ty::Dynamic,
-                        };
-                        let (ok, err) = if name == "Ok" {
-                            (payload, Ty::Dynamic)
-                        } else {
-                            (Ty::Dynamic, payload)
-                        };
-                        return TyRef::new(Ty::ResultOf(Box::new(ok), Box::new(err)));
-                    }
-                    return TyRef::new(Ty::Named(full));
-                }
-                if let Some(t) = builtin_call_ret(name) {
-                    return TyRef::new(t);
-                }
-                if let Some(sig) = self.resolve_fn(name) {
-                    return self.call_sig(&sig, name, args, &arg_tys, e.span);
-                }
-                // 可调用对象：`obj(...)` 编译成 `call` 方法调用，按它取返回类型
-                if let Ty::Named(t) = self.lookup(name).ty.clone() {
-                    if let Some(sig) = self.owner.method_sig(&t, "call") {
-                        // 接收者是 `name` 自己，不占实参
-                        if sig.arity != args.len() {
-                            self.owner.error(
-                                format!(
-                                    "`{name}()` 需要 {} 个参数，实际传了 {} 个",
-                                    sig.arity,
-                                    args.len()
-                                ),
-                                e.span,
-                            );
-                            return TyRef::new(Ty::Dynamic);
-                        }
-                        return TyRef::from_opt(&sig.ret);
-                    }
-                }
-                // 内建 / 导入函数：不猜
-                TyRef::new(Ty::Dynamic)
-            }
+            ExprKind::Call { callee, args } => self.expr_call(callee, args, e.span),
 
             ExprKind::MethodCall { recv, name, args, .. } => {
                 let r = self.expr(recv);
