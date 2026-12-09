@@ -1977,6 +1977,394 @@ impl<'a> FnCompiler<'a> {
 
     /// 求值到"新分配的一个槽"并返回它。返回后 `next == 结果槽 + 1`
     /// —— 这个不变量让连续调用 `expr` 天然得到连续槽（调用窗口依赖它）。
+    /// `ExprKind::Assign` —— 见 `expr` 的 dispatcher。
+    fn expr_assign(&mut self, e: &Expr, dst: u8, mark: u8) -> Result<u8, CompileError> {
+        let ExprKind::Assign { op, target, value } = &e.kind else {
+            unreachable!("expr_assign 只处理 Assign")
+        };
+        // 字段赋值：静态布局已知发 `StoreField`，否则 `SetFieldDyn`。
+        // 两条都不经过"槽"，直接写对象里那一格。
+        if let ExprKind::Field { obj, name, .. } = &target.kind {
+            // 左值先求值：`+=` 也要复用它，顺手拿到静态类型给字段名兜底
+            let o = self.expr(obj)?;
+            // `slot_ty` 比 `expr_tys.get` 多两条腿：槽就是变量时反查声明
+            // 类型（参数槽从没进过 `expr_tys`），以及 `static_ty_of` 认得出
+            // 的构造表达式。少了这条，`p.x` 的接收者若命中 `operand` 快路径
+            // （直接返回变量槽、不写 `expr_tys`）就拿不到类型，静默退回
+            // `GetFieldDyn` —— 编译过了、值也对，只是白丢一次静态下标。
+            let ty = self.slot_ty(o).or_else(|| self.static_ty_of(obj));
+            let sid = self.field_sym(name, ty.as_ref())?;
+            if *op != rua_syntax::ast::AssignOp::Assign {
+                // 脱糖成 读 → 算 → 写，`obj` 只求值一次：
+                // `a.b.c += 1` 里 `a.b` 求两次既多一次字段读，也会让
+                // 带副作用的表达式（`f().n += 1`）跑两遍。
+                let cur = self.alloc()?;
+                self.read_field(cur, o, name, ty.as_ref(), sid, e.span);
+                let v = self.expr(value)?;
+                let r = self.alloc()?;
+                self.emit(Instr::three(assign_op(*op), r, cur, v), e.span);
+                self.write_field(o, r, name, ty.as_ref(), sid, e.span);
+                if !self.discard {
+                    self.emit(Instr::unary(Op::LoadNone, dst, 0), e.span);
+                }
+                self.free_to(mark);
+                return Ok(dst);
+            }
+            let v = self.expr(value)?;
+            self.write_field(o, v, name, ty.as_ref(), sid, e.span);
+            // 语句位置上没人读这个值 —— 别写那条 `LoadNone`
+            // （`p.x = ...;` 是循环体里最常见的形状，每轮省一条）。
+            if !self.discard {
+                self.emit(Instr::unary(Op::LoadNone, dst, 0), e.span);
+            }
+            self.free_to(mark);
+            return Ok(dst);
+        }
+        // 下标赋值走 `ArraySet`（运行期按 tag 分派 array / dict）：
+        // `ArraySet a=容器, b=下标, c=值`
+        if let ExprKind::Index { obj, index } = &target.kind {
+            if *op != rua_syntax::ast::AssignOp::Assign {
+                // 同上：容器和下标各求值一次，`a[i] += 1` 只算一遍 `i`
+                let o = self.expr(obj)?;
+                let i = self.expr(index)?;
+                let cur = self.alloc()?;
+                self.emit(Instr::three(Op::ArrayGet, cur, o, i), e.span);
+                let v = self.expr(value)?;
+                let r = self.alloc()?;
+                self.emit(Instr::three(assign_op(*op), r, cur, v), e.span);
+                self.emit(Instr::three(Op::ArraySet, o, i, r), e.span);
+                if !self.discard {
+                    self.emit(Instr::unary(Op::LoadNone, dst, 0), e.span);
+                }
+                self.free_to(mark);
+                return Ok(dst);
+            }
+            let o = self.expr(obj)?;
+            let i = self.expr(index)?;
+            let v = self.expr(value)?;
+            self.emit(Instr::three(Op::ArraySet, o, i, v), e.span);
+            // 同上：语句位置不读返回值，省掉 `d[i] = v;` 的 `LoadNone`
+            if !self.discard {
+                self.emit(Instr::unary(Op::LoadNone, dst, 0), e.span);
+            }
+            self.free_to(mark);
+            return Ok(dst);
+        }
+        let slot = self.assign_target(target)?;
+        // 捕获是**按值快照**（ADR-082）：改它只改闭包自己那份，外层
+        // 那个变量不会动。这种"赋值了但什么都没发生"是最难查的静默
+        // 行为，编译期直接拒 —— 真要一份可变副本，在函数体里
+        // `let total = total;` 显式拷一份就说得通了。
+        if self.capture_slots.contains(&slot) {
+            return Err(CompileError::new(
+                "不能给捕获的变量赋值：匿名函数捕获的是**快照**，改的只是它自己那份，外层看不见（要可变副本就在函数体里先 `let 新名字 = 它;`）",
+            ));
+        }
+        // 特化必须先放 self 再求 value：`v += w` 里 value 会从 `dst+1`
+        // 起分配，先放 self 再求值，两者才不会撞（否则 `v += w` 变成
+        // `v + v`）。
+        let ty = self
+            .expr_tys
+            .get(&slot)
+            .cloned()
+            .or_else(|| match &target.kind {
+                ExprKind::Path(p) if p.segments.len() == 1 => self.var_ty(p.last()),
+                _ => None,
+            });
+        let idx = assign_binop(*op).and_then(|b| self.op_impl_index(ty.as_ref(), b));
+        if let Some(idx) = idx {
+            // 窗口：`dst` 返回，`dst+1` self，`dst+2` other
+            if slot != dst + 1 {
+                self.emit(Instr::new(Op::Move, dst + 1, slot, 0, 0), e.span);
+            }
+            self.free_to(dst + 2);
+            if self.next < dst + 2 {
+                self.next = dst + 2;
+            }
+            let a1 = self.alloc()?;
+            debug_assert_eq!(a1, dst + 2);
+            let v = self.expr(value)?;
+            if v != a1 {
+                self.emit(Instr::new(Op::Move, a1, v, 0, 0), e.span);
+            }
+            self.emit(Instr::new(Op::Call, dst, 2, 0, idx as u32), e.span);
+            self.emit(Instr::three(Op::Move, slot, dst, 0), e.span);
+        } else {
+            let v = if pure_operand(value) {
+                self.operand(value)?
+            } else {
+                self.expr(value)?
+            };
+            match op {
+                rua_syntax::ast::AssignOp::Assign => {
+                    self.emit(Instr::three(Op::Move, slot, v, 0), e.span);
+                    // 只有**标注过的**变量才是契约：未标注的 `let` 在
+                    // `slot_types` 里是 `Dynamic`，`emit_check` 会跳过，
+                    // 所以 ADR-030 的"赋值放宽"不受影响。
+                    let vty = self.slot_ty(v).or_else(|| self.proven_ty(value));
+                    if let ExprKind::Path(p) = &target.kind {
+                        if let Some(want) = self.annotation_of(p.last()) {
+                            self.emit_check(slot, &want, vty, e.span);
+                        }
+                    }
+                }
+                other => {
+                    let o = assign_op(*other);
+                    // 读改写同一个槽：VM 的算术指令先读 `a`、再写 `dst`，
+                    // 所以 `dst == a` 安全，省掉一次临时槽 + `Move`。
+                    self.emit(Instr::three(o, slot, slot, v), e.span);
+                }
+            }
+        }
+        if !self.discard {
+            self.emit(Instr::unary(Op::LoadNone, dst, 0), e.span);
+        }
+        self.free_to(mark);
+        Ok(dst)
+    }
+
+    /// `ExprKind::For` —— 见 `expr` 的 dispatcher。
+    fn expr_for(&mut self, e: &Expr, dst: u8, mark: u8) -> Result<u8, CompileError> {
+        let ExprKind::For { bind, iter, body } = &e.kind else {
+            unreachable!("expr_for 只处理 For")
+        };
+        // `for i in a..b`：区间不进寄存器，直接发计数循环。
+        // 区间**当值用**（`let r = 0..3`）仍然不支持（`..` 没有运行期表示），
+        // 但 `for` 是唯一真正需要它的地方 —— 在这里配对，`i` 就是 `int`。
+        if let ExprKind::Range { .. } = &iter.kind {
+            self.for_range(dst, iter, bind, body, e.span)?;
+            self.free_to(mark);
+            return Ok(dst);
+        }
+        let it = self.expr(iter)?;
+        let it_ty = self
+            .expr_tys
+            .get(&it)
+            .cloned()
+            .or_else(|| self.static_ty_of(iter));
+        // 三条路：具名类型有 `next` 走静态调用；数组走下标循环；
+        // 类型未知（`any`、无形状的函数返回值）**运行期再判断**。
+        //
+        // 以前第三条路直接当数组，于是 `for x in mk()`（`mk` 返回 `any`，
+        // 实际是自定义迭代器）会在运行期报"`len` 需要 array" —— 明明
+        // 类型上有 `next`，只是静态看不见（ADR-036）。
+        match &it_ty {
+            Some(ty @ rua_analysis::Ty::Named(_)) => {
+                match self.named_method_index(ty, "next") {
+                    Some(idx) => {
+                        self.for_iter(dst, it, NextCall::Static(idx), bind, body, e.span)?
+                    }
+                    None => {
+                        return Err(CompileError::new(format!(
+                            "`{}` 没有 `next` 方法，不能 `for`：要迭代它就得写 `fn next(self) -> T?`",
+                            ty.display()
+                        )));
+                    }
+                }
+            }
+            Some(rua_analysis::Ty::Array) | Some(rua_analysis::Ty::ArrayOf(_)) => {
+                self.for_array(dst, it, bind, body, e.span)?
+            }
+            Some(rua_analysis::Ty::Dynamic) | Some(rua_analysis::Ty::Object) | None => {
+                self.for_dyn(dst, it, bind, body, e.span)?
+            }
+            Some(t) => {
+                return Err(CompileError::new(format!(
+                    "`{}` 不能 `for`：只有数组和实现了 `next` 的类型可以迭代",
+                    t.display()
+                )));
+            }
+        }
+        self.free_to(mark);
+        Ok(dst)
+    }
+
+    /// `ExprKind::Cast` —— 见 `expr` 的 dispatcher。
+    fn expr_cast(&mut self, e: &Expr, dst: u8, mark: u8) -> Result<u8, CompileError> {
+        let ExprKind::Cast { expr, ty } = &e.kind else {
+            unreachable!("expr_cast 只处理 Cast")
+        };
+        let s = self.expr(expr)?;
+        let target = TyRef::resolve(ty, self.aliases);
+
+        // 只放行 `any`（以及 `f: "任意文字"` 的空名）。**不能**用
+        // `is_dynamic()`：它把 `Ty::Named(_)` 也算"不确定"，于是
+        // `x as Point` 会退化成 `Move`，`as` 对用户类型完全失效
+        // —— 静默不比、永不 panic，比直接报错更难查。
+        if matches!(target.ty, rua_analysis::Ty::Dynamic) {
+            // `as any`：无条件通过
+            if s != dst {
+                self.emit(Instr::new(Op::Move, dst, s, 0, 0), e.span);
+            }
+        } else {
+            let tid: u32 = match &target.ty {
+                rua_analysis::Ty::Named(n) => {
+                    let short = n.rsplit("::").next().unwrap_or(n);
+                    match self.types.by_name(n).or_else(|| self.types.by_name(short)) {
+                        Some(i) => self.types.descs[i].type_id.0,
+                        None => {
+                            // 名字是 trait 时单独说：`Shape` 不是"拼错了"，
+                            // 而是它根本不能当 `as` 的目标 —— 运行期没有
+                            // trait 身份，`IsType` 永远为假。
+                            let is_trait =
+                                self.symbols.traits.keys().any(|k| {
+                                    k == n || k.rsplit("::").next() == Some(short)
+                                });
+                            return Err(CompileError::new(if is_trait {
+                                format!(
+                                    "`as` 不能用于 trait `{n}`：trait 在运行期没有身份。\
+                                     要收 trait 对象用形参标注 `impl {short}`"
+                                )
+                            } else {
+                                format!(
+                                    "`as` 的目标类型 `{n}` 未定义（是 struct 吗？拼写对吗？）"
+                                )
+                            }));
+                        }
+                    }
+                }
+                t => t.type_id(),
+            };
+
+            let ok = self.alloc()?;
+            let mut end_jumps: Vec<usize> = Vec::new();
+
+            // `as T?`：`None` 是合法值，原样通过；非 None 才验类型。
+            // 没有 `IsNone` 指令，用 `IsType ... 0x101`（`None` 的编号）代替。
+            if target.nullable {
+                let isn = self.alloc()?;
+                self.emit(Instr::new(Op::IsType, isn, s, 0, 0x101), e.span);
+                // 不是 None → 落到下面的类型检查
+                let skip_none = self.jump(Op::JumpIfNot, isn, e.span);
+                if s != dst {
+                    self.emit(Instr::new(Op::Move, dst, s, 0, 0), e.span);
+                }
+                end_jumps.push(self.jump(Op::Jump, 0, e.span));
+                self.patch(skip_none);
+            }
+
+            self.emit(Instr::new(Op::IsType, ok, s, 0, tid), e.span);
+            let mut fails: Vec<usize> = vec![self.jump(Op::JumpIfNot, ok, e.span)];
+
+            // `as array<T>`：外层过了还要逐个验元素，否则 `array<int>` 和
+            // `array<string>` 编出来一模一样（元素类型被静默丢掉）。
+            // 嵌套容器要**逐层**验 —— `array<array<int>>` 只验"元素是数组"
+            // 等于没验内层，静态类型给出的 `g[1][0]: int` 就是假承诺。
+            //
+            // 用**现有指令**拼内联循环，不加新操作码 —— 主循环体积是
+            // 性能项（M3.6 两次实证），为一条冷路径加分支不值。
+            // 代价是 O(n)：`as array` 是 O(1)，`as array<int>` 是整段扫描，
+            // 嵌套再乘一层。写哪个由调用方选。
+            self.elem_checks(s, &target.ty, &mut fails, e.span)?;
+
+            // 收尾交给共用的 `assert_tail`：交原值、失败 panic。
+            // 深验的失败和外层失败共用一个 panic 块：`a as array<int>` 里
+            // 元素不对时，说"不是 array<int>"虽然在字面上不精确，但比
+            // "某个元素不是 int" 更能定位到写错的那一处 —— 用户看的是
+            // 自己写下的断言，前半句已经指明他在验什么。
+            let msg = format!(
+                "`as` 断言失败：这个值不是 {}（或者它里面的元素不是）",
+                target.ty.display()
+            );
+            self.assert_tail(s, dst, fails, end_jumps, &msg, e.span)?;
+        }
+
+        // 静态类型从这里**重启**：`x as int` 之后就是 `int`，
+        // 后续运算能走整数快路径（AOT/JIT 的入口）。
+        self.expr_tys.insert(dst, target.ty);
+        self.free_to(mark);
+        Ok(dst)
+    }
+
+    /// `ExprKind::Closure` —— 见 `expr` 的 dispatcher。
+    fn expr_closure(&mut self, e: &Expr, dst: u8, mark: u8) -> Result<u8, CompileError> {
+        let ExprKind::Closure { params, ret, body } = &e.kind else {
+            unreachable!("expr_closure 只处理 Closure")
+        };
+        // 匿名函数 = 一个隐藏的具名函数 + 一个函数值（ADR-008）。
+        // 带捕获时多一层环境（ADR-082）：捕获值**按值快照**进闭包，
+        // 铺在被调帧参数之后的那几个槽里。
+        let k = self.lambdas.len();
+        let lname = format!("{}::__lambda_{k}", self.fn_name);
+        let mut sub = FnCompiler::new(
+            self.index,
+            self.types,
+            self.names,
+            self.symbols,
+            self.aliases,
+            self.hosts,
+            self.type_methods,
+        );
+        sub.fn_name = lname.clone();
+        // 闭包看得见外层的 `self`：把"我属于哪个类型"一起带过去，
+        // 否则 `|x| self.total + x` 里的 `self.total` 找不到字段。
+        sub.self_ty = self.self_ty.clone();
+        sub.scope();
+        for p in params {
+            let slot = sub.alloc()?;
+            sub.bind(p.name.clone(), slot);
+            let st = sub.resolve_opt(&p.ty);
+            sub.slot_types.push((slot, p.name.clone(), st));
+        }
+        // 捕获槽必须紧跟在参数后面：调用方（`op_call_dyn` / `run_nested`）
+        // 只按"参数之后连续 n 格"铺环境，不带名字、也不带偏移表。
+        let caps = self.captures_of(body, params);
+        if !caps.is_empty() {
+            sub.scope();
+        }
+        for (name, outer) in &caps {
+            let slot = sub.alloc()?;
+            sub.bind(name.clone(), slot);
+            sub.capture_slots.insert(slot);
+            // 类型跟着外层那个变量走：`total` 是 `dict<string, float>`
+            // 的话，闭包里 `total[k]` 也就该是 `float?`。
+            let ty = self
+                .var_tyref(name)
+                .unwrap_or_else(|| TyRef::new(rua_analysis::Ty::Dynamic));
+            sub.slot_types.push((slot, name.clone(), ty));
+            if let Some(t) = self.expr_tys.get(outer) {
+                sub.expr_tys.insert(slot, t.clone());
+            }
+        }
+        let r = sub.expr(body)?;
+        // 写了 `-> T` 就和具名函数一样在返回前核一次：标注是契约，
+        // 说错了该在编译期被抓，而不是等到调用方拿到错类型的值。
+        if let Some(t) = ret {
+            let want = sub.resolve_opt(&Some(t.clone()));
+            let vty = sub.slot_ty(r).or_else(|| sub.proven_ty(body));
+            sub.emit_check(r, &want, vty, body.span);
+        }
+        sub.emit(Instr::unary(Op::Return, r, 0), body.span);
+        if !sub.lambdas.is_empty() {
+            return Err(CompileError::new("匿名函数里暂不支持再嵌套匿名函数"));
+        }
+        let f = sub.finish(&lname, params.len() as u8);
+        self.lambdas.push(f);
+        // 函数下标要等所有具名函数排定才知道，先放哨兵，由 `compile_graph` 回填
+        let c = self.consts.push_raw(Const::Func(u32::MAX));
+        self.lambda_fixups.push((c, k));
+        // 先建一个"窗口"把捕获值排成连续的一段。`base` 之后紧接着
+        // 就是它们，`Closure` 读 `base..base+n` 一次搬进环境。
+        let base = if caps.is_empty() {
+            0
+        } else {
+            let b = self.alloc()?;
+            for _ in 1..caps.len() {
+                self.alloc()?;
+            }
+            for (i, (_, outer)) in caps.iter().enumerate() {
+                self.emit(Instr::three(Op::Move, b + i as u8, *outer, 0), e.span);
+            }
+            b
+        };
+        self.emit(
+            Instr::new(Op::Closure, dst, base, caps.len() as u8, c),
+            e.span,
+        );
+        self.free_to(mark);
+        Ok(dst)
+    }
+
     fn expr(&mut self, e: &Expr) -> Result<u8, CompileError> {
         let dst = self.alloc()?;
         let mark = dst + 1;
@@ -2172,145 +2560,7 @@ impl<'a> FnCompiler<'a> {
                 }
             },
 
-            ExprKind::Assign { op, target, value } => {
-                // 字段赋值：静态布局已知发 `StoreField`，否则 `SetFieldDyn`。
-                // 两条都不经过"槽"，直接写对象里那一格。
-                if let ExprKind::Field { obj, name, .. } = &target.kind {
-                    // 左值先求值：`+=` 也要复用它，顺手拿到静态类型给字段名兜底
-                    let o = self.expr(obj)?;
-                    // `slot_ty` 比 `expr_tys.get` 多两条腿：槽就是变量时反查声明
-                    // 类型（参数槽从没进过 `expr_tys`），以及 `static_ty_of` 认得出
-                    // 的构造表达式。少了这条，`p.x` 的接收者若命中 `operand` 快路径
-                    // （直接返回变量槽、不写 `expr_tys`）就拿不到类型，静默退回
-                    // `GetFieldDyn` —— 编译过了、值也对，只是白丢一次静态下标。
-                    let ty = self.slot_ty(o).or_else(|| self.static_ty_of(obj));
-                    let sid = self.field_sym(name, ty.as_ref())?;
-                    if *op != rua_syntax::ast::AssignOp::Assign {
-                        // 脱糖成 读 → 算 → 写，`obj` 只求值一次：
-                        // `a.b.c += 1` 里 `a.b` 求两次既多一次字段读，也会让
-                        // 带副作用的表达式（`f().n += 1`）跑两遍。
-                        let cur = self.alloc()?;
-                        self.read_field(cur, o, name, ty.as_ref(), sid, e.span);
-                        let v = self.expr(value)?;
-                        let r = self.alloc()?;
-                        self.emit(Instr::three(assign_op(*op), r, cur, v), e.span);
-                        self.write_field(o, r, name, ty.as_ref(), sid, e.span);
-                        if !self.discard {
-                            self.emit(Instr::unary(Op::LoadNone, dst, 0), e.span);
-                        }
-                        self.free_to(mark);
-                        return Ok(dst);
-                    }
-                    let v = self.expr(value)?;
-                    self.write_field(o, v, name, ty.as_ref(), sid, e.span);
-                    // 语句位置上没人读这个值 —— 别写那条 `LoadNone`
-                    // （`p.x = ...;` 是循环体里最常见的形状，每轮省一条）。
-                    if !self.discard {
-                        self.emit(Instr::unary(Op::LoadNone, dst, 0), e.span);
-                    }
-                    self.free_to(mark);
-                    return Ok(dst);
-                }
-                // 下标赋值走 `ArraySet`（运行期按 tag 分派 array / dict）：
-                // `ArraySet a=容器, b=下标, c=值`
-                if let ExprKind::Index { obj, index } = &target.kind {
-                    if *op != rua_syntax::ast::AssignOp::Assign {
-                        // 同上：容器和下标各求值一次，`a[i] += 1` 只算一遍 `i`
-                        let o = self.expr(obj)?;
-                        let i = self.expr(index)?;
-                        let cur = self.alloc()?;
-                        self.emit(Instr::three(Op::ArrayGet, cur, o, i), e.span);
-                        let v = self.expr(value)?;
-                        let r = self.alloc()?;
-                        self.emit(Instr::three(assign_op(*op), r, cur, v), e.span);
-                        self.emit(Instr::three(Op::ArraySet, o, i, r), e.span);
-                        if !self.discard {
-                            self.emit(Instr::unary(Op::LoadNone, dst, 0), e.span);
-                        }
-                        self.free_to(mark);
-                        return Ok(dst);
-                    }
-                    let o = self.expr(obj)?;
-                    let i = self.expr(index)?;
-                    let v = self.expr(value)?;
-                    self.emit(Instr::three(Op::ArraySet, o, i, v), e.span);
-                    // 同上：语句位置不读返回值，省掉 `d[i] = v;` 的 `LoadNone`
-                    if !self.discard {
-                        self.emit(Instr::unary(Op::LoadNone, dst, 0), e.span);
-                    }
-                    self.free_to(mark);
-                    return Ok(dst);
-                }
-                let slot = self.assign_target(target)?;
-                // 捕获是**按值快照**（ADR-082）：改它只改闭包自己那份，外层
-                // 那个变量不会动。这种"赋值了但什么都没发生"是最难查的静默
-                // 行为，编译期直接拒 —— 真要一份可变副本，在函数体里
-                // `let total = total;` 显式拷一份就说得通了。
-                if self.capture_slots.contains(&slot) {
-                    return Err(CompileError::new(
-                        "不能给捕获的变量赋值：匿名函数捕获的是**快照**，改的只是它自己那份，外层看不见（要可变副本就在函数体里先 `let 新名字 = 它;`）",
-                    ));
-                }
-                // 特化必须先放 self 再求 value：`v += w` 里 value 会从 `dst+1`
-                // 起分配，先放 self 再求值，两者才不会撞（否则 `v += w` 变成
-                // `v + v`）。
-                let ty = self
-                    .expr_tys
-                    .get(&slot)
-                    .cloned()
-                    .or_else(|| match &target.kind {
-                        ExprKind::Path(p) if p.segments.len() == 1 => self.var_ty(p.last()),
-                        _ => None,
-                    });
-                let idx = assign_binop(*op).and_then(|b| self.op_impl_index(ty.as_ref(), b));
-                if let Some(idx) = idx {
-                    // 窗口：`dst` 返回，`dst+1` self，`dst+2` other
-                    if slot != dst + 1 {
-                        self.emit(Instr::new(Op::Move, dst + 1, slot, 0, 0), e.span);
-                    }
-                    self.free_to(dst + 2);
-                    if self.next < dst + 2 {
-                        self.next = dst + 2;
-                    }
-                    let a1 = self.alloc()?;
-                    debug_assert_eq!(a1, dst + 2);
-                    let v = self.expr(value)?;
-                    if v != a1 {
-                        self.emit(Instr::new(Op::Move, a1, v, 0, 0), e.span);
-                    }
-                    self.emit(Instr::new(Op::Call, dst, 2, 0, idx as u32), e.span);
-                    self.emit(Instr::three(Op::Move, slot, dst, 0), e.span);
-                } else {
-                    let v = if pure_operand(value) {
-                        self.operand(value)?
-                    } else {
-                        self.expr(value)?
-                    };
-                    match op {
-                        rua_syntax::ast::AssignOp::Assign => {
-                            self.emit(Instr::three(Op::Move, slot, v, 0), e.span);
-                            // 只有**标注过的**变量才是契约：未标注的 `let` 在
-                            // `slot_types` 里是 `Dynamic`，`emit_check` 会跳过，
-                            // 所以 ADR-030 的"赋值放宽"不受影响。
-                            let vty = self.slot_ty(v).or_else(|| self.proven_ty(value));
-                            if let ExprKind::Path(p) = &target.kind {
-                                if let Some(want) = self.annotation_of(p.last()) {
-                                    self.emit_check(slot, &want, vty, e.span);
-                                }
-                            }
-                        }
-                        other => {
-                            let o = assign_op(*other);
-                            // 读改写同一个槽：VM 的算术指令先读 `a`、再写 `dst`，
-                            // 所以 `dst == a` 安全，省掉一次临时槽 + `Move`。
-                            self.emit(Instr::three(o, slot, slot, v), e.span);
-                        }
-                    }
-                }
-                if !self.discard {
-                    self.emit(Instr::unary(Op::LoadNone, dst, 0), e.span);
-                }
-            }
+            ExprKind::Assign { .. } => return self.expr_assign(e, dst, mark),
 
             ExprKind::Index { obj, index } => {
                 let a = self.expr(obj)?;
@@ -2427,55 +2677,7 @@ impl<'a> FnCompiler<'a> {
                 self.emit(Instr::unary(Op::LoadNone, dst, 0), e.span);
             }
 
-            ExprKind::For { bind, iter, body } => {
-                // `for i in a..b`：区间不进寄存器，直接发计数循环。
-                // 区间**当值用**（`let r = 0..3`）仍然不支持（`..` 没有运行期表示），
-                // 但 `for` 是唯一真正需要它的地方 —— 在这里配对，`i` 就是 `int`。
-                if let ExprKind::Range { .. } = &iter.kind {
-                    self.for_range(dst, iter, bind, body, e.span)?;
-                    self.free_to(mark);
-                    return Ok(dst);
-                }
-                let it = self.expr(iter)?;
-                let it_ty = self
-                    .expr_tys
-                    .get(&it)
-                    .cloned()
-                    .or_else(|| self.static_ty_of(iter));
-                // 三条路：具名类型有 `next` 走静态调用；数组走下标循环；
-                // 类型未知（`any`、无形状的函数返回值）**运行期再判断**。
-                //
-                // 以前第三条路直接当数组，于是 `for x in mk()`（`mk` 返回 `any`，
-                // 实际是自定义迭代器）会在运行期报"`len` 需要 array" —— 明明
-                // 类型上有 `next`，只是静态看不见（ADR-036）。
-                match &it_ty {
-                    Some(ty @ rua_analysis::Ty::Named(_)) => {
-                        match self.named_method_index(ty, "next") {
-                            Some(idx) => {
-                                self.for_iter(dst, it, NextCall::Static(idx), bind, body, e.span)?
-                            }
-                            None => {
-                                return Err(CompileError::new(format!(
-                                    "`{}` 没有 `next` 方法，不能 `for`：要迭代它就得写 `fn next(self) -> T?`",
-                                    ty.display()
-                                )));
-                            }
-                        }
-                    }
-                    Some(rua_analysis::Ty::Array) | Some(rua_analysis::Ty::ArrayOf(_)) => {
-                        self.for_array(dst, it, bind, body, e.span)?
-                    }
-                    Some(rua_analysis::Ty::Dynamic) | Some(rua_analysis::Ty::Object) | None => {
-                        self.for_dyn(dst, it, bind, body, e.span)?
-                    }
-                    Some(t) => {
-                        return Err(CompileError::new(format!(
-                            "`{}` 不能 `for`：只有数组和实现了 `next` 的类型可以迭代",
-                            t.display()
-                        )));
-                    }
-                }
-            }
+            ExprKind::For { .. } => return self.expr_for(e, dst, mark),
 
             ExprKind::Return(v) => match v {
                 Some(v) => {
@@ -2639,178 +2841,8 @@ impl<'a> FnCompiler<'a> {
             //
             // 为什么值能直接 `Move`：Rua 的 `any` 就是 `Value` 本身，
             // 没有额外装箱层，断言不改变表示，只改变**编译器看到的类型**。
-            ExprKind::Cast { expr, ty } => {
-                let s = self.expr(expr)?;
-                let target = TyRef::resolve(ty, self.aliases);
-
-                // 只放行 `any`（以及 `f: "任意文字"` 的空名）。**不能**用
-                // `is_dynamic()`：它把 `Ty::Named(_)` 也算"不确定"，于是
-                // `x as Point` 会退化成 `Move`，`as` 对用户类型完全失效
-                // —— 静默不比、永不 panic，比直接报错更难查。
-                if matches!(target.ty, rua_analysis::Ty::Dynamic) {
-                    // `as any`：无条件通过
-                    if s != dst {
-                        self.emit(Instr::new(Op::Move, dst, s, 0, 0), e.span);
-                    }
-                } else {
-                    let tid: u32 = match &target.ty {
-                        rua_analysis::Ty::Named(n) => {
-                            let short = n.rsplit("::").next().unwrap_or(n);
-                            match self.types.by_name(n).or_else(|| self.types.by_name(short)) {
-                                Some(i) => self.types.descs[i].type_id.0,
-                                None => {
-                                    // 名字是 trait 时单独说：`Shape` 不是"拼错了"，
-                                    // 而是它根本不能当 `as` 的目标 —— 运行期没有
-                                    // trait 身份，`IsType` 永远为假。
-                                    let is_trait =
-                                        self.symbols.traits.keys().any(|k| {
-                                            k == n || k.rsplit("::").next() == Some(short)
-                                        });
-                                    return Err(CompileError::new(if is_trait {
-                                        format!(
-                                            "`as` 不能用于 trait `{n}`：trait 在运行期没有身份。\
-                                             要收 trait 对象用形参标注 `impl {short}`"
-                                        )
-                                    } else {
-                                        format!(
-                                            "`as` 的目标类型 `{n}` 未定义（是 struct 吗？拼写对吗？）"
-                                        )
-                                    }));
-                                }
-                            }
-                        }
-                        t => t.type_id(),
-                    };
-
-                    let ok = self.alloc()?;
-                    let mut end_jumps: Vec<usize> = Vec::new();
-
-                    // `as T?`：`None` 是合法值，原样通过；非 None 才验类型。
-                    // 没有 `IsNone` 指令，用 `IsType ... 0x101`（`None` 的编号）代替。
-                    if target.nullable {
-                        let isn = self.alloc()?;
-                        self.emit(Instr::new(Op::IsType, isn, s, 0, 0x101), e.span);
-                        // 不是 None → 落到下面的类型检查
-                        let skip_none = self.jump(Op::JumpIfNot, isn, e.span);
-                        if s != dst {
-                            self.emit(Instr::new(Op::Move, dst, s, 0, 0), e.span);
-                        }
-                        end_jumps.push(self.jump(Op::Jump, 0, e.span));
-                        self.patch(skip_none);
-                    }
-
-                    self.emit(Instr::new(Op::IsType, ok, s, 0, tid), e.span);
-                    let mut fails: Vec<usize> = vec![self.jump(Op::JumpIfNot, ok, e.span)];
-
-                    // `as array<T>`：外层过了还要逐个验元素，否则 `array<int>` 和
-                    // `array<string>` 编出来一模一样（元素类型被静默丢掉）。
-                    // 嵌套容器要**逐层**验 —— `array<array<int>>` 只验"元素是数组"
-                    // 等于没验内层，静态类型给出的 `g[1][0]: int` 就是假承诺。
-                    //
-                    // 用**现有指令**拼内联循环，不加新操作码 —— 主循环体积是
-                    // 性能项（M3.6 两次实证），为一条冷路径加分支不值。
-                    // 代价是 O(n)：`as array` 是 O(1)，`as array<int>` 是整段扫描，
-                    // 嵌套再乘一层。写哪个由调用方选。
-                    self.elem_checks(s, &target.ty, &mut fails, e.span)?;
-
-                    // 收尾交给共用的 `assert_tail`：交原值、失败 panic。
-                    // 深验的失败和外层失败共用一个 panic 块：`a as array<int>` 里
-                    // 元素不对时，说"不是 array<int>"虽然在字面上不精确，但比
-                    // "某个元素不是 int" 更能定位到写错的那一处 —— 用户看的是
-                    // 自己写下的断言，前半句已经指明他在验什么。
-                    let msg = format!(
-                        "`as` 断言失败：这个值不是 {}（或者它里面的元素不是）",
-                        target.ty.display()
-                    );
-                    self.assert_tail(s, dst, fails, end_jumps, &msg, e.span)?;
-                }
-
-                // 静态类型从这里**重启**：`x as int` 之后就是 `int`，
-                // 后续运算能走整数快路径（AOT/JIT 的入口）。
-                self.expr_tys.insert(dst, target.ty);
-            }
-            ExprKind::Closure { params, ret, body } => {
-                // 匿名函数 = 一个隐藏的具名函数 + 一个函数值（ADR-008）。
-                // 带捕获时多一层环境（ADR-082）：捕获值**按值快照**进闭包，
-                // 铺在被调帧参数之后的那几个槽里。
-                let k = self.lambdas.len();
-                let lname = format!("{}::__lambda_{k}", self.fn_name);
-                let mut sub = FnCompiler::new(
-                    self.index,
-                    self.types,
-                    self.names,
-                    self.symbols,
-                    self.aliases,
-                    self.hosts,
-                    self.type_methods,
-                );
-                sub.fn_name = lname.clone();
-                // 闭包看得见外层的 `self`：把"我属于哪个类型"一起带过去，
-                // 否则 `|x| self.total + x` 里的 `self.total` 找不到字段。
-                sub.self_ty = self.self_ty.clone();
-                sub.scope();
-                for p in params {
-                    let slot = sub.alloc()?;
-                    sub.bind(p.name.clone(), slot);
-                    let st = sub.resolve_opt(&p.ty);
-                    sub.slot_types.push((slot, p.name.clone(), st));
-                }
-                // 捕获槽必须紧跟在参数后面：调用方（`op_call_dyn` / `run_nested`）
-                // 只按"参数之后连续 n 格"铺环境，不带名字、也不带偏移表。
-                let caps = self.captures_of(body, params);
-                if !caps.is_empty() {
-                    sub.scope();
-                }
-                for (name, outer) in &caps {
-                    let slot = sub.alloc()?;
-                    sub.bind(name.clone(), slot);
-                    sub.capture_slots.insert(slot);
-                    // 类型跟着外层那个变量走：`total` 是 `dict<string, float>`
-                    // 的话，闭包里 `total[k]` 也就该是 `float?`。
-                    let ty = self
-                        .var_tyref(name)
-                        .unwrap_or_else(|| TyRef::new(rua_analysis::Ty::Dynamic));
-                    sub.slot_types.push((slot, name.clone(), ty));
-                    if let Some(t) = self.expr_tys.get(outer) {
-                        sub.expr_tys.insert(slot, t.clone());
-                    }
-                }
-                let r = sub.expr(body)?;
-                // 写了 `-> T` 就和具名函数一样在返回前核一次：标注是契约，
-                // 说错了该在编译期被抓，而不是等到调用方拿到错类型的值。
-                if let Some(t) = ret {
-                    let want = sub.resolve_opt(&Some(t.clone()));
-                    let vty = sub.slot_ty(r).or_else(|| sub.proven_ty(body));
-                    sub.emit_check(r, &want, vty, body.span);
-                }
-                sub.emit(Instr::unary(Op::Return, r, 0), body.span);
-                if !sub.lambdas.is_empty() {
-                    return Err(CompileError::new("匿名函数里暂不支持再嵌套匿名函数"));
-                }
-                let f = sub.finish(&lname, params.len() as u8);
-                self.lambdas.push(f);
-                // 函数下标要等所有具名函数排定才知道，先放哨兵，由 `compile_graph` 回填
-                let c = self.consts.push_raw(Const::Func(u32::MAX));
-                self.lambda_fixups.push((c, k));
-                // 先建一个"窗口"把捕获值排成连续的一段。`base` 之后紧接着
-                // 就是它们，`Closure` 读 `base..base+n` 一次搬进环境。
-                let base = if caps.is_empty() {
-                    0
-                } else {
-                    let b = self.alloc()?;
-                    for _ in 1..caps.len() {
-                        self.alloc()?;
-                    }
-                    for (i, (_, outer)) in caps.iter().enumerate() {
-                        self.emit(Instr::three(Op::Move, b + i as u8, *outer, 0), e.span);
-                    }
-                    b
-                };
-                self.emit(
-                    Instr::new(Op::Closure, dst, base, caps.len() as u8, c),
-                    e.span,
-                );
-            }
+            ExprKind::Cast { .. } => return self.expr_cast(e, dst, mark),
+            ExprKind::Closure { .. } => return self.expr_closure(e, dst, mark),
         }
         self.free_to(mark);
         Ok(dst)
