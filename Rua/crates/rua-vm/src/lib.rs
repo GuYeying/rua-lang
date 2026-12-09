@@ -2362,6 +2362,26 @@ impl Vm {
                         self.stack[r!(a)] = v?;
                         continue;
                     }
+                    // 句柄没有 descriptor。`resolve_method` 为这种情况造的是一条
+                    // "`x` 不能在 host 上调用：动态分派只认 struct 实例" 的错误消息
+                    // —— 每次成功的方法调用都要先白造两条 String（`format!` +
+                    // `to_lowercase`），实测占了句柄方法调用的一半开销。
+                    //
+                    // 句柄的分派路径只有 `method_host_on_object` 一条，直接走它。
+                    if matches!(self.stack[r!(a) + 1], Value::Host(_))
+                        && let Some(v) = self.method_host_on_object(
+                            frame_base,
+                            r!(a),
+                            argc,
+                            name,
+                            unit,
+                            &func,
+                            ip,
+                        )
+                    {
+                        self.stack[r!(a)] = v?;
+                        continue;
+                    }
                     // 脚本自己的 `impl` 优先；没有再看宿主挂在类型上的方法
                     // （`#[rua::impls]` 生的 `register_type_method`）。
                     let idx = match self.resolve_method(unit, r!(a), argc, name, &func, ip) {
