@@ -338,6 +338,17 @@ pub struct Vm {
     /// 直接索引越界 panic，所以必须在调用前挡住。
     type_methods: HashMap<&'static str, HashMap<String, (usize, HostFn)>>,
 
+    /// `type_methods` 的解析缓存：`(类型名指针, 方法名指针) -> 实现`。
+    ///
+    /// 两层 `HashMap` 外加一次字符串哈希，**每次调用方法都要重算一遍** ——
+    /// 空方法也要 400 ns，全花在这上面。类型名和方法名在同一个 `Unit` 里是
+    /// 稳定的 `&'static str`，指针身份就能当键，命中时只剩一次整数哈希。
+    ///
+    /// 存 `Option`：**"没有这个方法"也要缓存**。`for x in 3` 里的 `next` 每轮
+    /// 都会来问一次，不缓存就每轮都漏回慢路径。`register_type_method` 会清表，
+    /// 所以"先查没有、后来挂上"的情况不会卡住。
+    method_cache: HashMap<(usize, usize), Option<(usize, HostFn)>>,
+
     /// baseline JIT 的状态（ADR-046）。None = 关着（默认）、或者这台机器
     /// 起不来 ISA —— 两种情况对上层都是"没有 JIT"，不用区分。
     #[cfg(feature = "jit")]
@@ -400,6 +411,7 @@ impl Vm {
             out: None,
             hosts: HashMap::new(),
             type_methods: HashMap::new(),
+            method_cache: HashMap::new(),
             #[cfg(feature = "jit-hooks")]
             profiles: Vec::new(),
             #[cfg(feature = "jit-hooks")]
@@ -471,6 +483,27 @@ impl Vm {
             .entry(ty)
             .or_default()
             .insert(name.into(), (arity, f));
+        // 挂上新方法后，"没有这个方法"的缓存条目就过期了。
+        self.method_cache.clear();
+    }
+
+    /// 解析宿主方法：`(类型名, 方法名) -> (参数个数, 实现)`。
+    ///
+    /// `type_methods` 是两层 `HashMap` + 一次字符串哈希。这里用名字的**指针身份**
+    /// 做缓存键，命中时只有一次整数哈希。名字在同一个 `Unit` 里是稳定的
+    /// `&'static str`，指针不会变。
+    fn method_entry(&mut self, ty: &'static str, who: &'static str) -> Option<(usize, HostFn)> {
+        let key = (ty.as_ptr() as usize, who.as_ptr() as usize);
+        if let Some(hit) = self.method_cache.get(&key) {
+            return hit.clone();
+        }
+        let found = self
+            .type_methods
+            .get(ty)
+            .and_then(|m| m.get(who))
+            .map(|(n, f)| (*n, Rc::clone(f)));
+        self.method_cache.insert(key, found.clone());
+        found
     }
 
     /// 接管 `print` 的输出。
@@ -3507,12 +3540,7 @@ impl Vm {
     ) -> Result<Value, RuaError> {
         let base = frame_base + a + 1;
         let who = unit.symbol(name);
-        let Some((want, func)) = self
-            .type_methods
-            .get(ty)
-            .and_then(|m| m.get(who))
-            .map(|(n, f)| (*n, Rc::clone(f)))
-        else {
+        let Some((want, func)) = self.method_entry(ty, who) else {
             // 只说"这个类型没有这个方法"。以前这里还挂一句"宿主没挂这个实现，
             // `rua-std` 的 `install` 要跑过" —— 对"忘了 install"有帮助，但对
             // "方法根本不存在"（`for x in 3` 里的 `next`）是把人往错方向带。
@@ -3532,12 +3560,24 @@ impl Vm {
                 format!("`{ty}.{who}` 需要 {want} 个参数，实际 {argc}"),
             ));
         }
-        let mut args: Vec<Value> = Vec::with_capacity(argc + 1);
-        args.push(self.stack[base].clone());
-        for i in 0..argc {
-            args.push(self.stack[base + 1 + i].clone());
+        // 参数一般 0–2 个，为这点东西每次分配一个 `Vec` 不值。
+        // 6 个以内走栈上数组，超了才回落到堆。
+        let n = argc + 1;
+        if n <= 6 {
+            let mut buf: [Value; 6] = std::array::from_fn(|_| Value::None);
+            buf[0] = self.stack[base].clone();
+            for i in 0..argc {
+                buf[i + 1] = self.stack[base + 1 + i].clone();
+            }
+            func(self, &buf[..n])
+        } else {
+            let mut args: Vec<Value> = Vec::with_capacity(n);
+            args.push(self.stack[base].clone());
+            for i in 0..argc {
+                args.push(self.stack[base + 1 + i].clone());
+            }
+            func(self, &args)
         }
-        func(self, &args)
     }
 
     /// 数组方法。`base` 是接收者所在的槽（`a+1`），参数从 `base+1` 起。
@@ -4943,10 +4983,7 @@ impl Vm {
         let recv = a + 1;
         let rel = a - frame_base;
         if matches!(self.stack[recv], Value::Array(_)) {
-            let hooked = self
-                .type_methods
-                .get("array")
-                .is_some_and(|m| m.contains_key(unit.symbol(name)));
+            let hooked = self.method_entry("array", unit.symbol(name)).is_some();
             return Some(if hooked {
                 self.builtin_type_method("array", frame_base, rel, argc - 1, name, unit, f, ip)
             } else {
@@ -5022,10 +5059,7 @@ impl Vm {
             Value::Host(r) => self.host_slots.get(*r)?.name,
             _ => return None,
         };
-        let hooked = self
-            .type_methods
-            .get(ty)
-            .is_some_and(|m| m.contains_key(unit.symbol(name)));
+        let hooked = self.method_entry(ty, unit.symbol(name)).is_some();
         if !hooked {
             return None;
         }
