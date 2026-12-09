@@ -2365,6 +2365,168 @@ impl<'a> FnCompiler<'a> {
         Ok(dst)
     }
 
+    /// `ExprKind::Binary` —— 见 `expr` 的 dispatcher。
+    fn expr_binary(&mut self, e: &Expr, dst: u8, mark: u8) -> Result<u8, CompileError> {
+        let ExprKind::Binary { op, lhs, rhs } = &e.kind else {
+            unreachable!("expr_binary 只处理 Binary")
+        };
+        match op {
+            BinOp::And | BinOp::Or => {
+                let l = self.expr(lhs)?;
+                self.emit(Instr::three(Op::Move, dst, l, 0), e.span);
+                let skip = if *op == BinOp::And {
+                    self.jump(Op::JumpIfNot, dst, e.span)
+                } else {
+                    self.jump(Op::JumpIf, dst, e.span)
+                };
+                let r = self.expr(rhs)?;
+                self.emit(Instr::three(Op::Move, dst, r, 0), e.span);
+                self.patch(skip);
+            }
+            _ => {
+                // 运算符重载：左操作数是具名 struct、且有对应的
+                // `add`/`sub`/... 方法 → 直接发 `Call`，和 ADR-009 的
+                // Display 特化同构，零新指令。
+                //
+                // 查不到就退回 `Op::Add`（既有行为：内建类型走这条路，
+                // 没实现 trait 的对象在运行期报 `TypeMismatch`）。
+                //
+                // 先求左边：`(a + b) + b` 这种链式里，左边的类型不在
+                // `static_ty_of` 的认知里，只能看已经落到槽上的标注。
+                let l = if pure_operand(lhs) {
+                    self.operand(lhs)?
+                } else {
+                    self.expr(lhs)?
+                };
+                let lt = self
+                    .expr_tys
+                    .get(&l)
+                    .cloned()
+                    .or_else(|| self.static_ty_of(lhs));
+                if let Some(idx) = self.op_impl_index(lt.as_ref(), *op) {
+                    let want = lt.clone().expect("op_impl_index 只认具名类型");
+                    // 右操作数要和 `add` 的第二个形参对得上。对不上还硬调
+                    // 进去，只会在函数体里靠字段名撞运气 —— 两个类型恰好都有
+                    // `x` 时静默算出错的值（`p + q` 得到 `p.x + q.x`）。
+                    if let (Some(method), rua_analysis::Ty::Named(lname)) =
+                        (op_method(*op), &want)
+                    {
+                        if let Some(rua_analysis::Ty::Named(rname)) = self.static_ty_of(rhs) {
+                            if let Some(p) = self.types.op_param_of(lname, method) {
+                                // 形参那一侧是 `qualify_name` 拼出的全名
+                                // （`模块::Vec2`），右操作数这一侧是字面量写下
+                                // 的裸名（`Vec2`）。同一个类型，两种写法 ——
+                                // 比字符串会让 `p + q` 声称自己类型不匹配。
+                                if !self.types.same_type(&rname, p) {
+                                    return Err(CompileError::new(format!(
+                                        "`{method}` 的第二个参数是 `{p}`，这里是 `{rname}`"
+                                    )));
+                                }
+                            }
+                        }
+                    }
+                    // 窗口：`dst` 返回，`dst+1` self，`dst+2` other
+                    if l != dst + 1 {
+                        self.emit(Instr::new(Op::Move, dst + 1, l, 0, 0), e.span);
+                    }
+                    // `dst+1` 已被 self 占住：先把水位压到 `dst+2`（丢掉左边
+                    // 求值时的临时槽），再保证不低于它 —— 右侧才会是 `dst+2`。
+                    self.free_to(dst + 2);
+                    if self.next < dst + 2 {
+                        self.next = dst + 2;
+                    }
+                    let a1 = self.alloc()?;
+                    debug_assert_eq!(a1, dst + 2);
+                    let rv = self.expr(rhs)?;
+                    if rv != a1 {
+                        self.emit(Instr::new(Op::Move, a1, rv, 0, 0), e.span);
+                    }
+                    self.emit(Instr::new(Op::Call, dst, 2, 0, idx as u32), e.span);
+                    // 收尾按运算种类：算术直接就是结果（同类型），比较要落到 bool。
+                    // `eq` 已经返回 bool；`cmp` 返回 -1/0/1，得再和 0 比一次。
+                    // 这一步不新增操作码 —— `Not` / `Lt` / `Le` / `Gt` / `Ge` 都在。
+                    match op {
+                        BinOp::Eq => {
+                            self.expr_tys.insert(dst, rua_analysis::Ty::Bool);
+                        }
+                        BinOp::Ne => {
+                            self.emit(Instr::new(Op::Not, dst, dst, 0, 0), e.span);
+                            self.expr_tys.insert(dst, rua_analysis::Ty::Bool);
+                        }
+                        BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge => {
+                            let zero = self.alloc()?;
+                            self.load_const(zero, Const::Int(0), e.span);
+                            let o = bin_op(*op);
+                            self.emit(Instr::three(o, dst, dst, zero), e.span);
+                            self.expr_tys.insert(dst, rua_analysis::Ty::Bool);
+                        }
+                        _ => {
+                            self.expr_tys.insert(dst, want);
+                        }
+                    }
+                } else {
+                    // 两侧都"纯"（不读堆、不写任何槽）时可以直接引用操作数槽。
+                    // 只要有一侧有副作用就必须都走 `expr`：`x + (x = 1)` 这种
+                    // 写法里，直接引用会让左边的 `x` 读到右边执行之后的新值。
+                    let r = if pure_operand(rhs) {
+                        self.operand(rhs)?
+                    } else {
+                        self.expr(rhs)?
+                    };
+                    let o = bin_op(*op);
+                    self.emit(Instr::three(o, dst, l, r), e.span);
+                }
+            }
+        }
+        self.free_to(mark);
+        Ok(dst)
+    }
+
+    /// `ExprKind::Has` —— 见 `expr` 的 dispatcher。
+    fn expr_has(&mut self, e: &Expr, dst: u8, mark: u8) -> Result<u8, CompileError> {
+        let ExprKind::Has { expr: value, trait_name } = &e.kind else {
+            unreachable!("expr_has 只处理 Has")
+        };
+        let v = self.expr(value)?;
+        // 结果的静态类型 = 被断言值的静态类型（trait 不是类型，收窄不了）
+        let vt = self
+            .expr_tys
+            .get(&v)
+            .cloned()
+            .unwrap_or(rua_analysis::Ty::Dynamic);
+        // analysis 已经校验过这个名字存在，这里只取末段 —— 运行期
+        // `descriptor.traits` 存的就是末段。
+        let short = trait_name.rsplit("::").next().unwrap_or(trait_name);
+        let sid = self.consts.intern_str(short);
+
+        // 窗口是 `base`（返回值）/ `base+1`（值）/ `base+2`（trait 名）。
+        // 不假设 `expr(value)` 的返回槽紧邻 `dst` —— 结构体字面量会多占
+        // 临时槽，所以另开三个连续槽，结果再搬回 `dst`。
+        let base = self.alloc()?;
+        let a0 = self.alloc()?;
+        let a1 = self.alloc()?;
+        debug_assert_eq!(a0, base + 1, "`has` 的实参必须紧接返回值");
+        debug_assert_eq!(a1, base + 2, "`has` 的两个实参必须连续");
+        if v != a0 {
+            self.emit(Instr::new(Op::Move, a0, v, 0, 0), e.span);
+        }
+        self.load_const(a1, Const::Str(sid), e.span);
+        self.emit(
+            call_builtin(base, 2, rua_bytecode::Builtin::Implements),
+            e.span,
+        );
+
+        // 失败跳、成功顺序走到收尾 —— 与 `as` 走同一个 `assert_tail`，
+        // 两者严格对等（ADR-027 决定三）。
+        let fail = self.jump(Op::JumpIfNot, base, e.span);
+        let msg = format!("`has` 断言失败：这个值没有实现 {}", trait_name);
+        self.assert_tail(v, dst, vec![fail], Vec::new(), &msg, e.span)?;
+
+        self.expr_tys.insert(dst, vt);
+        self.free_to(mark);
+        Ok(dst)
+    }
+
     fn expr(&mut self, e: &Expr) -> Result<u8, CompileError> {
         let dst = self.alloc()?;
         let mark = dst + 1;
@@ -2451,114 +2613,7 @@ impl<'a> FnCompiler<'a> {
                 self.emit(Instr::three(o, dst, v, 0), e.span);
             }
 
-            ExprKind::Binary { op, lhs, rhs } => match op {
-                BinOp::And | BinOp::Or => {
-                    let l = self.expr(lhs)?;
-                    self.emit(Instr::three(Op::Move, dst, l, 0), e.span);
-                    let skip = if *op == BinOp::And {
-                        self.jump(Op::JumpIfNot, dst, e.span)
-                    } else {
-                        self.jump(Op::JumpIf, dst, e.span)
-                    };
-                    let r = self.expr(rhs)?;
-                    self.emit(Instr::three(Op::Move, dst, r, 0), e.span);
-                    self.patch(skip);
-                }
-                _ => {
-                    // 运算符重载：左操作数是具名 struct、且有对应的
-                    // `add`/`sub`/... 方法 → 直接发 `Call`，和 ADR-009 的
-                    // Display 特化同构，零新指令。
-                    //
-                    // 查不到就退回 `Op::Add`（既有行为：内建类型走这条路，
-                    // 没实现 trait 的对象在运行期报 `TypeMismatch`）。
-                    //
-                    // 先求左边：`(a + b) + b` 这种链式里，左边的类型不在
-                    // `static_ty_of` 的认知里，只能看已经落到槽上的标注。
-                    let l = if pure_operand(lhs) {
-                        self.operand(lhs)?
-                    } else {
-                        self.expr(lhs)?
-                    };
-                    let lt = self
-                        .expr_tys
-                        .get(&l)
-                        .cloned()
-                        .or_else(|| self.static_ty_of(lhs));
-                    if let Some(idx) = self.op_impl_index(lt.as_ref(), *op) {
-                        let want = lt.clone().expect("op_impl_index 只认具名类型");
-                        // 右操作数要和 `add` 的第二个形参对得上。对不上还硬调
-                        // 进去，只会在函数体里靠字段名撞运气 —— 两个类型恰好都有
-                        // `x` 时静默算出错的值（`p + q` 得到 `p.x + q.x`）。
-                        if let (Some(method), rua_analysis::Ty::Named(lname)) =
-                            (op_method(*op), &want)
-                        {
-                            if let Some(rua_analysis::Ty::Named(rname)) = self.static_ty_of(rhs) {
-                                if let Some(p) = self.types.op_param_of(lname, method) {
-                                    // 形参那一侧是 `qualify_name` 拼出的全名
-                                    // （`模块::Vec2`），右操作数这一侧是字面量写下
-                                    // 的裸名（`Vec2`）。同一个类型，两种写法 ——
-                                    // 比字符串会让 `p + q` 声称自己类型不匹配。
-                                    if !self.types.same_type(&rname, p) {
-                                        return Err(CompileError::new(format!(
-                                            "`{method}` 的第二个参数是 `{p}`，这里是 `{rname}`"
-                                        )));
-                                    }
-                                }
-                            }
-                        }
-                        // 窗口：`dst` 返回，`dst+1` self，`dst+2` other
-                        if l != dst + 1 {
-                            self.emit(Instr::new(Op::Move, dst + 1, l, 0, 0), e.span);
-                        }
-                        // `dst+1` 已被 self 占住：先把水位压到 `dst+2`（丢掉左边
-                        // 求值时的临时槽），再保证不低于它 —— 右侧才会是 `dst+2`。
-                        self.free_to(dst + 2);
-                        if self.next < dst + 2 {
-                            self.next = dst + 2;
-                        }
-                        let a1 = self.alloc()?;
-                        debug_assert_eq!(a1, dst + 2);
-                        let rv = self.expr(rhs)?;
-                        if rv != a1 {
-                            self.emit(Instr::new(Op::Move, a1, rv, 0, 0), e.span);
-                        }
-                        self.emit(Instr::new(Op::Call, dst, 2, 0, idx as u32), e.span);
-                        // 收尾按运算种类：算术直接就是结果（同类型），比较要落到 bool。
-                        // `eq` 已经返回 bool；`cmp` 返回 -1/0/1，得再和 0 比一次。
-                        // 这一步不新增操作码 —— `Not` / `Lt` / `Le` / `Gt` / `Ge` 都在。
-                        match op {
-                            BinOp::Eq => {
-                                self.expr_tys.insert(dst, rua_analysis::Ty::Bool);
-                            }
-                            BinOp::Ne => {
-                                self.emit(Instr::new(Op::Not, dst, dst, 0, 0), e.span);
-                                self.expr_tys.insert(dst, rua_analysis::Ty::Bool);
-                            }
-                            BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge => {
-                                let zero = self.alloc()?;
-                                self.load_const(zero, Const::Int(0), e.span);
-                                let o = bin_op(*op);
-                                self.emit(Instr::three(o, dst, dst, zero), e.span);
-                                self.expr_tys.insert(dst, rua_analysis::Ty::Bool);
-                            }
-                            _ => {
-                                self.expr_tys.insert(dst, want);
-                            }
-                        }
-                    } else {
-                        // 两侧都"纯"（不读堆、不写任何槽）时可以直接引用操作数槽。
-                        // 只要有一侧有副作用就必须都走 `expr`：`x + (x = 1)` 这种
-                        // 写法里，直接引用会让左边的 `x` 读到右边执行之后的新值。
-                        let r = if pure_operand(rhs) {
-                            self.operand(rhs)?
-                        } else {
-                            self.expr(rhs)?
-                        };
-                        let o = bin_op(*op);
-                        self.emit(Instr::three(o, dst, l, r), e.span);
-                    }
-                }
-            },
+            ExprKind::Binary { .. } => return self.expr_binary(e, dst, mark),
 
             ExprKind::Assign { .. } => return self.expr_assign(e, dst, mark),
 
@@ -2791,47 +2846,7 @@ impl<'a> FnCompiler<'a> {
             // 零新指令 —— 断言和查询共用同一份实现，主循环一行不增（M3.6：
             // 主循环体积是性能项，为冷路径加分支已被两次实测否决）。
             // 代价是走一趟 `call_builtin`，比专用指令贵；`as`/`has` 都是冷路径。
-            ExprKind::Has {
-                expr: value,
-                trait_name,
-            } => {
-                let v = self.expr(value)?;
-                // 结果的静态类型 = 被断言值的静态类型（trait 不是类型，收窄不了）
-                let vt = self
-                    .expr_tys
-                    .get(&v)
-                    .cloned()
-                    .unwrap_or(rua_analysis::Ty::Dynamic);
-                // analysis 已经校验过这个名字存在，这里只取末段 —— 运行期
-                // `descriptor.traits` 存的就是末段。
-                let short = trait_name.rsplit("::").next().unwrap_or(trait_name);
-                let sid = self.consts.intern_str(short);
-
-                // 窗口是 `base`（返回值）/ `base+1`（值）/ `base+2`（trait 名）。
-                // 不假设 `expr(value)` 的返回槽紧邻 `dst` —— 结构体字面量会多占
-                // 临时槽，所以另开三个连续槽，结果再搬回 `dst`。
-                let base = self.alloc()?;
-                let a0 = self.alloc()?;
-                let a1 = self.alloc()?;
-                debug_assert_eq!(a0, base + 1, "`has` 的实参必须紧接返回值");
-                debug_assert_eq!(a1, base + 2, "`has` 的两个实参必须连续");
-                if v != a0 {
-                    self.emit(Instr::new(Op::Move, a0, v, 0, 0), e.span);
-                }
-                self.load_const(a1, Const::Str(sid), e.span);
-                self.emit(
-                    call_builtin(base, 2, rua_bytecode::Builtin::Implements),
-                    e.span,
-                );
-
-                // 失败跳、成功顺序走到收尾 —— 与 `as` 走同一个 `assert_tail`，
-                // 两者严格对等（ADR-027 决定三）。
-                let fail = self.jump(Op::JumpIfNot, base, e.span);
-                let msg = format!("`has` 断言失败：这个值没有实现 {}", trait_name);
-                self.assert_tail(v, dst, vec![fail], Vec::new(), &msg, e.span)?;
-
-                self.expr_tys.insert(dst, vt);
-            }
+            ExprKind::Has { .. } => return self.expr_has(e, dst, mark),
 
             // `e as T` —— 运行期类型断言（ADR-012）。
             //
