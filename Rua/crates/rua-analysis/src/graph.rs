@@ -978,7 +978,7 @@ impl Loader<'_> {
                 .collect();
 
             let mut ext = ExternalSymbols::default();
-            merge(globals, &mut ext);
+            ext.absorb_globals(globals);
             // 标准库 prelude：`Result` / `Ok` / `Err` 对所有模块可见。
             //
             // 走 `export_into` 而不是依赖某个模块 `use` 了它 —— 它们是语言级的
@@ -1200,48 +1200,6 @@ impl Tarjan {
             comp.sort_unstable();
             self.out.push(comp);
         }
-    }
-}
-
-fn merge(from: &ExternalSymbols, into: &mut ExternalSymbols) {
-    // globals 是宿主 prelude：不需要 `use` 就能见（宿主注册的语义）
-    into.prelude.extend(from.prelude.iter().cloned());
-    for (name, info) in &from.traits {
-        into.traits
-            .entry(name.clone())
-            .or_insert_with(|| info.clone());
-    }
-    for (name, span) in &from.structs {
-        into.structs.entry(name.clone()).or_insert(*span);
-    }
-    for (name, fields) in &from.fields {
-        into.fields
-            .entry(name.clone())
-            .or_insert_with(|| fields.clone());
-    }
-    for (name, sig) in &from.methods {
-        into.methods
-            .entry(name.clone())
-            .or_insert_with(|| sig.clone());
-    }
-    for (name, sig) in &from.fns {
-        into.fns.entry(name.clone()).or_insert_with(|| sig.clone());
-    }
-    // 宿主导出的句柄类型同样是"全局能力"：漏了这一句，`ExternalSymbols` 里
-    // 明明登记了 `File`，分析期却当它是未知名字。
-    into.handles.extend(from.handles.iter().cloned());
-    for (name, info) in &from.enums {
-        into.enums
-            .entry(name.clone())
-            .or_insert_with(|| info.clone());
-    }
-    // 内建类型的方法签名（`string.split`）也是全局能力，和宿主函数一样
-    // 不需要 `use` —— 漏了这一句，`"a,b".split(",")` 的返回类型是 `any`、
-    // 参数也不检查（ADR-037）。
-    for (key, sig) in &from.builtin_methods {
-        into.builtin_methods
-            .entry(key.clone())
-            .or_insert_with(|| sig.clone());
     }
 }
 

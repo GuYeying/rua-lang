@@ -567,6 +567,85 @@ pub struct ModuleExports {
 }
 
 impl ExternalSymbols {
+    /// 把宿主 `globals` 的能力表并入某个模块的外部表。
+    ///
+    /// 用**完整解构**而不是逐个 `into.x` 搬运：以后 `ExternalSymbols` 加字段，
+    /// 这里会编译失败（`pattern does not mention field`）。历史上漏搬过三次，
+    /// 症状完全一样 —— 编译能过、运行也对，但整个模块的外部表退回 `any`：
+    /// `resolve_use` 用 `join("::")` 去比点分隔的逻辑名、`resolve_fn` 没展开
+    /// 模块别名、`merge` 漏了 `builtin_methods`。
+    ///
+    /// 明确不搬的两类，解构里逐个写 `_` 而不是用 `..`：
+    /// - 模块图专属（`modules` / `private_modules` / `root` / `private` / `exports`），
+    ///   globals 上没有意义；
+    /// - 全程序状态（`assume_complete` / `impls` / `host_trait_refs`），
+    ///   由 `analyze_all` 之后统一核，不从 globals 分发。
+    pub fn absorb_globals(&mut self, from: &ExternalSymbols) {
+        let ExternalSymbols {
+            // 能力表：合并。已有的不覆盖 —— globals 是"补"，不是"盖"。
+            traits,
+            structs,
+            fns,
+            fields,
+            enums,
+            methods,
+            handles,
+            builtin_methods,
+            prelude,
+            // 模块图专属状态
+            modules: _,
+            private_modules: _,
+            root: _,
+            private: _,
+            exports: _,
+            // 全程序状态
+            assume_complete: _,
+            impls: _,
+            host_trait_refs: _,
+        } = from;
+
+        // `prelude` 是"不需要 `use` 就能见"的名字集合，按集合语义并进去
+        self.prelude.extend(prelude.iter().cloned());
+
+        for (name, info) in traits {
+            self.traits
+                .entry(name.clone())
+                .or_insert_with(|| info.clone());
+        }
+        for (name, span) in structs {
+            self.structs.entry(name.clone()).or_insert(*span);
+        }
+        for (name, list) in fields {
+            self.fields
+                .entry(name.clone())
+                .or_insert_with(|| list.clone());
+        }
+        for (name, sig) in methods {
+            self.methods
+                .entry(name.clone())
+                .or_insert_with(|| sig.clone());
+        }
+        for (name, sig) in fns {
+            self.fns.entry(name.clone()).or_insert_with(|| sig.clone());
+        }
+        // 宿主导出的句柄类型同样是"全局能力"：漏了这一句，`ExternalSymbols` 里
+        // 明明登记了 `File`，分析期却当它是未知名字。
+        self.handles.extend(handles.iter().cloned());
+        for (name, info) in enums {
+            self.enums
+                .entry(name.clone())
+                .or_insert_with(|| info.clone());
+        }
+        // 内建类型的方法签名（`string.split`）也是全局能力，和宿主函数一样
+        // 不需要 `use` —— 漏了这一句，`"a,b".split(",")` 的返回类型是 `any`、
+        // 参数也不检查（ADR-037）。
+        for (key, sig) in builtin_methods {
+            self.builtin_methods
+                .entry(key.clone())
+                .or_insert_with(|| sig.clone());
+        }
+    }
+
     /// 登记一个宿主模块名（`#[rua::module(name = "demo")]` 展开时调）。
     ///
     /// 它让脚本能 `use demo;` / `use demo::Codec;` —— 这些名字在脚本里没有源码，
