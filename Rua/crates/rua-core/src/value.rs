@@ -88,6 +88,17 @@ pub enum Kind {
     /// 都已写进 JIT / AOT 的机器码，动一个就换一次 ABI。这是**扩展**不是重排：
     /// `Value` 仍是 16 字节，`tag@0` / `payload@8` 不变。
     Host = 13,
+    /// 连续 `f64` 缓冲（`bytes`）。载荷和 `Host` 一样是宿主槽的 `GcRef`，
+    /// 区别在**语义**：对它的下标读写直接落到 `RefCell<Vec<f64>>`，不经过
+    /// 字段查找，也不把元素装箱成 `Value`。
+    ///
+    /// 为什么单独一个变体而不是复用 `Host`：`ArrayGet` / `ArraySet` 是热指令，
+    /// 每次都要 `downcast` 一次 `Any` 太贵。tag 分开之后，分派处一次比较就能
+    /// 走快路径。
+    ///
+    /// 编号 14 是 `Host` 之后的下一个空位。前面每个 tag 都进了 AOT 机器码，
+    /// 只能往后加，不能插队。
+    Bytes = 14,
 }
 
 impl Kind {
@@ -108,6 +119,7 @@ impl Kind {
             11 => Kind::Future,
             12 => Kind::Closure,
             13 => Kind::Host,
+            14 => Kind::Bytes,
             _ => return None,
         })
     }
@@ -123,6 +135,7 @@ impl Kind {
                 | Kind::Future
                 | Kind::Closure
                 | Kind::Host
+                | Kind::Bytes
         )
     }
 }
@@ -163,6 +176,9 @@ pub enum Value {
     /// 语义上和前面几个 heap 变体的差别：它们指向 `Vm` 内部 arena，这个指向
     /// `Vm::hosts` 里的宿主对象槽 —— 槽里是 `Rc<dyn Any>`，活多久由 GC 决定。
     Host(GcRef),
+    /// 连续 64 缓冲。载荷指向 Vm::host_slots 里一个
+    /// Rc<RefCell<Vec<f64>>>。
+    Bytes(GcRef),
 }
 
 impl Value {
@@ -190,6 +206,7 @@ impl Value {
             Value::Future(_) => Kind::Future,
             Value::Closure(_) => Kind::Closure,
             Value::Host(_) => Kind::Host,
+            Value::Bytes(_) => Kind::Bytes,
         }
     }
 
@@ -207,6 +224,7 @@ impl Value {
             | Value::Future(r)
             | Value::Closure(r) => Some(*r),
             Value::Host(r) => Some(*r),
+            Value::Bytes(r) => Some(*r),
             _ => None,
         }
     }

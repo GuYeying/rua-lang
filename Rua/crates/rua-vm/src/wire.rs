@@ -30,6 +30,10 @@ impl Vm {
             Value::Bool(b) => Wire::Bool(*b),
             Value::Int(i) => Wire::Int(*i),
             Value::Float(f) => Wire::Float(*f),
+            // 连续缓冲不进 `Wire`：跨线程之后宿主那份就断了，改在这里等于"丢"。
+            Value::Bytes(_) => {
+                return Err(cannot("bytes", "连续缓冲属于宿主，不能跨线程共享"));
+            }
             Value::Str(r) => {
                 let s = self
                     .strings

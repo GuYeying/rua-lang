@@ -7,6 +7,7 @@
 //! M2 的范围：主循环、调用约定、算术 / 比较 / 分支 / 数组 / 字符串 / `print`。
 //! 还没有的：GC（对象只增不减）、描述符与方法分派、错误栈回填、热重载。
 
+use std::cell::RefCell;
 use std::collections::{BinaryHeap, HashMap, VecDeque};
 use std::rc::Rc;
 use std::sync::Arc;
@@ -684,6 +685,24 @@ impl Vm {
         Value::Host(self.alloc_host(HostSlot { obj, name }).with_tag(self.tag()))
     }
 
+    /// 把一块连续 `f64` 交给脚本。
+    ///
+    /// 载荷和句柄一样是宿主槽里的 `Rc`，但 tag 是 `Bytes`：脚本的下标读写
+    /// 直接落到 `Vec<f64>`，**不装箱、不拷贝、不造 `Value` 数组**。
+    ///
+    /// 这是 `bytes` 存在的全部理由：一列 1000 个 `f64` 过边界，从"16 KB 的
+    /// tagged 拷贝"变成"递一个指针"，脚本里 `buf[i]` 也从数组元素取值变成
+    /// 一次 `downcast` + 一次 `f64` 读。
+    pub fn host_bytes(&mut self, buf: std::rc::Rc<RefCell<Vec<f64>>>) -> Value {
+        Value::Bytes(
+            self.alloc_host(HostSlot {
+                obj: buf,
+                name: "buffer",
+            })
+            .with_tag(self.tag()),
+        )
+    }
+
     /// 本 `Vm` 的身份标签（句柄里带的那 16 位）。
     fn tag(&self) -> u16 {
         (self.owner & 0xFFFF) as u16
@@ -698,7 +717,7 @@ impl Vm {
     where
         T: Sized,
     {
-        let Value::Host(r) = v else {
+        let (Value::Host(r) | Value::Bytes(r)) = v else {
             return None;
         };
         if r.tag() != self.tag() {
@@ -711,7 +730,7 @@ impl Vm {
     /// 句柄背后的宿主对象，按 `dyn Any` 取（做类型名 / 诊断输出用）。
     pub fn host_any(&self, v: &Value) -> Option<&dyn std::any::Any> {
         match v {
-            Value::Host(r) => self.host_slots.get(*r).map(|s| s.obj.as_ref()),
+            Value::Host(r) | Value::Bytes(r) => self.host_slots.get(*r).map(|s| s.obj.as_ref()),
             _ => None,
         }
     }
@@ -722,7 +741,7 @@ impl Vm {
     /// 只会让人以为对象就在手边。
     pub fn host_name(&self, v: &Value) -> Option<&'static str> {
         match v {
-            Value::Host(r) if r.tag() == self.tag() => {
+            Value::Host(r) | Value::Bytes(r) if r.tag() == self.tag() => {
                 self.host_slots.get(*r).map(|s| s.name)
             }
             _ => None,
@@ -734,7 +753,7 @@ impl Vm {
     /// 专供报错用：`from_handle` 要把"跨 VM"和"类型不对"分开说，否则用户看到的
     /// 是"需要 `Counter` 句柄，拿到 `Counter`"。
     pub fn host_foreign(&self, v: &Value) -> bool {
-        matches!(v, Value::Host(r) if r.tag() != self.tag())
+        matches!(v, Value::Host(r) | Value::Bytes(r) if r.tag() != self.tag())
     }
 
     /// 已执行的指令数（诊断 / 基准用）。
@@ -855,7 +874,7 @@ impl Vm {
                 // 宿主对象句柄：**叶子**，没有出边 —— 槽里是 `Rc<dyn Any>`，
                 // 里面没有 `Value` 可扫。标记它就够了；回收槽位时会 drop `Rc`，
                 // 那才是宿主对象真正被放掉的地方。
-                Value::Host(r) => {
+                Value::Host(r) | Value::Bytes(r) => {
                     if let Some(b) = m_host.get_mut(r.index() as usize) {
                         *b = true;
                     }
@@ -4363,6 +4382,11 @@ impl Vm {
             Value::Future(r) => {
                 format!("<{:?}#{}>", v.kind(), r.index())
             }
+            // 连续缓冲：显示长度就够，脚本不该靠打印看内容。
+            Value::Bytes(r) => match self.host_slots.get(*r) {
+                Some(_) => format!("<buffer#{}>", r.index()),
+                None => "<buffer?>".into(),
+            },
             // 闭包和普通函数值同一个写法：脚本层分不出这两者，也不该分得出。
             Value::Closure(r) => match self.closures.get(*r) {
                 Some(c) => format!("<fn#{}>", c.func),
@@ -4506,6 +4530,29 @@ impl Vm {
         let container = self.stack[b].clone();
         let idx = self.stack[c].clone();
         match container {
+            // 连续缓冲：直接下标，不装箱成 `Value`。这是 `bytes` 存在的全部理由 ——
+            // 一列 1000 个 f64 从"16 字节 tagged 拷贝"变成"8 字节直读"。
+            Value::Bytes(r) => {
+                let Value::Int(i) = idx else {
+                    return Err(self.err(f, ip, ErrorKind::TypeMismatch, "缓冲下标必须是 int"));
+                };
+                let Some(slot) = self.host_slots.get(r) else {
+                    return Err(self.err(f, ip, ErrorKind::HostError, "buffer 引用已失效"));
+                };
+                let Some(buf) = slot.obj.downcast_ref::<RefCell<Vec<f64>>>() else {
+                    return Err(self.err(f, ip, ErrorKind::HostError, "buffer 载荷类型不对"));
+                };
+                let buf = buf.borrow();
+                if i < 0 || i as usize >= buf.len() {
+                    return Err(self.err(
+                        f,
+                        ip,
+                        ErrorKind::IndexOutOfBounds,
+                        format!("下标 {i} 越界（长度 {}）", buf.len()),
+                    ));
+                }
+                self.stack[a] = Value::Float(buf[i as usize]);
+            }
             Value::Array(r) => {
                 let Value::Int(i) = idx else {
                     return Err(self.err(f, ip, ErrorKind::TypeMismatch, "数组下标必须是 int"));
@@ -4552,6 +4599,39 @@ impl Vm {
         let idx = self.stack[b].clone();
         let v = self.stack[c].clone();
         match container {
+            // 连续缓冲写入：`f64` 直接落进 `Vec<f64>`，不产生 `Value`。
+            Value::Bytes(r) => {
+                let Value::Int(i) = idx else {
+                    return Err(self.err(f, ip, ErrorKind::TypeMismatch, "缓冲下标必须是 int"));
+                };
+                let Some(slot) = self.host_slots.get(r) else {
+                    return Err(self.err(f, ip, ErrorKind::HostError, "buffer 引用已失效"));
+                };
+                let Some(buf) = slot.obj.downcast_ref::<RefCell<Vec<f64>>>() else {
+                    return Err(self.err(f, ip, ErrorKind::HostError, "buffer 载荷类型不对"));
+                };
+                let mut buf = buf.borrow_mut();
+                if i < 0 || i as usize >= buf.len() {
+                    return Err(self.err(
+                        f,
+                        ip,
+                        ErrorKind::IndexOutOfBounds,
+                        format!("下标 {i} 越界（长度 {}）", buf.len()),
+                    ));
+                }
+                buf[i as usize] = match v {
+                    Value::Float(x) => x,
+                    Value::Int(x) => x as f64,
+                    _ => {
+                        return Err(self.err(
+                            f,
+                            ip,
+                            ErrorKind::TypeMismatch,
+                            "buffer 只能存 float",
+                        ));
+                    }
+                };
+            }
             Value::Array(r) => {
                 let Value::Int(i) = idx else {
                     return Err(self.err(f, ip, ErrorKind::TypeMismatch, "数组下标必须是 int"));

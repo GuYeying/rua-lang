@@ -352,6 +352,8 @@ fn ty_of_kind(k: rua_core::Kind) -> Option<rua_analysis::Ty> {
         // `Host` 也是：静态类型是 `#[rua::handle]` 的那个脚本名，而这里只拿到
         // "是个句柄"，具体是哪个宿主类型要回查 `ExternalSymbols`。
         Kind::Host => return None,
+        // `Bytes` 同理：脚本侧的静态类型是宿主给的 `buffer`，这里只知道"是块缓冲"。
+        Kind::Bytes => return None,
     })
 }
 
