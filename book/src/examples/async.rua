@@ -1,0 +1,27 @@
+async fn step(n: int) -> int {
+    return n + 1;
+}
+
+async fn boom() -> int {
+    let a: int = 1 / 0;
+    return a;
+}
+
+async fn chain(n: int) -> int {
+    let a = await step(n);
+    let b = await step(a);
+    return b;
+}
+
+async fn main() -> int {
+    let h = step(1);
+    print(await h);
+    print(await h);
+
+    print(await chain(10));
+
+    let unused = boom();
+    print("惰性");
+
+    0
+}

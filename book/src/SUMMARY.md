@@ -22,6 +22,7 @@
 - [模式匹配](./pattern_matching.md)
 - [错误处理](./errors.md)
 - [模块](./modules.md)
+- [协程：async 与 await](./async.md)
 
 # 类型
 
