@@ -1,0 +1,20 @@
+enum Shape {
+    Circle(float),
+    Rect { w: float, h: float },
+    Empty,
+}
+
+fn area(s: Shape) -> float {
+    return match s {
+        Shape::Circle(r) => 3.14159 * r * r,
+        Shape::Rect { w, h } => w * h,
+        Shape::Empty => 0.0,
+    };
+}
+
+fn main() -> int {
+    print(area(Shape::Circle(1.0)));
+    print(area(Shape::Rect { w: 2.0, h: 3.0 }));
+    print(area(Shape::Empty));
+    0
+}

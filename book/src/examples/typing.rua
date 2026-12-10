@@ -1,0 +1,24 @@
+fn add(a: int, b: int) -> int {
+    return a + b;
+}
+
+fn take_int(n: int) -> int {
+    return n * 10;
+}
+
+fn main() -> int {
+    print(add(1, 2));
+
+    let x = 1;
+    print(x);
+    x = "放宽了";
+    print(x);
+
+    let v: any = 3;
+    print(take_int(v as int));
+
+    let xs: array<int> = [];
+    print(xs);
+
+    0
+}

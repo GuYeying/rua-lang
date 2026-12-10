@@ -1,0 +1,21 @@
+mod util {
+    pub fn twice(x: int) -> int {
+        return x * 2;
+    }
+
+    pub fn clamp01(x: int) -> int {
+        if x < 0 {
+            return 0;
+        }
+        if x > 1 {
+            return 1;
+        }
+        return x;
+    }
+}
+
+fn main() -> int {
+    print(util::twice(3));
+    print(util::clamp01(5));
+    0
+}

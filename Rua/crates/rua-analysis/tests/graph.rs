@@ -539,3 +539,46 @@ fn no_check_keeps_syntax_errors() {
         diag_text(&g)
     );
 }
+/// 回归（别名 × 多模块）：使用点会先 `qualify`（`Id` → `main::Id`），
+/// 而别名表按**裸名**登记。少了末段回退，这里会误报"期望 int，实际 Id"——
+/// 单文件路径的逻辑名是空串，恰好查得到，所以只测 `analyze_source` 发现不了。
+#[test]
+fn type_alias_expands_under_a_qualified_module_name() {
+    let src = r#"
+type Id = int;
+type Row = array<int>;
+
+fn show(x: Id) -> Id {
+    return x;
+}
+
+fn first(r: Row) -> int {
+    return r[0];
+}
+
+fn main() -> int {
+    return show(7);
+}
+"#;
+    let g = load_module_graph("main", &loader(&[("main", src)]));
+    assert_eq!(g.modules[0].logical, "main");
+    assert!(!g.has_errors(), "{:?}", g.modules[0].diagnostics);
+}
+
+/// 末段回退**不能**顺手放行拼错的名字：查不到就是查不到。
+#[test]
+fn alias_fallback_does_not_swallow_misspelled_types() {
+    let src = r#"
+type Id = int;
+
+fn show(x: Idd) -> int {
+    return 1;
+}
+
+fn main() -> int {
+    return 0;
+}
+"#;
+    let g = load_module_graph("main", &loader(&[("main", src)]));
+    assert!(g.has_errors(), "拼错的类型名不能被别名回退放行");
+}

@@ -1,0 +1,13 @@
+fn main() -> int {
+    let s = "Rua";
+    print(s.len());
+    print("汉字".len());
+    print(s + "!");
+    print(s.to_upper());
+    print("a,b,c".split(","));
+    print("  3 ".trim());
+    print("12".parse_int());
+    print("abc".parse_int());
+    print(42.to_string());
+    0
+}

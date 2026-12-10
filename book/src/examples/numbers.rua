@@ -1,0 +1,17 @@
+fn main() {
+    let i = 42;
+    let f = 3.14;
+
+    print(i + 1);
+    print(i / 5);
+    print(i % 5);
+    print(i + 1.5);
+
+    print((-7).abs());
+    print((-7).clamp(0, 5));
+    print((2.7).floor());
+    print((2.7).round());
+    print((9.0).sqrt());
+    print((2.7).to_int());
+    print((42).to_string());
+}

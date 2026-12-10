@@ -1,0 +1,22 @@
+trait Area {
+    fn area(self) -> float
+}
+
+struct Circle { r: float }
+
+impl Area for Circle {
+    fn area(self) -> float {
+        return 3.14159 * self.r * self.r;
+    }
+}
+
+fn main() -> int {
+    let v: any = 3;
+    print(v as int);
+
+    let c: any = Circle { r: 2.0 };
+    let sure = c has Area;
+    print(sure.area());
+
+    0
+}

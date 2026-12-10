@@ -1,0 +1,13 @@
+fn main() -> int {
+    let xs = [3, 1, 2];
+    print(xs.len());
+    print(xs.map(|x: int| -> int { x * 2 }));
+    print(xs.filter(|x: int| -> bool { x > 1 }));
+    print(xs.reduce(0, |acc: int, x: int| -> int { acc + x }));
+    xs.sort();
+    print(xs);
+    xs.push(4);
+    print(xs);
+    print(xs[0]);
+    0
+}

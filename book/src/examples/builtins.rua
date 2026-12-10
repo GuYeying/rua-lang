@@ -1,0 +1,20 @@
+struct Point { x: int, y: int }
+
+fn main() -> int {
+    print(to_string(42));
+    print(to_string(1.5));
+    print(to_string(true));
+    print(to_string([1, 2]));
+
+    let p = Point { x: 1, y: 2 };
+    let t = reflect::type_of(p);
+    print(reflect::name(t));
+    print(reflect::fields(t));
+    print(reflect::get(p, "x"));
+    print(reflect::get(p, "zz"));
+
+    print(to_int(3.9));
+    print(to_float(3));
+
+    0
+}

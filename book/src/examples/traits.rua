@@ -1,0 +1,31 @@
+trait Area {
+    fn area(self) -> float
+}
+
+struct Circle { r: float }
+struct Square { side: float }
+
+impl Area for Circle {
+    fn area(self) -> float {
+        return 3.14159 * self.r * self.r;
+    }
+}
+
+impl Area for Square {
+    fn area(self) -> float {
+        return self.side * self.side;
+    }
+}
+
+fn main() -> int {
+    let c = Circle { r: 2.0 };
+    print(c.area());
+
+    let s = Square { side: 3.0 };
+    print(s.area());
+
+    let checked = c has Area;
+    print(checked.area());
+
+    0
+}

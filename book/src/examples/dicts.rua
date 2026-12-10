@@ -1,0 +1,14 @@
+fn main() -> int {
+    let d = #{"a": 1, "b": 2};
+    print(d);
+    print(d.len());
+    print(d["a"]);
+    d["c"] = 3;
+    print(d);
+    print(d.keys());
+    print(d.values());
+    print(d.has("a"));
+    print(d.get("zz", 0));
+    print(d["zz"]);
+    0
+}

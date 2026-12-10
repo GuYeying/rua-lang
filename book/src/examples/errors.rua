@@ -1,0 +1,22 @@
+use std::result;
+
+fn parse(s: string) -> Result<int, string> {
+    if s == "12" {
+        return Ok(12);
+    }
+    return Err("不是数字");
+}
+
+fn main() -> int {
+    match parse("12") {
+        Ok(n) => print("ok " + n.to_string()),
+        Err(e) => print("err " + e),
+        _ => print("其它"),
+    }
+    match parse("x") {
+        Ok(n) => print("ok " + n.to_string()),
+        Err(e) => print("err " + e),
+        _ => print("其它"),
+    }
+    0
+}

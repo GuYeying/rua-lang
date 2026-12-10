@@ -1,0 +1,25 @@
+fn square(x: int) -> int {
+    return x * x;
+}
+
+fn fact(n: int) -> int {
+    if n <= 1 {
+        return 1;
+    }
+    return n * fact(n - 1);
+}
+
+fn apply(f: function(int) -> int, x: int) -> int {
+    return f(x);
+}
+
+fn main() -> int {
+    print(square(5));
+    print(fact(5));
+    print(apply(square, 6));
+
+    let g = square;
+    print(g(7));
+
+    0
+}

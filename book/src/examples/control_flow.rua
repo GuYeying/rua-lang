@@ -1,0 +1,38 @@
+fn main() -> int {
+    let n = 5;
+
+    if n > 0 {
+        print("正");
+    } else if n < 0 {
+        print("负");
+    } else {
+        print("零");
+    }
+
+    let s = if n > 0 { "正" } else { "负" };
+    print(s);
+
+    let i = 0;
+    while i < 3 {
+        i += 1;
+    }
+    print(i);
+
+    for k in 0..3 {
+        print(k);
+    }
+
+    for x in [10, 20] {
+        print(x);
+    }
+
+    loop {
+        if i == 0 {
+            break;
+        }
+        i -= 1;
+    }
+    print(i);
+
+    0
+}

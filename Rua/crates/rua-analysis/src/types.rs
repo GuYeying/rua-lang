@@ -427,7 +427,17 @@ impl TyRef {
         }
         // `dyn X` 不是别名位置：它要的是"实现了 X"这个约束，不是 X 本身。
         if !r.is_dyn {
-            if let Some(info) = aliases.get(&r.name) {
+            // 使用点会先 `qualify`（`Id` → `main::Id`），而别名表按**裸名**登记
+            // （收集期还没有限定名）。所以先按原名查，查不到再剥一层模块前缀按
+            // 末段查 —— 少了这一步，`type Id = int; fn f(x: Id)` 在多模块路径下
+            // 会报"期望 int，实际 Id"，而单文件路径（module 为空串）却正常。
+            // 末段回退与 `same_named` 的比对约定同源：跨模块同名别名 v1 接受，
+            // 真正可靠的比较要等 `TypeId`。
+            let short = r.name.rsplit_once("::").map(|(_, s)| s);
+            if let Some(info) = aliases
+                .get(&r.name)
+                .or_else(|| short.and_then(|s| aliases.get(s)))
+            {
                 let mut t = Self::resolve_depth(&info.ty, aliases, depth + 1);
                 // `type X = int;` 之后写 `X?` 仍是可空 —— 可空位挂在**使用处**，
                 // 不随别名走，否则 `type X = int?;` 会让所有 X 都变可空。

@@ -1,0 +1,14 @@
+use std::math;
+use std::time;
+
+fn main() -> int {
+    print(math::abs(-7));
+    print(math::max(1, 2));
+    print(math::min(1, 2));
+
+    let n = 12;
+    print(n.clamp(0, 5));
+    print(time::now_ms() > 0);
+
+    0
+}

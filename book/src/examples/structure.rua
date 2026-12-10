@@ -1,0 +1,23 @@
+fn main() -> int {
+    let a = 1;
+    let b = 2;
+
+    let c = if a < b { a } else { b };
+    print(c);
+
+    print(square(4));
+    print(early(5));
+
+    0
+}
+
+fn square(x: int) -> int {
+    return x * x;
+}
+
+fn early(n: int) -> int {
+    if n > 3 {
+        return 99;
+    }
+    return n;
+}

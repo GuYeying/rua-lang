@@ -1,0 +1,23 @@
+struct Point {
+    x: int,
+    y: int,
+}
+
+impl Point {
+    fn len2(self) -> int {
+        return self.x * self.x + self.y * self.y;
+    }
+}
+
+fn main() -> int {
+    let p = Point { x: 3, y: 4 };
+    print(p.len2());
+    print(p.x);
+
+    p.x = 10;
+    print(p.len2());
+    print(p);
+    print(p == Point { x: 10, y: 4 });
+
+    0
+}

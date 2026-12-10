@@ -1,0 +1,29 @@
+enum Msg {
+    Quit,
+    Move(int, int),
+    Say(string),
+}
+
+fn handle(m: Msg) -> int {
+    return match m {
+        Msg::Quit => 0,
+        Msg::Move(x, y) => x + y,
+        Msg::Say(s) => s.len(),
+    };
+}
+
+fn main() -> int {
+    print(handle(Msg::Quit));
+    print(handle(Msg::Move(3, 4)));
+    print(handle(Msg::Say("hey")));
+
+    let n = 7;
+    match n {
+        0 => print("零"),
+        1 | 2 => print("小"),
+        x if x > 5 => print("大"),
+        _ => print("其它"),
+    }
+
+    0
+}

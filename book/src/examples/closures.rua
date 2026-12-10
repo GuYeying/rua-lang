@@ -1,0 +1,16 @@
+fn main() -> int {
+    let double = |x: int| -> int { x * 2 };
+    print(double(3));
+
+    let base = 10;
+    let add_base = |x: int| -> int { x + base };
+    print(add_base(5));
+
+    let xs = [1, 2, 3];
+    print(xs.map(|x: int| -> int { x + base }));
+
+    let sum = xs.reduce(0, |acc: int, x: int| -> int { acc + x });
+    print(sum);
+
+    0
+}

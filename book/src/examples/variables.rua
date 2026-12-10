@@ -1,0 +1,28 @@
+fn main() {
+    // 没有 `mut`：let 声明的变量本来就能改
+    let a = 1;
+    a = 10;
+    a += 1;
+    print(a);
+
+    // 显式标注
+    let b: int = 2;
+    print(b);
+
+    // 遮蔽：新变量，不是改旧变量
+    let x = 1;
+    print(x);
+    let x = "现在它是字符串了";
+    print(x);
+
+    // 推导是暂定：换个类型赋进去，变量就放宽
+    let y = "y";
+    y = 1;
+    print(y);
+
+    // 字面量自带形状
+    let arr = [1, 2];
+    let d = #{ "k": 1 };
+    print(arr);
+    print(d);
+}

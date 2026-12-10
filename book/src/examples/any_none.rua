@@ -1,0 +1,28 @@
+fn find(xs: array<int>, k: int) -> int? {
+    for x in xs {
+        if x == k {
+            return x;
+        }
+    }
+    return None;
+}
+
+fn main() -> int {
+    let a: int? = None;
+    print(a);
+    print(a == None);
+
+    let b: int? = 3;
+    print(b);
+
+    print(find([1, 2, 3], 2));
+    print(find([1, 2, 3], 9));
+
+    let d = #{"k": 1};
+    print(d["zz"]);
+
+    let v: any = 3;
+    print(v);
+
+    0
+}
