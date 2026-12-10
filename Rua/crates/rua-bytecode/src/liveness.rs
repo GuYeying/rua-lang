@@ -278,7 +278,7 @@ mod tests {
         for op in [Op::ArraySet, Op::DictSet, Op::InitField, Op::ArrayPush] {
             let i = Instr::new(op, 1, 2, 3, 0);
             let (_, writes) = access(&i);
-            assert!(writes.is_empty(), "{op:?} 不该报告写");
+            assert!(writes.is_empty(), "{op:?} should not report a write");
         }
     }
 
@@ -298,13 +298,13 @@ mod tests {
         ]);
         let live = live_in(&c, 8);
         let at_await = &live[2];
-        assert!(at_await[3], "被 await 的东西必须活着");
-        assert!(at_await[0], "await 之后还要用的局部变量必须活着");
+        assert!(at_await[3], "the awaited value must stay live");
+        assert!(at_await[0], "locals still used after the await must stay live");
         assert!(
             !at_await[2],
-            "结果槽不用存：醒来重跑这条 `Await` 自己会写它"
+            "the result slot needs no save: re-running this `Await` after wake writes it"
         );
-        assert!(!at_await[1], "await 之后就没人用的局部变量不该活着");
+        assert!(!at_await[1], "a local nobody uses after the await should not stay live");
     }
 
     #[test]
@@ -323,7 +323,7 @@ mod tests {
         ]);
         let live = live_in(&c, 4);
         // Move 之后：r1 要一路活到 ip4 的 return；r0 已经没人读了
-        assert!(live[2][1], "r1 要活到跳转之后");
-        assert!(!live[2][0], "r0 在 Move 之后没人读");
+        assert!(live[2][1], "r1 must live past the jump");
+        assert!(!live[2][0], "r0 is not read after the Move");
     }
 }

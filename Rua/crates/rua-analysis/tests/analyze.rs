@@ -68,7 +68,7 @@ fn design_doc_example_has_no_diagnostics() {
     for d in &p.diagnostics {
         eprintln!("{} @{}:{}", d.message, d.span.line, d.span.col);
     }
-    assert!(p.is_clean(), "示例不应有诊断：{:?}", errors(EXAMPLE));
+    assert!(p.is_clean(), "the example should have no diagnostics: {:?}", errors(EXAMPLE));
 }
 
 #[test]
@@ -96,14 +96,14 @@ fn symbols_are_collected() {
 fn duplicate_function_is_reported() {
     let e = errors("fn f() {}\nfn f() {}\n");
     assert_eq!(e.len(), 1, "{e:?}");
-    assert!(e[0].contains("重复定义"));
+    assert!(e[0].contains("defined twice"));
 }
 
 #[test]
 fn duplicate_field_is_reported() {
     let e = errors("struct S {\n a: int,\n a: int,\n}\n");
     assert_eq!(e.len(), 1, "{e:?}");
-    assert!(e[0].contains("字段 `a` 重复定义"));
+    assert!(e[0].contains("redefines field `a`"));
 }
 
 #[test]
@@ -114,7 +114,7 @@ fn missing_trait_method_is_reported() {
          impl Shape for C {\n fn area(self) -> float { return 0.0 }\n}\n",
     );
     assert_eq!(e.len(), 1, "{e:?}");
-    assert!(e[0].contains("缺少方法 `scale`"), "{e:?}");
+    assert!(e[0].contains("missing method `scale`"), "{e:?}");
 }
 
 #[test]
@@ -125,7 +125,7 @@ fn extra_method_is_reported() {
          impl Shape for C {\n fn area(self) -> float { return 0.0 }\n fn nope() { }\n}\n",
     );
     assert_eq!(e.len(), 1, "{e:?}");
-    assert!(e[0].contains("没有声明方法 `nope`"), "{e:?}");
+    assert!(e[0].contains("declares no method `nope`"), "{e:?}");
 }
 
 #[test]
@@ -136,7 +136,7 @@ fn arity_mismatch_is_reported() {
          impl Shape for C {\n fn scale() { }\n}\n",
     );
     assert_eq!(e.len(), 1, "{e:?}");
-    assert!(e[0].contains("参数个数不符"), "{e:?}");
+    assert!(e[0].contains("wrong parameter count"), "{e:?}");
 }
 
 #[test]
@@ -147,21 +147,21 @@ fn duplicate_impl_is_reported() {
          impl T for S { fn f() {} }\n",
     );
     assert_eq!(e.len(), 1, "{e:?}");
-    assert!(e[0].contains("重复定义"), "{e:?}");
+    assert!(e[0].contains("defined twice"), "{e:?}");
 }
 
 #[test]
 fn unknown_trait_is_reported() {
     let e = errors("struct S { a: int }\nimpl Nope for S { }\n");
     assert_eq!(e.len(), 1, "{e:?}");
-    assert!(e[0].contains("trait `Nope` 未定义"), "{e:?}");
+    assert!(e[0].contains("trait `Nope` is undefined"), "{e:?}");
 }
 
 #[test]
 fn unknown_target_type_is_reported() {
     let e = errors("trait T { fn f() }\nimpl T for Missing { fn f() {} }\n");
     assert!(
-        e.iter().any(|m| m.contains("目标类型 `Missing` 未定义")),
+        e.iter().any(|m| m.contains("target type `Missing` is undefined")),
         "{e:?}"
     );
 }
@@ -175,7 +175,7 @@ fn imported_trait_is_not_checked() {
          struct Player { hp: int }\n\
          impl Damageable for Player {\n fn whatever_we_like() { }\n}\n",
     );
-    assert!(e.is_empty(), "外部 trait 应放行，实际报了：{e:?}");
+    assert!(e.is_empty(), "an external trait should pass, but it reported: {e:?}");
 }
 
 #[test]
@@ -195,14 +195,14 @@ fn builtin_traits_are_known() {
 fn display_impl_must_have_fmt() {
     let e = errors("struct C { r: float }\nimpl Display for C { }\n");
     assert_eq!(e.len(), 1, "{e:?}");
-    assert!(e[0].contains("缺少方法 `fmt`"), "{e:?}");
+    assert!(e[0].contains("missing method `fmt`"), "{e:?}");
 }
 
 #[test]
 fn duplicate_param_is_reported() {
     let e = errors("fn f(a: int, a: int) {}\n");
     assert_eq!(e.len(), 1, "{e:?}");
-    assert!(e[0].contains("参数 `a` 重复"));
+    assert!(e[0].contains("duplicate parameter `a`"));
 }
 
 // ---------------------------------------------------------------- 隐式返回（Rust 式）
@@ -227,14 +227,14 @@ fn classify(n: int) -> string {
 fn missing_return_is_reported() {
     let e = errors("fn f() -> int {\n    let a = 1;\n}\n");
     assert_eq!(e.len(), 1, "{e:?}");
-    assert!(e[0].contains("缺少返回值"), "{e:?}");
+    assert!(e[0].contains("missing a return value"), "{e:?}");
 }
 
 #[test]
 fn empty_body_with_return_type_is_reported() {
     let e = errors("fn f() -> int { }\n");
     assert_eq!(e.len(), 1, "{e:?}");
-    assert!(e[0].contains("函数体是空的"), "{e:?}");
+    assert!(e[0].contains("body is empty"), "{e:?}");
 }
 
 #[test]
@@ -262,7 +262,7 @@ impl T for S {
 }
 ";
     let e = errors(src);
-    assert!(e.iter().any(|m| m.contains("缺少返回值")), "{e:?}");
+    assert!(e.iter().any(|m| m.contains("missing a return value")), "{e:?}");
 }
 
 // ---------------------------------------------------------------- 外部声明
@@ -273,12 +273,12 @@ fn imported_trait_without_declaration_is_only_a_warning() {
                struct P { hp: int }\n\
                impl Damageable for P { fn take() { } }\n";
     let p = analyze_source(src);
-    assert!(p.is_clean(), "未加载模块时不应报错：{:?}", p.diagnostics);
+    assert!(p.is_clean(), "an unloaded module should not report: {:?}", p.diagnostics);
     assert!(
         p.diagnostics
             .iter()
             .any(|d| d.severity == rua_syntax::Severity::Warning),
-        "应给一条 warning 说明跳过了检查：{:?}",
+        "there should be a warning saying the check was skipped: {:?}",
         p.diagnostics
     );
 }
@@ -293,11 +293,11 @@ fn declared_trait_so_methods_get_checked() {
                struct P { hp: int }\n\
                impl Damageable for P { fn take(self) { } }\n";
     let p = rua_analysis::analyze_source_with(bad, &ext);
-    assert!(p.has_errors(), "有声明时就必须查：{:?}", p.diagnostics);
+    assert!(p.has_errors(), "with declarations present it must check: {:?}", p.diagnostics);
     assert!(
         p.diagnostics
             .iter()
-            .any(|d| d.message.contains("参数个数不符"))
+            .any(|d| d.message.contains("wrong parameter count"))
     );
 
     // 实现对了 → 干净
@@ -317,7 +317,7 @@ fn complete_externals_turn_missing_trait_into_error() {
                struct P { a: int }\n\
                impl Missing for P { }\n";
     let p = rua_analysis::analyze_source_with(src, &ext);
-    assert!(p.has_errors(), "外部表完备时，查不到就是真不存在");
+    assert!(p.has_errors(), "with a complete external table, not finding it means it does not exist");
 }
 
 #[test]
@@ -337,7 +337,7 @@ fn a_declared_struct_counts_as_known_type() {
 fn duplicate_struct_is_reported() {
     let e = errors("struct S { a: int }\nstruct S { b: int }\n");
     assert_eq!(e.len(), 1, "{e:?}");
-    assert!(e[0].contains("重复定义"), "{e:?}");
+    assert!(e[0].contains("defined twice"), "{e:?}");
 }
 
 #[test]
@@ -351,7 +351,7 @@ fn type_namespace_is_shared() {
     ] {
         let e = errors(src);
         assert_eq!(e.len(), 1, "{src}\n{e:?}");
-        assert!(e[0].contains("重复定义"), "{src}\n{e:?}");
+        assert!(e[0].contains("defined twice"), "{src}\n{e:?}");
     }
 }
 
@@ -368,12 +368,12 @@ fn duplicate_method_in_one_impl_is_reported() {
         "struct V { x: int }\nimpl V {\n fn a(self) -> int { 1 }\n fn a(self) -> int { 2 }\n}\n",
     );
     assert_eq!(e.len(), 1, "{e:?}");
-    assert!(e[0].contains("重复实现"), "{e:?}");
+    assert!(e[0].contains("implemented twice"), "{e:?}");
 }
 
 #[test]
 fn duplicate_trait_impl_reports_once() {
-    // 现在在 `collect_impl` 里拦：用末段名比较，报"重复定义"，
+    // 现在在 `collect_impl` 里拦：用末段名比较，报"defined twice"，
     // 第二个 impl 不进表，所以只剩一条。
     let e = errors(
         "trait T {\n fn f(self) -> int\n}\nstruct V { x: int }\n\
@@ -381,7 +381,7 @@ fn duplicate_trait_impl_reports_once() {
          impl T for V {\n fn f(self) -> int { 2 }\n}\n",
     );
     assert_eq!(e.len(), 1, "{e:?}");
-    assert!(e[0].contains("重复定义"), "{e:?}");
+    assert!(e[0].contains("defined twice"), "{e:?}");
 }
 
 // ------------------------------------------------- 容器的内建方法
@@ -391,21 +391,21 @@ fn push_checks_element_type() {
     // `array<int>` 里塞 string：以前一声不响，现在按元素类型查
     let e = errors("fn main() {\n    let a: array<int> = [1];\n    a.push(\"x\");\n}\n");
     assert_eq!(e.len(), 1, "{e:?}");
-    assert!(e[0].contains("参数类型不匹配"), "{e:?}");
+    assert!(e[0].contains("type mismatch"), "{e:?}");
 }
 
 #[test]
 fn container_method_name_is_checked() {
     let e = errors("fn main() {\n    let a: array<int> = [1];\n    a.foo();\n}\n");
     assert_eq!(e.len(), 1, "{e:?}");
-    assert!(e[0].contains("没有方法"), "{e:?}");
+    assert!(e[0].contains("has no method"), "{e:?}");
 }
 
 #[test]
 fn container_method_arity_is_checked() {
     let e = errors("fn main() {\n    let a: array<int> = [1];\n    a.push();\n}\n");
     assert_eq!(e.len(), 1, "{e:?}");
-    assert!(e[0].contains("需要 1 个参数"), "{e:?}");
+    assert!(e[0].contains("takes 1 argument(s)"), "{e:?}");
 }
 
 #[test]
@@ -413,7 +413,7 @@ fn dict_has_checks_key_type() {
     let e =
         errors("fn main() {\n    let d: dict<string, int> = #{ \"k\": 1 };\n    d.has(1);\n}\n");
     assert_eq!(e.len(), 1, "{e:?}");
-    assert!(e[0].contains("期望 string"), "{e:?}");
+    assert!(e[0].contains("expected string"), "{e:?}");
 }
 
 #[test]
@@ -423,5 +423,5 @@ fn for_bind_takes_element_type() {
         "fn main() {\n    let a: array<int> = [1];\n    for v in a {\n        let s: string = v;\n    }\n}\n",
     );
     assert_eq!(e.len(), 1, "{e:?}");
-    assert!(e[0].contains("期望 string"), "{e:?}");
+    assert!(e[0].contains("expected string"), "{e:?}");
 }

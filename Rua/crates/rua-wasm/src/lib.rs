@@ -106,7 +106,7 @@ pub extern "C" fn rua_run(len: usize) -> i32 {
     match run(&src) {
         Ok(code) => code,
         Err(msg) => {
-            push_out(&format!("错误：{msg}"));
+            push_out(&format!("error: {msg}"));
             2
         }
     }
@@ -129,7 +129,7 @@ pub extern "C" fn rua_run_image(len: usize) -> i32 {
     match run_image(&bytes) {
         Ok(code) => code,
         Err(msg) => {
-            push_out(&format!("错误：{msg}"));
+            push_out(&format!("error: {msg}"));
             2
         }
     }

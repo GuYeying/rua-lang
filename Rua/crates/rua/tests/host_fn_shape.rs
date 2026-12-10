@@ -49,8 +49,8 @@ fn main() -> None {
 #[test]
 fn host_ret_type_string_parses_into_a_function_shape() {
     let d = diagnostics(OK);
-    assert!(d.is_empty(), "宿主的 `function(...)` 串没解析对：{d:?}");
-    assert!(compiles(OK), "调用点过不了发码");
+    assert!(d.is_empty(), "the host `function(...)` string did not parse: {d:?}");
+    assert!(compiles(OK), "the call site does not pass codegen");
 }
 
 #[test]
@@ -63,7 +63,7 @@ fn main() -> None {
 }
 "#,
     );
-    assert!(!d.is_empty(), "实参类型不对应该报：{d:?}");
+    assert!(!d.is_empty(), "a wrong argument type should be reported: {d:?}");
 
     let d = diagnostics(
         r#"
@@ -73,7 +73,7 @@ fn main() -> None {
 }
 "#,
     );
-    assert!(!d.is_empty(), "多一个实参应该报：{d:?}");
+    assert!(!d.is_empty(), "an extra argument should be reported: {d:?}");
 
     let d = diagnostics(
         r#"
@@ -83,7 +83,7 @@ fn main() -> None {
 }
 "#,
     );
-    assert!(!d.is_empty(), "返回类型是 int 不是 string：{d:?}");
+    assert!(!d.is_empty(), "the return type is int, not string: {d:?}");
 }
 
 #[test]
@@ -98,5 +98,5 @@ fn main() -> None {
 }
 "#,
     );
-    assert!(d.is_empty(), "带形状的应该能赋给不带的：{d:?}");
+    assert!(d.is_empty(), "a shaped value should be assignable to an unshaped one: {d:?}");
 }

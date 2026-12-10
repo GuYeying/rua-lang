@@ -147,13 +147,13 @@ mod tests {
     #[test]
     fn render_points_at_the_line() {
         let src = "fn f() {\n    let x = \n}\n";
-        let d = Diagnostic::error("期望表达式", Span::new(19, 20, 2, 13))
-            .with_note("let 必须带初始值");
+        let d = Diagnostic::error("expected an expression", Span::new(19, 20, 2, 13))
+            .with_note("`let` requires an initial value");
         let text = render(&d, src, "a.rua");
-        assert!(text.starts_with("a.rua:2:13: error: 期望表达式"), "{text}");
+        assert!(text.starts_with("a.rua:2:13: error: expected an expression"), "{text}");
         assert!(text.contains("    let x = "), "{text}");
         assert!(text.contains("^"), "{text}");
-        assert!(text.contains("= let 必须带初始值"), "{text}");
+        assert!(text.contains("= `let` requires an initial value"), "{text}");
     }
 
     #[test]

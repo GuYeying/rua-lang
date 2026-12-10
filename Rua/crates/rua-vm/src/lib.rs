@@ -654,7 +654,7 @@ impl Vm {
                 d.insert(&strs, Value::Str(k), v).map_err(|_| {
                     RuaError::new(
                         ErrorKind::TypeMismatch,
-                        "dict 的键只能是 string".to_string(),
+                        "dict keys can only be string".to_string(),
                         Span::empty(),
                     )
                 })?;
@@ -1050,7 +1050,7 @@ impl Vm {
         let Some(entry) = unit.functions.get(func) else {
             return Err(RuaError::new(
                 ErrorKind::Arity,
-                format!("函数下标 {func} 不存在"),
+                format!("function index {func} does not exist"),
                 Span::empty(),
             ));
         };
@@ -1058,7 +1058,7 @@ impl Vm {
             return Err(RuaError::new(
                 ErrorKind::Arity,
                 format!(
-                    "`{}` 需要 {} 个参数，实际传了 {} 个",
+                    "`{}` takes {} argument(s), got {}",
                     entry.name,
                     entry.params,
                     args.len()
@@ -1108,7 +1108,7 @@ impl Vm {
                 return match r {
                     Some(v) => Ok(v),
                     None => Err(self.jit_err.take().unwrap_or_else(|| {
-                        RuaError::new(ErrorKind::HostError, "JIT 抛出但没有错误", Span::empty())
+                        RuaError::new(ErrorKind::HostError, "JIT threw but produced no error", Span::empty())
                     })),
                 };
             }
@@ -1122,7 +1122,7 @@ impl Vm {
             // 同步入口不该挂起。
             Stop::Suspend => Err(RuaError::new(
                 ErrorKind::HostError,
-                "入口挂起了但没有协程现场（这是 VM 的 bug）",
+                "the entry suspended but there is no coroutine frame (VM bug)",
                 Span::empty(),
             )),
         }
@@ -1133,7 +1133,7 @@ impl Vm {
         let idx = Self::find(unit, name).ok_or_else(|| {
             RuaError::new(
                 ErrorKind::Arity,
-                format!("找不到入口函数 `{name}`"),
+                format!("entry function `{name}` was not found"),
                 Span::empty(),
             )
         })?;
@@ -1168,7 +1168,7 @@ impl Vm {
                 CoroState::Done => Ok(AwaitOut::Ready(c.result.clone().unwrap_or(Value::None))),
                 CoroState::Failed => Err(RuaError::new(
                     ErrorKind::HostError,
-                    format!("协程失败了：{}", c.fail.clone().unwrap_or_default()),
+                    format!("coroutine failed: {}", c.fail.clone().unwrap_or_default()),
                     Span::empty(),
                 )),
                 _ => Ok(AwaitOut::Blocked(v.clone())),
@@ -1183,7 +1183,7 @@ impl Vm {
                     JobState::Done(w) => Ok(AwaitOut::Ready(self.from_wire(&w)?)),
                     JobState::Failed(m) => Err(RuaError::new(
                         ErrorKind::HostError,
-                        format!("任务失败：{m}"),
+                        format!("task failed: {m}"),
                         Span::empty(),
                     )),
                     _ => Ok(AwaitOut::Blocked(v.clone())),
@@ -1191,7 +1191,7 @@ impl Vm {
             }
             JobState::Failed(m) => Err(RuaError::new(
                 ErrorKind::HostError,
-                format!("任务失败：{m}"),
+                format!("task failed: {m}"),
                 Span::empty(),
             )),
         }
@@ -1208,7 +1208,7 @@ impl Vm {
                 Some(c) => self.drive(c),
                 None => Err(RuaError::new(
                     ErrorKind::HostError,
-                    "任务还没结束：先 join 再取结果",
+                    "the task has not finished: join it before reading the result",
                     Span::empty(),
                 )),
             },
@@ -1250,20 +1250,20 @@ impl Vm {
         match self.coros[idx].state {
             CoroState::Done => {
                 return self.coros[idx].result.clone().map(Poll::Done).ok_or_else(|| {
-                    RuaError::new(ErrorKind::HostError, "协程完成了却没有结果", Span::empty())
+                    RuaError::new(ErrorKind::HostError, "the coroutine finished but produced no result", Span::empty())
                 });
             }
             CoroState::Failed => {
                 return Err(RuaError::new(
                     ErrorKind::HostError,
-                    "这个协程已经失败过，不能接着推",
+                    "this coroutine already failed and cannot be resumed",
                     Span::empty(),
                 ));
             }
             CoroState::Running => {
                 return Err(RuaError::new(
                     ErrorKind::HostError,
-                    "协程正在跑（单线程里不该出现这种状态）",
+                    "the coroutine is running (this state should be impossible single-threaded)",
                     Span::empty(),
                 ));
             }
@@ -1301,7 +1301,7 @@ impl Vm {
         let unit = self.unit.clone().ok_or_else(|| {
             RuaError::new(
                 ErrorKind::HostError,
-                "含 `await` 的入口要当协程推，得先交底产物：`Vm::attach_unit(Arc::clone(&unit))`",
+                "an entry containing `await` must be driven as a coroutine; hand over the artifact first with `Vm::attach_unit(Arc::clone(&unit))`",
                 Span::empty(),
             )
         })?;
@@ -1309,7 +1309,7 @@ impl Vm {
         let entry = unit.functions.get(func).ok_or_else(|| {
             RuaError::new(
                 ErrorKind::Arity,
-                format!("函数下标 {func} 不存在"),
+                format!("function index {func} does not exist"),
                 Span::empty(),
             )
         })?;
@@ -1324,7 +1324,7 @@ impl Vm {
                     return Err(RuaError::new(
                         ErrorKind::Arity,
                         format!(
-                            "`{}` 需要 {} 个参数，实际传了 {}",
+                            "`{}` takes {} argument(s), got {}",
                             entry.name,
                             entry.params,
                             args.len()
@@ -1394,7 +1394,7 @@ impl Vm {
             }
             Ok(Stop::Suspend) => {
                 let h = self.suspend.take().ok_or_else(|| {
-                    RuaError::new(ErrorKind::HostError, "挂起了但没记下等什么", Span::empty())
+                    RuaError::new(ErrorKind::HostError, "suspended without recording what it waits on", Span::empty())
                 })?;
                 let ip = self.resume_ip;
                 // 编译期就算好了（ADR-067 §11）：直接用。
@@ -1413,7 +1413,7 @@ impl Vm {
                     .ok_or_else(|| {
                         RuaError::new(
                             ErrorKind::HostError,
-                            format!("活跃槽描述符里没有 ip={ip:#x} 这个挂起点"),
+                            format!("no suspend point at ip={ip:#x} in the live-slot descriptor"),
                             Span::empty(),
                         )
                     })?;
@@ -1492,7 +1492,7 @@ impl Vm {
             if started.elapsed() > std::time::Duration::from_secs(60) {
                 return Err(RuaError::new(
                     ErrorKind::HostError,
-                    "等了 60 秒还没好：任务卡住了？",
+                    "still not done after 60 seconds: is the task stuck?",
                     Span::empty(),
                 ));
             }
@@ -1514,9 +1514,9 @@ impl Vm {
         RuaError::new(
             ErrorKind::HostError,
             format!(
-                "协程互相等，没有能推进的（死锁）：{}",
+                "coroutines wait on each other and none can advance (deadlock): {}",
                 if names.is_empty() {
-                    "没有挂起的协程".to_string()
+                    "no coroutine is suspended".to_string()
                 } else {
                     names.join(" / ")
                 }
@@ -1541,7 +1541,7 @@ impl Vm {
             if t.at > now {
                 break;
             }
-            let t = self.timers.pop().expect("刚 peek 过");
+            let t = self.timers.pop().expect("just peeked");
             let r = GcRef::new(t.slot, t.generation);
             // 句柄可能已经被 GC 收走（脚本把 Future 丢了）：那不是错误，跳过。
             if self.handles.get(r).is_some() {
@@ -1633,7 +1633,7 @@ impl Vm {
         let v = self.new_job(JobState::Pending);
         let (slot, generation) = match &v {
             Value::Future(r) => (r.index(), r.generation()),
-            _ => unreachable!("new_job 一定给 Future"),
+            _ => unreachable!("new_job always yields a Future"),
         };
         self.timers.push(Timer { at, slot, generation });
         v
@@ -1672,7 +1672,7 @@ impl Vm {
         let Some(entry) = unit.functions.get(func) else {
             return Err(RuaError::new(
                 ErrorKind::Arity,
-                format!("函数下标 {func} 不存在"),
+                format!("function index {func} does not exist"),
                 Span::empty(),
             ));
         };
@@ -1680,7 +1680,7 @@ impl Vm {
             return Err(RuaError::new(
                 ErrorKind::Arity,
                 format!(
-                    "`{}` 需要 {} 个参数，实际传了 {}",
+                    "`{}` takes {} argument(s), got {}",
                     entry.name,
                     entry.params,
                     args.len()
@@ -1730,7 +1730,7 @@ impl Vm {
             // 没有协程可以挂，也没有执行器会回来推它。
             Stop::Suspend => Err(RuaError::new(
                 ErrorKind::HostError,
-                "宿主调用的函数里不能 `await` 一个没准备好的东西",
+                "a host-driven call cannot `await` something that is not ready",
                 Span::empty(),
             )),
         }
@@ -1766,7 +1766,7 @@ impl Vm {
         let unit = self.unit.as_ref().ok_or_else(|| {
             RuaError::new(
                 ErrorKind::HostError,
-                "宿主没有把编译产物交给 VM（`vm.attach_unit`），宿主侧造不了脚本值".to_string(),
+                "the host never handed the artifact to the VM (`vm.attach_unit`), so the host side cannot build script values".to_string(),
                 Span::empty(),
             )
         })?;
@@ -1779,7 +1779,7 @@ impl Vm {
             .ok_or_else(|| {
                 RuaError::new(
                     ErrorKind::TypeMismatch,
-                    format!("脚本里没有类型 `{type_name}`（脚本自己 `struct` 声明了吗？）"),
+                    format!("there is no type `{type_name}` in the script (did the script declare it with `struct`?)"),
                     Span::empty(),
                 )
             })
@@ -1816,13 +1816,13 @@ impl Vm {
         payload: &[(&str, Value)],
     ) -> Result<Value, RuaError> {
         let desc = self.find_type_desc(type_name)?;
-        let unit = self.unit.clone().expect("`find_type_desc` 已经确认过");
+        let unit = self.unit.clone().expect("`find_type_desc` already confirmed it");
         let tag = desc
             .variant_tag(variant, |s| unit.symbol(s))
             .ok_or_else(|| {
                 RuaError::new(
                     ErrorKind::TypeMismatch,
-                    format!("`{}` 没有变体 `{variant}`", unit.symbol(desc.name)),
+                    format!("`{}` has no variant `{variant}`", unit.symbol(desc.name)),
                     Span::empty(),
                 )
             })?;
@@ -1835,7 +1835,7 @@ impl Vm {
             .ok_or_else(|| {
                 RuaError::new(
                     ErrorKind::HostError,
-                    format!("`{}` 没有 `$tag` 槽（descriptor 与 emit 不一致）", unit.symbol(desc.name)),
+                    format!("`{}` has no `$tag` slot (descriptor and emit disagree)", unit.symbol(desc.name)),
                     Span::empty(),
                 )
             })?;
@@ -1849,7 +1849,7 @@ impl Vm {
                     RuaError::new(
                         ErrorKind::HostError,
                         format!(
-                            "`{}` 的变体 `{variant}` 没有载荷字段 `{fname}`",
+                            "variant `{variant}` of `{}` has no payload field `{fname}`",
                             unit.symbol(desc.name)
                         ),
                         Span::empty(),
@@ -1871,7 +1871,7 @@ impl Vm {
         fields: &[(&str, Value)],
     ) -> Result<Value, RuaError> {
         let desc = self.find_type_desc(type_name)?;
-        let unit = self.unit.clone().expect("`find_type_desc` 已经确认过");
+        let unit = self.unit.clone().expect("`find_type_desc` already confirmed it");
         let mut slots = vec![Value::None; desc.fields.len()];
         for (fname, v) in fields {
             let idx = desc
@@ -1881,7 +1881,7 @@ impl Vm {
                 .ok_or_else(|| {
                     RuaError::new(
                         ErrorKind::TypeMismatch,
-                        format!("`{}` 没有字段 `{fname}`", unit.symbol(desc.name)),
+                        format!("`{}` has no field `{fname}`", unit.symbol(desc.name)),
                         Span::empty(),
                     )
                 })?;
@@ -2011,7 +2011,7 @@ impl Vm {
             if self.gc_pending {
                 self.collect();
             }
-            let frame_base = self.frames.last().expect("至少一帧").base as usize;
+            let frame_base = self.frames.last().expect("at least one frame").base as usize;
             let instr = match func.code.get(ip) {
                 Some(i) => *i,
                 // 走到末尾没有 return：当作返回 None（编译器总会补 Return，这里是保险）
@@ -2083,7 +2083,7 @@ impl Vm {
                             &func,
                             ip,
                             ErrorKind::HostError,
-                            "`Closure` 的常量不是函数下标",
+                            "the `Closure` constant is not a function index",
                         ));
                     };
                     if c == 0 {
@@ -2121,7 +2121,7 @@ impl Vm {
                                     &func,
                                     ip,
                                     ErrorKind::Overflow,
-                                    format!("`-({i})` 超出 64 位整数范围"),
+                                    format!("`-({i})` is outside the 64-bit integer range"),
                                 ));
                             }
                         },
@@ -2131,7 +2131,7 @@ impl Vm {
                                 &func,
                                 ip,
                                 ErrorKind::TypeMismatch,
-                                "一元 `-` 需要数字",
+                                "unary `-` needs a number",
                             ));
                         }
                     };
@@ -2145,7 +2145,7 @@ impl Vm {
                                 &func,
                                 ip,
                                 ErrorKind::TypeMismatch,
-                                "`!` 需要 bool",
+                                "`!` needs a bool",
                             ));
                         }
                     };
@@ -2183,7 +2183,7 @@ impl Vm {
                                     &func,
                                     ip,
                                     ErrorKind::HostError,
-                                    "这里挂不住：外面没有协程可以挂",
+                                    "cannot suspend here: there is no coroutine outside to suspend",
                                 ));
                             }
                             self.resume_ip = ip - 1;
@@ -2248,7 +2248,7 @@ impl Vm {
                                 &func,
                                 ip,
                                 ErrorKind::TypeMismatch,
-                                "分支条件必须是 bool（Rua 没有 truthiness）",
+                                "a branch condition must be bool (Rua has no truthiness)",
                             ));
                         }
                     };
@@ -2300,7 +2300,7 @@ impl Vm {
                                 &func,
                                 ip,
                                 ErrorKind::HostError,
-                                "未知的内建函数编号",
+                                "unknown builtin index",
                             ));
                         };
                         let v = self.call_builtin(unit, bi, frame_base + a + 1, argc, &func, ip)?;
@@ -2309,7 +2309,7 @@ impl Vm {
                     }
 
                     let Some(callee) = unit.functions.get(idx as usize) else {
-                        return Err(self.err(&func, ip, ErrorKind::Arity, "调用目标不在函数表里"));
+                        return Err(self.err(&func, ip, ErrorKind::Arity, "the call target is not in the function table"));
                     };
 
                     // 编过的函数：native 直调。帧仍然由 Rust 这边压 —— 这里
@@ -2329,7 +2329,7 @@ impl Vm {
                                 return Err(self.jit_err.take().unwrap_or_else(|| {
                                     RuaError::new(
                                         ErrorKind::HostError,
-                                        "JIT 抛出但没有错误",
+                                        "JIT threw but produced no error",
                                         Span::empty(),
                                     )
                                 }));
@@ -2468,7 +2468,7 @@ impl Vm {
                         &func,
                         ip,
                         ErrorKind::HostError,
-                        format!("指令 `{}` 尚未在 VM 中实现", other.mnemonic()),
+                        format!("instruction `{}` is not implemented in the VM yet", other.mnemonic()),
                     ));
                 }
             }
@@ -2615,7 +2615,7 @@ impl Vm {
         func: &mut Arc<Function>,
         ip: &mut usize,
     ) -> Result<Option<Value>, RuaError> {
-        let frame = self.frames.pop().expect("至少一帧");
+        let frame = self.frames.pop().expect("at least one frame");
         if self.frames.is_empty() || self.frames.len() == self.nest_floor {
             return Ok(Some(value));
         }
@@ -2647,7 +2647,7 @@ impl Vm {
     fn panic_message(&self, slot: usize) -> String {
         match self.stack[slot] {
             Value::Str(s) => self.strings.get(s).cloned().unwrap_or_default(),
-            _ => "断言失败".to_string(),
+            _ => "assertion failed".to_string(),
         }
     }
 
@@ -2749,12 +2749,12 @@ impl Vm {
             Value::Closure(g) => match self.closures.get(g) {
                 Some(cl) => (cl.func, argc, cl.ups.clone()),
                 None => {
-                    return Err(self.err(&func, *ip, ErrorKind::HostError, "闭包引用已失效"));
+                    return Err(self.err(&func, *ip, ErrorKind::HostError, "the closure reference is stale"));
                 }
             },
             Value::Object(r) => {
                 let Some(obj) = self.objects.get(r) else {
-                    return Err(self.err(&func, *ip, ErrorKind::HostError, "对象引用已失效"));
+                    return Err(self.err(&func, *ip, ErrorKind::HostError, "the object reference is stale"));
                 };
                 let Some(m) = obj
                     .desc
@@ -2767,7 +2767,7 @@ impl Vm {
                         *ip,
                         ErrorKind::TypeMismatch,
                         format!(
-                            "`{}` 不可调用：没有带 self 的 `call` 方法",
+                            "`{}` is not callable: it has no `call` method taking self",
                             unit.symbol(obj.desc.name)
                         ),
                     ));
@@ -2786,13 +2786,13 @@ impl Vm {
                     &func,
                     *ip,
                     ErrorKind::TypeMismatch,
-                    format!("调用的不是函数（是 {:?}）", other.kind()),
+                    format!("the call target is not a function (it is {:?})", other.kind()),
                 ));
             }
         };
 
         let Some(callee) = unit.functions.get(idx as usize) else {
-            return Err(self.err(&func, *ip, ErrorKind::Arity, "动态调用的目标不在函数表里"));
+            return Err(self.err(&func, *ip, ErrorKind::Arity, "the dynamic call target is not in the function table"));
         };
         if want_args != callee.params as usize {
             return Err(self.err(
@@ -2800,7 +2800,7 @@ impl Vm {
                 *ip,
                 ErrorKind::Arity,
                 format!(
-                    "`{}` 需要 {} 个参数，实际传了 {want_args}",
+                    "`{}` takes {} argument(s), got {want_args}",
                     callee.name, callee.params
                 ),
             ));
@@ -2885,7 +2885,7 @@ impl Vm {
                 f,
                 ip,
                 ErrorKind::TypeMismatch,
-                format!("`to_int` 需要数字，实际是 {:?}", other.kind()),
+                format!("`to_int` needs a number, found {:?}", other.kind()),
             )),
         }
     }
@@ -2901,7 +2901,7 @@ impl Vm {
                 f,
                 ip,
                 ErrorKind::TypeMismatch,
-                format!("`to_float` 需要数字，实际是 {:?}", other.kind()),
+                format!("`to_float` needs a number, found {:?}", other.kind()),
             )),
         }
     }
@@ -2943,7 +2943,7 @@ impl Vm {
             f,
             ip,
             ErrorKind::NullAccess,
-            "这个值是 None：标注是可空的（`T?`），要先用 `as T` 断言或用 `?` 取出值",
+            "this value is None: the annotation is nullable (`T?`), so assert with `as T` or take the value out with `?` first",
         )
     }
 
@@ -2993,7 +2993,7 @@ impl Vm {
             func,
             ip,
             ErrorKind::TypeMismatch,
-            format!("标注是 `{want}`，实际是 `{got}`"),
+            format!("the annotation says `{want}`, found `{got}`"),
         ))
     }
 
@@ -3053,7 +3053,7 @@ impl Vm {
                 ip,
                 ErrorKind::TypeMismatch,
                 format!(
-                    "`{}` 只支持 int，这里是 {} 和 {}",
+                    "`{}` only supports int, found {} and {}",
                     arith_symbol(op),
                     Self::value_type_name(lhs),
                     Self::value_type_name(rhs)
@@ -3070,7 +3070,7 @@ impl Vm {
                     f,
                     ip,
                     ErrorKind::TypeMismatch,
-                    format!("移位量不能是负数：{y}"),
+                    format!("the shift amount cannot be negative: {y}"),
                 ));
             }
             Op::Shl => x.checked_shl(y as u32).unwrap_or(0),
@@ -3078,7 +3078,7 @@ impl Vm {
             Op::Shr => x
                 .checked_shr(y as u32)
                 .unwrap_or(if x < 0 { -1 } else { 0 }),
-            _ => unreachable!("只有五个位运算走这里"),
+            _ => unreachable!("only the five bitwise ops come through here"),
         };
         Ok(Value::Int(v))
     }
@@ -3109,7 +3109,7 @@ impl Vm {
                     Op::Mul => x.checked_mul(y),
                     Op::Div => {
                         if y == 0 {
-                            return Err(self.err(f, ip, ErrorKind::DivideByZero, "整数除零"));
+                            return Err(self.err(f, ip, ErrorKind::DivideByZero, "integer division by zero"));
                         }
                         // 只剩 `i64::MIN / -1` 这一种溢出
                         x.checked_div(y)
@@ -3120,7 +3120,7 @@ impl Vm {
                                 f,
                                 ip,
                                 ErrorKind::DivideByZero,
-                                "整数取余的除数为 0",
+                                "integer remainder by zero",
                             ));
                         }
                         x.checked_rem(y)
@@ -3135,7 +3135,7 @@ impl Vm {
                         f,
                         ip,
                         ErrorKind::Overflow,
-                        format!("`{x} {} {y}` 超出 64 位整数范围", arith_symbol(op)),
+                        format!("`{x} {} {y}` is outside the 64-bit integer range", arith_symbol(op)),
                     )),
                 }
             }
@@ -3178,7 +3178,7 @@ impl Vm {
                 ip,
                 ErrorKind::TypeMismatch,
                 format!(
-                    "`{}` 不支持 {:?} 与 {:?}",
+                    "`{}` does not support {:?} and {:?}",
                     op.mnemonic(),
                     lhs.kind(),
                     rhs.kind()
@@ -3224,7 +3224,7 @@ impl Vm {
                         f,
                         ip,
                         ErrorKind::TypeMismatch,
-                        format!("无法比较 {:?} 与 {:?}", lhs.kind(), rhs.kind()),
+                        format!("cannot compare {:?} and {:?}", lhs.kind(), rhs.kind()),
                     ));
                 };
                 Ok(match op {
@@ -3335,7 +3335,7 @@ impl Vm {
                 f,
                 ip,
                 ErrorKind::HostError,
-                "宿主函数下标越出 `Unit::hosts`",
+                "the host index is outside `Unit::hosts`",
             ));
         };
         let Some(host) = self.hosts.get(*name).cloned() else {
@@ -3343,7 +3343,7 @@ impl Vm {
                 f,
                 ip,
                 ErrorKind::HostError,
-                format!("宿主函数 `{name}` 没有注册（`Vm::register`）"),
+                format!("host function `{name}` is not registered (`Vm::register`)"),
             ));
         };
         let args: Vec<Value> = self.stack[base..base + argc].to_vec();
@@ -3364,7 +3364,7 @@ impl Vm {
                 f,
                 ip,
                 ErrorKind::Arity,
-                format!("内建 `{}` 需要 {} 个参数", b.name(), b.arity()),
+                format!("builtin `{}` takes {} argument(s)", b.name(), b.arity()),
             ));
         }
         match b {
@@ -3395,13 +3395,13 @@ impl Vm {
                         ip,
                         ErrorKind::TypeMismatch,
                         format!(
-                            "`reflect.type_of` 只支持对象，实际是 {:?}",
+                            "`reflect.type_of` only supports objects, found {:?}",
                             self.stack[base].kind()
                         ),
                     ));
                 };
                 let Some(obj) = self.objects.get(r) else {
-                    return Err(self.err(f, ip, ErrorKind::HostError, "对象引用已失效"));
+                    return Err(self.err(f, ip, ErrorKind::HostError, "the object reference is stale"));
                 };
                 Ok(Value::Type(obj.desc.type_id))
             }
@@ -3417,13 +3417,13 @@ impl Vm {
                         ip,
                         ErrorKind::TypeMismatch,
                         format!(
-                            "`reflect.implements` 的第二个参数要是 trait 名，实际是 {:?}",
+                            "the second argument of `reflect.implements` must be a trait name, found {:?}",
                             self.stack[base + 1].kind()
                         ),
                     ));
                 };
                 let Some(name) = self.strings.get(sr) else {
-                    return Err(self.err(f, ip, ErrorKind::HostError, "字符串引用已失效"));
+                    return Err(self.err(f, ip, ErrorKind::HostError, "the string reference is stale"));
                 };
                 let want: &str = name.as_str();
                 let hit = match self.stack[base].clone() {
@@ -3495,7 +3495,7 @@ impl Vm {
                         ip,
                         ErrorKind::TypeMismatch,
                         format!(
-                            "`reflect.get` 的第一个参数必须是对象，实际是 {:?}",
+                            "the first argument of `reflect.get` must be an object, found {:?}",
                             self.stack[base].kind()
                         ),
                     ));
@@ -3505,7 +3505,7 @@ impl Vm {
                         f,
                         ip,
                         ErrorKind::TypeMismatch,
-                        "`reflect.get` 的字段名必须是 string",
+                        "the field name of `reflect.get` must be a string",
                     ));
                 };
                 let name = self
@@ -3514,7 +3514,7 @@ impl Vm {
                     .map(|s| s.to_string())
                     .unwrap_or_default();
                 let Some(o) = self.objects.get(r) else {
-                    return Err(self.err(f, ip, ErrorKind::HostError, "对象引用已失效"));
+                    return Err(self.err(f, ip, ErrorKind::HostError, "the object reference is stale"));
                 };
                 for (i, fd) in o.desc.fields.iter().enumerate() {
                     if unit.symbol(fd.name) == name {
@@ -3545,7 +3545,7 @@ impl Vm {
                 ip,
                 ErrorKind::TypeMismatch,
                 format!(
-                    "`{who}` 需要 type 参数，实际是 {:?}",
+                    "`{who}` needs a type argument, found {:?}",
                     self.stack[base].kind()
                 ),
             ));
@@ -3555,7 +3555,7 @@ impl Vm {
                 f,
                 ip,
                 ErrorKind::HostError,
-                format!("类型编号 {} 不在本单元的类型表里", t.0),
+                format!("type index {} is not in the type table of this unit", t.0),
             )
         })
     }
@@ -3588,7 +3588,7 @@ impl Vm {
                 f,
                 ip,
                 ErrorKind::FieldNotFound,
-                format!("`{ty}` 没有方法 `{who}`"),
+                format!("`{ty}` has no method `{who}`"),
             ));
         };
         if argc != want {
@@ -3596,7 +3596,7 @@ impl Vm {
                 f,
                 ip,
                 ErrorKind::Arity,
-                format!("`{ty}.{who}` 需要 {want} 个参数，实际 {argc}"),
+                format!("`{ty}.{who}` takes {want} argument(s), got {argc}"),
             ));
         }
         // 参数一般 0–2 个，为这点东西每次分配一个 `Vec` 不值。
@@ -3634,7 +3634,7 @@ impl Vm {
                 ip,
                 ErrorKind::TypeMismatch,
                 format!(
-                    "`array.{who}(f)` 需要函数，这里是 {}",
+                    "`array.{who}(f)` needs a function, found {}",
                     Self::value_type_name(&fv)
                 ),
             ));
@@ -3655,7 +3655,7 @@ impl Vm {
                             ip,
                             ErrorKind::TypeMismatch,
                             format!(
-                                "`array.filter` 的函数要返回 bool，这里是 {}",
+                                "`array.filter` needs a function returning bool, found {}",
                                 Self::value_type_name(&other)
                             ),
                         ));
@@ -3677,7 +3677,7 @@ impl Vm {
                 ip,
                 ErrorKind::TypeMismatch,
                 format!(
-                    "`array.flat_map(f)` 需要函数，这里是 {}",
+                    "`array.flat_map(f)` needs a function, found {}",
                     Self::value_type_name(&fv)
                 ),
             ));
@@ -3699,7 +3699,7 @@ impl Vm {
                         ip,
                         ErrorKind::TypeMismatch,
                         format!(
-                            "`array.flat_map` 的函数要返回 array，这里是 {}",
+                            "`array.flat_map` needs a function returning an array, found {}",
                             Self::value_type_name(&other)
                         ),
                     ));
@@ -3722,7 +3722,7 @@ impl Vm {
                     ip,
                     ErrorKind::TypeMismatch,
                     format!(
-                        "`array.sort(cmp)` 需要函数，这里是 {}",
+                        "`array.sort(cmp)` needs a function, found {}",
                         Self::value_type_name(&fv)
                     ),
                 ));
@@ -3752,7 +3752,7 @@ impl Vm {
                 *vec = sorted;
                 Ok(Value::None)
             }
-            None => Err(self.err(f, ip, ErrorKind::HostError, "array 引用已失效")),
+            None => Err(self.err(f, ip, ErrorKind::HostError, "the array reference is stale")),
         }
     }
 
@@ -3766,7 +3766,7 @@ impl Vm {
                 ip,
                 ErrorKind::TypeMismatch,
                 format!(
-                    "`array.sort_by(key)` 需要函数，这里是 {}",
+                    "`array.sort_by(key)` needs a function, found {}",
                     Self::value_type_name(&fv)
                 ),
             ));
@@ -3774,7 +3774,7 @@ impl Vm {
         let mut keyed: Vec<(SortKey, Value)> = Vec::with_capacity(items.len());
         for it in items {
             let kv = self.run_nested(unit, idx, &ups, vec![it.clone()])?;
-            let k = self.sort_key(&kv, f, ip, "`array.sort_by(key)` 的键函数")?;
+            let k = self.sort_key(&kv, f, ip, "the key function of `array.sort_by(key)`")?;
             keyed.push((k, it));
         }
         let keys: Vec<SortKey> = keyed.iter().map(|(k, _)| k.clone()).collect();
@@ -3787,7 +3787,7 @@ impl Vm {
                 *vec = sorted;
                 Ok(Value::None)
             }
-            None => Err(self.err(f, ip, ErrorKind::HostError, "array 引用已失效")),
+            None => Err(self.err(f, ip, ErrorKind::HostError, "the array reference is stale")),
         }
     }
 
@@ -3800,7 +3800,7 @@ impl Vm {
                 f,
                 ip,
                 ErrorKind::TypeMismatch,
-                "`insert` 的位置必须是 int",
+                "the `insert` position must be int",
             ));
         };
         // 先量长度、判越界，再拿可变借用：借用一旦活到 `self.err` 就冲突。
@@ -3810,7 +3810,7 @@ impl Vm {
                 f,
                 ip,
                 ErrorKind::IndexOutOfBounds,
-                format!("插入位置 {i} 越界（长度 {len}）"),
+                format!("insert position {i} is out of bounds (length {len})"),
             ));
         }
         match self.arrays.get_mut(r) {
@@ -3819,7 +3819,7 @@ impl Vm {
                 vec.insert(i as usize, v);
                 Ok(Value::None)
             }
-            None => Err(self.err(f, ip, ErrorKind::HostError, "array 引用已失效")),
+            None => Err(self.err(f, ip, ErrorKind::HostError, "the array reference is stale")),
         }
     }
 
@@ -3831,7 +3831,7 @@ impl Vm {
                 f,
                 ip,
                 ErrorKind::TypeMismatch,
-                "`remove` 的位置必须是 int",
+                "the `remove` position must be int",
             ));
         };
         let len = self.arrays.get(r).map(|v| v.len()).unwrap_or(0);
@@ -3840,12 +3840,12 @@ impl Vm {
                 f,
                 ip,
                 ErrorKind::IndexOutOfBounds,
-                format!("删除位置 {i} 越界（长度 {len}）"),
+                format!("remove position {i} is out of bounds (length {len})"),
             ));
         }
         match self.arrays.get_mut(r) {
             Some(vec) => Ok(vec.remove(i as usize)),
-            None => Err(self.err(f, ip, ErrorKind::HostError, "array 引用已失效")),
+            None => Err(self.err(f, ip, ErrorKind::HostError, "the array reference is stale")),
         }
     }
 
@@ -3861,7 +3861,7 @@ impl Vm {
     ) -> Result<Value, RuaError> {
         let base = frame_base + a + 1;
         let Value::Array(r) = self.stack[base].clone() else {
-            return Err(self.err(f, ip, ErrorKind::TypeMismatch, "数组方法需要 array"));
+            return Err(self.err(f, ip, ErrorKind::TypeMismatch, "array methods need an array"));
         };
         let who = unit.symbol(name);
 
@@ -3886,22 +3886,22 @@ impl Vm {
                     ip,
                     ErrorKind::FieldNotFound,
                     format!(
-                        "array 没有方法 `{other}`（有：len / push / pop / contains / insert / remove / map / filter / flat_map / reduce / sort / sort_by）"
+                        "array has no method `{other}` (available: len / push / pop / contains / insert / remove / map / filter / flat_map / reduce / sort / sort_by)"
                     ),
                 ));
             }
         };
         if argc < want.0 || argc > want.1 {
             let asked = if want.0 == want.1 {
-                format!("{} 个参数", want.0)
+                format!("{} argument(s)", want.0)
             } else {
-                format!("{}~{} 个参数", want.0, want.1)
+                format!("{}..{} arguments", want.0, want.1)
             };
             return Err(self.err(
                 f,
                 ip,
                 ErrorKind::Arity,
-                format!("`array.{who}` 需要 {asked}，实际 {argc}"),
+                format!("`array.{who}` takes {asked}, got {argc}"),
             ));
         }
 
@@ -3916,18 +3916,18 @@ impl Vm {
                         vec.push(v);
                         Ok(Value::None)
                     }
-                    None => Err(self.err(f, ip, ErrorKind::HostError, "array 引用已失效")),
+                    None => Err(self.err(f, ip, ErrorKind::HostError, "the array reference is stale")),
                 }
             }
             "pop" => match self.arrays.get_mut(r) {
                 Some(vec) => Ok(vec.pop().unwrap_or(Value::None)),
-                None => Err(self.err(f, ip, ErrorKind::HostError, "array 引用已失效")),
+                None => Err(self.err(f, ip, ErrorKind::HostError, "the array reference is stale")),
             },
             "contains" => {
                 let want = self.stack[base + 1].clone();
                 match self.arrays.get(r) {
                     Some(vec) => Ok(Value::Bool(vec.iter().any(|v| self.values_eq(v, &want)))),
-                    None => Err(self.err(f, ip, ErrorKind::HostError, "array 引用已失效")),
+                    None => Err(self.err(f, ip, ErrorKind::HostError, "the array reference is stale")),
                 }
             }
             "insert" => return self.array_insert(r, base, f, ip),
@@ -3959,7 +3959,7 @@ impl Vm {
                         ip,
                         ErrorKind::TypeMismatch,
                         format!(
-                            "`array.reduce(init, f)` 需要函数，这里是 {}",
+                            "`array.reduce(init, f)` needs a function, found {}",
                             Self::value_type_name(&fv)
                         ),
                     ));
@@ -3979,7 +3979,7 @@ impl Vm {
             // `sort_by` 只需要"这个元素排第几类"。**键算完、验完才动数组** ——
             // 半途报错时原数组保持原样。
             "sort_by" => return self.array_sort_by(r, base, unit, f, ip),
-            _ => unreachable!("want 已经穷举过方法名"),
+            _ => unreachable!("want already covers every method name"),
         }
     }
 
@@ -4017,7 +4017,7 @@ impl Vm {
                         f,
                         ip,
                         ErrorKind::TypeMismatch,
-                        format!("{what} 遇到 NaN：它和任何数都不相等，没有确定的顺序"),
+                        format!("{what} hit NaN: it is not equal to anything, so there is no defined order"),
                     ));
                 }
                 Ok(SortKey::F(*x))
@@ -4028,8 +4028,7 @@ impl Vm {
                 ip,
                 ErrorKind::TypeMismatch,
                 format!(
-                    "{what} 排不了 {}：要是数字或字符串，\
-                     要自定义顺序就写 `array.sort(cmp)`",
+                    "{what} cannot sort {}: it must be all numbers or all strings — for a custom order, write `array.sort(cmp)`",
                     Self::value_type_name(other)
                 ),
             )),
@@ -4054,7 +4053,7 @@ impl Vm {
                 f,
                 ip,
                 ErrorKind::TypeMismatch,
-                format!("{what} 里既有数字又有字符串：只能排同一类，要自定义顺序就写 `array.sort(cmp)`"),
+                format!("{what} mixes numbers and strings: it must be all numbers or all strings — for a custom order, write `array.sort(cmp)`"),
             ));
         }
         Ok(())
@@ -4115,7 +4114,7 @@ impl Vm {
                 ip,
                 ErrorKind::TypeMismatch,
                 format!(
-                    "`array.sort(cmp)` 的比较函数要返回 int，这里是 {}",
+                    "the comparison function of `array.sort(cmp)` must return int, found {}",
                     Self::value_type_name(&other)
                 ),
             )),
@@ -4137,7 +4136,7 @@ impl Vm {
     ) -> Result<Value, RuaError> {
         let base = frame_base + a + 1;
         let Value::Dict(r) = self.stack[base].clone() else {
-            return Err(self.err(f, ip, ErrorKind::TypeMismatch, "字典方法需要 dict"));
+            return Err(self.err(f, ip, ErrorKind::TypeMismatch, "dict methods need a dict"));
         };
         let who = unit.symbol(name);
 
@@ -4152,7 +4151,7 @@ impl Vm {
                     ip,
                     ErrorKind::FieldNotFound,
                     format!(
-                        "dict 没有方法 `{other}`（有：len / has / keys / values / entries / get / remove / merge）"
+                        "dict has no method `{other}` (available: len / has / keys / values / entries / get / remove / merge)"
                     ),
                 ));
             }
@@ -4162,7 +4161,7 @@ impl Vm {
                 f,
                 ip,
                 ErrorKind::Arity,
-                format!("`dict.{who}` 需要 {want} 个参数，实际 {argc}"),
+                format!("`dict.{who}` takes {want} argument(s), got {argc}"),
             ));
         }
 
@@ -4176,7 +4175,7 @@ impl Vm {
                 let st = Strings(&self.strings);
                 match self.dicts.get(r) {
                     Some(d) => Ok(Value::Bool(d.contains(&st, &k))),
-                    None => Err(self.err(f, ip, ErrorKind::HostError, "dict 引用已失效")),
+                    None => Err(self.err(f, ip, ErrorKind::HostError, "the dict reference is stale")),
                 }
             }
             // `remove` 返回**被删掉的值**，键不在就是 `None`。
@@ -4187,7 +4186,7 @@ impl Vm {
                 let st = Strings(&self.strings);
                 match self.dicts.get_mut(r) {
                     Some(d) => Ok(d.remove(&st, &k).unwrap_or(Value::None)),
-                    None => Err(self.err(f, ip, ErrorKind::HostError, "dict 引用已失效")),
+                    None => Err(self.err(f, ip, ErrorKind::HostError, "the dict reference is stale")),
                 }
             }
             // `get(k, default)`：键不在就给默认值，**原字典一个键都不加**。
@@ -4201,7 +4200,7 @@ impl Vm {
                 let st = Strings(&self.strings);
                 match self.dicts.get(r) {
                     Some(d) => Ok(d.get(&st, &k).cloned().unwrap_or(dflt)),
-                    None => Err(self.err(f, ip, ErrorKind::HostError, "dict 引用已失效")),
+                    None => Err(self.err(f, ip, ErrorKind::HostError, "the dict reference is stale")),
                 }
             }
             // `keys` / `values` 按插入顺序导出成 array
@@ -4219,7 +4218,7 @@ impl Vm {
                             }
                         }
                     }
-                    None => return Err(self.err(f, ip, ErrorKind::HostError, "dict 引用已失效")),
+                    None => return Err(self.err(f, ip, ErrorKind::HostError, "the dict reference is stale")),
                 }
                 let arr = self.alloc_array(items);
                 Ok(Value::Array(arr))
@@ -4234,7 +4233,7 @@ impl Vm {
                 // 不能和 `dicts` 的不可变借用同时存在。
                 let pairs: Vec<(Value, Value)> = match self.dicts.get(r) {
                     Some(d) => d.iter().map(|(k, v)| (k.clone(), v.clone())).collect(),
-                    None => return Err(self.err(f, ip, ErrorKind::HostError, "dict 引用已失效")),
+                    None => return Err(self.err(f, ip, ErrorKind::HostError, "the dict reference is stale")),
                 };
                 let mut items = Vec::with_capacity(pairs.len());
                 for (k, v) in pairs {
@@ -4257,23 +4256,23 @@ impl Vm {
                         ip,
                         ErrorKind::TypeMismatch,
                         format!(
-                            "`dict.merge(other)` 需要 dict，这里是 {}",
+                            "`dict.merge(other)` needs a dict, found {}",
                             Self::value_type_name(&other)
                         ),
                     ));
                 };
                 if o == r {
-                    return Ok(Value::None); // 和自己合并等于没做，也免得边遍历边改
+                    return Ok(Value::None); // merging with itself is a no-op, and it avoids mutating while iterating
                 }
                 // 先整体拷出来：`dicts` 的两份可变借用不能同时存在。
                 let pairs: Vec<(Value, Value)> = match self.dicts.get(o) {
                     Some(d) => d.iter().map(|(k, v)| (k.clone(), v.clone())).collect(),
-                    None => return Err(self.err(f, ip, ErrorKind::HostError, "dict 引用已失效")),
+                    None => return Err(self.err(f, ip, ErrorKind::HostError, "the dict reference is stale")),
                 };
                 // 全部插完才算成功：中途某个键类型不合法时，原字典保持原样。
                 let mut staged = match self.dicts.get(r) {
                     Some(d) => d.clone(),
-                    None => return Err(self.err(f, ip, ErrorKind::HostError, "dict 引用已失效")),
+                    None => return Err(self.err(f, ip, ErrorKind::HostError, "the dict reference is stale")),
                 };
                 let st = Strings(&self.strings);
                 for (k, v) in pairs {
@@ -4282,7 +4281,7 @@ impl Vm {
                             f,
                             ip,
                             ErrorKind::TypeMismatch,
-                            "字典的键只能是 None / bool / int / string（§5.4）",
+                            "dict keys can only be None / bool / int / string (§5.4)",
                         )
                     })?;
                 }
@@ -4291,7 +4290,7 @@ impl Vm {
                 }
                 Ok(Value::None)
             }
-            _ => unreachable!("want 已经穷举过方法名"),
+            _ => unreachable!("want already covers every method name"),
         }
     }
 
@@ -4352,7 +4351,7 @@ impl Vm {
             }
             Value::Array(r) => match self.arrays.get(*r) {
                 Some(items) if depth >= CONTAINER_MAX_DEPTH => {
-                    format!("[…{} 项]", items.len())
+                    format!("[… {} items]", items.len())
                 }
                 Some(items) => {
                     let inner: Vec<String> = items
@@ -4384,7 +4383,7 @@ impl Vm {
             // 打印按插入顺序：`{"a": 1, "b": 2}`。删过的空洞自然被跳过。
             Value::Dict(r) => match self.dicts.get(*r) {
                 Some(d) if depth >= CONTAINER_MAX_DEPTH => {
-                    format!("{{…{} 项}}", d.len())
+                    format!("{{… {} items}}", d.len())
                 }
                 Some(d) => {
                     let inner: Vec<String> = d
@@ -4513,12 +4512,12 @@ impl Vm {
         let arr = self.stack[a].clone();
         let v = self.stack[b].clone();
         let Value::Array(r) = arr else {
-            return Err(self.err(f, ip, ErrorKind::TypeMismatch, "取值需要 array"));
+            return Err(self.err(f, ip, ErrorKind::TypeMismatch, "indexing needs an array"));
         };
         match self.arrays.get_mut(r) {
             Some(vec) => vec.push(v),
             None => {
-                return Err(self.err(f, ip, ErrorKind::HostError, "array 引用已失效"));
+                return Err(self.err(f, ip, ErrorKind::HostError, "the array reference is stale"));
             }
         }
         Ok(())
@@ -4534,7 +4533,7 @@ impl Vm {
         let n = match self.stack[b] {
             Value::Array(r) => self.arrays.get(r).map(|v| v.len()).unwrap_or(0),
             _ => {
-                return Err(self.err(f, ip, ErrorKind::TypeMismatch, "`len` 需要 array"));
+                return Err(self.err(f, ip, ErrorKind::TypeMismatch, "`len` needs an array"));
             }
         };
         self.stack[a] = Value::Int(n as i64);
@@ -4556,13 +4555,13 @@ impl Vm {
             // 一列 1000 个 f64 从"16 字节 tagged 拷贝"变成"8 字节直读"。
             Value::Bytes(r) => {
                 let Value::Int(i) = idx else {
-                    return Err(self.err(f, ip, ErrorKind::TypeMismatch, "缓冲下标必须是 int"));
+                    return Err(self.err(f, ip, ErrorKind::TypeMismatch, "the buffer index must be int"));
                 };
                 let Some(slot) = self.host_slots.get(r) else {
-                    return Err(self.err(f, ip, ErrorKind::HostError, "buffer 引用已失效"));
+                    return Err(self.err(f, ip, ErrorKind::HostError, "the buffer reference is stale"));
                 };
                 let Some(buf) = slot.obj.downcast_ref::<RefCell<Vec<f64>>>() else {
-                    return Err(self.err(f, ip, ErrorKind::HostError, "buffer 载荷类型不对"));
+                    return Err(self.err(f, ip, ErrorKind::HostError, "the buffer payload has the wrong type"));
                 };
                 let buf = buf.borrow();
                 if i < 0 || i as usize >= buf.len() {
@@ -4570,24 +4569,24 @@ impl Vm {
                         f,
                         ip,
                         ErrorKind::IndexOutOfBounds,
-                        format!("下标 {i} 越界（长度 {}）", buf.len()),
+                        format!("index {i} is out of bounds (length {})", buf.len()),
                     ));
                 }
                 self.stack[a] = Value::Float(buf[i as usize]);
             }
             Value::Array(r) => {
                 let Value::Int(i) = idx else {
-                    return Err(self.err(f, ip, ErrorKind::TypeMismatch, "数组下标必须是 int"));
+                    return Err(self.err(f, ip, ErrorKind::TypeMismatch, "the array index must be int"));
                 };
                 let Some(vec) = self.arrays.get(r) else {
-                    return Err(self.err(f, ip, ErrorKind::HostError, "array 引用已失效"));
+                    return Err(self.err(f, ip, ErrorKind::HostError, "the array reference is stale"));
                 };
                 if i < 0 || i as usize >= vec.len() {
                     return Err(self.err(
                         f,
                         ip,
                         ErrorKind::IndexOutOfBounds,
-                        format!("下标 {i} 越界（长度 {}）", vec.len()),
+                        format!("index {i} is out of bounds (length {})", vec.len()),
                     ));
                 }
                 self.stack[a] = vec[i as usize].clone();
@@ -4597,13 +4596,13 @@ impl Vm {
                 let got = match self.dicts.get(r) {
                     Some(d) => d.get(&st, &idx).cloned(),
                     None => {
-                        return Err(self.err(f, ip, ErrorKind::HostError, "dict 引用已失效"));
+                        return Err(self.err(f, ip, ErrorKind::HostError, "the dict reference is stale"));
                     }
                 };
                 self.stack[a] = got.unwrap_or(Value::None);
             }
             _ => {
-                return Err(self.err(f, ip, ErrorKind::TypeMismatch, "下标取值需要 array 或 dict"));
+                return Err(self.err(f, ip, ErrorKind::TypeMismatch, "indexing needs an array or a dict"));
             }
         }
         Ok(())
@@ -4624,13 +4623,13 @@ impl Vm {
             // 连续缓冲写入：`f64` 直接落进 `Vec<f64>`，不产生 `Value`。
             Value::Bytes(r) => {
                 let Value::Int(i) = idx else {
-                    return Err(self.err(f, ip, ErrorKind::TypeMismatch, "缓冲下标必须是 int"));
+                    return Err(self.err(f, ip, ErrorKind::TypeMismatch, "the buffer index must be int"));
                 };
                 let Some(slot) = self.host_slots.get(r) else {
-                    return Err(self.err(f, ip, ErrorKind::HostError, "buffer 引用已失效"));
+                    return Err(self.err(f, ip, ErrorKind::HostError, "the buffer reference is stale"));
                 };
                 let Some(buf) = slot.obj.downcast_ref::<RefCell<Vec<f64>>>() else {
-                    return Err(self.err(f, ip, ErrorKind::HostError, "buffer 载荷类型不对"));
+                    return Err(self.err(f, ip, ErrorKind::HostError, "the buffer payload has the wrong type"));
                 };
                 let mut buf = buf.borrow_mut();
                 if i < 0 || i as usize >= buf.len() {
@@ -4638,7 +4637,7 @@ impl Vm {
                         f,
                         ip,
                         ErrorKind::IndexOutOfBounds,
-                        format!("下标 {i} 越界（长度 {}）", buf.len()),
+                        format!("index {i} is out of bounds (length {})", buf.len()),
                     ));
                 }
                 buf[i as usize] = match v {
@@ -4649,14 +4648,14 @@ impl Vm {
                             f,
                             ip,
                             ErrorKind::TypeMismatch,
-                            "buffer 只能存 float",
+                            "a buffer can only hold floats",
                         ));
                     }
                 };
             }
             Value::Array(r) => {
                 let Value::Int(i) = idx else {
-                    return Err(self.err(f, ip, ErrorKind::TypeMismatch, "数组下标必须是 int"));
+                    return Err(self.err(f, ip, ErrorKind::TypeMismatch, "the array index must be int"));
                 };
                 let len = self.arrays.get(r).map(|v| v.len()).unwrap_or(0);
                 if i < 0 || i as usize >= len {
@@ -4664,7 +4663,7 @@ impl Vm {
                         f,
                         ip,
                         ErrorKind::IndexOutOfBounds,
-                        format!("下标 {i} 越界（长度 {len}）"),
+                        format!("index {i} is out of bounds (length {len})"),
                     ));
                 }
                 if let Some(vec) = self.arrays.get_mut(r) {
@@ -4678,7 +4677,7 @@ impl Vm {
                 };
                 match res {
                     None => {
-                        return Err(self.err(f, ip, ErrorKind::HostError, "dict 引用已失效"));
+                        return Err(self.err(f, ip, ErrorKind::HostError, "the dict reference is stale"));
                     }
                     Some(Ok(_)) => {}
                     Some(Err(_)) => {
@@ -4686,13 +4685,13 @@ impl Vm {
                             f,
                             ip,
                             ErrorKind::TypeMismatch,
-                            "字典的键只能是 None / bool / int / string（§5.4）",
+                            "dict keys can only be None / bool / int / string (§5.4)",
                         ));
                     }
                 }
             }
             _ => {
-                return Err(self.err(f, ip, ErrorKind::TypeMismatch, "下标赋值需要 array 或 dict"));
+                return Err(self.err(f, ip, ErrorKind::TypeMismatch, "index assignment needs an array or a dict"));
             }
         }
         Ok(())
@@ -4707,7 +4706,7 @@ impl Vm {
         let n = match self.stack[b] {
             Value::Dict(r) => self.dicts.get(r).map(|d| d.len()).unwrap_or(0),
             _ => {
-                return Err(self.err(f, ip, ErrorKind::TypeMismatch, "`len` 需要 dict"));
+                return Err(self.err(f, ip, ErrorKind::TypeMismatch, "`len` needs a dict"));
             }
         };
         self.stack[a] = Value::Int(n as i64);
@@ -4725,13 +4724,13 @@ impl Vm {
         let d = self.stack[b].clone();
         let k = self.stack[c].clone();
         let Value::Dict(r) = d else {
-            return Err(self.err(f, ip, ErrorKind::TypeMismatch, "下标取值需要 dict"));
+            return Err(self.err(f, ip, ErrorKind::TypeMismatch, "indexing needs a dict"));
         };
         let st = Strings(&self.strings);
         let got = match self.dicts.get(r) {
             Some(dict) => dict.get(&st, &k).cloned(),
             None => {
-                return Err(self.err(f, ip, ErrorKind::HostError, "dict 引用已失效"));
+                return Err(self.err(f, ip, ErrorKind::HostError, "the dict reference is stale"));
             }
         };
         // 缺键读返回 `None`，不报错（§5.4）。
@@ -4751,7 +4750,7 @@ impl Vm {
         let k = self.stack[b].clone();
         let v = self.stack[c].clone();
         let Value::Dict(r) = d else {
-            return Err(self.err(f, ip, ErrorKind::TypeMismatch, "下标赋值需要 dict"));
+            return Err(self.err(f, ip, ErrorKind::TypeMismatch, "index assignment needs a dict"));
         };
         let res = {
             let st = Strings(&self.strings);
@@ -4761,7 +4760,7 @@ impl Vm {
         };
         match res {
             None => {
-                return Err(self.err(f, ip, ErrorKind::HostError, "dict 引用已失效"));
+                return Err(self.err(f, ip, ErrorKind::HostError, "the dict reference is stale"));
             }
             Some(Ok(_)) => {}
             Some(Err(_)) => {
@@ -4769,7 +4768,7 @@ impl Vm {
                     f,
                     ip,
                     ErrorKind::TypeMismatch,
-                    "字典的键只能是 None / bool / int / string（§5.4）",
+                    "dict keys can only be None / bool / int / string (§5.4)",
                 ));
             }
         }
@@ -4787,7 +4786,7 @@ impl Vm {
     ) -> Result<(), RuaError> {
         let d = self.stack[b].clone();
         let Value::Dict(r) = d else {
-            return Err(self.err(f, ip, ErrorKind::TypeMismatch, "键值遍历需要 dict"));
+            return Err(self.err(f, ip, ErrorKind::TypeMismatch, "key-value iteration needs a dict"));
         };
         let idx = match self.stack[c] {
             Value::Int(n) if n >= 0 => n as usize,
@@ -4796,7 +4795,7 @@ impl Vm {
                     f,
                     ip,
                     ErrorKind::TypeMismatch,
-                    format!("键值遍历的下标需要非负 int，实际是 {:?}", other.kind()),
+                    format!("the key-value iteration index must be a non-negative int, found {:?}", other.kind()),
                 ));
             }
         };
@@ -4808,15 +4807,15 @@ impl Vm {
                         f,
                         ip,
                         ErrorKind::IndexOutOfBounds,
-                        format!("dict 键值遍历下标 {idx} 越界（编译器内部错误）"),
+                        format!("dict key-value iteration index {idx} is out of bounds (compiler bug)"),
                     ));
                 }
             },
             None => {
-                return Err(self.err(f, ip, ErrorKind::HostError, "dict 引用已失效"));
+                return Err(self.err(f, ip, ErrorKind::HostError, "the dict reference is stale"));
             }
         };
-        self.stack[a] = picked.expect("上面两个分支已覆盖");
+        self.stack[a] = picked.expect("the two branches above already cover it");
         Ok(())
     }
 
@@ -4833,7 +4832,7 @@ impl Vm {
                 f,
                 ip,
                 ErrorKind::HostError,
-                "类型下标不在类型表里（Unit 与字节码不匹配）",
+                "the type index is not in the type table (unit and bytecode disagree)",
             ));
         };
         let obj = Object {
@@ -4857,11 +4856,11 @@ impl Vm {
     ) -> Result<(), RuaError> {
         let value = self.stack[b].clone();
         let Value::Object(r) = self.stack[a].clone() else {
-            return Err(self.err(f, ip, ErrorKind::TypeMismatch, "字面量构造需要对象"));
+            return Err(self.err(f, ip, ErrorKind::TypeMismatch, "literal construction needs an object"));
         };
         let sym = SymbolId(sym);
         let Some(obj) = self.objects.get_mut(r) else {
-            return Err(self.err(f, ip, ErrorKind::HostError, "对象引用已失效"));
+            return Err(self.err(f, ip, ErrorKind::HostError, "the object reference is stale"));
         };
         match obj.desc.fields.iter().position(|x| x.name == sym) {
             Some(i) => obj.fields[i] = value,
@@ -4871,7 +4870,7 @@ impl Vm {
                     f,
                     ip,
                     ErrorKind::FieldNotFound,
-                    format!("`{owner}` 没有字段 `{}`", unit.symbol(sym)),
+                    format!("`{owner}` has no field `{}`", unit.symbol(sym)),
                 ));
             }
         }
@@ -4888,11 +4887,11 @@ impl Vm {
         ip: usize,
     ) -> Result<(), RuaError> {
         let Value::Object(r) = self.stack[b].clone() else {
-            return Err(self.err(f, ip, ErrorKind::TypeMismatch, "字段访问需要对象"));
+            return Err(self.err(f, ip, ErrorKind::TypeMismatch, "field access needs an object"));
         };
         let sym = SymbolId(sym);
         let Some(obj) = self.objects.get(r) else {
-            return Err(self.err(f, ip, ErrorKind::HostError, "对象引用已失效"));
+            return Err(self.err(f, ip, ErrorKind::HostError, "the object reference is stale"));
         };
         match obj.desc.fields.iter().position(|x| x.name == sym) {
             Some(i) => {
@@ -4905,7 +4904,7 @@ impl Vm {
                     f,
                     ip,
                     ErrorKind::FieldNotFound,
-                    format!("`{owner}` 没有字段 `{}`", unit.symbol(sym)),
+                    format!("`{owner}` has no field `{}`", unit.symbol(sym)),
                 ));
             }
         }
@@ -4937,17 +4936,17 @@ impl Vm {
         ip: usize,
     ) -> Result<(), RuaError> {
         let Value::Object(r) = self.stack[b].clone() else {
-            return Err(self.err(f, ip, ErrorKind::TypeMismatch, "字段访问需要对象"));
+            return Err(self.err(f, ip, ErrorKind::TypeMismatch, "field access needs an object"));
         };
         let Some(obj) = self.objects.get(r) else {
-            return Err(self.err(f, ip, ErrorKind::HostError, "对象引用已失效"));
+            return Err(self.err(f, ip, ErrorKind::HostError, "the object reference is stale"));
         };
         let Some(desc) = unit.types.get(ti as usize) else {
             return Err(self.err(
                 f,
                 ip,
                 ErrorKind::HostError,
-                format!("`LoadField` 的类型下标 {ti} 超出类型表"),
+                format!("`LoadField` type index {ti} is beyond the type table"),
             ));
         };
         if !std::ptr::eq(obj.desc, *desc) {
@@ -4956,7 +4955,7 @@ impl Vm {
                 ip,
                 ErrorKind::HostError,
                 format!(
-                    "`LoadField` 的类型对不上：编译期认的是 `{}`，手上这个是 `{}`",
+                    "`LoadField` type mismatch: compiled as `{}`, but this value is `{}`",
                     unit.symbol(desc.name),
                     obj.name
                 ),
@@ -4968,7 +4967,7 @@ impl Vm {
                 ip,
                 ErrorKind::HostError,
                 format!(
-                    "`LoadField` 的字段下标 {index} 超出 `{}` 的 {} 个字段",
+                    "`LoadField` field index {index} is beyond `{}` (which has {} fields)",
                     obj.name,
                     obj.fields.len()
                 ),
@@ -4995,7 +4994,7 @@ impl Vm {
         ip: usize,
     ) -> Result<(), RuaError> {
         let Value::Object(r) = self.stack[a].clone() else {
-            return Err(self.err(f, ip, ErrorKind::TypeMismatch, "字段赋值需要对象"));
+            return Err(self.err(f, ip, ErrorKind::TypeMismatch, "field assignment needs an object"));
         };
         let value = self.stack[b].clone();
         let Some(desc) = unit.types.get(ti as usize) else {
@@ -5003,11 +5002,11 @@ impl Vm {
                 f,
                 ip,
                 ErrorKind::HostError,
-                format!("`StoreField` 的类型下标 {ti} 超出类型表"),
+                format!("`StoreField` type index {ti} is beyond the type table"),
             ));
         };
         let Some(obj) = self.objects.get_mut(r) else {
-            return Err(self.err(f, ip, ErrorKind::HostError, "对象引用已失效"));
+            return Err(self.err(f, ip, ErrorKind::HostError, "the object reference is stale"));
         };
         if !std::ptr::eq(obj.desc, *desc) {
             let compile = unit.symbol(desc.name);
@@ -5016,7 +5015,7 @@ impl Vm {
                 f,
                 ip,
                 ErrorKind::HostError,
-                format!("`StoreField` 的类型对不上：编译期认的是 `{compile}`，手上这个是 `{actual}`"),
+                format!("`StoreField` type mismatch: compiled as `{compile}`, but this value is `{actual}`"),
             ));
         }
         let n = obj.fields.len();
@@ -5026,7 +5025,7 @@ impl Vm {
                 f,
                 ip,
                 ErrorKind::HostError,
-                format!("`StoreField` 的字段下标 {index} 超出 `{owner}` 的 {n} 个字段"),
+                format!("`StoreField` field index {index} is beyond `{owner}` (which has {n} fields)"),
             ));
         }
         obj.fields[index] = value;
@@ -5043,12 +5042,12 @@ impl Vm {
         ip: usize,
     ) -> Result<(), RuaError> {
         let Value::Object(r) = self.stack[a].clone() else {
-            return Err(self.err(f, ip, ErrorKind::TypeMismatch, "字段赋值需要对象"));
+            return Err(self.err(f, ip, ErrorKind::TypeMismatch, "field assignment needs an object"));
         };
         let value = self.stack[b].clone();
         let sym = SymbolId(sym);
         let Some(obj) = self.objects.get_mut(r) else {
-            return Err(self.err(f, ip, ErrorKind::HostError, "对象引用已失效"));
+            return Err(self.err(f, ip, ErrorKind::HostError, "the object reference is stale"));
         };
         match obj.desc.fields.iter().position(|x| x.name == sym) {
             Some(i) => obj.fields[i] = value,
@@ -5058,7 +5057,7 @@ impl Vm {
                     f,
                     ip,
                     ErrorKind::FieldNotFound,
-                    format!("`{owner}` 没有字段 `{}`", unit.symbol(sym)),
+                    format!("`{owner}` has no field `{}`", unit.symbol(sym)),
                 ));
             }
         }
@@ -5206,14 +5205,14 @@ impl Vm {
                 ip,
                 ErrorKind::TypeMismatch,
                 format!(
-                    "`{}` 不能在 `{}` 上调用：动态分派只认 struct 实例",
+                    "`{}` cannot be called on `{}`: dynamic dispatch only works on struct instances",
                     unit.symbol(name),
                     format!("{:?}", self.stack[recv].kind()).to_lowercase()
                 ),
             ));
         };
         let Some(obj) = self.objects.get(r) else {
-            return Err(self.err(f, ip, ErrorKind::HostError, "对象引用已失效"));
+            return Err(self.err(f, ip, ErrorKind::HostError, "the object reference is stale"));
         };
         let (owner, target) = (obj.name, obj.desc);
         let found = target.methods.iter().find(|m| m.name == name && m.has_self);
@@ -5222,12 +5221,12 @@ impl Vm {
                 f,
                 ip,
                 ErrorKind::FieldNotFound,
-                format!("`{owner}` 没有方法 `{}`", unit.symbol(name)),
+                format!("`{owner}` has no method `{}`", unit.symbol(name)),
             ));
         };
         let idx = md.func.0;
         let Some(callee) = unit.functions.get(idx as usize) else {
-            return Err(self.err(f, ip, ErrorKind::Arity, "方法目标不在函数表里"));
+            return Err(self.err(f, ip, ErrorKind::Arity, "the method target is not in the function table"));
         };
         if argc != callee.params as usize {
             return Err(self.err(
@@ -5235,7 +5234,7 @@ impl Vm {
                 ip,
                 ErrorKind::Arity,
                 format!(
-                    "`{}::{}(..)` 需要 {argc} 个参数，实际 {} 个",
+                    "`{}::{}(..)` takes {argc} argument(s), got {}",
                     owner, callee.name, callee.params
                 ),
             ));

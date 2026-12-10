@@ -5,25 +5,27 @@ use std::process::ExitCode;
 
 use rua_aot::{Options, Report};
 
-const USAGE: &str = r#"rua-aot —— Rua 的 AOT 编译器（ADR-047）
+const USAGE: &str = r#"rua-aot — the Rua AOT compiler (ADR-047)
 
-用法：
+usage:
   rua-aot build <file.ruab> [-o <out>] [--debug] [--keep] [--emit-obj <file.o>]
   rua-aot stats <file.ruab>
 
-build   把镜像编成本机机器码，链接出一个独立可执行文件。
-        没进机器码的函数仍由链进去的解释器跑 —— 它是"加速"不是"全编"。
-stats   只报告"哪些函数会被编、哪些不会、为什么"，不产出文件。
+build   Compile the image into native machine code and link a standalone executable.
+        Functions that did not make it into machine code still run on the linked
+        interpreter — this is an accelerator, not a full compiler.
+stats   Report which functions would be compiled, which would not, and why,
+        without producing any file.
 
-选项：
-  -o, --out <path>     输出路径（默认与输入同名，扩展名 .exe / 无）
-  --emit-obj <path>    额外保留中间产物 .o
-  --debug             壳用 debug 构建（快、慢，调试用）
-  --keep              保留临时工程目录（排查链接问题用）
+options:
+  -o, --out <path>     output path (defaults to the input name, .exe / no extension)
+  --emit-obj <path>    also keep the intermediate .o
+  --debug              build the wrapper in debug mode (faster build, slower run)
+  --keep               keep the temporary project directory (for link debugging)
 
-环境变量：
-  RUA_AOT_RUA_DIR      运行时源码目录（默认 = 编译 rua-aot 时的 crates/rua）
-  RUA_AOT_TRACE        产物运行时打印"装了几个 native 函数"到 stderr
+environment:
+  RUA_AOT_RUA_DIR      runtime source directory (defaults to crates/rua at build time)
+  RUA_AOT_TRACE        have the artifact print how many native functions it installed
 "#;
 
 fn main() -> ExitCode {
@@ -36,7 +38,7 @@ fn main() -> ExitCode {
         Some("build") => build(&args[1..]),
         Some("stats") => stats(&args[1..]),
         Some(other) => {
-            eprintln!("rua-aot: 不认识的子命令 `{other}`\n");
+            eprintln!("rua-aot: unknown subcommand `{other}`\n");
             print!("{USAGE}");
             ExitCode::from(2)
         }
@@ -62,7 +64,7 @@ fn build(args: &[String]) -> ExitCode {
             "--debug" => opts.debug = true,
             "--keep" => opts.keep = true,
             s if s.starts_with('-') => {
-                eprintln!("rua-aot build: 不认识的选项 `{s}`");
+                eprintln!("rua-aot build: unknown option `{s}`");
                 return ExitCode::from(2);
             }
             s => input = Some(PathBuf::from(s)),
@@ -71,19 +73,19 @@ fn build(args: &[String]) -> ExitCode {
     }
 
     let Some(input) = input else {
-        eprintln!("rua-aot build: 缺输入文件（`rua-aot build <file.ruab>`）");
+        eprintln!("rua-aot build: missing the input file (`rua-aot build <file.ruab>`)");
         return ExitCode::from(2);
     };
     let image = match std::fs::read(&input) {
         Ok(b) => b,
         Err(e) => {
-            eprintln!("rua-aot: 读不了 `{}`：{e}", input.display());
+            eprintln!("rua-aot: cannot read `{}`: {e}", input.display());
             return ExitCode::FAILURE;
         }
     };
     let out = out.unwrap_or_else(|| input.with_extension(if cfg!(windows) { "exe" } else { "" }));
 
-    eprintln!("rua-aot: 链接中（首次要编一遍运行时，之后走增量）…");
+    eprintln!("rua-aot: linking (the runtime is built once, then incrementally)...");
     match rua_aot::build_image(&image, &out, &opts) {
         Ok(r) => {
             print_report(&r);
@@ -98,7 +100,7 @@ fn build(args: &[String]) -> ExitCode {
 
 fn print_report(r: &Report) {
     println!(
-        "rua-aot: 函数 {} 个，编成机器码 {} 个（{}%）；代码生成 {:.0} ms，链接 {:.1} s",
+        "rua-aot: {} functions, {} compiled to machine code ({}%); codegen {:.0} ms, link {:.1} s",
         r.total,
         r.n,
         r.percent(),
@@ -106,7 +108,7 @@ fn print_report(r: &Report) {
         r.link.as_secs_f64()
     );
     for (name, why) in &r.skipped {
-        println!("  未编  {name:<28} {why}");
+        println!("  skip  {name:<28} {why}");
     }
     let exe_len = std::fs::metadata(&r.exe).map(|m| m.len()).unwrap_or(0);
     println!(
@@ -116,42 +118,42 @@ fn print_report(r: &Report) {
         r.exe.display()
     );
     if r.n == 0 {
-        println!("  提示：这个镜像里没有一个函数够条件编 —— 产物等于\"带解释器的 runner\"。");
+        println!("  note: no function in this image qualifies, so the artifact is just a runner with an interpreter.");
     }
 }
 
 fn stats(args: &[String]) -> ExitCode {
     let Some(path) = args.first() else {
-        eprintln!("rua-aot stats: 缺输入文件");
+        eprintln!("rua-aot stats: missing the input file");
         return ExitCode::from(2);
     };
     let bytes = match std::fs::read(path) {
         Ok(b) => b,
         Err(e) => {
-            eprintln!("rua-aot: 读不了 `{path}`：{e}");
+            eprintln!("rua-aot: cannot read `{path}`: {e}");
             return ExitCode::FAILURE;
         }
     };
     let unit = match rua_bytecode::image::decode(&bytes) {
         Ok(u) => u,
         Err(e) => {
-            eprintln!("rua-aot: 镜像 `{path}` 不可用：{e}");
+            eprintln!("rua-aot: the image `{path}` is unusable: {e}");
             return ExitCode::FAILURE;
         }
     };
 
     let total = unit.functions.len();
     let mut n = 0;
-    println!("函数 {total} 个：");
+    println!("{total} functions:");
     let dump_meta = std::env::var_os("RUA_AOT_META").is_some();
     for idx in 0..total {
         let f = &unit.functions[idx];
         if rua_codegen::can_compile(&unit, idx) {
             n += 1;
-            println!("  编   {}", f.name);
+            println!("  compiled  {}", f.name);
         } else {
             println!(
-                "  不编 {:<28} {}",
+                "  skipped {:<28} {}",
                 f.name,
                 rua_aot::why_not(&unit, idx)
             );
@@ -160,7 +162,7 @@ fn stats(args: &[String]) -> ExitCode {
         // "这个槽有没有确定类型"，没有这张表就只能靠猜。
         if dump_meta {
             println!(
-                "       帧 {} 槽，类型旁表 {} 条",
+                "       {} frame slots, {} type-feedback entries",
                 f.frame_slots,
                 f.type_meta.len()
             );
@@ -173,7 +175,7 @@ fn stats(args: &[String]) -> ExitCode {
         }
     }
     println!(
-        "合计：{}/{} 个进机器码（{}%）",
+        "total: {}/{} compiled to machine code ({}%)",
         n,
         total,
         if total == 0 { 0 } else { n * 100 / total }
@@ -181,6 +183,6 @@ fn stats(args: &[String]) -> ExitCode {
     // 直接调用是构建期的静态判断：这里能看到"有几个调用点真发成了直接 call"。
     // 数字掉下来 = 某个被调方掉出了支持面，那些调用点会静默退回 `h_call`。
     let (direct, fallback) = rua_codegen::count_call_sites(&unit);
-    println!("调用点：{direct} 个直接调用 / {fallback} 个退回 h_call");
+    println!("call sites: {direct} direct / {fallback} fall back to h_call");
     ExitCode::SUCCESS
 }

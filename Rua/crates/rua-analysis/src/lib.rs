@@ -428,7 +428,7 @@ pub struct Import {
 pub struct HostTraitRef {
     /// `f` / `Point::new` / `int::abs`。
     pub owner: String,
-    /// `"参数 2"` / `"返回值"`。
+    /// `"参数 2"` / `"return value"`。
     pub slot: String,
     /// 出现它的那个类型串原文（`"array<dyn Codec>"`）。
     pub ty: String,
@@ -746,7 +746,7 @@ impl ExternalSymbols {
             for (trait_name, malformed) in dyn_trait_refs(p) {
                 self.host_trait_refs.push(HostTraitRef {
                     owner: name.to_string(),
-                    slot: format!("参数 {}", i + 1),
+                    slot: format!("argument {}", i + 1),
                     ty: (*p).to_string(),
                     trait_name,
                     malformed,
@@ -757,7 +757,7 @@ impl ExternalSymbols {
             for (trait_name, malformed) in dyn_trait_refs(r) {
                 self.host_trait_refs.push(HostTraitRef {
                     owner: name.to_string(),
-                    slot: "返回值".to_string(),
+                    slot: "return value".to_string(),
                     ty: r.to_string(),
                     trait_name,
                     malformed,
@@ -802,7 +802,7 @@ impl ExternalSymbols {
             for (trait_name, malformed) in dyn_trait_refs(p) {
                 self.host_trait_refs.push(HostTraitRef {
                     owner: format!("{ty}::{name}"),
-                    slot: format!("参数 {}", i + 1),
+                    slot: format!("argument {}", i + 1),
                     ty: (*p).to_string(),
                     trait_name,
                     malformed,
@@ -813,7 +813,7 @@ impl ExternalSymbols {
             for (trait_name, malformed) in dyn_trait_refs(r) {
                 self.host_trait_refs.push(HostTraitRef {
                     owner: format!("{ty}::{name}"),
-                    slot: "返回值".to_string(),
+                    slot: "return value".to_string(),
                     ty: r.to_string(),
                     trait_name,
                     malformed,
@@ -917,9 +917,7 @@ impl ExternalSymbols {
         };
         if let Some(prev) = prev {
             panic!(
-                "宿主导出重名：`{name}` 已经声明为 {prev}，这里又声明为 {this}。\
-                 同一个脚本名只能对应一个类型 —— 改掉其中一个的 Rust 类型名，\
-                 脚本名跟着变。"
+                "conflicting host exports: `{name}` is already declared as {prev} and is declared here as {this}.  A script name maps to exactly one type — rename one of the Rust types and its script name follows."
             );
         }
     }
@@ -1350,9 +1348,9 @@ impl Analyzer<'_> {
             prefix.push_str(s);
             if self.external.private_modules.contains(&prefix) {
                 self.error_note(
-                    format!("模块 `{prefix}` 是私有的（`mod {s}` 没有 `pub`）"),
+                    format!("module `{prefix}` is private (`mod {s}` has no `pub`)"),
                     u.span,
-                    "要跨模块使用它，把声明改成 `pub mod`",
+                    "to use it across modules, declare it as `pub mod`",
                 );
                 return false;
             }
@@ -1382,14 +1380,14 @@ impl Analyzer<'_> {
             }
             if face.private.contains(orig) {
                 self.error(
-                    format!("`{from}::{orig}` 是私有的（定义处没有 `pub`）"),
+                    format!("`{from}::{orig}` is private (its definition has no `pub`)"),
                     u.span,
                 );
             } else {
                 self.error_note(
-                    format!("模块 `{logical}` 里没有 `{orig}`"),
+                    format!("module `{logical}` has no `{orig}`"),
                     u.span,
-                    "检查名字拼写；模块里只有带 `pub` 的声明能跨模块使用",
+                    "check the spelling; only `pub` declarations are visible across modules",
                 );
             }
         }
@@ -1406,19 +1404,19 @@ impl Analyzer<'_> {
         let mut out: Vec<(String, Span, &'static str)> = Vec::new();
         for imp in &self.symbols.imports {
             if imp.glob {
-                continue; // 通配是填空，不抢已有名字（见 `Import::glob`）
+                continue; // globs fill in blanks and never take an existing name (see `Import::glob`)
             }
             for (local, _) in &imp.names {
                 if let Some(kind) = self.local_kind(local) {
                     out.push((local.clone(), imp.span, kind));
                 } else if seen.insert(local.clone(), imp.span).is_some() {
-                    out.push((local.clone(), imp.span, "另一个 use"));
+                    out.push((local.clone(), imp.span, "another `use`"));
                 }
             }
         }
         for (name, span, kind) in out {
             self.error(
-                format!("`{name}` 已经被{kind}占用，`use` 不能再绑定同名（可以用 `as` 改名）"),
+                format!("`{name}` is already taken by {kind}, so `use` cannot bind it again (rename it with `as`)"),
                 span,
             );
         }
@@ -1445,9 +1443,9 @@ impl Analyzer<'_> {
         } else if self.symbols.traits.contains_key(name) {
             Some(" trait ")
         } else if self.symbols.aliases.contains_key(name) {
-            Some("类型别名 ")
+            Some("a type alias")
         } else if self.symbols.functions.contains_key(name) {
-            Some("函数 ")
+            Some("a function")
         } else {
             None
         }
@@ -1483,7 +1481,7 @@ impl Analyzer<'_> {
                     for f in &s.fields {
                         if fields.iter().any(|x| x.name == f.name) {
                             self.error(
-                                format!("struct `{}` 的字段 `{}` 重复定义", s.name, f.name),
+                                format!("struct `{}` redefines field `{}`", s.name, f.name),
                                 f.span,
                             );
                         }
@@ -1512,7 +1510,7 @@ impl Analyzer<'_> {
                     for v in &e.variants {
                         if variants.iter().any(|x| x.name == v.name) {
                             self.error(
-                                format!("enum `{}` 的变体 `{}` 重复定义", e.name, v.name),
+                                format!("enum `{}` redefines variant `{}`", e.name, v.name),
                                 v.span,
                             );
                         }
@@ -1525,7 +1523,7 @@ impl Analyzer<'_> {
                                     if seen.contains(&f.name.as_str()) {
                                         self.error(
                                             format!(
-                                                "enum `{}` 的变体 `{}` 里字段 `{}` 重复定义",
+                                                "enum `{}` variant `{}` redefines field `{}`",
                                                 e.name, v.name, f.name
                                             ),
                                             f.span,
@@ -1572,7 +1570,7 @@ impl Analyzer<'_> {
 
     fn collect_fn(&mut self, f: &FnDecl) {
         if self.symbols.functions.contains_key(&f.name) {
-            self.error(format!("函数 `{}` 重复定义", f.name), f.span);
+            self.error(format!("function `{}` is defined twice", f.name), f.span);
             return;
         }
         let sig = FnSig {
@@ -1604,14 +1602,14 @@ impl Analyzer<'_> {
         } else if self.symbols.traits.contains_key(name) {
             Some("trait")
         } else if self.symbols.aliases.contains_key(name) {
-            Some("类型别名")
+            Some("a type alias")
         } else {
             None
         };
         match prev {
             Some(kind) => {
                 self.error(
-                    format!("`{name}` 重复定义：前面已经有一个 {kind} 叫这个名字"),
+                    format!("`{name}` is defined twice: a {kind} with this name already exists"),
                     span,
                 );
                 false
@@ -1628,7 +1626,7 @@ impl Analyzer<'_> {
         for p in &f.params {
             if seen.contains(&p.name.as_str()) {
                 self.error(
-                    format!("函数 `{}` 的参数 `{}` 重复", f.name, p.name),
+                    format!("function `{}` has a duplicate parameter `{}`", f.name, p.name),
                     p.span,
                 );
             }
@@ -1656,10 +1654,10 @@ impl Analyzer<'_> {
         if body.stmts.is_empty() {
             self.diags.push(
                 Diagnostic::error(
-                    format!("函数 `{}` 声明返回 `{ret_name}`，但函数体是空的", f.name),
+                    format!("function `{}` declares `{ret_name}` but its body is empty", f.name),
                     body.span,
                 )
-                .with_note("末尾写一个表达式，或用 `return`"),
+                .with_note("write an expression at the end, or use `return`"),
             );
             return;
         }
@@ -1676,10 +1674,10 @@ impl Analyzer<'_> {
                 let span = l.span;
                 self.diags.push(
                     Diagnostic::error(
-                        format!("函数 `{}` 缺少返回值（末尾是 `let` 语句）", f.name),
+                        format!("function `{}` is missing a return value (the body ends with a `let` statement)", f.name),
                         span,
                     )
-                    .with_note("把最后一个表达式的值作为返回值（去掉末尾的 `;`），或显式 `return`"),
+                    .with_note("drop the trailing `;` so the last expression is the return value, or write `return` explicitly"),
                 );
             }
             // 末尾是值语句：有分号 → 值被丢弃 → 缺返回；无分号 → 是块的值，放行
@@ -1688,10 +1686,10 @@ impl Analyzer<'_> {
                     let span = body.stmts.last().map(|s| s.span()).unwrap_or(body.span);
                     self.diags.push(
                         Diagnostic::error(
-                            format!("函数 `{}` 缺少返回值（末尾表达式后面有 `;`）", f.name),
+                            format!("function `{}` is missing a return value (the trailing expression ends with `;`)", f.name),
                             span,
                         )
-                        .with_note("去掉末尾的 `;`，值才是返回值；或显式 `return`"),
+                        .with_note("drop the trailing `;` so the value is returned, or write `return` explicitly"),
                     );
                 }
             }
@@ -1707,7 +1705,7 @@ impl Analyzer<'_> {
         for m in &t.methods {
             if methods.iter().any(|x| x.name == m.name) {
                 self.error(
-                    format!("trait `{}` 的方法 `{}` 重复声明", t.name, m.name),
+                    format!("trait `{}` declares method `{}` twice", t.name, m.name),
                     m.span,
                 );
             }
@@ -1770,7 +1768,7 @@ impl Analyzer<'_> {
                     let ring = std::iter::once(&start).chain(seen.iter());
                     if ring.min() == Some(&start) && !seen.is_empty() {
                         self.error(
-                            format!("类型别名 `{start}` 存在循环定义（{}）", seen.join(" → ")),
+                            format!("type alias `{start}` is defined in a cycle ({})", seen.join(" → ")),
                             span,
                         );
                     }
@@ -1820,8 +1818,7 @@ impl Analyzer<'_> {
         if !matches!(Ty::from_name(&target), Ty::Named(_)) {
             self.error(
                 format!(
-                    "`{target}` 是内建类型，脚本里不能 `impl`：\
-                     内建类型上的方法只能由宿主用 `#[rua::func(method = \"{target}.方法名\")]` 挂"
+                    "`{target}` is a builtin type, so scripts cannot `impl` it: methods on builtin types must be attached by the host via `#[rua::func(method = \"{target}.method_name\")]`"
                 ),
                 i.span,
             );
@@ -1844,7 +1841,7 @@ impl Analyzer<'_> {
                 Some(t) => format!("impl {t} for {target}"),
                 None => format!("impl {target}"),
             };
-            self.error(format!("`{what}` 重复定义：同一个模块里只能写一次"), i.span);
+            self.error(format!("`{what}` is defined twice: it may appear only once per module"), i.span);
             return;
         }
 
@@ -1884,10 +1881,10 @@ impl Analyzer<'_> {
         // 目标类型必须存在；导入的名字放行（跨模块类型 M2 才查）
         if !self.is_known_type(&target) && !self.is_imported(short_name(&target)) {
             if self.external.private.contains(short_name(&target)) {
-                let msg = format!("类型 `{target}` 在定义它的模块里是私有的");
-                self.error_note(msg, span, "默认私有：在声明处加 `pub` 才能跨模块使用");
+                let msg = format!("type `{target}` is private in the module that defines it");
+                self.error_note(msg, span, "items are private by default: add `pub` at the declaration to use them across modules");
             } else {
-                self.error(format!("impl 的目标类型 `{target}` 未定义"), span);
+                self.error(format!("impl target type `{target}` is undefined"), span);
             }
         }
 
@@ -1912,11 +1909,11 @@ impl Analyzer<'_> {
             if clash {
                 self.error_note(
                     format!(
-                        "`{target}` 的固有方法 `{}` 与 trait `{tname}` 的方法同名",
+                        "inherent method `{}` on `{target}` shares its name with a method of trait `{tname}`",
                         m.name
                     ),
                     span,
-                    "改名，或删掉固有那份 —— 两份同名时运行期只认 trait 版",
+                    "rename one of them, or drop the inherent one — at runtime the trait version wins",
                 );
             }
         }
@@ -1925,9 +1922,9 @@ impl Analyzer<'_> {
         // 但 `has` / `as` 一定在运行期失败 —— 静默无效比报错更难查（ADR-027）。
         if is_builtin_type(short_name(&target)) {
             self.error_note(
-                format!("内建类型 `{target}` 不能实现 trait"),
+                format!("builtin type `{target}` cannot implement a trait"),
                 span,
-                "trait 只对 struct 生效；给内建类型扩能力请用普通函数",
+                "traits only apply to structs; use plain functions to extend builtin types",
             );
             return;
         }
@@ -1937,18 +1934,18 @@ impl Analyzer<'_> {
             if self.is_imported(short_name(&tname)) && !self.external.assume_complete {
                 self.diags.push(
                     Diagnostic::warning(
-                        format!("无法确认 trait `{tname}` 的声明，跳过方法检查"),
+                        format!("cannot confirm the declaration of trait `{tname}`, skipping method checks"),
                         span,
                     )
-                    .with_note("该名字来自 `use`，但对应模块尚未加载成功")
-                    .with_note("宿主绑定的 trait 要由宿主自己 `declare_trait` 注册，检查才看得见"),
+                    .with_note("the name comes from a `use`, but that module did not load")
+                    .with_note("a host-bound trait must be registered by the host with `declare_trait` before checks can see it"),
                 );
             } else if self.external.private.contains(short_name(&tname)) {
-                let msg = format!("trait `{tname}` 在定义它的模块里是私有的");
-                self.error_note(msg, span, "默认私有：在声明处加 `pub` 才能跨模块使用");
+                let msg = format!("trait `{tname}` is private in the module that defines it");
+                self.error_note(msg, span, "items are private by default: add `pub` at the declaration to use them across modules");
             } else {
                 self.error(
-                    format!("trait `{tname}` 未定义（既没有本文件声明，也没有宿主注册）"),
+                    format!("trait `{tname}` is undefined (neither declared here nor registered by the host)"),
                     span,
                 );
             }
@@ -1975,9 +1972,9 @@ impl Analyzer<'_> {
             });
             if !implemented {
                 self.error_note(
-                    format!("`impl {tname} for {target}` 要求 `{target}` 也实现 `{sup}`"),
+                    format!("`impl {tname} for {target}` requires `{target}` to implement `{sup}` too"),
                     span,
-                    &format!("再写一个 `impl {sup} for {target}` —— `{tname}` 声明了超 trait"),
+                    &format!("add an `impl {sup} for {target}` — `{tname}` declares that supertrait"),
                 );
             }
         }
@@ -1986,24 +1983,24 @@ impl Analyzer<'_> {
         for decl in &tinfo.methods {
             match methods.iter().find(|m| m.name == decl.name) {
                 None => self.error(
-                    format!("`impl {tname} for {target}` 缺少方法 `{}`", decl.name),
+                    format!("`impl {tname} for {target}` is missing method `{}`", decl.name),
                     span,
                 ),
                 Some(actual) => {
                     // `self` 不一致单独报：这条错了，"参数个数不符"的提示会把人带偏
                     if actual.has_self != decl.has_self {
                         let how = if decl.has_self {
-                            "trait 声明是方法（有 `self`），实现里没有"
+                            "the trait declares a method (with `self`), the impl has none"
                         } else {
-                            "trait 声明是关联函数（没有 `self`），实现里却带了"
+                            "the trait declares an associated function (no `self`), but the impl has one"
                         };
                         self.error_note(
-                            format!("`{}` 的接收者不一致：{how}", decl.name),
+                            format!("`{}` has an inconsistent receiver: {how}", decl.name),
                             span,
                             if decl.has_self {
-                                "第一个参数补上 `self`"
+                                "add `self` as the first parameter"
                             } else {
-                                "去掉第一个 `self` 参数"
+                                "remove the first `self` parameter"
                             },
                         );
                         continue;
@@ -2011,7 +2008,7 @@ impl Analyzer<'_> {
                     if actual.arity != decl.arity {
                         self.error(
                             format!(
-                                "`{}` 的参数个数不符：trait 声明 {} 个，实现 {} 个",
+                                "`{}` has the wrong parameter count: the trait declares {}, the impl has {}",
                                 decl.name, decl.arity, actual.arity
                             ),
                             span,
@@ -2033,7 +2030,7 @@ impl Analyzer<'_> {
                                     continue;
                                 }
                                 bad.push(format!(
-                                    "`{}` 的第 {} 个参数类型不符：trait 声明 `{}`，实现 `{}`",
+                                    "`{}` parameter {} has the wrong type: the trait declares `{}`, the impl has `{}`",
                                     decl.name,
                                     i + 1,
                                     w.ty.display(),
@@ -2045,7 +2042,7 @@ impl Analyzer<'_> {
                                 let g = TyRef::resolve(g, al);
                                 if !(w.is_dynamic() || g.is_dynamic() || w.ty == g.ty) {
                                     bad.push(format!(
-                                        "`{}` 的返回类型不符：trait 声明 `{}`，实现 `{}`",
+                                        "`{}` has a mismatched return type: the trait declares `{}`, the impl has `{}`",
                                         decl.name,
                                         w.ty.display(),
                                         g.ty.display()
@@ -2057,7 +2054,7 @@ impl Analyzer<'_> {
                             self.error_note(
                                 m,
                                 span,
-                                "trait 声明是契约：实现里的类型要么一致，要么用 `any` 放宽",
+                                "a trait declaration is a contract: the impl must match the types, or widen them to `any`",
                             );
                         }
                     }
@@ -2068,7 +2065,7 @@ impl Analyzer<'_> {
         // 实现里多出来的方法：不在 trait 声明中
         for actual in &methods {
             if !tinfo.methods.iter().any(|m| m.name == actual.name) {
-                self.error(format!("`{tname}` 没有声明方法 `{}`", actual.name), span);
+                self.error(format!("`{tname}` declares no method `{}`", actual.name), span);
             }
         }
     }
@@ -2077,7 +2074,7 @@ impl Analyzer<'_> {
         let mut seen: Vec<&str> = Vec::new();
         for m in methods {
             if seen.contains(&m.name.as_str()) {
-                self.error(format!("`{target}` 的方法 `{}` 重复实现", m.name), span);
+                self.error(format!("method `{}` on `{target}` is implemented twice", m.name), span);
             }
             seen.push(&m.name);
         }
@@ -2259,8 +2256,8 @@ pub(crate) fn check_type_ref(k: &KnownTypes, r: &TypeRef, out: &mut Vec<Diagnost
     if r.is_dyn {
         if !k.is_trait(&r.name) && !k.has(&r.name) {
             out.push(
-                Diagnostic::error(format!("未定义的 trait `{}`", r.name), r.span)
-                    .with_note("`dyn` 后面要一个 trait：检查拼写，或补一个 `trait` 声明"),
+                Diagnostic::error(format!("undefined trait `{}`", r.name), r.span)
+                    .with_note("`dyn` needs a trait: check the spelling, or add a `trait` declaration"),
             );
         }
         return;
@@ -2271,10 +2268,10 @@ pub(crate) fn check_type_ref(k: &KnownTypes, r: &TypeRef, out: &mut Vec<Diagnost
     if k.is_trait(&r.name) && !k.is_struct(&r.name) {
         out.push(
             Diagnostic::error(
-                format!("trait `{}` 当类型用要写 `dyn {}`", r.name, r.name),
+                format!("trait `{}` used as a type must be written `dyn {}`", r.name, r.name),
                 r.span,
             )
-            .with_note("`dyn Shape` 表示\"任何实现了 Shape 的\"；具体类型直接写 `Sq`"),
+            .with_note("`dyn Shape` means anything implementing Shape; write the concrete type `Sq` directly"),
         );
         return;
     }
@@ -2302,8 +2299,8 @@ pub(crate) fn check_type_ref(k: &KnownTypes, r: &TypeRef, out: &mut Vec<Diagnost
     // 留一条专属诊断，比"未定义的类型 Option"好读。
     if short_name(&r.name) == "Option" && !k.is_struct(&r.name) {
         out.push(
-            Diagnostic::error("没有 `Option` 类型".to_string(), r.span)
-                .with_note("可能为空就写 `T?`（`int?` / `any?`）；有错误要上抛就用 `Result`"),
+            Diagnostic::error("there is no `Option` type".to_string(), r.span)
+                .with_note("write `T?` (`int?` / `any?`) for something that may be empty; use `Result` to pass errors up"),
         );
         return;
     }
@@ -2323,13 +2320,13 @@ pub(crate) fn check_type_ref(k: &KnownTypes, r: &TypeRef, out: &mut Vec<Diagnost
                 out.push(
                     Diagnostic::error(
                         format!(
-                            "`Result` 要写两个类型参数，这里写了 {} 个",
+                            "`Result` takes two type parameters, {} given here",
                             r.args.len()
                         ),
                         r.span,
                     )
                     .with_note(
-                        "写 `Result<int, string>`：第一个是 `Ok` 的载荷，第二个是 `Err` 的载荷；不想约束的那侧写 `any`",
+                        "write `Result<int, string>`: the first is the `Ok` payload, the second the `Err` payload; use `any` on the side you do not constrain",
                     ),
                 );
                 return;
@@ -2340,17 +2337,17 @@ pub(crate) fn check_type_ref(k: &KnownTypes, r: &TypeRef, out: &mut Vec<Diagnost
             return;
         }
         out.push(
-            Diagnostic::error(format!("`{}` 不接受类型参数", r.name), r.span)
+            Diagnostic::error(format!("`{}` does not take type parameters", r.name), r.span)
                 .with_note(
-                    "Rua 没有泛型；带参数的类型只有 `array<T>` / `dict<K, V>` / `Result<T, E>`",
+                    "Rua has no generics; the only parameterized types are `array<T>` / `dict<K, V>` / `Result<T, E>`",
                 ),
         );
         return;
     }
     if !k.has(&r.name) {
         out.push(
-            Diagnostic::error(format!("未定义的类型 `{}`", r.name), r.span)
-                .with_note("检查拼写；跨模块使用要先 `use`，外部类型要由宿主 `declare_struct` 注册"),
+            Diagnostic::error(format!("undefined type `{}`", r.name), r.span)
+                .with_note("check the spelling; `use` it across modules, and have the host register external types with `declare_struct`"),
         );
     }
 }

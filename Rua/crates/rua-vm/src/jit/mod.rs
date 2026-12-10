@@ -295,7 +295,7 @@ extern "C" fn h_unary(
             Value::Bool(x) => Value::Bool(!x),
             _ => thrown!(
                 vm,
-                vm.err(f, ip as usize, ErrorKind::TypeMismatch, "`!` 需要 bool")
+                vm.err(f, ip as usize, ErrorKind::TypeMismatch, "`!` needs a bool")
             ),
         },
         _ => match src {
@@ -307,14 +307,14 @@ extern "C" fn h_unary(
                         f,
                         ip as usize,
                         ErrorKind::Overflow,
-                        format!("`-({i})` 超出 64 位整数范围")
+                        format!("`-({i})` is outside the 64-bit integer range")
                     )
                 ),
             },
             Value::Float(fv) => Value::Float(-fv),
             _ => thrown!(
                 vm,
-                vm.err(f, ip as usize, ErrorKind::TypeMismatch, "一元 `-` 需要数字")
+                vm.err(f, ip as usize, ErrorKind::TypeMismatch, "unary `-` needs a number")
             ),
         },
     };
@@ -378,7 +378,7 @@ extern "C" fn h_jumpif(
                 f,
                 ip as usize,
                 ErrorKind::TypeMismatch,
-                "分支条件必须是 bool（Rua 没有 truthiness）",
+                "a branch condition must be bool (Rua has no truthiness)",
             );
             vm.jit_err = Some(e);
             2
@@ -460,7 +460,7 @@ extern "C" fn h_call(
     }
     if is_builtin {
         let Some(bi) = Builtin::from_index(idx) else {
-            let e = vm.err(f, ip as usize, ErrorKind::HostError, "未知的内建函数编号");
+            let e = vm.err(f, ip as usize, ErrorKind::HostError, "unknown builtin index");
             thrown_ptr!(vm, e)
         };
         match vm.call_builtin(
@@ -543,7 +543,7 @@ extern "C" fn h_call_dyn(
             vm,
             rua_core::RuaError::new(
                 rua_core::ErrorKind::HostError,
-                "JIT 调的帧里 `await` 挂不住（这条路径没有协程）",
+                "`await` cannot suspend inside a JIT frame (this path has no coroutine)",
                 rua_core::Span::empty(),
             )
         ),
@@ -1402,7 +1402,7 @@ impl Vm {
         let Some(callee) = unit.functions.get(idx) else {
             self.jit_err = Some(RuaError::new(
                 ErrorKind::Arity,
-                "调用目标不在函数表里",
+                "the call target is not in the function table",
                 Span::empty(),
             ));
             return None;
@@ -1428,7 +1428,7 @@ impl Vm {
             if self.jit_err.is_none() {
                 self.jit_err = Some(RuaError::new(
                     ErrorKind::HostError,
-                    "JIT 抛出但没有错误",
+                    "JIT threw but produced no error",
                     Span::empty(),
                 ));
             }
@@ -1485,7 +1485,7 @@ impl Vm {
         let Some(callee) = unit.functions.get(idx) else {
             self.jit_err = Some(RuaError::new(
                 ErrorKind::Arity,
-                "调用目标不在函数表里",
+                "the call target is not in the function table",
                 Span::empty(),
             ));
             return None;
@@ -1514,7 +1514,7 @@ impl Vm {
             Ok(crate::Stop::Suspend) => {
                 self.jit_err = Some(rua_core::RuaError::new(
                     rua_core::ErrorKind::HostError,
-                    "JIT 调的帧里 `await` 挂不住（这条路径没有协程）",
+                    "`await` cannot suspend inside a JIT frame (this path has no coroutine)",
                     rua_core::Span::empty(),
                 ));
                 None

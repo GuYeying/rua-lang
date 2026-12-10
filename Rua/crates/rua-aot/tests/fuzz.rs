@@ -412,7 +412,7 @@ fn try_unit_of(src: &str) -> Result<std::sync::Arc<rua::Unit>, String> {
         .flat_map(|m| m.diagnostics.iter().map(|d| d.message.clone()))
         .collect();
     if !errors.is_empty() {
-        return Err(format!("分析阶段就错了：{errors:?}"));
+        return Err(format!("the analysis pass already failed: {errors:?}"));
     }
     let mut cc = Compiler::new(Box::new(loader));
     for h in rua::std::hosts() {
@@ -435,7 +435,7 @@ fn run_interp(unit: &rua::Unit) -> (String, Option<String>) {
 }
 
 #[test]
-#[ignore = "随机程序对拍，每个程序要链接一次运行时"]
+#[ignore = "randomized differential run; each program links the runtime once"]
 fn random_programs_match_the_interpreter() {
     let programs: usize = std::env::var("RUA_FUZZ_PROGRAMS")
         .ok()
@@ -448,7 +448,7 @@ fn random_programs_match_the_interpreter() {
     let keep_src = std::env::var_os("RUA_FUZZ_PRINT").is_some();
 
     let dir = std::env::temp_dir().join(format!("rua-fuzz-{}", std::process::id()));
-    std::fs::create_dir_all(&dir).expect("建不了临时目录");
+    std::fs::create_dir_all(&dir).expect("cannot create the temp directory");
 
     let mut probes_compared = 0usize;
     let mut probes_compiled = 0usize;
@@ -460,7 +460,7 @@ fn random_programs_match_the_interpreter() {
             eprintln!(";; ---- program {idx} (seed {seed}) ----\n{}", prog.src);
         }
         let unit = try_unit_of(&prog.src).unwrap_or_else(|e| {
-            panic!("[seed {seed}] 生成器产出了编不过的程序：{e}\n{}", prog.src)
+            panic!("[seed {seed}] the generator produced a program that does not compile: {e}\n{}", prog.src)
         });
 
         // 只统计"真进了机器码"的探针：没编的探针等于解释器自测。
@@ -473,7 +473,7 @@ fn random_programs_match_the_interpreter() {
         }
         assert!(
             compiled > 0,
-            "[seed {seed}] 一个探针都没进机器码，这条程序退化成了解释器自测：\n{}",
+            "[seed {seed}] no probe reached machine code, so this program only tests the interpreter:\n{}",
             prog.src
         );
         probes_compiled += compiled;
@@ -482,12 +482,12 @@ fn random_programs_match_the_interpreter() {
         let bytes = rua::bytecode::image::encode(&unit);
         let exe = dir.join(format!("app{idx}{}", std::env::consts::EXE_SUFFIX));
         rua_aot::build_image(&bytes, &exe, &rua_aot::Options::default())
-            .unwrap_or_else(|e| panic!("[seed {seed}] AOT 构建失败：{e}"));
+            .unwrap_or_else(|e| panic!("[seed {seed}] AOT build failed: {e}"));
 
         let out = Command::new(&exe)
             .env("RUA_AOT_TRACE", "1")
             .output()
-            .expect("跑不了 AOT 产物");
+            .expect("cannot run the AOT artifact");
         let got = String::from_utf8_lossy(&out.stdout).replace("\r\n", "\n");
         let errtxt = String::from_utf8_lossy(&out.stderr).replace("\r\n", "\n");
 
@@ -498,11 +498,11 @@ fn random_programs_match_the_interpreter() {
             let _ = std::fs::write(&path, &prog.src);
             let line = |s: &str| s.lines().count();
             panic!(
-                "[seed {seed}] 与解释器不一致（已存到 {}）\n\
-                 \x20 解释器：{want:?} err={want_err:?}\n\
-                 \x20 产物　：{got:?} 行数差 {} / 退出 {:?}\n\
-                 \x20 产物 stderr：{errtxt}\n\
-                 源码：\n{}",
+                "[seed {seed}] differs from the interpreter (saved to {})\n\
+                 \x20 interpreter: {want:?} err={want_err:?}\n\
+                 \x20 artifact   : {got:?} {} lines off / exit {:?}\n\
+                 \x20 artifact stderr: {errtxt}\n\
+                 source:\n{}",
                 path.display(),
                 line(&got) as i64 - line(&want) as i64,
                 out.status.code(),
@@ -518,13 +518,13 @@ fn random_programs_match_the_interpreter() {
         let _ = std::fs::remove_file(&exe);
     }
     eprintln!(
-        "随机对拍 {programs} 个程序 / {probes_compared} 条输出真正比过；\
-         其中 {probes_compiled} 个探针进了机器码，{errored_both} 个程序两侧同时抛错"
+        "randomized differential run: {programs} programs, {probes_compared} outputs really compared;\
+         {probes_compiled} probes reached machine code, {errored_both} programs threw on both sides"
     );
     assert!(
         probes_compared * 2 >= probes_compiled,
-        "比过的输出（{probes_compared}）不到编进机器码的探针（{probes_compiled}）的一半：\
-         大批程序都在第一个探针就抛错，这张表已经测不到东西了"
+        "the compared outputs ({probes_compared}) are less than half the probes that reached machine code ({probes_compiled}):\
+         most programs threw on the first probe, so this table no longer measures anything"
     );
     let _ = std::fs::remove_dir_all(&dir);
 }

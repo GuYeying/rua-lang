@@ -32,7 +32,7 @@ impl Vm {
             Value::Float(f) => Wire::Float(*f),
             // 连续缓冲不进 `Wire`：跨线程之后宿主那份就断了，改在这里等于"丢"。
             Value::Bytes(_) => {
-                return Err(cannot("bytes", "连续缓冲属于宿主，不能跨线程共享"));
+                return Err(cannot("bytes", "a contiguous buffer belongs to the host and cannot be shared across threads"));
             }
             Value::Str(r) => {
                 let s = self
@@ -58,22 +58,22 @@ impl Vm {
                 Wire::Dict(out)
             }
             Value::Object(_) => {
-                return Err(cannot("object", "它的方法表挂在创建它的那个 Vm 上"));
+                return Err(cannot("object", "its method table hangs off the VM that created it"));
             }
             Value::Func(_) => {
                 return Err(cannot(
                     "function",
-                    "它的函数下标只在那份 Unit 与那个 Vm 里有效",
+                    "its function indices are only valid inside that Unit and that VM",
                 ));
             }
             Value::Type(_) => {
-                return Err(cannot("type", "类型身份属于进程级描述表，v1 不做跨 Vm 传播"));
+                return Err(cannot("type", "type identity lives in a process-wide descriptor table; v1 does not propagate it across VMs"));
             }
-            Value::Future(_) => return Err(cannot("future", "它还没有跨线程的形态")),
+            Value::Future(_) => return Err(cannot("future", "it has no cross-thread representation yet")),
             Value::Closure(_) => {
                 return Err(cannot(
                     "function",
-                    "它捕获的环境挂在这个 Vm 的堆上（ADR-082）",
+                    "the environment it captures lives on this VM heap (ADR-082)",
                 ));
             }
             // 宿主对象**故意**不跨线程：`Rc<dyn Any>` 不是 `Send`，而且它代表
@@ -81,8 +81,8 @@ impl Vm {
             // 降级成值语义，是错的。要跨线程请自己在宿主侧包 `Arc` + 通道。
             Value::Host(_) => {
                 return Err(cannot(
-                    "宿主对象",
-                    "它代表同一个实体，不能复制到另一个线程（要跨线程请在宿主侧自己传）",
+                    "host object",
+                    "it stands for one entity and cannot be copied to another thread (pass it yourself on the host side)",
                 ));
             }
         })
@@ -120,7 +120,7 @@ impl Vm {
                     let vv = self.from_wire_at(v, depth + 1)?;
                     let st = Strings(&self.strings);
                     d.insert(&st, kv, vv)
-                        .map_err(|_| cannot("dict", "键必须是 None / bool / int / string"))?;
+                        .map_err(|_| cannot("dict", "keys must be None / bool / int / string"))?;
                 }
                 Value::Dict(self.dicts.insert(d))
             }
@@ -131,7 +131,7 @@ impl Vm {
 fn cannot(ty: &str, why: &str) -> RuaError {
     RuaError::new(
         ErrorKind::HostError,
-        format!("这个值不能跨线程：`{ty}` —— {why}"),
+        format!("this value cannot cross threads: `{ty}` — {why}"),
         Span::default(),
     )
 }
@@ -139,7 +139,7 @@ fn cannot(ty: &str, why: &str) -> RuaError {
 fn too_deep() -> RuaError {
     RuaError::new(
         ErrorKind::HostError,
-        format!("这个值不能跨线程：嵌套超过 {MAX_DEPTH} 层"),
+        format!("this value cannot cross threads: nesting exceeds {MAX_DEPTH} levels"),
         Span::default(),
     )
 }
@@ -147,7 +147,7 @@ fn too_deep() -> RuaError {
 fn dangling(ty: &str) -> RuaError {
     RuaError::new(
         ErrorKind::HostError,
-        format!("跨线程拷贝读到失效的 `{ty}` 句柄（GC 之后用了旧值）"),
+        format!("the cross-thread copy read a stale `{ty}` handle (an old value was used after a GC)"),
         Span::default(),
     )
 }

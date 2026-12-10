@@ -66,7 +66,7 @@ fn design_doc_example_parses_clean() {
     for d in bag.items() {
         eprintln!("{:?} @{}:{} {}", d.severity, d.span.line, d.span.col, d.message);
     }
-    assert!(!bag.has_errors(), "示例不应有语法错误");
+    assert!(!bag.has_errors(), "the example should have no syntax error");
     assert_eq!(module.items.len(), 10, "use×2 + trait + struct×2 + impl×3 + fn×2");
 }
 
@@ -96,10 +96,10 @@ fn use_items_are_parsed() {
     let (module, bag) = parse_source(EXAMPLE);
     assert!(!bag.has_errors());
     let Item::Use(u) = &module.items[1] else {
-        panic!("第二个 item 应是 use");
+        panic!("the second item should be a use");
     };
     assert_eq!(u.path, vec!["game", "entity"]);
-    let items = u.items.as_ref().expect("应是花括号项列表");
+    let items = u.items.as_ref().expect("should be a brace item list");
     assert_eq!(items.len(), 2);
     assert_eq!(items[0].name, "Entity");
     assert_eq!(items[1].name, "Damageable");
@@ -110,7 +110,7 @@ fn use_module_alone_binds_only_the_module_name() {
     let (module, bag) = parse_source("use game::entity;\nfn main() { }\n");
     assert!(!bag.has_errors(), "{:?}", bag.items());
     let Item::Use(u) = &module.items[0] else {
-        panic!("第一个 item 应是 use");
+        panic!("the first item should be a use");
     };
     // 语法层不判断最后一段是模块还是项，两条信息都保留，交给名字解析
     assert_eq!(u.path, vec!["game", "entity"]);
@@ -122,7 +122,7 @@ fn use_single_item_binds_that_item() {
     let (module, bag) = parse_source("use game::entity::Entity;\n");
     assert!(!bag.has_errors(), "{:?}", bag.items());
     let Item::Use(u) = &module.items[0] else {
-        panic!("第一个 item 应是 use");
+        panic!("the first item should be a use");
     };
     assert_eq!(u.path, vec!["game", "entity", "Entity"]);
     assert!(u.items.is_none());
@@ -131,7 +131,7 @@ fn use_single_item_binds_that_item() {
 #[test]
 fn use_rejects_dot_as_separator() {
     let (_, bag) = parse_source("use game.entity;\n");
-    assert!(bag.has_errors(), "点号路径应被拒绝");
+    assert!(bag.has_errors(), "a dotted path should be rejected");
 }
 
 #[test]
@@ -139,7 +139,7 @@ fn use_alias_is_recorded() {
     let (module, bag) = parse_source("use game::entity::Entity as E;\n");
     assert!(!bag.has_errors(), "{:?}", bag.items());
     let Item::Use(u) = &module.items[0] else {
-        panic!("第一个 item 应是 use");
+        panic!("the first item should be a use");
     };
     assert_eq!(u.alias.as_deref(), Some("E"));
 }
@@ -166,24 +166,24 @@ fn interpolation_becomes_pieces() {
     let (module, bag) = parse_source(EXAMPLE);
     assert!(!bag.has_errors(), "{:?}", bag.items());
     let Item::Impl(imp) = &module.items[5] else {
-        panic!("第 6 个 item 应是 impl Display for Circle");
+        panic!("item 6 should be impl Display for Circle");
     };
-    let body = imp.fns[0].body.as_ref().expect("有函数体");
+    let body = imp.fns[0].body.as_ref().expect("it has a body");
     let Stmt::Value { expr: ret, .. } = &body.stmts[0] else {
-        panic!("应是 return 语句");
+        panic!("should be a return statement");
     };
     let ExprKind::Return(Some(inner)) = &ret.kind else {
-        panic!("应是 return");
+        panic!("should be a return");
     };
     let ExprKind::Interp(pieces) = &inner.kind else {
-        panic!("字符串应带插值，实际 {:?}", inner.kind);
+        panic!("the string should carry interpolation, got {:?}", inner.kind);
     };
-    assert_eq!(pieces.len(), 3, "`Circle(r=` + 表达式 + `)`");
+    assert_eq!(pieces.len(), 3, "`Circle(r=` + expression + `)`");
     match &pieces[1] {
         rua_syntax::StrPiece::Expr(e) => {
-            assert!(matches!(e.kind, ExprKind::Field { .. }), "插值里应是 self.r");
+            assert!(matches!(e.kind, ExprKind::Field { .. }), "the interpolation should be self.r");
         }
-        other => panic!("第二段应是表达式，实际 {other:?}"),
+        other => panic!("the second piece should be an expression, got {other:?}"),
     }
 }
 
@@ -192,9 +192,9 @@ fn precedence_is_standard() {
     // 3.14159265 * self.r * self.r 必须是 ((3.14 * self.r) * self.r)
     let (e, bag) = parse_expr_source("1 + 2 * 3");
     assert!(!bag.has_errors());
-    let e = e.expect("有表达式");
+    let e = e.expect("it has an expression");
     let ExprKind::Binary { op, rhs, .. } = &e.kind else {
-        panic!("顶层应是 +");
+        panic!("the top level should be +");
     };
     assert_eq!(*op, rua_syntax::BinOp::Add);
     assert!(matches!(rhs.kind, ExprKind::Binary { op: rua_syntax::BinOp::Mul, .. }));
@@ -204,7 +204,7 @@ fn precedence_is_standard() {
 fn if_condition_does_not_swallow_block() {
     let (e, bag) = parse_expr_source("if a { 1 } else { 2 }");
     assert!(!bag.has_errors(), "{:?}", bag.items());
-    let e = e.expect("有表达式");
+    let e = e.expect("it has an expression");
     assert!(matches!(e.kind, ExprKind::If { .. }));
 }
 
@@ -212,7 +212,7 @@ fn if_condition_does_not_swallow_block() {
 fn struct_literal_in_condition_needs_parens() {
     // `if Point { x: 1 } { }` 里第一个 `{` 归块，这是有意的取舍
     let (_, bag) = parse_expr_source("if Point { x: 1 } { 1 }");
-    assert!(bag.has_errors(), "歧义用法应当被报错，而不是静默解释");
+    assert!(bag.has_errors(), "an ambiguous form should be reported, not silently interpreted");
 
     // 加括号就正常
     let (_, bag) = parse_expr_source("if (Point { x: 1 }).x { 1 }");
@@ -233,7 +233,7 @@ fn closures_and_ranges() {
     assert!(e.is_some());
 
     let (e, _) = parse_expr_source("|| 42");
-    let e = e.expect("空参数匿名函数");
+    let e = e.expect("an anonymous function with no parameters");
     assert!(matches!(e.kind, ExprKind::Closure { .. }));
 }
 
@@ -249,12 +249,12 @@ fn apply(cb: function(int, int) -> int) -> int {
     assert!(!bag.has_errors(), "{:?}", bag.items());
 
     let Item::Fn(f) = &m.items[0] else {
-        panic!("应当是一个函数");
+        panic!("it should be a function");
     };
-    let ty = f.params[0].ty.as_ref().expect("参数有类型");
+    let ty = f.params[0].ty.as_ref().expect("the parameter has a type");
     assert_eq!(ty.name, "function");
     assert!(!ty.nullable);
-    let sig = ty.fn_sig.as_ref().expect("形状必须保留");
+    let sig = ty.fn_sig.as_ref().expect("the shape must be preserved");
     assert_eq!(sig.params.len(), 2);
     assert_eq!(sig.params[0].name, "int");
     assert_eq!(sig.params[1].name, "int");
@@ -273,7 +273,7 @@ fn map(f: function(intt, 名字, 123, ->, ::) -> 也没有, xs: array) -> array 
 }
 ";
     let (_, bag) = parse_source(src);
-    assert!(bag.has_errors(), "形状里的非类型内容应当报错");
+    assert!(bag.has_errors(), "non-type content in the shape should be reported");
 }
 
 #[test]
@@ -282,10 +282,10 @@ fn function_annotation_does_not_swallow_initializer() {
     let (m, bag) = parse_source("fn main() {\n    let g: function(int) -> int = add;\n}\n");
     assert!(!bag.has_errors(), "{:?}", bag.items());
     let Item::Fn(f) = &m.items[0] else {
-        panic!("应当是一个函数");
+        panic!("it should be a function");
     };
     let body = f.body.as_ref().unwrap();
-    assert_eq!(body.stmts.len(), 1, "`= add` 之后的 `;` 必须被正确吃下");
+    assert_eq!(body.stmts.len(), 1, "the `;` after `= add` must be consumed");
 }
 
 #[test]
@@ -311,9 +311,9 @@ fn map(f: \"function(intt, ->, :: ) 没闭合\", xs: array) -> array {
     let (m, bag) = parse_source(src);
     assert!(!bag.has_errors(), "{:?}", bag.items());
     let Item::Fn(f) = &m.items[0] else {
-        panic!("应当是一个函数");
+        panic!("it should be a function");
     };
-    assert_eq!(f.params[0].ty.as_ref().unwrap().name, "", "纯注解不带类型名");
+    assert_eq!(f.params[0].ty.as_ref().unwrap().name, "", "a bare annotation carries no type name");
     assert_eq!(f.params[1].ty.as_ref().unwrap().name, "array");
 }
 
@@ -346,14 +346,14 @@ fn reserved_keywords_are_rejected_with_reason() {
 #[test]
 fn a_declaration_without_a_body_is_an_error() {
     let (_, bag) = parse_source("fn spawn(x: float) -> Entity");
-    assert!(bag.has_errors(), "缺函数体应报错");
+    assert!(bag.has_errors(), "a missing body should be reported");
 }
 
 #[test]
 fn errors_do_not_stop_the_parser() {
     // 两个独立错误都要报出来
     let (_, bag) = parse_source("fn f() { let = 1 }\nfn g() { let = 2 }");
-    assert!(bag.error_count() >= 2, "应收集多条错误：{:?}", bag.items());
+    assert!(bag.error_count() >= 2, "several errors should be collected: {:?}", bag.items());
 }
 
 #[test]
@@ -364,7 +364,7 @@ fn use_requires_semicolon() {
     assert!(
         bag.items()
             .iter()
-            .any(|d| d.message.contains("`use` 语句必须以 `;` 结束")),
+            .any(|d| d.message.contains("a `use` statement must end with `;`")),
         "{:?}",
         bag.items()
     );
@@ -421,7 +421,7 @@ fn none_is_a_valid_type_name() {
     let (m, bag) = parse_source("fn f(a: int) -> None { }\nfn g() -> None? { }\n");
     assert!(!bag.has_errors(), "{:?}", bag.items());
     let rua_syntax::Item::Fn(f) = &m.items[0] else {
-        panic!("应是函数");
+        panic!("should be a function");
     };
     assert_eq!(f.ret.as_ref().map(|t| t.name.as_str()), Some("None"));
     assert!(matches!(f.params[0].ty.as_ref().map(|t| &t.name), Some(n) if n == "int"));
@@ -433,7 +433,7 @@ fn lowercase_none_is_just_an_identifier() {
     let (m, bag) = parse_source("fn f(none: int) -> int { return none; }\n");
     assert!(!bag.has_errors(), "{:?}", bag.items());
     let rua_syntax::Item::Fn(f) = &m.items[0] else {
-        panic!("应是函数");
+        panic!("should be a function");
     };
     assert_eq!(f.params[0].name, "none");
 }
@@ -442,8 +442,8 @@ fn lowercase_none_is_just_an_identifier() {
 fn spans_point_at_the_offending_line() {
     let src = "fn f() {\n    let x = \n}\n";
     let (_, bag) = parse_source(src);
-    let d = bag.items().first().expect("有诊断");
-    assert_eq!(d.span.line, 3, "缺表达式的位置在第 3 行，实际 {:?}", d);
+    let d = bag.items().first().expect("there is a diagnostic");
+    assert_eq!(d.span.line, 3, "the missing expression is on line 3, got {:?}", d);
 }
 
 // ---------------------------------------------------------------- 分号规则
@@ -451,7 +451,7 @@ fn spans_point_at_the_offending_line() {
 #[test]
 fn missing_semicolon_is_reported() {
     let (_, bag) = parse_source("fn f() {\n    let x = 1\n    let y = 2;\n}\n");
-    assert!(bag.has_errors(), "let 缺 `;` 必须报错");
+    assert!(bag.has_errors(), "a let without `;` must be reported");
     assert!(
         bag.items().iter().any(|d| d.message.contains("`;`")),
         "{:?}",
@@ -464,7 +464,7 @@ fn statement_without_semicolon_merges_into_previous() {
     // 两行 `x = x + 1` 之间没有 `;`：第一行没报错，但两条语句被并成了一条
     // ——规则生效后这种写法必须显式断开
     let (_, bag) = parse_source("fn f() {\n    let x = 0;\n    x = x + 1\n    x = x + 1;\n}\n");
-    assert!(bag.has_errors(), "缺 `;` 应报错，而不是静默拼接");
+    assert!(bag.has_errors(), "a missing `;` should be reported, not silently joined");
 
     let (_, bag) = parse_source("fn f() {\n    let x = 0;\n    x = x + 1;\n    x = x + 1;\n}\n");
     assert!(!bag.has_errors(), "{:?}", bag.items());
@@ -475,13 +475,13 @@ fn block_like_statement_needs_no_semicolon() {
     let (_, bag) = parse_source(
         "fn f() {\n    if true { print(1); }\n    let x = 1;\n    while false { }\n}\n",
     );
-    assert!(!bag.has_errors(), "块状表达式不应强制 `;`：{:?}", bag.items());
+    assert!(!bag.has_errors(), "a block expression needs no `;`: {:?}", bag.items());
 }
 
 #[test]
 fn tail_expression_needs_no_semicolon() {
     let (_, bag) = parse_source("fn f() -> int {\n    1\n}\n");
-    assert!(!bag.has_errors(), "块尾表达式可省略 `;`：{:?}", bag.items());
+    assert!(!bag.has_errors(), "a trailing block expression may omit `;`: {:?}", bag.items());
 
     let (_, bag) = parse_source("fn f() -> int {\n    let a = 1;\n    a + 1\n}\n");
     assert!(!bag.has_errors(), "{:?}", bag.items());
@@ -491,7 +491,7 @@ fn tail_expression_needs_no_semicolon() {
 fn line_leading_minus_is_not_a_continuation() {
     // 行首 `-` 不接续上一行：必须报"缺 `;`"，不能静默变成 `a - 1`
     let (_, bag) = parse_source("fn f() -> int {\n    let a = 1;\n    a\n    -1\n}\n");
-    assert!(bag.has_errors(), "行首负号必须报错");
+    assert!(bag.has_errors(), "a leading minus must be reported");
     assert!(
         bag.items().iter().any(|d| d.message.contains("`;`")),
         "{:?}",
@@ -513,12 +513,12 @@ fn self_is_an_explicit_parameter() {
     let (module, bag) = parse_source("impl P {\n    fn take(self, dmg: int) {\n    }\n}\n");
     assert!(!bag.has_errors(), "{:?}", bag.items());
     let Item::Impl(i) = &module.items[0] else {
-        panic!("应是 impl");
+        panic!("should be an impl");
     };
     let params = &i.fns[0].params;
     assert_eq!(params.len(), 2);
     assert_eq!(params[0].name, "self");
-    assert!(params[0].ty.is_none(), "self 不该带类型标注");
+    assert!(params[0].ty.is_none(), "self carries no type annotation");
     assert_eq!(params[1].name, "dmg");
 }
 
@@ -528,7 +528,7 @@ fn associated_fn_has_no_self() {
     let (module, bag) = parse_source("impl P {\n    fn new(n: int) -> P {\n    }\n}\n");
     assert!(!bag.has_errors(), "{:?}", bag.items());
     let Item::Impl(i) = &module.items[0] else {
-        panic!("应是 impl");
+        panic!("should be an impl");
     };
     assert_eq!(i.fns[0].params.len(), 1);
     assert_ne!(i.fns[0].params[0].name, "self");
@@ -539,12 +539,12 @@ fn qualified_call_parses_as_path() {
     // `Player::new(...)` 是路径调用：与 `math::add(...)` 同一形态
     let (e, bag) = parse_expr_source("Player::new(1)");
     assert!(!bag.has_errors(), "{:?}", bag.items());
-    let e = e.expect("应有表达式");
+    let e = e.expect("there should be an expression");
     let ExprKind::Call { callee, args } = &e.kind else {
-        panic!("应是调用，实际 {:?}", e.kind);
+        panic!("should be a call, got {:?}", e.kind);
     };
     let ExprKind::Path(p) = &callee.kind else {
-        panic!("被调者应是路径");
+        panic!("the callee should be a path");
     };
     assert_eq!(p.segments, vec!["Player", "new"]);
     assert_eq!(args.len(), 1);
@@ -555,6 +555,6 @@ fn field_access_is_not_a_path_separator_error() {
     // `p.name` 的 `.` 是字段访问，不能被"分隔符是 `::`"的检查误伤
     let (e, bag) = parse_expr_source("p.name");
     assert!(!bag.has_errors(), "{:?}", bag.items());
-    let e = e.expect("应有表达式");
+    let e = e.expect("there should be an expression");
     assert!(matches!(e.kind, ExprKind::Field { .. }), "{:?}", e.kind);
 }

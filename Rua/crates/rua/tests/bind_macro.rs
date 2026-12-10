@@ -52,7 +52,7 @@ fn bump_twice(mut c: impl Bump, by: i64) -> i64 {
 #[rua::func]
 fn divide(a: i64, b: i64) -> Result<i64, String> {
     if b == 0 {
-        Err("除以零".to_string())
+        Err("division by zero".to_string())
     } else {
         Ok(a / b)
     }
@@ -264,7 +264,7 @@ fn build_with(
     cc = cc.with_host(name, params.len());
     let unit = cc
         .compile_graph(&graph)
-        .unwrap_or_else(|e| panic!("编译失败：{}", e.message));
+        .unwrap_or_else(|e| panic!("compilation failed: {}", e.message));
     (Some(unit), Vec::new())
 }
 
@@ -274,31 +274,31 @@ fn interface_registers_the_trait_shape() {
     let mut ext = rua::ExternalSymbols::default();
     __rua_interface_Codec(&mut ext);
 
-    let info = ext.traits.get("Codec").expect("trait 应已进表");
+    let info = ext.traits.get("Codec").expect("the trait should be in the table");
     assert_eq!(info.methods.len(), 1, "{:?}", info.methods);
     let m = &info.methods[0];
     assert_eq!(m.name, "encode");
-    assert!(m.has_self, "第一个参数是 self");
-    assert_eq!(m.arity, 1, "显式参数只有 data");
-    assert!(ext.prelude.contains("Codec"), "宿主 trait 不需要 use");
+    assert!(m.has_self, "the first parameter is self");
+    assert_eq!(m.arity, 1, "only the explicit parameter data");
+    assert!(ext.prelude.contains("Codec"), "a host trait needs no use");
 }
 
 #[test]
 fn rust_generic_over_script_object_calls_back_into_the_interpreter() {
     let (unit, diags) = build(SCRIPT);
-    assert!(diags.is_empty(), "分析阶段不该有错：{diags:?}");
-    let unit = unit.expect("编译产物不该缺");
+    assert!(diags.is_empty(), "the analysis pass should report nothing: {diags:?}");
+    let unit = unit.expect("the compiled artifact should be present");
 
     let mut vm = rua::Vm::new();
     rua::std::install(&mut vm);
     __rua_install_process(&mut vm);
     vm.attach_unit(Arc::clone(&unit));
 
-    let v = vm.call(&unit, "main::main").expect("运行时不该报错");
+    let v = vm.call(&unit, "main::main").expect("the run should not fail");
     assert_eq!(
         vm.display_value(&v),
         "[7:hi]",
-        "桥没把脚本的 `impl Codec for Point` 调到"
+        "the bridge did not reach the script `impl Codec for Point`"
     );
 }
 
@@ -315,7 +315,7 @@ fn main() -> string {
 }
 "#;
     let (_, diags) = build(src);
-    assert!(!diags.is_empty(), "没实现 Codec 的对象不该过分析：{diags:?}");
+    assert!(!diags.is_empty(), "an object that does not implement Codec must not pass analysis: {diags:?}");
 }
 
 #[test]
@@ -330,15 +330,15 @@ fn main() -> string {
 }
 "#;
     let (unit, _) = build(src);
-    let unit = unit.expect("编译产物不该缺");
+    let unit = unit.expect("the compiled artifact should be present");
     let mut vm = rua::Vm::new();
     rua::std::install(&mut vm);
     __rua_install_process(&mut vm);
     vm.attach_unit(Arc::clone(&unit));
     let err = vm.call(&unit, "main::main").unwrap_err();
     assert!(
-        err.message.contains("对象"),
-        "错误该说清是非对象：{}",
+        err.message.contains("must be an object"),
+        "the error should say it is not an object: {}",
         err.message
     );
 }
@@ -354,13 +354,13 @@ fn main() -> string {
 }
 "#;
     let (unit, diags) = build_with(ok_src, __RUA_DECL_DIVIDE);
-    assert!(diags.is_empty(), "分析阶段不该有错：{diags:?}");
-    let unit = unit.expect("编译产物不该缺");
+    assert!(diags.is_empty(), "the analysis pass should report nothing: {diags:?}");
+    let unit = unit.expect("the compiled artifact should be present");
     let mut vm = rua::Vm::new();
     rua::std::install(&mut vm);
     __rua_install_divide(&mut vm);
     vm.attach_unit(Arc::clone(&unit));
-    let v = vm.call(&unit, "main::main").expect("运行时不该报错");
+    let v = vm.call(&unit, "main::main").expect("the run should not fail");
     assert_eq!(vm.display_value(&v), "ok:5");
 
     let err_src = r#"
@@ -372,14 +372,14 @@ fn main() -> string {
 }
 "#;
     let (unit, diags) = build_with(err_src, __RUA_DECL_DIVIDE);
-    assert!(diags.is_empty(), "分析阶段不该有错：{diags:?}");
-    let unit = unit.expect("编译产物不该缺");
+    assert!(diags.is_empty(), "the analysis pass should report nothing: {diags:?}");
+    let unit = unit.expect("the compiled artifact should be present");
     let mut vm = rua::Vm::new();
     rua::std::install(&mut vm);
     __rua_install_divide(&mut vm);
     vm.attach_unit(Arc::clone(&unit));
-    let v = vm.call(&unit, "main::main").expect("`Err` 不该把进程打崩");
-    assert_eq!(vm.display_value(&v), "err:除以零");
+    let v = vm.call(&unit, "main::main").expect("`Err` must not crash the process");
+    assert_eq!(vm.display_value(&v), "err:division by zero");
 }
 
 #[test]
@@ -395,15 +395,15 @@ fn main() -> string {
 }
 "#;
     let (unit, diags) = build_with(src, __RUA_DECL_MIDPOINT);
-    assert!(diags.is_empty(), "分析阶段不该有错：{diags:?}");
-    let unit = unit.expect("编译产物不该缺");
+    assert!(diags.is_empty(), "the analysis pass should report nothing: {diags:?}");
+    let unit = unit.expect("the compiled artifact should be present");
 
     let mut vm = rua::Vm::new();
     rua::std::install(&mut vm);
     __rua_install_midpoint(&mut vm);
     vm.attach_unit(Arc::clone(&unit));
 
-    let v = vm.call(&unit, "main::main").expect("运行时不该报错");
+    let v = vm.call(&unit, "main::main").expect("the run should not fail");
     // 字段真的过去了、也真的回来了：`x`/`y` 是算出来的，`tag` 是拼出来的。
     assert_eq!(vm.display_value(&v), "5,4,a|b");
 }
@@ -414,8 +414,8 @@ fn ty_registers_the_struct_shape() {
     let mut ext = rua::ExternalSymbols::default();
     __rua_ty_Point(&mut ext);
 
-    assert!(ext.structs.contains_key("Point"), "struct 应已进表");
-    let fields = ext.fields.get("Point").expect("字段表应已进表");
+    assert!(ext.structs.contains_key("Point"), "the struct should be in the table");
+    let fields = ext.fields.get("Point").expect("the field table should be in the table");
     let names: Vec<&str> = fields.iter().map(|f| f.name.as_str()).collect();
     assert_eq!(names, ["x", "y", "tag"], "{:?}", fields);
 }
@@ -454,7 +454,7 @@ fn main() -> int {
         .iter()
         .flat_map(|m| m.diagnostics.iter().map(|d| d.message.clone()))
         .collect();
-    assert!(diags.is_empty(), "分析阶段不该有错：{diags:?}");
+    assert!(diags.is_empty(), "the analysis pass should report nothing: {diags:?}");
 
     let mut cc = Compiler::new(Box::new(loader));
     for h in rua::std::hosts() {
@@ -466,14 +466,14 @@ fn main() -> int {
         .with_hosts(__RUA_HOSTS_DEMO)
         // 模块里 `#[rua::impls]` 与 `method = "…"` 的清单，同一条语句吃进去
         .with_type_methods(__RUA_METHODS_DEMO);
-    let unit = cc.compile_graph(&graph).expect("编译不该失败");
+    let unit = cc.compile_graph(&graph).expect("compilation should not fail");
 
     let mut vm = rua::Vm::new();
     rua::std::install(&mut vm);
     // 一条语句代替逐函数的 `__rua_install_*`。
     __rua_demo_install(&mut vm);
     vm.attach_unit(Arc::clone(&unit));
-    let v = vm.call(&unit, "main::main").expect("运行时不该报错");
+    let v = vm.call(&unit, "main::main").expect("the run should not fail");
     // 42 + 4 + 6(=3.0*2) + 3(=bitlen(5)) + 6(=0+1+2+3) + 2(=new 的 x)
     assert_eq!(vm.display_value(&v), "63");
 }
@@ -526,17 +526,17 @@ fn main() -> int {
 }
 "#;
     let (unit, diags) = build_with(src, __RUA_DECL_BUMP_TWICE);
-    assert!(diags.is_empty(), "分析阶段不该有错：{diags:?}");
-    let unit = unit.expect("编译产物不该缺");
+    assert!(diags.is_empty(), "the analysis pass should report nothing: {diags:?}");
+    let unit = unit.expect("the compiled artifact should be present");
 
     let mut vm = rua::Vm::new();
     rua::std::install(&mut vm);
     __rua_install_bump_twice(&mut vm);
     vm.attach_unit(Arc::clone(&unit));
 
-    let v = vm.call(&unit, "main::main").expect("运行时不该报错");
+    let v = vm.call(&unit, "main::main").expect("the run should not fail");
     // `c.n` 从脚本侧读也是 4：`&mut self` 真的改到了同一个对象。
-    assert_eq!(vm.display_value(&v), "404", "`&mut self` 没改到脚本对象");
+    assert_eq!(vm.display_value(&v), "404", "`&mut self` did not reach the script object");
 }
 
 // ---------------------------------------------------------------------------
@@ -587,7 +587,7 @@ fn main() -> int {
         .iter()
         .flat_map(|m| m.diagnostics.iter().map(|d| d.message.clone()))
         .collect();
-    assert!(diags.is_empty(), "分析阶段不该有错：{diags:?}");
+    assert!(diags.is_empty(), "the analysis pass should report nothing: {diags:?}");
 
     let mut cc = Compiler::new(Box::new(loader));
     for h in rua::std::hosts() {
@@ -600,14 +600,14 @@ fn main() -> int {
         [("Vec2", "scaled"), ("Vec2", "sum_i")].as_slice()
     );
     cc = cc.with_type_methods(__RUA_METHODS_VEC2);
-    let unit = cc.compile_graph(&graph).expect("编译不该失败");
+    let unit = cc.compile_graph(&graph).expect("compilation should not fail");
 
     let mut vm = rua::Vm::new();
     rua::std::install(&mut vm);
     __rua_methods_Vec2(&mut vm);
     vm.attach_unit(Arc::clone(&unit));
 
-    let v = vm.call(&unit, "main::main").expect("运行时不该报错");
+    let v = vm.call(&unit, "main::main").expect("the run should not fail");
     // w = (6, 8) → 6 + 8
     assert_eq!(vm.display_value(&v), "14");
 }
@@ -637,7 +637,7 @@ fn main() -> int {
         .iter()
         .flat_map(|m| m.diagnostics.iter().map(|d| d.message.clone()))
         .collect();
-    assert!(diags.is_empty(), "分析阶段不该有错：{diags:?}");
+    assert!(diags.is_empty(), "the analysis pass should report nothing: {diags:?}");
 
     let mut cc = Compiler::new(Box::new(loader));
     for h in rua::std::hosts() {
@@ -645,14 +645,14 @@ fn main() -> int {
     }
     assert_eq!(__RUA_METHODS_COUNTER, [("Counter", "bump")].as_slice());
     cc = cc.with_type_methods(__RUA_METHODS_COUNTER);
-    let unit = cc.compile_graph(&graph).expect("编译不该失败");
+    let unit = cc.compile_graph(&graph).expect("compilation should not fail");
 
     let mut vm = rua::Vm::new();
     rua::std::install(&mut vm);
     __rua_methods_Counter(&mut vm);
     vm.attach_unit(Arc::clone(&unit));
 
-    let v = vm.call(&unit, "main::main").expect("运行时不该报错");
+    let v = vm.call(&unit, "main::main").expect("the run should not fail");
     assert_eq!(vm.display_value(&v), "1510");
 }
 
@@ -687,21 +687,21 @@ fn main() -> int {
         .iter()
         .flat_map(|m| m.diagnostics.iter().map(|d| d.message.clone()))
         .collect();
-    assert!(diags.is_empty(), "分析阶段不该有错：{diags:?}");
+    assert!(diags.is_empty(), "the analysis pass should report nothing: {diags:?}");
 
     let mut cc = Compiler::new(Box::new(loader));
     for h in rua::std::hosts() {
         cc = cc.with_host(h.name, h.params.len());
     }
     cc = cc.with_host(n, p.len());
-    let unit = cc.compile_graph(&graph).expect("编译不该失败");
+    let unit = cc.compile_graph(&graph).expect("compilation should not fail");
 
     let mut vm = rua::Vm::new();
     rua::std::install(&mut vm);
     __rua_install_point_origin(&mut vm);
     vm.attach_unit(Arc::clone(&unit));
 
-    let v = vm.call(&unit, "main::main").expect("运行时不该报错");
+    let v = vm.call(&unit, "main::main").expect("the run should not fail");
     assert_eq!(vm.display_value(&v), "12");
 }
 
@@ -727,7 +727,7 @@ fn main() -> int {
     let mut ext = rua::ExternalSymbols::default();
     let (n, p, r) = __RUA_DECL_INT_MAGNITUDE;
     ext.declare_host_fn_full(n, p, r);
-    let (ty, name, params, ret) = __RUA_METHOD_INT_MAGNITUDE.expect("method 形态该有方法声明");
+    let (ty, name, params, ret) = __RUA_METHOD_INT_MAGNITUDE.expect("the method form should carry a method declaration");
     ext.declare_builtin_method(ty, name, params, ret);
 
     let graph = rua::load_module_graph_with("main", &loader, &ext);
@@ -736,19 +736,19 @@ fn main() -> int {
         .iter()
         .flat_map(|m| m.diagnostics.iter().map(|d| d.message.clone()))
         .collect();
-    assert!(diags.is_empty(), "分析阶段不该有错：{diags:?}");
+    assert!(diags.is_empty(), "the analysis pass should report nothing: {diags:?}");
 
     let mut cc = Compiler::new(Box::new(loader));
     cc = cc.with_host(n, p.len());
     assert_eq!(__RUA_METHODS_INT_MAGNITUDE, [("int", "abs")].as_slice());
     cc = cc.with_type_methods(__RUA_METHODS_INT_MAGNITUDE);
-    let unit = cc.compile_graph(&graph).expect("编译不该失败");
+    let unit = cc.compile_graph(&graph).expect("compilation should not fail");
 
     let mut vm = rua::Vm::new();
     __rua_install_int_magnitude(&mut vm);
     vm.attach_unit(Arc::clone(&unit));
 
-    let v = vm.call(&unit, "main::main").expect("运行时不该报错");
+    let v = vm.call(&unit, "main::main").expect("the run should not fail");
     assert_eq!(vm.display_value(&v), "7");
 }
 
@@ -775,7 +775,7 @@ fn main() -> int {
         .iter()
         .flat_map(|m| m.diagnostics.iter().map(|d| d.message.clone()))
         .collect();
-    assert!(diags.is_empty(), "分析阶段不该有错：{diags:?}");
+    assert!(diags.is_empty(), "the analysis pass should report nothing: {diags:?}");
 
     let mut cc = Compiler::new(Box::new(loader));
     for h in rua::std::hosts() {
@@ -789,14 +789,14 @@ fn main() -> int {
         .with_type_methods(helper::__RUA_METHODS_HLP);
     // 这一组没有类型方法，清单是空的 —— 形状统一，宿主不用分情况判断
     assert!(helper::__RUA_METHODS_HLP.is_empty());
-    let unit = cc.compile_graph(&graph).expect("编译不该失败");
+    let unit = cc.compile_graph(&graph).expect("compilation should not fail");
 
     let mut vm = rua::Vm::new();
     rua::std::install(&mut vm);
     helper::__rua_hlp_install(&mut vm);
     vm.attach_unit(Arc::clone(&unit));
 
-    let v = vm.call(&unit, "main::main").expect("运行时不该报错");
+    let v = vm.call(&unit, "main::main").expect("the run should not fail");
     assert_eq!(vm.display_value(&v), "12");
 }
 
@@ -834,8 +834,8 @@ fn main() -> int {
     assert!(
         diags
             .iter()
-            .any(|m| m.contains("是内建类型，脚本里不能 `impl`")),
-        "该在收集阶段拦掉：{diags:?}"
+            .any(|m| m.contains("is a builtin type, so scripts cannot `impl` it")),
+        "should be caught while collecting: {diags:?}"
     );
     // 方法体不该再级联出"`self + self` 推不出类型"（第 3 行）—— 那句会把
     // 读者引向 `as int` 这种没用处的修法。
@@ -844,7 +844,7 @@ fn main() -> int {
         .iter()
         .flat_map(|m| m.diagnostics.iter())
         .any(|d| d.span.line == 3);
-    assert!(!in_body, "方法体内部不该有额外报错：{diags:?}");
+    assert!(!in_body, "no extra diagnostics inside the body: {diags:?}");
 }
 
 // ---------------------------------------------------------------------------
@@ -914,7 +914,7 @@ fn main() -> int {
     rua::std::declare(&mut ext);
     __rua_ty_Shape2(&mut ext);
     // 形状进了表，脚本才能构造和 match
-    let info = ext.enums.get("Shape2").expect("enum 应已进表");
+    let info = ext.enums.get("Shape2").expect("the enum should be in the table");
     assert_eq!(info.variants.len(), 3);
     assert_eq!(info.variants[0].name, "Empty");
     assert_eq!(info.variants[1].tag, 1);
@@ -935,7 +935,7 @@ fn main() -> int {
         .iter()
         .flat_map(|m| m.diagnostics.iter().map(|d| d.message.clone()))
         .collect();
-    assert!(diags.is_empty(), "分析阶段不该有错：{diags:?}");
+    assert!(diags.is_empty(), "the analysis pass should report nothing: {diags:?}");
 
     let mut cc = Compiler::new(Box::new(loader));
     for h in rua::std::hosts() {
@@ -944,7 +944,7 @@ fn main() -> int {
     for d in decls {
         cc = cc.with_host(d.0, d.1.len());
     }
-    let unit = cc.compile_graph(&graph).expect("编译不该失败");
+    let unit = cc.compile_graph(&graph).expect("compilation should not fail");
 
     let mut vm = rua::Vm::new();
     rua::std::install(&mut vm);
@@ -955,7 +955,7 @@ fn main() -> int {
     vm.attach_unit(Arc::clone(&unit));
 
     // 0 + 10 + 200 + 12000 + (-1) + 300 + 2000 = 14509
-    let v = vm.call(&unit, "main::main").expect("运行时不该报错");
+    let v = vm.call(&unit, "main::main").expect("the run should not fail");
     assert_eq!(vm.display_value(&v), "14509");
 }
 
@@ -992,8 +992,8 @@ fn main() -> int { return 0; }
         .collect();
     assert!(
         msgs.iter()
-            .any(|m| m.contains("要求 `S` 也实现 `Named`")),
-        "该指出缺超 trait：{msgs:?}"
+            .any(|m| m.contains("to implement `Named` too")),
+        "should point out the missing supertrait: {msgs:?}"
     );
 }
 
@@ -1029,17 +1029,17 @@ fn main() -> int {
         .iter()
         .flat_map(|m| m.diagnostics.iter().map(|d| d.message.clone()))
         .collect();
-    assert!(msgs.is_empty(), "两个都实现了就不该报：{msgs:?}");
+    assert!(msgs.is_empty(), "both are implemented, so nothing should be reported: {msgs:?}");
 
     let mut cc = Compiler::new(Box::new(loader));
     for h in rua::std::hosts() {
         cc = cc.with_host(h.name, h.params.len());
     }
-    let unit = cc.compile_graph(&graph).expect("编译不该失败");
+    let unit = cc.compile_graph(&graph).expect("compilation should not fail");
     let mut vm = rua::Vm::new();
     rua::std::install(&mut vm);
     vm.attach_unit(Arc::clone(&unit));
-    let v = vm.call(&unit, "main::main").expect("运行不该报错");
+    let v = vm.call(&unit, "main::main").expect("the run should not fail");
     assert_eq!(vm.display_value(&v), "4");
 }
 
@@ -1086,21 +1086,21 @@ fn main() -> string {
         .iter()
         .flat_map(|m| m.diagnostics.iter().map(|d| d.message.clone()))
         .collect();
-    assert!(diags.is_empty(), "分析阶段不该有错：{diags:?}");
+    assert!(diags.is_empty(), "the analysis pass should report nothing: {diags:?}");
 
     let mut cc = Compiler::new(Box::new(loader));
     for h in rua::std::hosts() {
         cc = cc.with_host(h.name, h.params.len());
     }
     cc = cc.with_host(__RUA_DECL_GREET_HELLO.0, __RUA_DECL_GREET_HELLO.1.len());
-    let unit = cc.compile_graph(&graph).expect("编译不该失败");
+    let unit = cc.compile_graph(&graph).expect("compilation should not fail");
 
     let mut vm = rua::Vm::new();
     rua::std::install(&mut vm);
     __rua_install_greet_hello(&mut vm);
     vm.attach_unit(Arc::clone(&unit));
 
-    let v = vm.call(&unit, "main::main").expect("运行时不该报错");
+    let v = vm.call(&unit, "main::main").expect("the run should not fail");
     assert_eq!(vm.display_value(&v), "hi rua");
 }
 
@@ -1127,8 +1127,8 @@ fn a_dyn_param_of_an_undeclared_trait_is_reported_at_load() {
         .collect();
     assert!(
         msgs.iter().any(|m| m.contains("`dyn Display`")
-            && m.contains("trait `Display` 没有导出")),
-        "该在加载阶段点名：{msgs:?}"
+            && m.contains("is not exported")),
+        "should be named during loading: {msgs:?}"
     );
 }
 
@@ -1173,7 +1173,7 @@ fn main() -> int {
         .iter()
         .flat_map(|m| m.diagnostics.iter().map(|d| d.message.clone()))
         .collect();
-    assert!(diags.is_empty(), "分析阶段不该有错：{diags:?}");
+    assert!(diags.is_empty(), "the analysis pass should report nothing: {diags:?}");
 
     let mut cc = Compiler::new(Box::new(loader));
     for h in rua::std::hosts() {
@@ -1182,7 +1182,7 @@ fn main() -> int {
     for d in decls {
         cc = cc.with_host(d.0, d.1.len());
     }
-    let unit = cc.compile_graph(&graph).expect("编译不该失败");
+    let unit = cc.compile_graph(&graph).expect("compilation should not fail");
 
     let mut vm = rua::Vm::new();
     rua::std::install(&mut vm);
@@ -1191,7 +1191,7 @@ fn main() -> int {
     __rua_install_area_of_ref(&mut vm);
     vm.attach_unit(Arc::clone(&unit));
 
-    let v = vm.call(&unit, "main::main").expect("运行时不该报错");
+    let v = vm.call(&unit, "main::main").expect("the run should not fail");
     assert_eq!(vm.display_value(&v), "27");
 }
 
@@ -1243,21 +1243,21 @@ fn nested_module_reaches_the_inner_module_macro() {
         .iter()
         .flat_map(|m| m.diagnostics.iter().map(|d| d.message.clone()))
         .collect();
-    assert!(diags.is_empty(), "分析阶段不该有错：{diags:?}");
+    assert!(diags.is_empty(), "the analysis pass should report nothing: {diags:?}");
 
     let mut cc = Compiler::new(Box::new(loader));
     for h in rua::std::hosts() {
         cc = cc.with_host(h.name, h.params.len());
     }
     cc = cc.with_type_methods(__RUA_METHODS_TREE);
-    let unit = cc.compile_graph(&graph).expect("编译不该失败");
+    let unit = cc.compile_graph(&graph).expect("compilation should not fail");
 
     let mut vm = rua::Vm::new();
     rua::std::install(&mut vm);
     __rua_tree_install(&mut vm);
     vm.attach_unit(Arc::clone(&unit));
 
-    let v = vm.call(&unit, "main::main").expect("运行时不该报错");
+    let v = vm.call(&unit, "main::main").expect("the run should not fail");
     assert_eq!(vm.display_value(&v), "1");
 }
 
@@ -1280,12 +1280,12 @@ fn a_nested_mod_without_its_own_macro_is_not_taken_over() {
     }
     // 外层不该替没声明层级的内层登记成员 —— 编译期必须看得见这个缺口
     let err = match cc.compile_graph(&graph) {
-        Ok(_) => panic!("外层不该越权登记 `stray::solo`"),
+        Ok(_) => panic!("the outer module must not register `stray::solo`"),
         Err(e) => e,
     };
     assert!(
         format!("{err:?}").contains("__host_solo"),
-        "错误里该点到这个名字：{err:?}"
+        "the error should name it: {err:?}"
     );
 }
 
@@ -1340,7 +1340,7 @@ fn main() -> float {
         .iter()
         .flat_map(|m| m.diagnostics.iter().map(|d| d.message.clone()))
         .collect();
-    assert!(diags.is_empty(), "分析阶段不该有错：{diags:?}");
+    assert!(diags.is_empty(), "the analysis pass should report nothing: {diags:?}");
 
     let mut cc = Compiler::new(Box::new(loader));
     for h in rua::std::hosts() {
@@ -1349,14 +1349,14 @@ fn main() -> float {
     cc = cc
         .with_hosts(__RUA_HOSTS_VEC3)
         .with_type_methods(__RUA_METHODS_VEC3);
-    let unit = cc.compile_graph(&graph).expect("编译不该失败");
+    let unit = cc.compile_graph(&graph).expect("compilation should not fail");
 
     let mut vm = rua::Vm::new();
     rua::std::install(&mut vm);
     __rua_methods_Vec3(&mut vm);
     vm.attach_unit(Arc::clone(&unit));
 
-    let v = vm.call(&unit, "main::main").expect("运行时不该报错");
-    assert_eq!(vm.display_value(&v), "25", "3² + 4² 该是 25");
+    let v = vm.call(&unit, "main::main").expect("the run should not fail");
+    assert_eq!(vm.display_value(&v), "25", "3 + 4 should be 25");
 }
 

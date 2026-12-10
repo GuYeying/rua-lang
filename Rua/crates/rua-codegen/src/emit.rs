@@ -436,7 +436,7 @@ pub fn emit<M: Module>(
         }
 
         if std::env::var_os("RUA_AOT_FACT").is_some() {
-            eprintln!(";; 基线 {:?}", base_kind);
+            eprintln!(";; baseline {:?}", base_kind);
             for ip in 0..n_instr {
                 eprintln!(";; {:2} {:?} {}", ip, fact_in[ip], f.code[ip].op as u32);
             }
@@ -1041,7 +1041,7 @@ pub fn emit<M: Module>(
                 }
 
                 other => {
-                    return Err(format!("指令 {other:?} 不在 JIT 支持面里"));
+                    return Err(format!("instruction {other:?} is outside the JIT supported set"));
                 }
             }
         }

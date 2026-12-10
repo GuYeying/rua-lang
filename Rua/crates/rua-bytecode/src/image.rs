@@ -96,7 +96,7 @@ pub fn encode(unit: &Unit) -> Vec<u8> {
     let mut w = Writer::default();
     w.raw(&MAGIC);
     w.u16(VERSION);
-    w.u16(0); // flags，留给"带 profile 的产物"这类变体
+    w.u16(0); // flags, reserved for variants like "an artifact carrying a profile"
 
     w.str(&unit.name);
 
@@ -318,15 +318,15 @@ fn checksum(bytes: &[u8]) -> u32 {
 /// 免得坏镜像把问题拖到运行期变成"字段槽对不上"这种没法查的现象。
 pub fn decode(bytes: &[u8]) -> Result<Unit> {
     if bytes.len() < 8 + 4 {
-        return Err(ImageError::new("镜像太短，连头都不完整"));
+        return Err(ImageError::new("image is too short to hold a header"));
     }
     if bytes[0..4] != MAGIC {
-        return Err(ImageError::new("不是 .ruab：magic 不符"));
+        return Err(ImageError::new("not a .ruab file: wrong magic"));
     }
     let version = u16::from_le_bytes([bytes[4], bytes[5]]);
     if version != VERSION {
         return Err(ImageError::new(format!(
-            "镜像版本是 {version}，本程序只认 {VERSION}"
+            "image version is {version}, this build only accepts {VERSION}"
         )));
     }
 
@@ -340,7 +340,7 @@ pub fn decode(bytes: &[u8]) -> Result<Unit> {
     ]);
     if want != got {
         return Err(ImageError::new(format!(
-            "校验和不符（镜像里是 {got:#010x}，算出来是 {want:#010x}），文件可能被截断"
+            "checksum mismatch (image says {got:#010x}, computed {want:#010x}); the file may be truncated"
         )));
     }
 
@@ -374,14 +374,14 @@ pub fn decode(bytes: &[u8]) -> Result<Unit> {
     let mut functions = Vec::with_capacity(n.min(1 << 16));
     for idx in 0..n {
         let f = r.function(&symbols, type_count).map_err(|e| {
-            ImageError::new(format!("第 {idx} 个函数：{}", e.message))
+            ImageError::new(format!("function #{idx}: {}", e.message))
         })?;
         functions.push(Arc::new(f));
     }
 
     if r.pos != r.buf.len() {
         return Err(ImageError::new(format!(
-            "镜像尾部多了 {} 字节（格式版本对不上？）",
+            "image has {} extra trailing bytes (format version mismatch?)",
             r.buf.len() - r.pos
         )));
     }
@@ -406,14 +406,14 @@ fn check_unit(unit: &Unit) -> Result<()> {
     for d in &unit.types {
         if d.name.0 >= sym_max && sym_max > 0 {
             return Err(ImageError::new(format!(
-                "类型 `{:?}` 的名字下标 {} 超出符号表（{}）",
+                "type `{:?}` has a name index {} beyond the symbol table ({})",
                 d.type_id.0, d.name.0, sym_max
             )));
         }
         for f in d.fields {
             if f.name.0 >= sym_max && sym_max > 0 {
                 return Err(ImageError::new(format!(
-                    "类型 {} 的字段名下标 {} 超出符号表（{}）",
+                    "type {} has a field-name index {} beyond the symbol table ({})",
                     d.type_id.0, f.name.0, sym_max
                 )));
             }
@@ -421,7 +421,7 @@ fn check_unit(unit: &Unit) -> Result<()> {
         for m in d.methods {
             if m.func.0 >= func_max {
                 return Err(ImageError::new(format!(
-                    "类型 {} 的方法下标 {} 超出函数表（{}）",
+                    "type {} has a method index {} beyond the function table ({})",
                     d.type_id.0, m.func.0, func_max
                 )));
             }
@@ -434,7 +434,7 @@ fn check_unit(unit: &Unit) -> Result<()> {
                 Op::LoadConst => {
                     if i.aux >= f.consts.consts.len() as u32 {
                         return Err(ImageError::new(format!(
-                            "{}:{} 的常量下标 {} 超出常量池（{}）",
+                            "{}:{} has a constant index {} beyond the constant pool ({})",
                             f.name,
                             ip,
                             i.aux,
@@ -445,7 +445,7 @@ fn check_unit(unit: &Unit) -> Result<()> {
                 Op::NewObject => {
                     if i.aux >= type_max {
                         return Err(ImageError::new(format!(
-                            "{}:{} 的类型下标 {} 超出类型表（{}）",
+                            "{}:{} has a type index {} beyond the type table ({})",
                             f.name, ip, i.aux, type_max
                         )));
                     }
@@ -456,14 +456,14 @@ fn check_unit(unit: &Unit) -> Result<()> {
                     let what = i.op.mnemonic();
                     if i.aux >= type_max {
                         return Err(ImageError::new(format!(
-                            "{}:{} 的 `{what}` 类型下标 {} 超出类型表（{}）",
+                            "{}:{} has a `{what}` type index {} beyond the type table ({})",
                             f.name, ip, i.aux, type_max
                         )));
                     }
                     let n = unit.types[i.aux as usize].fields.len();
                     if i.c as usize >= n {
                         return Err(ImageError::new(format!(
-                            "{}:{} 的 `{what}` 字段下标 {} 超出类型 #{} 的字段数（{}）",
+                            "{}:{} has a `{what}` field index {} beyond the field count of type #{} ({})",
                             f.name, ip, i.c, i.aux, n
                         )));
                     }
@@ -474,7 +474,7 @@ fn check_unit(unit: &Unit) -> Result<()> {
                 Op::GetFieldDyn | Op::SetFieldDyn | Op::CallMethodDyn => {
                     if i.aux >= sym_max && sym_max > 0 {
                         return Err(ImageError::new(format!(
-                            "{}:{} 的符号下标 {} 超出符号表（{}）",
+                            "{}:{} has a symbol index {} beyond the symbol table ({})",
                             f.name, ip, i.aux, sym_max
                         )));
                     }
@@ -486,7 +486,7 @@ fn check_unit(unit: &Unit) -> Result<()> {
                         let h = host_index(i.aux);
                         if h as usize >= unit.hosts.len() {
                             return Err(ImageError::new(format!(
-                                "{}:{} 调宿主 {}，但宿主名表只有 {} 项",
+                                "{}:{} calls host function {}, but the host name table has only {} entries",
                                 f.name,
                                 ip,
                                 h,
@@ -496,13 +496,13 @@ fn check_unit(unit: &Unit) -> Result<()> {
                     } else if builtin {
                         if Builtin::from_index(idx).is_none() {
                             return Err(ImageError::new(format!(
-                                "{}:{} 的内建编号 {idx} 不认识",
+                                "{}:{} uses unknown builtin #{idx}",
                                 f.name, ip
                             )));
                         }
                     } else if idx >= func_max {
                         return Err(ImageError::new(format!(
-                            "{}:{} 的函数下标 {} 超出函数表（{}）",
+                            "{}:{} has a function index {} beyond the function table ({})",
                             f.name, ip, idx, func_max
                         )));
                     }
@@ -511,7 +511,7 @@ fn check_unit(unit: &Unit) -> Result<()> {
             }
             if i.a as u16 >= f.frame_slots && f.frame_slots > 0 {
                 return Err(ImageError::new(format!(
-                    "{}:{} 写到槽 {}，但帧只有 {} 格",
+                    "{}:{} writes to slot {}, but the frame has only {} slots",
                     f.name, ip, i.a, f.frame_slots
                 )));
             }
@@ -528,11 +528,11 @@ struct Reader<'a> {
 impl<'a> Reader<'a> {
     fn take(&mut self, n: usize) -> Result<&'a [u8]> {
         let end = self.pos.checked_add(n).ok_or_else(|| {
-            ImageError::new("长度字段溢出")
+            ImageError::new("length field overflow")
         })?;
         if end > self.buf.len() {
             return Err(ImageError::new(format!(
-                "镜像在第 {} 字节处断了（还要 {n} 字节）",
+                "image ends at byte {} ({n} more bytes needed)",
                 self.pos
             )));
         }
@@ -564,7 +564,7 @@ impl<'a> Reader<'a> {
         let n = self.u32()? as usize;
         let b = self.take(n)?;
         String::from_utf8(b.to_vec())
-            .map_err(|_| ImageError::new(format!("第 {} 字节处的字符串不是 UTF-8", self.pos)))
+            .map_err(|_| ImageError::new(format!("the string at byte {} is not valid UTF-8", self.pos)))
     }
     fn kind(&mut self) -> Result<Kind> {
         Ok(match self.u8()? {
@@ -582,7 +582,7 @@ impl<'a> Reader<'a> {
             11 => Kind::Future,
             other => {
                 return Err(ImageError::new(format!(
-                    "未知的 kind 编号 {other}（值的分类编号是约定的一部分）"
+                    "unknown kind number {other} (value kind numbers are part of the format contract)"
                 )));
             }
         })
@@ -597,7 +597,7 @@ impl<'a> Reader<'a> {
             3 => TypeKind::Builtin,
             other => {
                 return Err(ImageError::new(format!(
-                    "类型 {} 的 kind 编号 {other} 不认识",
+                    "type {} has unknown kind number {other}",
                     type_id.0
                 )));
             }
@@ -689,14 +689,14 @@ impl<'a> Reader<'a> {
 
         let n = self.u32()? as usize;
         if n > (1 << 24) {
-            return Err(ImageError::new(format!("{name} 的指令数 {n} 不合理")));
+            return Err(ImageError::new(format!("{name} has an implausible instruction count {n}")));
         }
         let mut code = Vec::with_capacity(n);
         for ip in 0..n {
             let b = self.u8()?;
             let op = op::from_u8(b).ok_or_else(|| {
                 ImageError::new(format!(
-                    "{name}:{ip} 的操作码 {b:#04x} 本程序不认识（产物来自更新的编译器？）"
+                    "{name}:{ip} uses unknown opcode {b:#04x} (an artifact from a newer compiler?)"
                 ))
             })?;
             let a = self.u8()?;
@@ -724,7 +724,7 @@ impl<'a> Reader<'a> {
                 6 => Const::Type(self.u32()?),
                 other => {
                     return Err(ImageError::new(format!(
-                        "{name} 的常量编号 {other} 不认识"
+                        "{name} references unknown constant #{other}"
                     )));
                 }
             };
@@ -737,14 +737,14 @@ impl<'a> Reader<'a> {
             match *c {
                 Const::Str(s) if s as usize >= pool.strings.len() => {
                     return Err(ImageError::new(format!(
-                        "{name} 的常量 {i} 指向字符串 {}，池里只有 {}",
+                        "{name} constant {i} points at string {}, but the pool has only {}",
                         s,
                         pool.strings.len()
                     )));
                 }
                 Const::Type(t) if t as usize >= type_count => {
                     return Err(ImageError::new(format!(
-                        "{name} 的常量 {i} 指向类型 {t}，表里只有 {type_count}",
+                        "{name} constant {i} points at type {t}, but the table has only {type_count}",
                     )));
                 }
                 _ => {}
@@ -769,7 +769,7 @@ impl<'a> Reader<'a> {
             let checked_at = self.u32()?;
             if slot as usize >= frame_slots.max(1) as usize {
                 return Err(ImageError::new(format!(
-                    "{name} 的 type_meta 指向槽 {slot}，帧只有 {frame_slots} 格"
+                    "{name} type_meta points at slot {slot}, but the frame has only {frame_slots} slots"
                 )));
             }
             type_meta.push(SlotType {
@@ -805,7 +805,7 @@ impl<'a> Reader<'a> {
                 let s = self.u16()?;
                 if s as usize >= frame_slots.max(1) as usize {
                     return Err(ImageError::new(format!(
-                        "{name} 的挂起点指向槽 {s}，帧只有 {frame_slots} 格"
+                        "{name} suspend point points at slot {s}, but the frame has only {frame_slots} slots"
                     )));
                 }
                 live.push(s);
@@ -814,7 +814,7 @@ impl<'a> Reader<'a> {
                 Some(i) if i.op == Op::Await => {}
                 _ => {
                     return Err(ImageError::new(format!(
-                        "{name} 的挂起点 ip={ip} 不是一条 `Await`，镜像坏了"
+                        "{name} suspend point ip={ip} is not an `Await`: corrupt image"
                     )));
                 }
             }
@@ -824,7 +824,7 @@ impl<'a> Reader<'a> {
         // 一个 `async fn` 可以一条 `await` 都没有（那它不会真挂起）。
         if !is_async && !suspend.is_empty() {
             return Err(ImageError::new(format!(
-                "{name} 有挂起点却不是 `async fn`，镜像坏了"
+                "{name} has suspend points but is not an `async fn`: corrupt image"
             )));
         }
 
@@ -861,7 +861,7 @@ mod tests {
     /// Unit 没有 Debug（也不该为测试加一个），所以自己拆。
     fn must_fail(bytes: &[u8]) -> ImageError {
         match decode(bytes) {
-            Ok(_) => panic!("{} 字节的镜像本该被拒绝", bytes.len()),
+            Ok(_) => panic!("an image of {} bytes should have been rejected", bytes.len()),
             Err(e) => e,
         }
     }
@@ -917,7 +917,7 @@ mod tests {
     fn roundtrips_a_unit() {
         let unit = sample_unit();
         let bytes = encode(&unit);
-        let back = decode(&bytes).expect("应当能解开自己写的东西");
+        let back = decode(&bytes).expect("must decode what we just wrote");
 
         assert_eq!(back.name, "main");
         assert_eq!(back.symbols, vec!["x", "P"]);
@@ -942,7 +942,7 @@ mod tests {
         let bytes = encode(&sample_unit());
         for cut in [0, 4, 9, bytes.len() / 2, bytes.len() - 1] {
             let e = must_fail(&bytes[..cut]);
-            assert!(!e.message.is_empty(), "截断到 {cut} 字节也要有话可说");
+            assert!(!e.message.is_empty(), "truncating to {cut} bytes must still produce a message");
         }
     }
 
@@ -959,6 +959,6 @@ mod tests {
         let mid = bytes.len() / 2;
         bytes[mid] ^= 0xff;
         let e = must_fail(&bytes);
-        assert!(e.message.contains("校验和"), "{}", e.message);
+        assert!(e.message.contains("checksum"), "{}", e.message);
     }
 }

@@ -72,7 +72,7 @@ impl Builtin {
             Self::ToStr => "to_string",
             Self::ToIntVal => "to_int",
             Self::ToFloatVal => "to_float",
-            Self::Implements => "implements（`has` 与 `dyn` 模式的判据，用户不可直接调用）",
+            Self::Implements => "implements (the test behind `has` and `dyn` patterns; not callable from scripts)",
         }
     }
 

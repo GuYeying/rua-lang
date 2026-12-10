@@ -54,12 +54,12 @@ fn a_second_run_does_not_carry_the_first_output() {
 fn a_syntax_error_reports_and_does_not_succeed() {
     let (code, out) = run("fn main() {\n  let = ;\n}\n");
     assert_ne!(code, 0);
-    assert!(out.starts_with("错误："), "输出是 {out:?}");
+    assert!(out.starts_with("error: "), "output was {out:?}");
 }
 
 #[test]
 fn a_runtime_error_reports_and_does_not_succeed() {
     let (code, out) = run("fn main() {\n  let a = [1];\n  print(a[5]);\n}\n");
     assert_ne!(code, 0);
-    assert!(out.contains("越界"), "输出是 {out:?}");
+    assert!(out.contains("out of bounds"), "output was {out:?}");
 }

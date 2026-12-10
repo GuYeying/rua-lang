@@ -419,7 +419,7 @@ fn mismatch(name: &str, want: &str, v: &Value) -> RuaError {
     let got = format!("{:?}", v.kind()).to_lowercase();
     RuaError::new(
         ErrorKind::TypeMismatch,
-        format!("`{name}` 需要 {want}，拿到 {got}"),
+        format!("`{name}` takes {want}, found {got}"),
         Span::empty(),
     )
 }
@@ -471,8 +471,8 @@ const REPEAT_LIMIT: u64 = 64 * 1024 * 1024;
 /// .to_string()`）才写得顺。
 fn install_core(vm: &mut Vm) {
     fn both(vm: &mut Vm, host: &'static str, method: &'static str, f: HostFn) {
-        let (ty, name) = core_method_of(host).expect("CORE_HOSTS 里每条都该有方法形式");
-        debug_assert_eq!(name, method, "`{host}` 的方法名两张表不一致");
+        let (ty, name) = core_method_of(host).expect("every entry in CORE_HOSTS should have a method form");
+        debug_assert_eq!(name, method, "the method name for `{host}` disagrees between the two tables");
         let arity = CORE_HOSTS
             .iter()
             .find(|h| h.name == host)
@@ -493,7 +493,7 @@ fn install_core(vm: &mut Vm) {
             x.checked_abs().map(Value::Int).ok_or_else(|| {
                 RuaError::new(
                     ErrorKind::Overflow,
-                    format!("`({x}).abs()` 超出 64 位整数范围"),
+                    format!("`({x}).abs()` is outside the 64-bit integer range"),
                     Span::empty(),
                 )
             })
@@ -513,7 +513,7 @@ fn install_core(vm: &mut Vm) {
             if lo > hi {
                 return Err(RuaError::new(
                     ErrorKind::TypeMismatch,
-                    format!("`int.clamp({lo}, {hi})` 的下界不能大于上界"),
+                    format!("the lower bound of `int.clamp({lo}, {hi})` cannot exceed the upper bound"),
                     Span::empty(),
                 ));
             }
@@ -674,7 +674,7 @@ fn install_core(vm: &mut Vm) {
             if start < 0 || count < 0 {
                 return Err(RuaError::new(
                     ErrorKind::TypeMismatch,
-                    format!("`array.slice({start}, {count})` 的两个下标不能是负数"),
+                    format!("neither index of `array.slice({start}, {count})` may be negative"),
                     Span::empty(),
                 ));
             }
@@ -727,7 +727,7 @@ fn install_env(vm: &mut Vm) {
         let d = std::env::current_dir().map_err(|e| {
             RuaError::new(
                 ErrorKind::HostError,
-                format!("`env.cwd` 失败：{e}"),
+                format!("`env.cwd` failed: {e}"),
                 Span::empty(),
             )
         })?;
@@ -751,7 +751,7 @@ fn install_env(vm: &mut Vm) {
         vm.request_exit(code.clamp(0, 255) as i32);
         Err(RuaError::new(
             ErrorKind::HostError,
-            "`process.exit`：提前结束".to_string(),
+            "`process.exit`: early exit".to_string(),
             Span::empty(),
         ))
     });
@@ -933,7 +933,7 @@ fn install_math(vm: &mut Vm) {
                 Some(n) => Ok(Value::Int(n)),
                 None => Err(RuaError::new(
                     ErrorKind::Overflow,
-                    format!("`math.abs({i})` 超出 64 位整数范围"),
+                    format!("`math.abs({i})` is outside the 64-bit integer range"),
                     Span::empty(),
                 )),
             },
@@ -979,8 +979,8 @@ fn install_string(vm: &mut Vm) {
     // `method` 只用来断言表一致 —— 接收者类型由 `string_method_of` 决定
     // （`join` 挂在 array 上）。
     fn both(vm: &mut Vm, host: &'static str, method: &'static str, f: HostFn) {
-        let (ty, name) = string_method_of(host).expect("STRING_HOSTS 里每条都该有方法形式");
-        debug_assert_eq!(name, method, "`{host}` 的方法名两张表不一致");
+        let (ty, name) = string_method_of(host).expect("every entry in STRING_HOSTS should have a method form");
+        debug_assert_eq!(name, method, "the method name for `{host}` disagrees between the two tables");
         let arity = STRING_HOSTS
             .iter()
             .find(|h| h.name == host)
@@ -1057,7 +1057,7 @@ fn install_string(vm: &mut Vm) {
             if start < 0 || count < 0 {
                 return Err(RuaError::new(
                     ErrorKind::TypeMismatch,
-                    format!("`string.substr({start}, {count})` 的两个下标不能是负数"),
+                    format!("neither index of `string.substr({start}, {count})` may be negative"),
                     Span::empty(),
                 ));
             }
@@ -1210,7 +1210,7 @@ fn install_string(vm: &mut Vm) {
                 return Err(RuaError::new(
                     ErrorKind::HostError,
                     format!(
-                        "`string.repeat` 的结果超过 {} MB",
+                        "`string.repeat` would produce more than {} MB",
                         REPEAT_LIMIT / 1024 / 1024
                     ),
                     Span::empty(),
@@ -1406,7 +1406,7 @@ fn install_io_async(vm: &mut Vm, pool: &Arc<thread::Pool>) {
         Ok(thread::spawn_blocking(vm, &p, move || {
             let p = std::path::Path::new(&path);
             if !p.exists() {
-                return Err(format!("`io.remove` 失败：{path}：不存在"));
+                return Err(format!("`io.remove` failed: {path}: not found"));
             }
             if p.is_dir() {
                 fs::remove_dir(p).map_err(|e| write_error("remove", &path, &e))?;
@@ -1427,7 +1427,7 @@ fn install_io_async(vm: &mut Vm, pool: &Arc<thread::Pool>) {
             }
             fs::rename(&from, &to)
                 .map(|()| Wire::None)
-                .map_err(|e| format!("`io.rename` 失败：{from} → {to}：{e}"))
+                .map_err(|e| format!("`io.rename` failed: {from} → {to}: {e}"))
         }))
     });
 
@@ -1451,7 +1451,7 @@ fn install_io_async(vm: &mut Vm, pool: &Arc<thread::Pool>) {
 #[cfg(feature = "io")]
 fn rename_refuses_dir_target(to: &str) -> Option<String> {
     if std::path::Path::new(to).is_dir() {
-        Some(format!("`io.rename` 失败：{to} 已经是一个目录，不覆盖目录"))
+        Some(format!("`io.rename` failed: {to} is a directory, and directories are not overwritten"))
     } else {
         None
     }
@@ -1459,13 +1459,13 @@ fn rename_refuses_dir_target(to: &str) -> Option<String> {
 
 #[cfg(feature = "io")]
 fn write_error(op: &str, path: &str, e: &std::io::Error) -> String {
-    format!("`io.{op}` 失败：{path}：{e}")
+    format!("`io.{op}` failed: {path}: {e}")
 }
 #[cfg(feature = "io")]
 fn io_err(op: &str, path: &str, e: &std::io::Error) -> RuaError {
     RuaError::new(
         ErrorKind::HostError,
-        format!("`io.{op}` 失败：{path}：{e}"),
+        format!("`io.{op}` failed: {path}: {e}"),
         Span::empty(),
     )
 }
@@ -1593,7 +1593,7 @@ fn install_io(vm: &mut Vm) {
         if !p.exists() {
             return Err(RuaError::new(
                 ErrorKind::HostError,
-                format!("`io.remove` 失败：{path}：不存在"),
+                format!("`io.remove` failed: {path}: not found"),
                 Span::empty(),
             ));
         }
@@ -1622,7 +1622,7 @@ fn install_io(vm: &mut Vm) {
         fs::rename(&from, &to).map_err(|e| {
             RuaError::new(
                 ErrorKind::HostError,
-                format!("`io.rename` 失败：{from} → {to}：{e}"),
+                format!("`io.rename` failed: {from} → {to}: {e}"),
                 Span::empty(),
             )
         })?;
@@ -1657,14 +1657,14 @@ mod tests {
         let sig = ext
             .builtin_methods
             .get(&("string".to_string(), "split".to_string()))
-            .expect("`string.split` 该有签名");
-        assert_eq!(sig.params.len(), 1, "方法调用只写显式参数，不含接收者");
-        assert!(sig.ret.is_some(), "返回类型必须声明，否则外面每层都是 any");
+            .expect("`string.split` should have a signature");
+        assert_eq!(sig.params.len(), 1, "method calls list only explicit parameters, not the receiver");
+        assert!(sig.ret.is_some(), "the return type must be declared, or every layer outside becomes any");
         // `join` 的接收者是数组
         assert!(
             ext.builtin_methods
                 .contains_key(&("array".to_string(), "join".to_string())),
-            "`array.join` 要挂在数组上"
+            "`array.join` must hang off arrays"
         );
     }
 
@@ -1695,15 +1695,15 @@ mod tests {
             .collect();
         assert!(
             msgs.iter()
-                .any(|m| m.contains("std.io") && m.contains("未找到")),
-            "实际诊断：{msgs:?}"
+                .any(|m| m.contains("std.io") && m.contains("was not found")),
+            "actual diagnostics: {msgs:?}"
         );
     }
 
     #[test]
     fn std_modules_come_from_the_binary() {
         let l = loader();
-        let m = l.load("std.result").expect("标准库有内嵌源码");
+        let m = l.load("std.result").expect("the standard library ships embedded sources");
         assert_eq!(m.path, "std.result");
         assert!(m.text.contains("enum Result"));
         assert!(l.exists("std.result"));
@@ -1723,7 +1723,7 @@ mod tests {
         #[cfg(feature = "math")]
         assert!(names.contains(&"std.math"));
         #[cfg(not(feature = "std-time"))]
-        assert!(!names.contains(&"std.time"), "没开 std-time 就不该有 std.time");
+        assert!(!names.contains(&"std.time"), "std.time should not exist without the std-time feature");
     }
 
     #[test]
@@ -1746,7 +1746,7 @@ mod tests {
             let home = SOURCES.iter().find(|m| m.body.contains(h.name));
             assert!(
                 home.is_some(),
-                "`{}` 既没有方法形式，也没有任何编进来的 `std` 模块包装它",
+                "`{}` has no method form, and no compiled-in `std` module wraps it",
                 h.name
             );
         }

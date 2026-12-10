@@ -156,7 +156,7 @@ fn run(src: &str) -> String {
         .iter()
         .flat_map(|m| m.diagnostics.iter().map(|d| d.message.clone()))
         .collect();
-    assert!(diags.is_empty(), "分析阶段不该有错：{diags:?}");
+    assert!(diags.is_empty(), "the analysis pass should report nothing: {diags:?}");
 
     let mut cc = Compiler::new(Box::new(loader));
     for h in rua::std::hosts() {
@@ -175,7 +175,7 @@ fn run(src: &str) -> String {
     ] {
         cc = cc.with_host(n, p.len());
     }
-    let unit = cc.compile_graph(&graph).expect("编译不该失败");
+    let unit = cc.compile_graph(&graph).expect("compilation should not fail");
 
     let mut vm = rua::Vm::new();
     rua::std::install(&mut vm);
@@ -190,7 +190,7 @@ fn run(src: &str) -> String {
     __rua_install_vault_round_trip(&mut vm);
     vm.attach_unit(Arc::clone(&unit));
 
-    let v = vm.call(&unit, "main::main").expect("运行时不该报错");
+    let v = vm.call(&unit, "main::main").expect("the run should not fail");
     vm.display_value(&v)
 }
 

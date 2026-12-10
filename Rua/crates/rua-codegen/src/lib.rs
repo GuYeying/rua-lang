@@ -44,7 +44,7 @@ pub fn count_call_sites(unit: &Unit) -> (usize, usize) {
             }
             let aux = i.aux;
             if decode_callee(aux).0 || is_host(aux) {
-                continue; // 内建 / 宿主：没有生成码可直调
+                continue; // builtin / host: no generated code to call directly
             }
             let t = aux as usize;
             let ok = unit

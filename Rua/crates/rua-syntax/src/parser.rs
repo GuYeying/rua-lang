@@ -31,7 +31,7 @@ pub fn parse_expr_source(src: &str) -> (Option<Expr>, DiagnosticBag) {
     let e = p.parse_expr();
     if e.is_some() && !matches!(p.kind(), TokenKind::Eof) {
         let sp = p.span();
-        p.err("表达式后有多余内容", sp);
+        p.err("unexpected trailing content after the expression", sp);
     }
     bag.extend(p.bag.into_items());
     (e, bag)
@@ -127,7 +127,7 @@ impl<'a> Parser<'a> {
         } else {
             let found = self.kind().describe();
             let sp = self.span();
-            self.err(format!("{ctx}：期望 `{}`，实际是 {found}", p.as_str()), sp);
+            self.err(format!("{ctx}: expected `{}`, found {found}", p.as_str()), sp);
             None
         }
     }
@@ -144,7 +144,7 @@ impl<'a> Parser<'a> {
             }
             other => {
                 let sp = self.span();
-                self.err(format!("{ctx}：期望标识符，实际是 {}", other.describe()), sp);
+                self.err(format!("{ctx}: expected an identifier, found {}", other.describe()), sp);
                 None
             }
         }
@@ -162,7 +162,7 @@ impl<'a> Parser<'a> {
             while self.at_kw(Kw::Pub) {
                 let sp = self.bump().span;
                 if is_pub {
-                    self.err("重复的 `pub`", sp);
+                    self.err("duplicate `pub`", sp);
                 }
                 is_pub = true;
             }
@@ -196,7 +196,7 @@ impl<'a> Parser<'a> {
                 self.bump();
                 if !self.at_kw(Kw::Fn) {
                     let sp = self.span();
-                    self.err("`async` 只能用在 `fn` 前面：写 `async fn name(...)`", sp);
+                    self.err("`async` may only precede `fn`: write `async fn name(...)`", sp);
                     return None;
                 }
                 self.parse_fn_item(is_pub, true).map(|f| vec![Item::Fn(f)])
@@ -208,7 +208,7 @@ impl<'a> Parser<'a> {
                 if is_pub {
                     let sp = self.span();
                     self.err(
-                        "`impl` 不需要 `pub`：可见性由 trait 与目标类型本身决定",
+                        "`impl` does not take `pub`: visibility comes from the trait and the target type",
                         sp,
                     );
                 }
@@ -222,7 +222,7 @@ impl<'a> Parser<'a> {
                 let sp = self.span();
                 let d = other.describe();
                 self.err(
-                    format!("期望 item（use / fn / struct / enum / trait / impl / mod / type），实际是 {d}"),
+                    format!("expected an item (use / fn / struct / enum / trait / impl / mod / type), found {d}"),
                     sp,
                 );
                 None
@@ -237,7 +237,7 @@ impl<'a> Parser<'a> {
     /// 与 `use a;` 自动发现走同一条路。
     fn parse_mod(&mut self, mod_pub: bool) -> Option<Vec<Item>> {
         let start = self.bump().span; // mod
-        let (name, _) = self.expect_ident("模块名")?;
+        let (name, _) = self.expect_ident("module name")?;
 
         if self.eat_punct(P::Semi) {
             return Some(vec![Item::Mod(ModDecl {
@@ -252,7 +252,7 @@ impl<'a> Parser<'a> {
         if !self.at_punct(P::LBrace) {
             let sp = self.span();
             self.err(
-                "`mod a` 后面要跟 `{ ... }`（内联模块）或 `;`（内容在同目录的 `a.rua`）",
+                "`mod a` must be followed by `{ ... }` (inline module) or `;` (contents live in `a.rua` beside this file)",
                 sp,
             );
             return None;
@@ -266,7 +266,7 @@ impl<'a> Parser<'a> {
             while self.at_kw(Kw::Pub) {
                 let sp = self.bump().span;
                 if is_pub {
-                    self.err("重复的 `pub`", sp);
+                    self.err("duplicate `pub`", sp);
                 }
                 is_pub = true;
             }
@@ -284,7 +284,7 @@ impl<'a> Parser<'a> {
 
         if !self.eat_punct(P::RBrace) {
             let sp = self.span();
-            self.err("`mod` 缺少 `}`", sp);
+            self.err("unclosed `mod` block", sp);
         }
 
         Some(vec![Item::Mod(ModDecl {
@@ -325,7 +325,7 @@ impl<'a> Parser<'a> {
     /// 否则就是 `a` 里的项 `b`。判定需要模块表，属于名字解析（`rua-analysis::collect`）。
     fn parse_use(&mut self) -> Option<UseDecl> {
         let start = self.bump().span; // use
-        let (first, _) = self.expect_ident("use 路径")?;
+        let (first, _) = self.expect_ident("use path")?;
         let mut path = vec![first];
         let mut items: Option<Vec<UseItem>> = None;
         let mut glob = false;
@@ -351,22 +351,22 @@ impl<'a> Parser<'a> {
                     || matches!(path.as_slice(), [w] if w == "self" || w == "crate");
                 if !upward {
                     self.err(
-                        "只支持 `use self::*;` / `use super::*;` / `use crate::*;` —— \
-                         通配只向祖先看；要引入别的模块的项就逐个列出",
+                        "only `use self::*;` / `use super::*;` / `use crate::*;` are supported: \
+                         wildcards only look at ancestors, so list other modules' items one by one",
                         sp,
                     );
                     glob = false;
                 }
                 break;
             }
-            let (seg, _) = self.expect_ident("use 路径")?;
+            let (seg, _) = self.expect_ident("use path")?;
             path.push(seg);
         }
 
         let mut alias = None;
         if self.at_kw(Kw::As) {
             self.bump();
-            if let Some((a, _)) = self.expect_ident("别名") {
+            if let Some((a, _)) = self.expect_ident("alias") {
                 alias = Some(a);
             }
         }
@@ -375,7 +375,7 @@ impl<'a> Parser<'a> {
         // `use` 是唯一需要 `;` 的顶层项：`fn` / `struct` / `impl` 自带块边界，
         // `use` 没有，不给它分号就只能靠"换行即结束"，那会和 §2.6 的分号规则打架。
         if !self.eat_punct(P::Semi) {
-            self.err("`use` 语句必须以 `;` 结束", end);
+            self.err("a `use` statement must end with `;`", end);
         }
 
         Some(UseDecl {
@@ -391,7 +391,7 @@ impl<'a> Parser<'a> {
     fn parse_use_items(&mut self) -> Option<Vec<UseItem>> {
         let mut items = Vec::new();
         while !self.at_punct(P::RBrace) && !self.at_eof() {
-            let (name, ns) = match self.expect_ident("use 项") {
+            let (name, ns) = match self.expect_ident("use item") {
                 Some(v) => v,
                 None => {
                     self.bump();
@@ -401,7 +401,7 @@ impl<'a> Parser<'a> {
             let mut alias = None;
             if matches!(self.kind(), TokenKind::Ident(s) if s == "as") {
                 self.bump();
-                if let Some((a, _)) = self.expect_ident("别名") {
+                if let Some((a, _)) = self.expect_ident("alias") {
                     alias = Some(a);
                 }
             }
@@ -414,7 +414,7 @@ impl<'a> Parser<'a> {
                 break;
             }
         }
-        self.expect_punct(P::RBrace, "use 项列表")?;
+        self.expect_punct(P::RBrace, "use item list")?;
         Some(items)
     }
 
@@ -430,7 +430,7 @@ impl<'a> Parser<'a> {
     /// `sig_only`：trait 方法只写签名。此时缺函数体不算错。
     fn parse_fn_impl(&mut self, sig_only: bool, is_pub: bool, is_async: bool) -> Option<FnDecl> {
         let start = self.bump().span; // fn
-        let (name, _) = self.expect_ident("函数名")?;
+        let (name, _) = self.expect_ident("function name")?;
         let params = self.parse_params()?;
         let ret = if self.eat_punct(P::Arrow) {
             self.parse_type()
@@ -444,7 +444,7 @@ impl<'a> Parser<'a> {
             None
         } else {
             let sp = self.span();
-            self.err("缺少函数体", sp);
+            self.err("missing function body", sp);
             None
         };
 
@@ -460,7 +460,7 @@ impl<'a> Parser<'a> {
     }
 
     fn parse_params(&mut self) -> Option<Vec<Param>> {
-        self.expect_punct(P::LParen, "参数列表")?;
+        self.expect_punct(P::LParen, "parameter list")?;
         let mut params = Vec::new();
         while !self.at_punct(P::RParen) && !self.at_eof() {
             let before = self.pos;
@@ -479,7 +479,7 @@ impl<'a> Parser<'a> {
         if !self.eat_punct(P::RParen) {
             let sp = self.span();
             self.err(
-                format!("参数列表：期望 `)`，实际是 {}", self.kind().describe()),
+                format!("parameter list: expected `)`, found {}", self.kind().describe()),
                 sp,
             );
             while !self.at_eof()
@@ -506,7 +506,7 @@ impl<'a> Parser<'a> {
             if self.at_punct(P::Colon) {
                 let sp = self.span();
                 self.err(
-                    "`self` 的类型由 `impl` 的目标决定，不要写标注",
+                    "`self` takes no annotation: its type comes from the `impl` target",
                     sp,
                 );
                 self.bump();
@@ -518,7 +518,7 @@ impl<'a> Parser<'a> {
                 span: ns.to(self.prev_span()),
             });
         }
-        let (name, ns) = self.expect_ident("参数名")?;
+        let (name, ns) = self.expect_ident("parameter name")?;
         let ty = if self.eat_punct(P::Colon) {
             self.parse_type()
         } else {
@@ -543,7 +543,7 @@ impl<'a> Parser<'a> {
         }
         if self.at_punct(P::Dot) {
             let sp = self.span();
-            self.err("路径分隔符是 `::`，不是 `.`", sp);
+            self.err("the path separator is `::`, not `.`", sp);
         }
         Some((segs, span))
     }
@@ -551,7 +551,7 @@ impl<'a> Parser<'a> {
     fn parse_type(&mut self) -> Option<TypeRef> {
         let start = self.span();
         if self.eat_kw(Kw::Dyn) {
-            let (segs, ns) = self.parse_path_segs("trait 名")?;
+            let (segs, ns) = self.parse_path_segs("trait name")?;
             return Some(TypeRef {
                 name: segs.join("::"),
                 nullable: false,
@@ -582,7 +582,7 @@ impl<'a> Parser<'a> {
         // `None` 既是值也是类型名，所以按类型解析时要认关键字
         let name = match self.kind().clone() {
             TokenKind::Ident(_) => {
-                let (segs, _) = self.parse_path_segs("类型名")?;
+                let (segs, _) = self.parse_path_segs("type name")?;
                 segs.join("::")
             }
             TokenKind::Keyword(Kw::NoneLit) => {
@@ -595,7 +595,7 @@ impl<'a> Parser<'a> {
             }
             other => {
                 let sp = self.span();
-                self.err(format!("期望类型名，实际是 {}", other.describe()), sp);
+                self.err(format!("expected a type name, found {}", other.describe()), sp);
                 return None;
             }
         };
@@ -634,7 +634,7 @@ impl<'a> Parser<'a> {
             }
             if !self.eat_punct(P::Gt) {
                 let sp = self.span();
-                self.err("类型参数缺少 `>`", sp);
+                self.err("missing `>` after the type arguments", sp);
             }
         }
 
@@ -655,7 +655,7 @@ impl<'a> Parser<'a> {
     /// 返回类型可以不写（`function(int)`），不写就不参与比对。
     fn parse_fn_type_sig(&mut self) -> Option<FnTypeRef> {
         let open = self.span();
-        self.bump(); // `(`，调用方已经确认在这里
+        self.bump(); // the `(` — the caller already checked it
         let mut params = Vec::new();
         if !self.at_punct(P::RParen) {
             loop {
@@ -674,7 +674,7 @@ impl<'a> Parser<'a> {
         }
         if !self.eat_punct(P::RParen) {
             let sp = self.span();
-            self.err("函数类型的参数表没有闭合", open.to(sp));
+            self.err("unclosed parameter list in a function type", open.to(sp));
             return None;
         }
         let ret = if self.eat_punct(P::Arrow) {
@@ -691,10 +691,10 @@ impl<'a> Parser<'a> {
     /// 就是"写下这个名字的地方，等于写下目标类型"—— 分析阶段展开，运行期不留痕迹。
     fn parse_type_alias(&mut self, is_pub: bool) -> Option<TypeAliasDecl> {
         let start = self.bump().span; // type
-        let (name, _) = self.expect_ident("类型别名")?;
+        let (name, _) = self.expect_ident("type alias")?;
         if !self.eat_punct(P::Eq) {
             let sp = self.span();
-            self.err("类型别名必须写 `= 目标类型`", sp);
+            self.err("a type alias needs `= <target type>`", sp);
             self.skip_to(&[P::Semi]);
             self.eat_punct(P::Semi);
             return None;
@@ -709,7 +709,7 @@ impl<'a> Parser<'a> {
         };
         if !self.eat_punct(P::Semi) {
             let sp = self.span();
-            self.err("类型别名末尾要 `;`", sp);
+            self.err("a type alias must end with `;`", sp);
         }
         Some(TypeAliasDecl {
             is_pub,
@@ -720,7 +720,7 @@ impl<'a> Parser<'a> {
     }
 
     fn parse_struct(&mut self, is_pub: bool) -> Option<StructDecl> {        let start = self.bump().span; // struct
-        let (name, _) = self.expect_ident("struct 名")?;
+        let (name, _) = self.expect_ident("struct name")?;
         let fields = self.parse_fields()?;
         Some(StructDecl {
             is_pub,
@@ -732,11 +732,11 @@ impl<'a> Parser<'a> {
 
     /// `{ name: Type (= default)? , .. }`
     fn parse_fields(&mut self) -> Option<Vec<FieldDecl>> {
-        self.expect_punct(P::LBrace, "字段列表")?;
+        self.expect_punct(P::LBrace, "field list")?;
         let mut fields = Vec::new();
         while !self.at_punct(P::RBrace) && !self.at_eof() {
             let before = self.pos;
-            let (name, ns) = match self.expect_ident("字段名") {
+            let (name, ns) = match self.expect_ident("field name") {
                 Some(v) => v,
                 None => {
                     self.bump();
@@ -745,7 +745,7 @@ impl<'a> Parser<'a> {
                     continue;
                 }
             };
-            let ty = match self.expect_punct(P::Colon, "字段类型").and_then(|_| self.parse_type()) {
+            let ty = match self.expect_punct(P::Colon, "field type").and_then(|_| self.parse_type()) {
                 Some(t) => t,
                 None => {
                     self.skip_to(&[P::Comma, P::RBrace]);
@@ -771,18 +771,18 @@ impl<'a> Parser<'a> {
                 break;
             }
         }
-        self.expect_punct(P::RBrace, "字段列表")?;
+        self.expect_punct(P::RBrace, "field list")?;
         Some(fields)
     }
 
     fn parse_enum(&mut self, is_pub: bool) -> Option<EnumDecl> {
         let start = self.bump().span; // enum
-        let (name, _) = self.expect_ident("enum 名")?;
-        self.expect_punct(P::LBrace, "变体列表")?;
+        let (name, _) = self.expect_ident("enum name")?;
+        self.expect_punct(P::LBrace, "variant list")?;
         let mut variants = Vec::new();
         while !self.at_punct(P::RBrace) && !self.at_eof() {
             let before = self.pos;
-            let (vname, vs) = match self.expect_ident("变体名") {
+            let (vname, vs) = match self.expect_ident("variant name") {
                 Some(v) => v,
                 None => {
                     self.bump();
@@ -802,7 +802,7 @@ impl<'a> Parser<'a> {
                         break;
                     }
                 }
-                self.expect_punct(P::RParen, "变体负载类型")?;
+                self.expect_punct(P::RParen, "variant payload type")?;
                 VariantKind::Tuple(tys)
             } else if self.at_punct(P::LBrace) {
                 VariantKind::Struct(self.parse_fields()?)
@@ -821,7 +821,7 @@ impl<'a> Parser<'a> {
                 break;
             }
         }
-        self.expect_punct(P::RBrace, "变体列表")?;
+        self.expect_punct(P::RBrace, "variant list")?;
         Some(EnumDecl {
             is_pub,
             name,
@@ -832,13 +832,13 @@ impl<'a> Parser<'a> {
 
     fn parse_trait(&mut self, is_pub: bool) -> Option<TraitDecl> {
         let start = self.bump().span; // trait
-        let (name, _) = self.expect_ident("trait 名")?;
+        let (name, _) = self.expect_ident("trait name")?;
         // 超 trait：`trait A: B + C`。只参与静态检查，所以这里只记名字 ——
         // 解析成路径再取末段，`crate::A` / `super::A` 在 Rua 侧都是裸名。
         let mut supers: Vec<String> = Vec::new();
         if self.eat_punct(P::Colon) {
             loop {
-                let (seg, _) = self.parse_path_segs("超 trait 名")?;
+                let (seg, _) = self.parse_path_segs("supertrait name")?;
                 if let Some(last) = seg.last() {
                     supers.push(last.clone());
                 }
@@ -847,7 +847,7 @@ impl<'a> Parser<'a> {
                 }
             }
         }
-        self.expect_punct(P::LBrace, "trait 体")?;
+        self.expect_punct(P::LBrace, "trait body")?;
         let mut methods = Vec::new();
         while !self.at_punct(P::RBrace) && !self.at_eof() {
             if self.at_kw(Kw::Fn) {
@@ -855,7 +855,7 @@ impl<'a> Parser<'a> {
                 if let Some(f) = self.parse_fn_impl(true, false, false) {
                     if f.body.is_some() {
                         let sp = f.span;
-                        self.err("trait 方法不能有函数体（Rua 不做默认方法）", sp);
+                        self.err("trait methods cannot have a body (Rua has no default methods)", sp);
                     }
                     methods.push(TraitMethod {
                         name: f.name,
@@ -867,12 +867,12 @@ impl<'a> Parser<'a> {
             } else {
                 let sp = self.span();
                 let d = self.kind().describe();
-                self.err(format!("trait 体里只允许方法声明，实际是 {d}"), sp);
+                self.err(format!("a trait body may only contain method declarations, found {d}"), sp);
                 self.bump();
                 self.skip_to(&[P::RBrace]);
             }
         }
-        self.expect_punct(P::RBrace, "trait 体")?;
+        self.expect_punct(P::RBrace, "trait body")?;
         Some(TraitDecl {
             is_pub,
             name,
@@ -884,16 +884,16 @@ impl<'a> Parser<'a> {
 
     fn parse_impl(&mut self) -> Option<ImplDecl> {
         let start = self.bump().span; // impl
-        let (seg, _) = self.parse_path_segs("impl 目标")?;
+        let (seg, _) = self.parse_path_segs("impl target")?;
         let first = seg.join("::");
         let (trait_name, target) = if self.eat_kw(Kw::For) {
-            let (tsegs, _) = self.parse_path_segs("impl 的目标类型")?;
+            let (tsegs, _) = self.parse_path_segs("impl target type")?;
             (Some(first), tsegs.join("::"))
         } else {
             (None, first)
         };
 
-        self.expect_punct(P::LBrace, "impl 体")?;
+        self.expect_punct(P::LBrace, "impl body")?;
         let mut fns = Vec::new();
         while !self.at_punct(P::RBrace) && !self.at_eof() {
             let before = self.pos;
@@ -904,7 +904,7 @@ impl<'a> Parser<'a> {
             } else {
                 let sp = self.span();
                 let d = self.kind().describe();
-                self.err(format!("impl 体里只允许方法实现，实际是 {d}"), sp);
+                self.err(format!("an impl body may only contain method implementations, found {d}"), sp);
                 self.bump();
                 self.skip_to(&[P::RBrace]);
             }
@@ -912,7 +912,7 @@ impl<'a> Parser<'a> {
                 self.bump();
             }
         }
-        self.expect_punct(P::RBrace, "impl 体")?;
+        self.expect_punct(P::RBrace, "impl body")?;
 
         Some(ImplDecl {
             trait_name,
@@ -944,7 +944,7 @@ impl<'a> Parser<'a> {
     /// * 例外二：块状表达式（`if` / `while` / `loop` / `for` / `match` / `{}`）
     ///   自带边界，不要求 `;`（Rust 同款）。
     fn parse_block(&mut self) -> Option<Block> {
-        let start = self.expect_punct(P::LBrace, "块")?;
+        let start = self.expect_punct(P::LBrace, "block")?;
         let saved = self.no_struct;
         self.no_struct = false;
 
@@ -958,7 +958,7 @@ impl<'a> Parser<'a> {
                 }
                 if !self.eat_punct(P::Semi) {
                     let sp = self.span();
-                    self.err("`let` 语句必须以 `;` 结束", sp);
+                    self.err("a `let` statement must end with `;`", sp);
                     self.skip_to(&[P::Semi, P::RBrace]);
                     self.eat_punct(P::Semi);
                 }
@@ -973,7 +973,7 @@ impl<'a> Parser<'a> {
 
                 if !has_semi && !block_like && !at_tail {
                     let sp = self.span();
-                    self.err("语句之间需要 `;`（块尾表达式可省略）", sp);
+                    self.err("statements must be separated by `;` (a trailing expression needs none)", sp);
                     self.skip_to(&[P::Semi, P::RBrace]);
                     self.eat_punct(P::Semi);
                 }
@@ -983,14 +983,14 @@ impl<'a> Parser<'a> {
                 // 无法前进：报一次，跳到下一个可能的语句边界
                 let sp = self.span();
                 let d = self.kind().describe();
-                self.err(format!("无法解析的语句，遇到 {d}"), sp);
+                self.err(format!("cannot parse this statement, found {d}"), sp);
                 self.bump();
                 self.skip_to(&[P::Semi, P::RBrace]);
                 self.eat_punct(P::Semi);
             }
         }
 
-        let end = self.expect_punct(P::RBrace, "块结尾")?;
+        let end = self.expect_punct(P::RBrace, "end of block")?;
         self.no_struct = saved;
         Some(Block {
             stmts,
@@ -1000,7 +1000,7 @@ impl<'a> Parser<'a> {
 
     fn parse_let(&mut self) -> Option<LetStmt> {
         let start = self.bump().span; // let
-        let (name, _) = self.expect_ident("变量名")?;
+        let (name, _) = self.expect_ident("variable name")?;
         let ty = if self.eat_punct(P::Colon) {
             self.parse_type()
         } else {
@@ -1008,7 +1008,7 @@ impl<'a> Parser<'a> {
         };
         if !self.eat_punct(P::Eq) {
             let sp = self.span();
-            self.err("let 需要初始值：`let x = expr`", sp);
+            self.err("`let` needs an initial value: `let x = expr`", sp);
             return None;
         }
         let value = self.parse_expr()?;
@@ -1027,7 +1027,7 @@ impl<'a> Parser<'a> {
         if self.depth > MAX_DEPTH {
             self.depth -= 1;
             let sp = self.span();
-            self.err("表达式嵌套过深", sp);
+            self.err("expression nesting too deep", sp);
             return None;
         }
         let r = self.parse_assign();
@@ -1144,7 +1144,7 @@ impl<'a> Parser<'a> {
         // 宁可报错也不要把两行悄悄并成一句断言。
         if !self.at_new_line() && matches!(self.kind(), TokenKind::Ident(n) if n == "has") {
             self.bump();
-            let (segs, tspan) = self.parse_path_segs("`has` 的 trait 名")?;
+            let (segs, tspan) = self.parse_path_segs("trait name after `has`")?;
             let span = lhs.span.to(tspan);
             lhs = Expr::new(
                 ExprKind::Has {
@@ -1186,7 +1186,7 @@ impl<'a> Parser<'a> {
         ) && self.shift_ahead().is_none()
         {
             let sp = self.span();
-            self.err("比较不能链式书写：`a < b < c`，请加括号", sp);
+            self.err("comparisons cannot be chained: `a < b < c`, add parentheses", sp);
         }
         Some(out)
     }
@@ -1427,7 +1427,7 @@ impl<'a> Parser<'a> {
             }
         }
         self.no_struct = saved;
-        self.expect_punct(P::RParen, "参数列表结尾")?;
+        self.expect_punct(P::RParen, "end of parameter list")?;
         Some(args)
     }
 
@@ -1450,7 +1450,7 @@ impl<'a> Parser<'a> {
                 TokenKind::Punct(P::LBracket) => {
                     self.bump();
                     let index = self.parse_expr()?;
-                    self.expect_punct(P::RBracket, "下标")?;
+                    self.expect_punct(P::RBracket, "index")?;
                     let span = e.span.to(self.prev_span());
                     e = Expr::new(
                         ExprKind::Index {
@@ -1462,7 +1462,7 @@ impl<'a> Parser<'a> {
                 }
                 TokenKind::Punct(P::Dot) => {
                     self.bump();
-                    let (name, name_span) = self.expect_ident("字段或方法名")?;
+                    let (name, name_span) = self.expect_ident("field or method name")?;
                     if self.at_punct(P::LParen) {
                         self.bump();
                         let args = self.parse_args()?;
@@ -1567,7 +1567,7 @@ impl<'a> Parser<'a> {
                             && matches!(self.nth_kind(1), TokenKind::Ident(_))
                         {
                             self.bump();
-                            let (seg, s) = self.expect_ident("标识符")?;
+                            let (seg, s) = self.expect_ident("identifier")?;
                             segs.push(seg);
                             sp = sp.to(s);
                         }
@@ -1607,22 +1607,22 @@ impl<'a> Parser<'a> {
                 }
                 Kw::Async => {
                     let sp = self.bump().span;
-                    self.err("`async` 是保留关键字，v2 才实现", sp);
+                    self.err("`async` only applies to `fn` items: write `async fn name(...)`", sp);
                     None
                 }
                 Kw::Await => {
                     let sp = self.bump().span;
-                    self.err("`await` 后面要跟一个表达式：写 `await f(x)`", sp);
+                    self.err("`await` must be followed by an expression: write `await f(x)`", sp);
                     None
                 }
                 Kw::Macro => {
                     let sp = self.bump().span;
-                    self.err("`macro` 是保留关键字，v1 不实现宏（见设计文档 §2.5）", sp);
+                    self.err("`macro` is reserved; macros are not implemented (see the design doc §2.5)", sp);
                     None
                 }
                 other => {
                     let sp = self.span();
-                    self.err(format!("期望表达式，实际是 `{}`", other.as_str()), sp);
+                    self.err(format!("expected an expression, found `{}`", other.as_str()), sp);
                     None
                 }
             },
@@ -1632,14 +1632,14 @@ impl<'a> Parser<'a> {
                 } else {
                     // 限定名也是路径：`Player::new(...)`、`math::add(1, 2)`。
                     // 只吃 `::ident`，不吃 `.` —— `p.name` 的后缀留给字段访问。
-                    let (first, s0) = self.expect_ident("标识符")?;
+                    let (first, s0) = self.expect_ident("identifier")?;
                     let mut segs = vec![first];
                     let mut sp = s0;
                     while self.at_punct(P::PathSep)
                         && matches!(self.nth_kind(1), TokenKind::Ident(_))
                     {
                         self.bump();
-                        let (seg, s) = self.expect_ident("标识符")?;
+                        let (seg, s) = self.expect_ident("identifier")?;
                         segs.push(seg);
                         sp = sp.to(s);
                     }
@@ -1660,7 +1660,7 @@ impl<'a> Parser<'a> {
                 let inner = self.parse_expr();
                 self.no_struct = saved;
                 let inner = inner?;
-                self.expect_punct(P::RParen, "括号")?;
+                self.expect_punct(P::RParen, "parenthesis")?;
                 let span = start.to(self.prev_span());
                 // 保留 span，不改写节点类型
                 Some(Expr::new(inner.kind, span))
@@ -1680,7 +1680,7 @@ impl<'a> Parser<'a> {
                         break;
                     }
                 }
-                self.expect_punct(P::RBracket, "数组")?;
+                self.expect_punct(P::RBracket, "array")?;
                 let span = start.to(self.prev_span());
                 Some(Expr::new(ExprKind::Array(items), span))
             }
@@ -1693,7 +1693,7 @@ impl<'a> Parser<'a> {
                 self.bump();
                 if !self.at_punct(P::LBrace) {
                     self.err(
-                        "`#` 后面必须是 `{`：字典字面量的写法是 `#{ k: v }`",
+                        "`#` must be followed by `{`: dict literals are written `#{ k: v }`",
                         self.prev_span(),
                     );
                     return None;
@@ -1704,7 +1704,7 @@ impl<'a> Parser<'a> {
                     let before = self.pos;
                     let Some(k) = self.parse_expr() else { break };
                     if !self.eat_punct(P::Colon) {
-                        self.err("字典字面量需要 `键: 值`", self.prev_span());
+                        self.err("dict entries need `key: value`", self.prev_span());
                         break;
                     }
                     let Some(v) = self.parse_expr() else { break };
@@ -1716,7 +1716,7 @@ impl<'a> Parser<'a> {
                         break;
                     }
                 }
-                self.expect_punct(P::RBrace, "字典")?;
+                self.expect_punct(P::RBrace, "dict")?;
                 let span = start.to(self.prev_span());
                 Some(Expr::new(ExprKind::Dict(pairs), span))
             }
@@ -1742,7 +1742,7 @@ impl<'a> Parser<'a> {
             }
             other => {
                 let sp = self.span();
-                self.err(format!("期望表达式，实际是 {}", other.describe()), sp);
+                self.err(format!("expected an expression, found {}", other.describe()), sp);
                 None
             }
         }
@@ -1763,7 +1763,7 @@ impl<'a> Parser<'a> {
                 break;
             }
         }
-        self.expect_punct(P::Pipe, "匿名函数参数结尾")?;
+        self.expect_punct(P::Pipe, "end of the closure parameter list")?;
         // `|x: int| -> int { .. }`：返回类型可写可不写，写法和 `fn` 一样
         let ret = if self.at_punct(P::Arrow) {
             self.bump();
@@ -1810,24 +1810,24 @@ impl<'a> Parser<'a> {
     fn parse_struct_lit(&mut self) -> Option<Expr> {
         let start = self.span();
         let mut segments = Vec::new();
-        let (first, _) = self.expect_ident("类型名")?;
+        let (first, _) = self.expect_ident("type name")?;
         segments.push(first);
         while matches!(self.kind(), TokenKind::Punct(P::Dot) | TokenKind::Punct(P::PathSep))
             && matches!(self.nth_kind(1), TokenKind::Ident(_))
         {
             self.bump();
-            let (seg, _) = self.expect_ident("类型名")?;
+            let (seg, _) = self.expect_ident("type name")?;
             segments.push(seg);
         }
         let path_span = start.to(self.prev_span());
-        self.expect_punct(P::LBrace, "结构体字面量")?;
+        self.expect_punct(P::LBrace, "struct literal")?;
 
         let saved = self.no_struct;
         self.no_struct = false;
         let mut fields = Vec::new();
         while !self.at_punct(P::RBrace) && !self.at_eof() {
             let before = self.pos;
-            let (name, ns) = match self.expect_ident("字段名") {
+            let (name, ns) = match self.expect_ident("field name") {
                 Some(v) => v,
                 None => {
                     self.bump();
@@ -1868,7 +1868,7 @@ impl<'a> Parser<'a> {
             }
         }
         self.no_struct = saved;
-        self.expect_punct(P::RBrace, "结构体字面量")?;
+        self.expect_punct(P::RBrace, "struct literal")?;
 
         Some(Expr::new(
             ExprKind::StructLit {
@@ -1941,10 +1941,10 @@ impl<'a> Parser<'a> {
 
     fn parse_for(&mut self) -> Option<Expr> {
         let start = self.bump().span;
-        let (bind, _) = self.expect_ident("迭代变量")?;
+        let (bind, _) = self.expect_ident("iteration variable")?;
         if !self.eat_kw(Kw::In) {
             let sp = self.span();
-            self.err("`for` 需要 `in`：`for x in iter`", sp);
+            self.err("`for` needs `in`: `for x in iter`", sp);
             return None;
         }
         let saved = self.no_struct;
@@ -1971,7 +1971,7 @@ impl<'a> Parser<'a> {
         self.no_struct = saved;
         let scrutinee = scrutinee?;
 
-        self.expect_punct(P::LBrace, "match 体")?;
+        self.expect_punct(P::LBrace, "match body")?;
         let mut arms = Vec::new();
         while !self.at_punct(P::RBrace) && !self.at_eof() {
             let before = self.pos;
@@ -1993,7 +1993,7 @@ impl<'a> Parser<'a> {
             };
             if !self.eat_punct(P::FatArrow) {
                 let sp = self.span();
-                self.err("match 分支需要 `=>`", sp);
+                self.err("a match arm needs `=>`", sp);
                 self.skip_to(&[P::Comma, P::RBrace]);
                 self.eat_punct(P::Comma);
                 continue;
@@ -2017,7 +2017,7 @@ impl<'a> Parser<'a> {
             }
             self.eat_punct(P::Comma);
         }
-        self.expect_punct(P::RBrace, "match 体")?;
+        self.expect_punct(P::RBrace, "match body")?;
 
         Some(Expr::new(
             ExprKind::Match {
@@ -2061,7 +2061,7 @@ impl<'a> Parser<'a> {
             // `dyn Shape => ...`：能力模式（ADR-027）
             TokenKind::Keyword(Kw::Dyn) => {
                 self.bump();
-                let (segs, ns) = self.parse_path_segs("trait 名")?;
+                let (segs, ns) = self.parse_path_segs("trait name")?;
                 let end = span.to(ns);
                 Some(Pattern {
                     kind: PatternKind::Type(TypeRef {
@@ -2113,7 +2113,7 @@ impl<'a> Parser<'a> {
                 }
                 None => {
                     let d = k.as_str();
-                    self.err(format!("`{d}` 不能作为 match 模式"), span);
+                    self.err(format!("`{d}` cannot be used as a match pattern"), span);
                     None
                 }
             },
@@ -2128,7 +2128,7 @@ impl<'a> Parser<'a> {
                     && matches!(self.nth_kind(1), TokenKind::Ident(_))
                 {
                     self.bump();
-                    let (seg, sp) = self.expect_ident("模式路径")?;
+                    let (seg, sp) = self.expect_ident("pattern path")?;
                     segments.push(seg);
                     end = sp;
                 }
@@ -2155,7 +2155,7 @@ impl<'a> Parser<'a> {
                     if single && !is_variant {
                         let d = path.last().to_string();
                         self.err(
-                            format!("模式里不能写函数调用；`{d}(...)` 只用于 enum 变体解构"),
+                            format!("patterns cannot contain calls; `{d}(...)` only destructures enum variants"),
                             self.span(),
                         );
                         return None;
@@ -2187,7 +2187,7 @@ impl<'a> Parser<'a> {
             }
             other => {
                 let d = other.describe();
-                self.err(format!("期望 match 模式，实际是 {d}"), span);
+                self.err(format!("expected a match pattern, found {d}"), span);
                 None
             }
         }
@@ -2206,7 +2206,7 @@ impl<'a> Parser<'a> {
                 break;
             }
             let fspan = self.span();
-            let (name, _) = self.expect_ident("字段名")?;
+            let (name, _) = self.expect_ident("field name")?;
             let pat = if self.eat_punct(P::Colon) {
                 self.parse_pattern()
             } else {
@@ -2221,7 +2221,7 @@ impl<'a> Parser<'a> {
                 break;
             }
         }
-        self.expect_punct(P::RBrace, "struct 模式")?;
+        self.expect_punct(P::RBrace, "struct pattern")?;
         Some(Pattern {
             kind: PatternKind::Struct { path, fields, rest },
             span: start.to(self.prev_span()),
@@ -2239,7 +2239,7 @@ impl<'a> Parser<'a> {
                 break;
             }
         }
-        self.expect_punct(P::RParen, "变体模式")?;
+        self.expect_punct(P::RParen, "variant pattern")?;
         Some(Pattern {
             kind: PatternKind::Variant { path, items },
             span: start.to(self.prev_span()),
@@ -2268,7 +2268,7 @@ impl<'a> Parser<'a> {
                         Some(e) => {
                             if !matches!(sub.kind(), TokenKind::Eof) {
                                 let extra = sub.span();
-                                sub.err("插值表达式后有多余内容", extra);
+                                sub.err("unexpected trailing content after an interpolation", extra);
                             }
                             self.bag.extend(sub.bag.into_items());
                             pieces.push(StrPiece::Expr(e));
@@ -2276,7 +2276,7 @@ impl<'a> Parser<'a> {
                         None => {
                             self.bag.extend(sub.bag.into_items());
                             self.bag
-                                .push(Diagnostic::warning("插值表达式解析失败", sp));
+                                .push(Diagnostic::warning("failed to parse an interpolation expression", sp));
                         }
                     }
                 }

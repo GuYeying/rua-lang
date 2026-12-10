@@ -242,7 +242,7 @@ impl Dict {
             }
         }
         // 不可能：place 刚写过它，中间没有会破坏链的操作。
-        debug_assert!(false, "entry {at} 不在它自己的探测链上");
+        debug_assert!(false, "entry {at} is not on its own probe chain");
         0
     }
 
@@ -393,7 +393,7 @@ mod tests {
     fn key_str<'a>(st: &'a Strs, k: &Value) -> &'a str {
         match k {
             Value::Str(r) => st.str_at(*r),
-            other => panic!("期望字符串键，实际 {other:?}"),
+            other => panic!("expected a string key, got {other:?}"),
         }
     }
 
@@ -401,7 +401,7 @@ mod tests {
     fn int(v: &Value) -> i64 {
         match v {
             Value::Int(i) => *i,
-            other => panic!("期望 int，实际 {other:?}"),
+            other => panic!("expected an int, got {other:?}"),
         }
     }
 
@@ -484,7 +484,7 @@ mod tests {
         }
         assert_eq!(d.len(), 5);
         for i in 0..5 {
-            assert_eq!(opt_int(d.get(&st, &s(i))), Some(i as i64), "键 {i} 丢了");
+            assert_eq!(opt_int(d.get(&st, &s(i))), Some(i as i64), "key {i} went missing");
         }
     }
 
@@ -502,7 +502,7 @@ mod tests {
         assert_eq!(d.len(), 4);
         for i in 0..8 {
             if i % 2 == 1 {
-                assert_eq!(opt_int(d.get(&st, &s(i))), Some(i as i64), "键 {i} 丢了");
+                assert_eq!(opt_int(d.get(&st, &s(i))), Some(i as i64), "key {i} went missing");
             } else {
                 assert!(d.get(&st, &s(i)).is_none());
             }

@@ -296,12 +296,12 @@ impl TokenKind {
     /// 诊断信息里怎么称呼它。
     pub fn describe(&self) -> String {
         match self {
-            Self::Eof => "文件结尾".to_string(),
-            Self::Ident(s) => format!("标识符 `{s}`"),
-            Self::Keyword(k) => format!("关键字 `{}`", k.as_str()),
-            Self::Int(v) => format!("整数 `{v}`"),
-            Self::Float(v) => format!("浮点数 `{v}`"),
-            Self::Str(_) => "字符串".to_string(),
+            Self::Eof => "end of file".to_string(),
+            Self::Ident(s) => format!("identifier `{s}`"),
+            Self::Keyword(k) => format!("keyword `{}`", k.as_str()),
+            Self::Int(v) => format!("integer `{v}`"),
+            Self::Float(v) => format!("float `{v}`"),
+            Self::Str(_) => "string".to_string(),
             Self::Punct(p) => format!("`{}`", p.as_str()),
         }
     }
@@ -428,7 +428,7 @@ impl<'a> Lexer<'a> {
                         match self.peek() {
                             None => {
                                 bag.push(Diagnostic::error(
-                                    "块注释未闭合",
+                                    "unterminated block comment",
                                     Span::new(start.0 as u32, self.pos as u32, start.1, start.2),
                                 ));
                                 break;
@@ -496,7 +496,7 @@ impl<'a> Lexer<'a> {
                         Ok(v) if !digits.is_empty() => self.token(TokenKind::Int(v), start),
                         _ => {
                             bag.push(Diagnostic::error(
-                                "十六进制字面量无效或越界",
+                                "invalid or out-of-range hex literal",
                                 self.span(start),
                             ));
                             self.token(TokenKind::Int(0), start)
@@ -520,7 +520,7 @@ impl<'a> Lexer<'a> {
                     return match i64::from_str_radix(&digits, 2) {
                         Ok(v) if !digits.is_empty() => self.token(TokenKind::Int(v), start),
                         _ => {
-                            bag.push(Diagnostic::error("二进制字面量无效或越界", self.span(start)));
+                            bag.push(Diagnostic::error("invalid or out-of-range binary literal", self.span(start)));
                             self.token(TokenKind::Int(0), start)
                         }
                     };
@@ -586,7 +586,7 @@ impl<'a> Lexer<'a> {
             match text.parse::<f64>() {
                 Ok(v) => self.token(TokenKind::Float(v), start),
                 Err(_) => {
-                    bag.push(Diagnostic::error("浮点字面量无效", self.span(start)));
+                    bag.push(Diagnostic::error("invalid float literal", self.span(start)));
                     self.token(TokenKind::Float(0.0), start)
                 }
             }
@@ -594,7 +594,7 @@ impl<'a> Lexer<'a> {
             match text.parse::<i64>() {
                 Ok(v) => self.token(TokenKind::Int(v), start),
                 Err(_) => {
-                    bag.push(Diagnostic::error("整数字面量越界", self.span(start)));
+                    bag.push(Diagnostic::error("integer literal out of range", self.span(start)));
                     self.token(TokenKind::Int(0), start)
                 }
             }
@@ -602,14 +602,14 @@ impl<'a> Lexer<'a> {
     }
 
     fn string(&mut self, start: (usize, u32, u32), bag: &mut DiagnosticBag) -> Token {
-        self.bump(); // 开头的 `"`
+        self.bump(); // the leading `"`
         let mut parts: Vec<StrPart> = Vec::new();
         let mut cur = String::new();
 
         loop {
             match self.peek() {
                 None => {
-                    bag.push(Diagnostic::error("字符串未闭合", self.span(start)));
+                    bag.push(Diagnostic::error("unterminated string", self.span(start)));
                     break;
                 }
                 Some('"') => {
@@ -631,12 +631,12 @@ impl<'a> Lexer<'a> {
                         Some(other) => {
                             cur.push(other);
                             bag.push(Diagnostic::warning(
-                                format!("未知转义 `\\{other}`，按字面处理"),
+                                format!("unknown escape `\\{other}`, taken literally"),
                                 self.span(start),
                             ));
                         }
                         None => {
-                            bag.push(Diagnostic::error("字符串未闭合", self.span(start)));
+                            bag.push(Diagnostic::error("unterminated string", self.span(start)));
                             break;
                         }
                     }
@@ -691,7 +691,7 @@ impl<'a> Lexer<'a> {
                     }
                     if depth != 0 {
                         bag.push(Diagnostic::error(
-                            "字符串插值缺少 `}`",
+                            "missing `}` in string interpolation",
                             Span::new(e_start.0 as u32, self.pos as u32, e_start.1, e_start.2),
                         ));
                     }
@@ -784,7 +784,7 @@ impl<'a> Lexer<'a> {
             _ => {
                 self.bump();
                 bag.push(Diagnostic::error(
-                    format!("无法识别的字符 `{c}`"),
+                    format!("unrecognized character `{c}`"),
                     self.span(start),
                 ));
                 return self.next_token(bag);

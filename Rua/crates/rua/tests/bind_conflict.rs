@@ -56,7 +56,7 @@ fn two_modules_exporting_the_same_type_name_get_distinct_prefixed_names() {
 }
 
 #[test]
-#[should_panic(expected = "宿主导出重名")]
+#[should_panic(expected = "conflicting host exports")]
 fn declaring_the_same_script_name_twice_stops_at_declare() {
     let mut ext = ExternalSymbols::default();
     __rua_a_declare(&mut ext);
@@ -64,7 +64,7 @@ fn declaring_the_same_script_name_twice_stops_at_declare() {
 }
 
 #[test]
-#[should_panic(expected = "宿主导出重名")]
+#[should_panic(expected = "conflicting host exports")]
 fn a_hand_written_name_colliding_with_a_module_type_stops_at_declare() {
     let mut ext = ExternalSymbols::default();
     ext.declare_struct("a::P", &[("x", "int")]);
@@ -93,7 +93,7 @@ fn main() -> int {
     assert_eq!(
         __RUA_METHODS_A,
         [("a::P", "get")].as_slice(),
-        "模块前缀应写进方法清单"
+        "the module prefix should be written into the method list"
     );
     assert_eq!(__RUA_METHODS_B, [("b::P", "get")].as_slice());
 
@@ -103,14 +103,14 @@ fn main() -> int {
         .iter()
         .flat_map(|m| m.diagnostics.iter().map(|d| d.message.clone()))
         .collect();
-    assert!(diags.is_empty(), "分析阶段不该有错：{diags:?}");
+    assert!(diags.is_empty(), "the analysis pass should report nothing: {diags:?}");
 
     let mut cc = Compiler::new(Box::new(loader));
     for h in rua::std::hosts() {
         cc = cc.with_host(h.name, h.params.len());
     }
     cc = cc.with_type_methods(__RUA_METHODS_A).with_type_methods(__RUA_METHODS_B);
-    let unit = cc.compile_graph(&graph).expect("编译不该失败");
+    let unit = cc.compile_graph(&graph).expect("compilation should not fail");
 
     let mut vm = rua::Vm::new();
     rua::std::install(&mut vm);
@@ -118,6 +118,6 @@ fn main() -> int {
     __rua_b_install(&mut vm);
     vm.attach_unit(Arc::clone(&unit));
 
-    let v = vm.call(&unit, "main::main").expect("运行时不该报错");
+    let v = vm.call(&unit, "main::main").expect("the run should not fail");
     assert_eq!(vm.display_value(&v), "34");
 }

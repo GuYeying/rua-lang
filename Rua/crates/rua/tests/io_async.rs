@@ -27,12 +27,12 @@ fn unit_of(src: &str) -> Arc<rua::Unit> {
         .iter()
         .flat_map(|m| m.diagnostics.iter().map(|d| d.message.clone()))
         .collect();
-    assert!(errors.is_empty(), "分析阶段就错了：{errors:?}");
+    assert!(errors.is_empty(), "the analysis pass already failed: {errors:?}");
     let mut cc = Compiler::new(Box::new(loader));
     for h in rua::std::hosts() {
         cc = cc.with_host(h.name, h.params.len());
     }
-    cc.compile_graph(&graph).expect("编译失败")
+    cc.compile_graph(&graph).expect("compilation failed")
 }
 
 fn run(src: &str) -> Vec<String> {
@@ -44,14 +44,14 @@ fn run(src: &str) -> Vec<String> {
     let sink = std::sync::Arc::clone(&buf);
     vm.set_output(move |s| sink.lock().unwrap().push(s.to_string()));
     // 从 `main::main` 进（索引 0 是 std 里的函数，不是入口）。
-    let idx = Vm::find(&unit, "main::main").expect("找不到入口");
+    let idx = Vm::find(&unit, "main::main").expect("cannot find the entry point");
     let out = vm
         .run(&unit, idx, Vec::new())
-        .unwrap_or_else(|e| panic!("运行出错：{}", e.message));
+        .unwrap_or_else(|e| panic!("the run failed: {}", e.message));
     // 入口是 `async fn`：跑完拿到的是句柄，`await` 一次才算真结束。
     if matches!(out, rua::Value::Future(_)) {
         vm.await_value(&out)
-            .unwrap_or_else(|e| panic!("运行出错：{}", e.message));
+            .unwrap_or_else(|e| panic!("the run failed: {}", e.message));
     }
     let out = buf.lock().unwrap().clone();
     out
@@ -104,7 +104,7 @@ async fn main() {{
     assert_eq!(
         out,
         vec!["hello\nworld", "true", "None", "false", "true"],
-        "异步版与同步版语义不一致"
+        "the async version does not match the sync one"
     );
     let _ = std::fs::remove_file(&p);
 }
@@ -141,7 +141,7 @@ async fn main() {{
     );
     let out = run(&src);
     let expect = vec![body.len().to_string(); 4];
-    assert_eq!(out, expect, "并发读的结果串线了");
+    assert_eq!(out, expect, "concurrent reads got crossed");
     let _ = std::fs::remove_file(&p);
 }
 
@@ -183,9 +183,9 @@ async fn main() {{
     );
     let out = run(&src);
     let ticks = out.iter().filter(|l| *l == "tick").count();
-    assert_eq!(out.len(), ticks + 2, "输出形状不对：{out:?}");
-    assert_eq!(out[out.len() - 1], "5", "ticker 没跑完：{out:?}");
-    assert_eq!(out[ticks], body.len().to_string(), "读出来的长度不对");
-    assert!(ticks >= 1, "读文件期间调度器一步都没推进：{out:?}");
+    assert_eq!(out.len(), ticks + 2, "unexpected output shape: {out:?}");
+    assert_eq!(out[out.len() - 1], "5", "the ticker did not finish: {out:?}");
+    assert_eq!(out[ticks], body.len().to_string(), "the read length is wrong");
+    assert!(ticks >= 1, "the scheduler never yielded during the read: {out:?}");
     let _ = std::fs::remove_file(&p);
 }

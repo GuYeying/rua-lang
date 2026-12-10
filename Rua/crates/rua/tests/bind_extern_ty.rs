@@ -81,13 +81,13 @@ fn compile(
 
 /// 编译 + 跑 `main`，返回脚本打出来的值。
 fn run(src: &str, prep: impl FnOnce(&mut ExternalSymbols)) -> String {
-    let unit = compile(src, true, prep).unwrap_or_else(|e| panic!("不该失败：{e}"));
+    let unit = compile(src, true, prep).unwrap_or_else(|e| panic!("should not fail: {e}"));
     let mut vm = Vm::new();
     rua::std::install(&mut vm);
     __rua_install_sum(&mut vm);
     __rua_install_mk(&mut vm);
     vm.attach_unit(Arc::clone(&unit));
-    let v = vm.call(&unit, "main::main").expect("运行时不该报错");
+    let v = vm.call(&unit, "main::main").expect("the run should not fail");
     vm.display_value(&v)
 }
 
@@ -107,7 +107,7 @@ fn main() -> int {
 "#,
         |_| {},
     );
-    assert_eq!(out, "7", "脚本构造的对象没按字段表喂给宿主");
+    assert_eq!(out, "7", "the object built by the script was not fed to the host per the field table");
 }
 
 #[test]
@@ -155,7 +155,7 @@ fn main() -> int {
     );
     assert_eq!(
         extern_out, script_out,
-        "外部类型与脚本 struct 的引用行为不一致"
+        "the external type and the script struct disagree on reference behavior"
     );
 }
 
@@ -167,10 +167,10 @@ fn without_with_externals_it_still_says_unknown_type() {
         false,
         |_| {},
     ) {
-        Ok(_) => panic!("没有 descriptor 就该在编译期拦住"),
+        Ok(_) => panic!("without a descriptor it must be rejected at compile time"),
         Err(e) => e,
     };
-    assert!(err.contains("未知类型"), "{err}");
+    assert!(err.contains("unknown type"), "{err}");
     assert!(err.contains('P'), "{err}");
 }
 
@@ -235,5 +235,5 @@ fn bad_field_type_string_leaves_no_half_table() {
     let mut ext = ExternalSymbols::default();
     ext.declare_struct("Q", &[("a", "int<")]);
     let lost = ext.fields.get("Q").map(|f| f.len()).unwrap_or(0);
-    assert_eq!(lost, 0, "解析不了的字段串不该留下半截字段表");
+    assert_eq!(lost, 0, "an unparseable field string must not leave a half-built field table");
 }

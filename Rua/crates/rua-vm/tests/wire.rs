@@ -51,22 +51,22 @@ fn unit_of(src: &str) -> Arc<rua::Unit> {
         .iter()
         .flat_map(|m| m.diagnostics.iter().map(|d| d.message.clone()))
         .collect();
-    assert!(errors.is_empty(), "分析阶段就错了：{errors:?}");
+    assert!(errors.is_empty(), "analysis already failed: {errors:?}");
     let mut cc = Compiler::new(Box::new(loader));
     for h in rua::std::hosts() {
         cc = cc.with_host(h.name, h.params.len());
     }
-    cc.compile_graph(&graph).expect("编译失败")
+    cc.compile_graph(&graph).expect("compilation failed")
 }
 
 fn call_wire(vm: &mut Vm, unit: &rua::Unit, name: &str, args: Vec<Wire>) -> Wire {
-    let idx = Vm::find(unit, name).unwrap_or_else(|| panic!("找不到 {name}"));
+    let idx = Vm::find(unit, name).unwrap_or_else(|| panic!("cannot find {name}"));
     let mut vs = Vec::with_capacity(args.len());
     for a in &args {
-        vs.push(vm.from_wire(a).expect("参数还原失败"));
+        vs.push(vm.from_wire(a).expect("failed to restore an argument"));
     }
-    let r = vm.run(unit, idx, vs).expect("脚本报错");
-    vm.to_wire(&r).expect("结果导出失败")
+    let r = vm.run(unit, idx, vs).expect("the script raised an error");
+    vm.to_wire(&r).expect("failed to export the result")
 }
 
 /// 嵌套 + 字典顺序 + 字符串，一去一回必须一字不差。
@@ -91,14 +91,14 @@ fn wire_roundtrip_keeps_shape() {
         ),
     ]);
 
-    let v = a.from_wire(&w).expect("还原失败");
-    let back = a.to_wire(&v).expect("导出失败");
-    assert_eq!(back, w, "同一份 Vm 里往返应该无损");
+    let v = a.from_wire(&w).expect("failed to restore");
+    let back = a.to_wire(&v).expect("failed to export");
+    assert_eq!(back, w, "a round trip inside one VM must be lossless");
 
     // 跨到另一个 Vm：值必须能在 b 的堆里重建，再导出仍然一样。
-    let v2 = b.from_wire(&w).expect("跨 Vm 还原失败");
-    assert_eq!(b.to_wire(&v2).expect("跨 Vm 导出失败"), w);
-    assert_eq!(b.heap_stats().1, 1, "b 里应该新建了 1 个数组");
+    let v2 = b.from_wire(&w).expect("failed to restore across VMs");
+    assert_eq!(b.to_wire(&v2).expect("failed to export across VMs"), w);
+    assert_eq!(b.heap_stats().1, 1, "b should have allocated exactly one array");
 }
 
 /// 脚本产出的容器过边界后，在另一个 Vm 里还能读回同样的形状。
@@ -131,15 +131,15 @@ fn wire_rejects_handles() {
         (Value::Type(rua::TypeId(0x103)), "type"),
     ];
     for (v, name) in cases {
-        let err = vm.to_wire(&v).expect_err("应该拒绝");
+        let err = vm.to_wire(&v).expect_err("should be rejected");
         assert!(
             err.message.contains(name),
-            "文案里应该点名 `{name}`，实际：{}",
+            "the message should name `{name}`, got: {}",
             err.message
         );
         assert!(
-            err.message.starts_with("这个值不能跨线程"),
-            "文案口径要统一，实际：{}",
+            err.message.starts_with("this value cannot cross threads"),
+            "the wording must be consistent, got: {}",
             err.message
         );
     }
@@ -153,8 +153,8 @@ fn wire_depth_limit() {
         w = Wire::Array(vec![w]);
     }
     let mut vm = Vm::new();
-    let err = vm.from_wire(&w).expect_err("应该被上限挡住");
-    assert!(err.message.contains("嵌套超过"), "实际：{}", err.message);
+    let err = vm.from_wire(&w).expect_err("should be blocked by the cap");
+    assert!(err.message.contains("nesting exceeds"), "actual: {}", err.message);
 }
 
 /// 一份 `Unit`、四个线程、四个 `Vm`：分块求和必须等于串行求和。
@@ -174,21 +174,21 @@ fn same_unit_many_vms_on_threads() {
         let hi = if k + 1 == parts { n } else { (k + 1) * step };
         handles.push(thread::spawn(move || {
             let mut vm = Vm::new();
-            let idx = Vm::find(&unit, "main::sum").expect("找不到 sum");
+            let idx = Vm::find(&unit, "main::sum").expect("cannot find sum");
             let a = vm.from_wire(&Wire::Int(lo)).unwrap();
             let b = vm.from_wire(&Wire::Int(hi)).unwrap();
-            let r = vm.run(&unit, idx, vec![a, b]).expect("worker 报错");
-            let w = vm.to_wire(&r).expect("导出失败");
+            let r = vm.run(&unit, idx, vec![a, b]).expect("the worker raised an error");
+            let w = vm.to_wire(&r).expect("failed to export");
             // worker 的堆是独立的：每一步只装了自己那次算的字符串 / 数组。
-            assert_eq!(vm.heap_stats().1, 0, "纯整数任务不该分配数组");
+            assert_eq!(vm.heap_stats().1, 0, "an all-integer task should not allocate arrays");
             match w {
                 Wire::Int(v) => v,
-                other => panic!("结果应该是 Int，实际 {other:?}"),
+                other => panic!("the result should be Int, got {other:?}"),
             }
         }));
     }
 
     let total: i64 = handles.into_iter().map(|h| h.join().unwrap()).sum();
     let serial = (0..n).sum::<i64>();
-    assert_eq!(total, serial, "并行分块求和与串行不一致");
+    assert_eq!(total, serial, "parallel chunked sums differ from the serial run");
 }

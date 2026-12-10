@@ -84,15 +84,15 @@ pub trait RuaHandle: Sized + 'static {
             // 句柄已经失效（GC 之后又用了旧值）或根本不是这个 VM 的。
             let msg = match vm.host_name(v) {
                 Some(n) if n == Self::NAME => format!(
-                    "`{}` 句柄已经失效（GC 之后又用了旧值）",
+                    "`{}` handle is stale (an old value was used after a GC)",
                     Self::NAME
                 ),
-                Some(n) => format!("需要 `{}` 句柄，拿到 `{n}`", Self::NAME),
+                Some(n) => format!("expected a `{}` handle, found `{n}`", Self::NAME),
                 None if vm.host_foreign(v) => {
-                    "这个句柄属于另一个 VM —— 宿主对象不跨 VM 共享，换 VM 就是换一套槽"
+                    "this handle belongs to another VM — host objects are not shared across VMs, and each VM has its own slots"
                         .to_string()
                 }
-                None => format!("需要 `{}` 句柄，拿到 `{:?}`", Self::NAME, v.kind()),
+                None => format!("expected a `{}` handle, found `{:?}`", Self::NAME, v.kind()),
             };
             RuaError::new(ErrorKind::TypeMismatch, msg, Span::empty())
         })
@@ -136,14 +136,14 @@ impl RuaObj {
         if !matches!(obj, Value::Object(_)) {
             return Err(RuaError::new(
                 ErrorKind::TypeMismatch,
-                format!("trait 参数需要对象，拿到 {:?}", obj.kind()),
+                format!("a trait argument must be an object, found {:?}", obj.kind()),
                 Span::empty(),
             ));
         }
         let unit = vm.unit_arc().ok_or_else(|| {
             RuaError::new(
                 ErrorKind::HostError,
-                "宿主没有把编译产物交给 VM（`vm.attach_unit`），trait 桥无法解析方法"
+                "the host never handed the artifact to the VM (`vm.attach_unit`), so the trait bridge cannot resolve methods"
                     .to_string(),
                 Span::empty(),
             )
@@ -189,7 +189,7 @@ impl RuaObj {
         // SAFETY：只在构造实参时短暂借用，同 `str_value`。
         let vm = unsafe { &mut *self.vm };
         vm.make_enum("Result", if ok { "Ok" } else { "Err" }, Some(payload))
-            .unwrap_or_else(|e| panic!("造 `Result` 失败（宿主装了 `std.result` 吗？）：{e}"))
+            .unwrap_or_else(|e| panic!("failed to build `Result` (did the host install `std.result`?): {e}"))
     }
 
     /// 读对象字段（生成的方法体里拆 `Result` 用）。
@@ -205,14 +205,14 @@ impl RuaObj {
     pub fn pack_of<T: RuaTy>(&self, v: &T) -> Value {
         // SAFETY：构造实参时短暂借用，重入交给 VM 的 `run_nested`。
         let vm = unsafe { &mut *self.vm };
-        T::to_value(v, vm).unwrap_or_else(|e| panic!("宿主类型装箱失败：{e}"))
+        T::to_value(v, vm).unwrap_or_else(|e| panic!("failed to box the host type: {e}"))
     }
 
     /// 宿主类型拆箱（生成的方法体里收 `Point` 这种返回值用）。
     pub fn unpack_of<T: RuaTy>(&self, v: &Value) -> T {
         // SAFETY：同上，只读借用。
         let vm = unsafe { &*self.vm };
-        T::from_value(vm, v).unwrap_or_else(|e| panic!("宿主类型拆箱失败：{e}"))
+        T::from_value(vm, v).unwrap_or_else(|e| panic!("failed to unbox the host type: {e}"))
     }
 
     /// 按名解析方法下标：先查缓存，再走 descriptor 的方法表。
@@ -225,7 +225,7 @@ impl RuaObj {
         let desc = vm.object_descriptor(&self.obj).ok_or_else(|| {
             RuaError::new(
                 ErrorKind::StaleObject,
-                "对象已失效（热重载换了布局？）".to_string(),
+                "object is stale (did a hot reload change the layout?)".to_string(),
                 Span::empty(),
             )
         })?;
@@ -237,7 +237,7 @@ impl RuaObj {
                 RuaError::new(
                     ErrorKind::TraitNotImplemented,
                     format!(
-                        "`{}` 声明了 trait，但没有方法 `{method}` —— 编译期的 impl 完整性检查漏了",
+                        "`{}` declares the trait but has no method `{method}` — the compile-time impl completeness check missed it",
                         self.unit.symbol(desc.name)
                     ),
                     Span::empty(),
@@ -273,7 +273,7 @@ impl RuaTy for i64 {
             Value::Int(i) => Ok(*i),
             other => Err(RuaError::new(
                 ErrorKind::TypeMismatch,
-                format!("需要 int，拿到 {:?}", other.kind()),
+                format!("expected int, found {:?}", other.kind()),
                 Span::empty(),
             )),
         }
@@ -292,7 +292,7 @@ impl RuaTy for f64 {
             Value::Float(f) => Ok(*f),
             other => Err(RuaError::new(
                 ErrorKind::TypeMismatch,
-                format!("需要 float，拿到 {:?}", other.kind()),
+                format!("expected float, found {:?}", other.kind()),
                 Span::empty(),
             )),
         }
@@ -311,7 +311,7 @@ impl RuaTy for bool {
             Value::Bool(b) => Ok(*b),
             other => Err(RuaError::new(
                 ErrorKind::TypeMismatch,
-                format!("需要 bool，拿到 {:?}", other.kind()),
+                format!("expected bool, found {:?}", other.kind()),
                 Span::empty(),
             )),
         }
@@ -329,7 +329,7 @@ impl RuaTy for String {
         vm.host_text(v).map(str::to_string).ok_or_else(|| {
             RuaError::new(
                 ErrorKind::TypeMismatch,
-                format!("需要 string，拿到 {:?}", v.kind()),
+                format!("expected string, found {:?}", v.kind()),
                 Span::empty(),
             )
         })
@@ -374,7 +374,7 @@ impl<T: RuaTy> RuaTy for Vec<T> {
         let items = vm.host_array_get(v).ok_or_else(|| {
             RuaError::new(
                 ErrorKind::TypeMismatch,
-                format!("需要 array，拿到 {:?}", v.kind()),
+                format!("expected array, found {:?}", v.kind()),
                 Span::empty(),
             )
         })?;
@@ -403,7 +403,7 @@ impl<T: RuaTy> RuaTy for std::collections::HashMap<String, T> {
         let d = vm.host_dict_get(v).ok_or_else(|| {
             RuaError::new(
                 ErrorKind::TypeMismatch,
-                format!("需要 dict，拿到 {:?}", v.kind()),
+                format!("expected dict, found {:?}", v.kind()),
                 Span::empty(),
             )
         })?;
@@ -412,7 +412,7 @@ impl<T: RuaTy> RuaTy for std::collections::HashMap<String, T> {
             let key = vm.host_text(k).ok_or_else(|| {
                 RuaError::new(
                     ErrorKind::TypeMismatch,
-                    "dict 的键不是 string".to_string(),
+                    "a dict key is not a string".to_string(),
                     Span::empty(),
                 )
             })?;
@@ -439,7 +439,7 @@ impl<T: RuaTy> RuaTy for std::collections::BTreeMap<String, T> {
         let d = vm.host_dict_get(v).ok_or_else(|| {
             RuaError::new(
                 ErrorKind::TypeMismatch,
-                format!("需要 dict，拿到 {:?}", v.kind()),
+                format!("expected dict, found {:?}", v.kind()),
                 Span::empty(),
             )
         })?;
@@ -448,7 +448,7 @@ impl<T: RuaTy> RuaTy for std::collections::BTreeMap<String, T> {
             let key = vm.host_text(k).ok_or_else(|| {
                 RuaError::new(
                     ErrorKind::TypeMismatch,
-                    "dict 的键不是 string".to_string(),
+                    "a dict key is not a string".to_string(),
                     Span::empty(),
                 )
             })?;

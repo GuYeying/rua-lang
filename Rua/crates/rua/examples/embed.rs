@@ -31,22 +31,22 @@ fn main() {
     //    单文件脚本给空 vec 就行。
     let unit: Arc<Unit> = Compiler::new(Box::new(MemoryLoader::new(Vec::new())))
         .compile(&program)
-        .expect("编译失败");
+        .expect("compilation failed");
 
     // 3. 按名字调用无参函数
     let mut vm = Vm::new();
-    let out = vm.call(&unit, "main").expect("运行失败");
+    let out = vm.call(&unit, "main").expect("run failed");
     match out {
         Value::Int(n) => println!("main() = {n}"),
         other => println!("main() = {}", vm.display_value(&other)),
     }
 
     // 4. 按函数下标调用、传参数
-    let idx = Vm::find(&unit, "add").expect("找不到 add");
+    let idx = Vm::find(&unit, "add").expect("cannot find `add`");
     let out = vm
         .run(&unit, idx, vec![Value::Int(1), Value::Int(2)])
-        .expect("运行失败");
+        .expect("run failed");
     println!("add(1, 2) = {}", vm.display_value(&out));
 
-    println!("累计执行 {} 条指令", vm.steps());
+    println!("executed {} instruction(s)", vm.steps());
 }

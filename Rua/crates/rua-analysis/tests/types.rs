@@ -32,7 +32,7 @@ fn main() -> None {
 fn wrong_return_type_is_reported() {
     let e = errors("fn f() -> int {\n    true\n}\n");
     assert_eq!(e.len(), 1, "{e:?}");
-    assert!(e[0].contains("返回值类型不匹配"), "{e:?}");
+    assert!(e[0].contains("return value type mismatch"), "{e:?}");
     assert!(e[0].contains("int"), "{e:?}");
 }
 
@@ -41,14 +41,14 @@ fn if_requires_bool() {
     // 没有 truthiness：`if 1` 是类型错误
     let e = errors("fn f() {\n    if 1 { print(1); }\n}\n");
     assert_eq!(e.len(), 1, "{e:?}");
-    assert!(e[0].contains("必须是 bool"), "{e:?}");
+    assert!(e[0].contains("must be bool"), "{e:?}");
 }
 
 #[test]
 fn annotated_local_mismatch_is_reported() {
     let e = errors("fn f() {\n    let x: int = \"s\";\n}\n");
     assert_eq!(e.len(), 1, "{e:?}");
-    assert!(e[0].contains("局部变量类型不匹配"), "{e:?}");
+    assert!(e[0].contains("local variable type mismatch"), "{e:?}");
 }
 
 #[test]
@@ -57,7 +57,7 @@ fn unannotated_local_takes_initial_type() {
     // 要传进确定接口而不写注解，唯一出口是 `as`。
     let e = errors("fn f() {\n    let x = \"s\";\n    let y = x + 1;\n}\n");
     assert_eq!(e.len(), 1, "{e:?}");
-    assert!(e[0].contains("不能用于"), "{e:?}");
+    assert!(e[0].contains("cannot be used with"), "{e:?}");
 }
 
 #[test]
@@ -70,20 +70,20 @@ fn unannotated_local_was_a_hole_before() {
 fn call_argument_mismatch_is_reported() {
     let e = errors("fn take(a: int) {}\nfn main() {\n    take(\"s\");\n}\n");
     assert_eq!(e.len(), 1, "{e:?}");
-    assert!(e[0].contains("参数类型不匹配"), "{e:?}");
+    assert!(e[0].contains("argument type mismatch"), "{e:?}");
 }
 
 #[test]
 fn call_arity_mismatch_is_reported() {
     let e = errors("fn take(a: int, b: int) {}\nfn main() {\n    take(1);\n}\n");
     assert_eq!(e.len(), 1, "{e:?}");
-    assert!(e[0].contains("需要 2 个参数"), "{e:?}");
+    assert!(e[0].contains("takes 2 argument(s)"), "{e:?}");
 }
 
 #[test]
 fn arithmetic_on_bool_is_reported() {
     let e = errors("fn f() -> int {\n    true + 1\n}\n");
-    assert!(e.iter().any(|m| m.contains("`+` 不能用于")), "{e:?}");
+    assert!(e.iter().any(|m| m.contains("`+` cannot be used with")), "{e:?}");
 }
 
 #[test]
@@ -97,8 +97,8 @@ fn return_type_propagates_through_let() {
     let p = analyze_source(
         "fn make() -> int {\n    1\n}\nfn main() {\n    let x = make();\n    print(x);\n}\n",
     );
-    let f = p.types.function("main").expect("main 有标注");
-    let x = f.locals.iter().find(|l| l.name == "x").expect("记着 x");
+    let f = p.types.function("main").expect("main is annotated");
+    let x = f.locals.iter().find(|l| l.name == "x").expect("x is recorded");
     assert_eq!(x.ty.ty, Ty::Int);
     assert!(!x.annotated);
 }
@@ -109,7 +109,7 @@ fn match_arms_must_agree() {
         "fn f(n: int) -> int {\n    match n {\n        0 => 1,\n        _ => \"s\",\n    }\n}\n",
     );
     assert!(
-        e.iter().any(|m| m.contains("`match` 分支类型不一致")),
+        e.iter().any(|m| m.contains("`match` arms have different types")),
         "{e:?}"
     );
 }
@@ -135,7 +135,7 @@ fn f(n: int) -> string {
 #[test]
 fn non_bool_not_operand_is_reported() {
     let e = errors("fn f() -> bool {\n    !1\n}\n");
-    assert!(e.iter().any(|m| m.contains("必须是 bool")), "{e:?}");
+    assert!(e.iter().any(|m| m.contains("must be bool")), "{e:?}");
 }
 
 #[test]
@@ -169,7 +169,7 @@ fn main() {
     let e = errors(src);
     assert!(
         e.iter().any(|m| m.contains("function")),
-        "形状不兼容应当报：{e:?}"
+        "an incompatible shape should be reported: {e:?}"
     );
 }
 
@@ -201,7 +201,7 @@ fn main() {
 }
 ";
     let e = errors(src);
-    assert!(e.iter().any(|m| m.contains("期望 function")), "{e:?}");
+    assert!(e.iter().any(|m| m.contains("expected function")), "{e:?}");
 }
 
 #[test]
@@ -267,7 +267,7 @@ fn main() {
     let e = errors(src);
     assert!(
         e.iter()
-            .any(|m| m.contains("`Square` 没有实现 trait `Shape`")),
+            .any(|m| m.contains("`Square` does not implement trait `Shape`")),
         "{e:?}"
     );
 }
@@ -311,7 +311,7 @@ impl Shape for Circle {
 }
 ";
     let e = errors(src);
-    assert!(e.iter().any(|m| m.contains("接收者不一致")), "{:?}", e);
+    assert!(e.iter().any(|m| m.contains("inconsistent receiver")), "{:?}", e);
 }
 
 #[test]
@@ -398,7 +398,7 @@ fn main() {
 ";
     let e = errors(src);
     assert_eq!(e.len(), 1, "{e:?}");
-    assert!(e.contains(&"参数类型不匹配：期望 int，实际 P".to_string()), "{e:?}");
+    assert!(e.contains(&"argument type mismatch: expected int, found P".to_string()), "{e:?}");
 }
 
 #[test]
@@ -414,7 +414,7 @@ fn main() {
     let e = errors(src);
     assert_eq!(e.len(), 1, "{e:?}");
     // 现在逐层查元素，诊断落在元素上而不是整个容器
-    assert!(e[0].contains("期望 int，实际 P"), "{e:?}");
+    assert!(e[0].contains("expected int, found P"), "{e:?}");
 }
 
 #[test]
@@ -428,7 +428,7 @@ fn mk() -> int {
 ";
     let e = errors(src);
     assert_eq!(e.len(), 1, "{e:?}");
-    assert!(e[0].contains("返回值类型不匹配：期望 int，实际 P"), "{e:?}");
+    assert!(e[0].contains("return value type mismatch: expected int, found P"), "{e:?}");
 }
 
 #[test]
@@ -467,7 +467,7 @@ fn as_to_impossible_builtin_is_reported() {
     // 静态已知是 int，`as string` 恒假，不该留到运行期
     let e = errors("fn main() {\n    let n = 3;\n    let s = n as string;\n    print(s);\n}\n");
     assert_eq!(e.len(), 1, "{e:?}");
-    assert!(e[0].contains("`as` 一定失败"), "{e:?}");
+    assert!(e[0].contains("`as` always fails"), "{e:?}");
 }
 
 #[test]
@@ -484,7 +484,7 @@ fn main() {
 ";
     let e = errors(src);
     assert_eq!(e.len(), 1, "{e:?}");
-    assert!(e[0].contains("`as` 一定失败"), "{e:?}");
+    assert!(e[0].contains("`as` always fails"), "{e:?}");
 }
 
 #[test]
@@ -529,7 +529,7 @@ fn sign(n: int) -> string {
 ";
     let e = errors(src);
     assert_eq!(e.len(), 1, "{e:?}");
-    assert!(e[0].contains("`match` 不穷尽"), "{e:?}");
+    assert!(e[0].contains("`match` is not exhaustive"), "{e:?}");
 }
 
 #[test]
@@ -558,14 +558,14 @@ fn f(n: int) -> int {
 ";
     let e = errors(src);
     assert_eq!(e.len(), 1, "{e:?}");
-    assert!(e[0].contains("`match` 不穷尽"), "{e:?}");
+    assert!(e[0].contains("`match` is not exhaustive"), "{e:?}");
 }
 
 #[test]
 fn option_type_is_gone() {
     // `Option` 退役（ADR-025）：可能为空用 `T?`
     let e = errors("fn f() -> Option { return None; }\n");
-    assert!(e.iter().any(|m| m.contains("没有 `Option` 类型")), "{e:?}");
+    assert!(e.iter().any(|m| m.contains("there is no `Option` type")), "{e:?}");
 }
 
 #[test]
@@ -590,10 +590,10 @@ fn result_needs_two_type_args() {
     // 少写一个就是"这侧不约束"和"这侧忘了写"两件事共用一个写法 —— 外面靠
     // 标注下结论时没法区分。真不约束就写 `any`，意图是明的。
     let e = errors("fn f() -> Result<int> { return Ok(1); }\n");
-    assert!(e.iter().any(|m| m.contains("`Result` 要写两个类型参数")), "{e:?}");
+    assert!(e.iter().any(|m| m.contains("`Result` takes two type parameters")), "{e:?}");
     // 多写的也没有对应物
     let e = errors("fn f() -> Result<int, string, bool> { return Ok(1); }\n");
-    assert!(e.iter().any(|m| m.contains("`Result` 要写两个类型参数")), "{e:?}");
+    assert!(e.iter().any(|m| m.contains("`Result` takes two type parameters")), "{e:?}");
     // 两个参数照收；`any` 是"这侧不约束"的写法
     let two = errors("fn f() -> Result<int, string> { return Ok(1); }\n");
     assert!(two.is_empty(), "{two:?}");
@@ -604,7 +604,7 @@ fn result_needs_two_type_args() {
 #[test]
 fn named_type_takes_no_type_args() {
     let e = errors("struct P { x: int }\nfn f(p: P<int>) -> int { return p.x; }\n");
-    assert!(e.iter().any(|m| m.contains("不接受类型参数")), "{e:?}");
+    assert!(e.iter().any(|m| m.contains("does not take type parameters")), "{e:?}");
 }
 
 #[test]
@@ -678,7 +678,7 @@ fn main() -> int {
 }
 ";
     let e = errors(src);
-    assert!(e.iter().any(|m| m.contains("没有实现 trait")), "{e:?}");
+    assert!(e.iter().any(|m| m.contains("does not implement trait")), "{e:?}");
 }
 
 #[test]
@@ -715,7 +715,7 @@ impl Showable for int {
 }
 ";
     let e = errors(src);
-    assert!(e.iter().any(|m| m.contains("不能实现 trait")), "{e:?}");
+    assert!(e.iter().any(|m| m.contains("cannot implement a trait")), "{e:?}");
 }
 
 #[test]
@@ -737,7 +737,7 @@ impl Shape for Sq {
 }
 ";
     let e = errors(src);
-    assert!(e.iter().any(|m| m.contains("同名")), "{e:?}");
+    assert!(e.iter().any(|m| m.contains("shares its name with")), "{e:?}");
 }
 
 #[test]
@@ -757,7 +757,7 @@ impl Shape for Sq {
 fn f(s: Shape) -> int { 1 }
 ";
     let e = errors(src);
-    assert!(e.iter().any(|m| m.contains("要写 `dyn Shape`")), "{e:?}");
+    assert!(e.iter().any(|m| m.contains("must be written `dyn Shape`")), "{e:?}");
 }
 
 #[test]
@@ -811,7 +811,7 @@ fn f(v: any) -> int {
 }
 ";
     let e = errors(src);
-    assert!(e.iter().any(|m| m.contains("不穷尽")), "{e:?}");
+    assert!(e.iter().any(|m| m.contains("not exhaustive")), "{e:?}");
 }
 
 #[test]
@@ -829,7 +829,7 @@ fn f(v: any) -> int {
 }
 ";
     let e = errors(src);
-    assert!(e.iter().any(|m| m.contains("要写 `dyn Shape`")), "{e:?}");
+    assert!(e.iter().any(|m| m.contains("must be written `dyn Shape`")), "{e:?}");
 }
 
 #[test]
@@ -842,7 +842,7 @@ impl Eq for P {
 }
 ";
     let e = errors(src);
-    assert!(e.iter().any(|m| m.contains("返回类型不符")), "{e:?}");
+    assert!(e.iter().any(|m| m.contains("mismatched return type")), "{e:?}");
 }
 
 #[test]
@@ -876,7 +876,7 @@ fn main() -> int {
 }
 ";
     let e = errors(src);
-    assert!(e.iter().any(|m| m.contains("没法判断何时结束")), "{e:?}");
+    assert!(e.iter().any(|m| m.contains("cannot tell when to stop")), "{e:?}");
 }
 
 #[test]
@@ -889,5 +889,5 @@ impl Display for P {
 }
 ";
     let e = errors(src);
-    assert!(e.iter().any(|m| m.contains("返回类型不符")), "{e:?}");
+    assert!(e.iter().any(|m| m.contains("mismatched return type")), "{e:?}");
 }

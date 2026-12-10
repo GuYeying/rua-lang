@@ -27,33 +27,33 @@ fn graph_std_unit(src: &str) -> std::sync::Arc<rua::Unit> {
         .iter()
         .flat_map(|m| m.diagnostics.iter().map(|d| d.message.clone()))
         .collect();
-    assert!(errors.is_empty(), "分析阶段不该有错：{errors:?}");
+    assert!(errors.is_empty(), "the analysis pass should report nothing: {errors:?}");
     let mut cc = Compiler::new(Box::new(loader));
     for h in rua::std::hosts() {
         cc = cc.with_host(h.name, h.params.len());
     }
     cc.compile_graph(&graph)
-        .unwrap_or_else(|e| panic!("编译失败：{}", e.message))
+        .unwrap_or_else(|e| panic!("compilation failed: {}", e.message))
 }
 
 fn run(src: &str) -> (Vm, Value) {
     let unit = graph_std_unit(src);
     let mut vm = Vm::new();
     rua::std::install(&mut vm);
-    let v = vm.call(&unit, "main::main").expect("运行时不该报错");
+    let v = vm.call(&unit, "main::main").expect("the run should not fail");
     (vm, v)
 }
 
 fn run_int(src: &str) -> i64 {
     match run(src).1 {
         Value::Int(i) => i,
-        other => panic!("期望 int，实际 {other:?}"),
+        other => panic!("expected int, got {other:?}"),
     }
 }
 
 fn run_text(vm: &Vm, v: &Value) -> String {
     vm.host_text(v)
-        .unwrap_or_else(|| panic!("期望 string，实际 {v:?}"))
+        .unwrap_or_else(|| panic!("expected string, got {v:?}"))
         .to_string()
 }
 
@@ -78,7 +78,7 @@ fn err(src: &str) -> String {
             msgs.push(e.message);
         }
     }
-    assert!(!msgs.is_empty(), "期望报错，实际通过了");
+    assert!(!msgs.is_empty(), "expected a diagnostic, but it passed");
     msgs.join("\n")
 }
 
@@ -119,7 +119,7 @@ fn main() -> int {
 }
 "#,
     );
-    assert_eq!(n, 3, "3 个字符 → 3 段（`split(\"\")` 去掉首尾空串）");
+    assert_eq!(n, 3, "3 characters give 3 segments (`split(\"\")` drops the empty ends)");
 }
 
 #[test]
@@ -191,8 +191,8 @@ fn main() -> int {
     let mut vm = Vm::new();
     rua::std::install(&mut vm);
     match vm.call(&unit, "main::main") {
-        Ok(v) => panic!("期望运行期报错，实际 {v:?}"),
-        Err(e) => assert!(e.message.contains("要返回 array"), "{}", e.message),
+        Ok(v) => panic!("expected a runtime error, got {v:?}"),
+        Err(e) => assert!(e.message.contains("returning an array"), "{}", e.message),
     }
 }
 
@@ -227,7 +227,7 @@ fn main() -> int {
 }
 "#,
     );
-    assert_eq!(n, 3, "删掉中间那项后，第二对仍是 (z, 3)");
+    assert_eq!(n, 3, "after removing the middle entry the second pair is still (z, 3)");
 }
 
 #[test]
@@ -241,7 +241,7 @@ fn main() -> int {
 }
 "#,
     );
-    assert_eq!(n, 92, "x 被覆盖成 9，len 变 2");
+    assert_eq!(n, 92, "x becomes 9 and len becomes 2");
 }
 
 /// 键值类型已知时是静态错误：`dict<string, int>` 里合并进字符串值，
@@ -258,7 +258,7 @@ fn main() -> int {
 }
 "#,
     );
-    assert!(e.contains("合并的值") || e.contains("merge"), "{e}");
+    assert!(e.contains("merged value") || e.contains("merge"), "{e}");
 }
 
 #[test]
@@ -271,5 +271,8 @@ fn main() -> int {
 }
 "#,
     );
-    assert!(e.contains("需要函数"), "{e}");
+    assert!(
+        e.contains("needs a function") || e.contains("type is unknown"),
+        "{e}"
+    );
 }

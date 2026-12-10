@@ -81,14 +81,14 @@ impl Damageable for Player {
         "shapes",
         &loader(&[("shapes", bad), ("game.entity", ENTITY)]),
     );
-    assert!(g.has_errors(), "参数个数不符跨模块也要报");
+    assert!(g.has_errors(), "the arity error must be reported across modules");
     let msgs: Vec<&str> = g
         .modules
         .iter()
         .flat_map(|m| m.diagnostics.iter())
         .map(|d| d.message.as_str())
         .collect();
-    assert!(msgs.iter().any(|m| m.contains("参数个数不符")), "{msgs:?}");
+    assert!(msgs.iter().any(|m| m.contains("wrong parameter count")), "{msgs:?}");
 }
 
 #[test]
@@ -98,9 +98,9 @@ fn missing_module_is_reported_with_span() {
     let d = g.modules[0]
         .diagnostics
         .iter()
-        .find(|d| d.message.contains("未找到"))
-        .expect("应报模块未找到");
-    assert_eq!(d.span.line, 2, "位置应指向 use 那一行");
+        .find(|d| d.message.contains("was not found"))
+        .expect("expected a module-not-found diagnostic");
+    assert_eq!(d.span.line, 2, "the span should point at the `use` line");
     assert!(d.message.contains("game.entity"));
 }
 
@@ -112,7 +112,7 @@ fn declaration_cycle_is_allowed() {
     let g = load_module_graph("a", &loader(&[("a", a), ("b", b)]));
 
     assert!(!g.has_errors(), "{:?}", g.modules[0].diagnostics);
-    assert_eq!(g.cycles.len(), 1, "图里应记下这个环");
+    assert_eq!(g.cycles.len(), 1, "the graph should record this cycle");
     let mut names = g.cycles[0].clone();
     names.sort();
     assert_eq!(names, vec!["a", "b"]);
@@ -158,7 +158,7 @@ impl Shape for Circle {
 }
 ";
     let g = load_module_graph("a", &loader(&[("a", a), ("b", bad)]));
-    assert!(g.has_errors(), "环内 trait 检查不能因为环而被跳过");
+    assert!(g.has_errors(), "a trait check inside a cycle must not be skipped because of the cycle");
 }
 
 #[test]
@@ -170,7 +170,7 @@ fn three_module_cycle_is_allowed_and_recorded() {
 
     assert!(!g.has_errors(), "{:?}", g.modules[0].diagnostics);
     assert_eq!(g.cycles.len(), 1);
-    assert_eq!(g.cycles[0].len(), 3, "三节点应是一个 SCC");
+    assert_eq!(g.cycles[0].len(), 3, "three nodes form one SCC");
 }
 
 #[test]
@@ -196,7 +196,7 @@ fn std_namespace_is_not_loaded_from_disk() {
     let src = "use std::reflect;\nuse std::gc;\nfn main() { }\n";
     let g = load_module_graph("main", &loader(&[("main", src)]));
     assert!(!g.has_errors(), "{:?}", g.modules[0].diagnostics);
-    assert_eq!(g.modules.len(), 1, "std.* 不应触发加载");
+    assert_eq!(g.modules.len(), 1, "std.* must not trigger loading");
 }
 
 #[test]
@@ -211,7 +211,7 @@ fn names_from_unused_modules_are_not_visible() {
         .map(|d| d.message.as_str())
         .collect();
     assert!(
-        msgs.iter().any(|m| m.contains("trait `Damageable` 未定义")),
+        msgs.iter().any(|m| m.contains("trait `Damageable` is undefined")),
         "{msgs:?}"
     );
 }
@@ -259,7 +259,7 @@ impl Shape for S {
     assert!(
         diag_text(&g)
             .iter()
-            .any(|m| m.contains("trait `Shape` 未定义")),
+            .any(|m| m.contains("trait `Shape` is undefined")),
         "{:?}",
         diag_text(&g)
     );
@@ -313,7 +313,7 @@ impl a::Shape for S {
     assert!(
         diag_text(&g)
             .iter()
-            .any(|m| m.contains("没有声明方法 `nope`")),
+            .any(|m| m.contains("declares no method `nope`")),
         "{:?}",
         diag_text(&g)
     );
@@ -343,7 +343,7 @@ fn private_item_cannot_be_imported() {
     let g = load_module_graph("main", &loader(&[("main", main), ("lib", lib)]));
     let msgs = diag_text(&g);
     assert!(
-        msgs.iter().any(|m| m.contains("`lib::Secret` 是私有的")),
+        msgs.iter().any(|m| m.contains("`lib::Secret` is private")),
         "{msgs:?}"
     );
 }
@@ -383,10 +383,10 @@ fn typo_says_module_has_no_such_name() {
     let msgs = diag_text(&g);
     assert!(
         msgs.iter()
-            .any(|m| m.contains("模块 `lib` 里没有 `Sharedd`")),
+            .any(|m| m.contains("module `lib` has no `Sharedd`")),
         "{msgs:?}"
     );
-    assert!(!msgs.iter().any(|m| m.contains("是私有的")), "{msgs:?}");
+    assert!(!msgs.iter().any(|m| m.contains("is private")), "{msgs:?}");
 }
 
 #[test]
@@ -403,7 +403,7 @@ fn pub_on_impl_is_rejected() {
     let g = load_module_graph("main", &loader(&[("main", src)]));
     let msgs = diag_text(&g);
     assert!(
-        msgs.iter().any(|m| m.contains("`impl` 不需要 `pub`")),
+        msgs.iter().any(|m| m.contains("`impl` does not take `pub`")),
         "{msgs:?}"
     );
 }
@@ -435,7 +435,7 @@ fn module_file_and_folder_coexist() {
         &loader(&[("main", main), ("game", game), ("game.entity", entity)]),
     );
     assert!(!g.has_errors(), "{:?}", diag_text(&g));
-    assert_eq!(g.modules.len(), 3, "game 与 game.entity 都要加载");
+    assert_eq!(g.modules.len(), 3, "both game and game.entity should be loaded");
     assert!(g.cycles.is_empty());
 }
 
@@ -464,7 +464,7 @@ fn mod_rs_layout_gets_a_targeted_hint() {
         .map(|s| s.as_str())
         .collect();
     assert!(
-        notes.iter().any(|n| n.contains("Rua 没有 `mod.rs`")),
+        notes.iter().any(|n| n.contains("Rua has no `mod.rs`")),
         "{notes:?}"
     );
 }
@@ -484,7 +484,7 @@ fn no_check_drops_errors_but_keeps_the_graph() {
 
     let files = [("main", BAD_ANNOTATION)];
     let on = load_module_graph("main", &loader(&files));
-    assert!(on.has_errors(), "默认应当报错：{:?}", diag_text(&on));
+    assert!(on.has_errors(), "should report by default: {:?}", diag_text(&on));
 
     let off = load_module_graph_opts(
         "main",
@@ -494,7 +494,7 @@ fn no_check_drops_errors_but_keeps_the_graph() {
     );
     assert!(
         !off.has_errors(),
-        "关检查后不该留下 error：{:?}",
+        "with checks off no error should remain: {:?}",
         diag_text(&off)
     );
     // 图本身必须和开着检查时一致：emit 依赖它
@@ -517,7 +517,7 @@ fn no_check_still_fills_the_type_table() {
     let main = g.modules.iter().find(|m| m.logical == "main").unwrap();
     assert!(
         !main.types.is_empty(),
-        "类型表不能是空的（emit 需要它做 int→float 提升）"
+        "the type table must not be empty (emit needs it for int-to-float promotion)"
     );
 }
 /// 语法错误是加载期诊断，`--no-check` 不能把它一起丢掉：
@@ -535,7 +535,7 @@ fn no_check_keeps_syntax_errors() {
     );
     assert!(
         g.has_errors(),
-        "语法错误必须留下：{:?}",
+        "syntax errors must remain: {:?}",
         diag_text(&g)
     );
 }
@@ -580,5 +580,5 @@ fn main() -> int {
 }
 "#;
     let g = load_module_graph("main", &loader(&[("main", src)]));
-    assert!(g.has_errors(), "拼错的类型名不能被别名回退放行");
+    assert!(g.has_errors(), "a misspelled type name must not slip through the alias fallback");
 }

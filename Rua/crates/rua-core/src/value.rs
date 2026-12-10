@@ -315,7 +315,7 @@ mod tests {
         }
         let r = GcRef::new(42, 5);
         let b = dump(Value::Host(r));
-        assert_eq!(b[Value::TAG_OFFSET], 12, "Host 是第 13 个 variant（0 起）");
+        assert_eq!(b[Value::TAG_OFFSET], 12, "Host is the 13th variant (0-based)");
         assert_eq!(&b[Value::PAYLOAD_OFFSET..], &r.0.to_le_bytes());
         assert_eq!(core::mem::size_of::<Value>(), 16);
         assert_eq!(Value::Host(r).kind(), Kind::Host);
@@ -325,7 +325,7 @@ mod tests {
     fn only_arena_kinds_are_heap() {
         assert!(Kind::Str.is_heap());
         assert!(!Kind::Float.is_heap());
-        assert!(Kind::Host.is_heap(), "宿主对象要跟着 GC 回收");
+        assert!(Kind::Host.is_heap(), "host objects must be traced by the GC");
     }
 
     #[test]

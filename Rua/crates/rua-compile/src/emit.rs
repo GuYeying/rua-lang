@@ -632,7 +632,7 @@ fn capture_block(b: &Block, out: &mut std::collections::BTreeSet<String>) {
 
 pub fn compile_graph(graph: &ModuleGraph) -> Result<Unit, CompileError> {
     compile_graph_with(graph, &[], &[])
-}/// 带宿主函数表的全程序编译（见 [`compile_program_with`]）。
+} /// Program-wide compile with a host function table (see [`compile_program_with`]).
 pub fn compile_graph_with(
     graph: &ModuleGraph,
     host_sigs: &[HostSig],
@@ -746,7 +746,7 @@ pub fn compile_graph_with_externals(
         }
         for imp in &job.module.symbols.imports {
             if imp.binds_module {
-                continue; // `use a;` 只绑模块名，裸名不可用
+                continue; // `use a;` binds only the module name; its bare names stay invisible
             }
             // 逻辑名的段分隔是 `.`，`Import.module` 是按 `::` 切出来的段
             let from = imp.module.join(".");
@@ -837,7 +837,7 @@ pub fn compile_graph_with_externals(
     })
 }
 
-#[allow(clippy::too_many_arguments)] // 编译上下文本来就是一组只读引用，打包成结构体只是搬家
+#[allow(clippy::too_many_arguments)] // the compile context is a set of read-only refs; a struct would only move them around
 fn compile_fn<'a>(
     name: &str,
     decl: &FnDecl,
@@ -887,11 +887,11 @@ fn compile_fn<'a>(
     // `self` 就是第 0 个参数，没有特殊槽位，只是绑定名固定。
     for (i, p) in decl.params.iter().enumerate() {
         if has_self && i == 0 {
-            continue; // 上面已经绑过
+            continue; // already bound above
         }
         let slot = c.alloc()?;
         if slot as usize != i {
-            return Err(CompileError::new("参数槽位未从 0 连续分配"));
+            return Err(CompileError::new("parameter slots are not allocated contiguously from 0"));
         }
         c.bind(p.name.clone(), slot);
         let st = c.resolve_opt(&p.ty);
@@ -919,7 +919,7 @@ fn compile_fn<'a>(
         c.slot_types.push((slot, p.name.clone(), st));
     }
 
-    let body = decl.body.as_ref().expect("调用方已过滤无体函数");
+    let body = decl.body.as_ref().expect("the caller filters out body-less functions");
     let tail = c.block_tail_ty(body);
     let mut ret = c.alloc()?;
     c.block_value(body, ret, true)?;
@@ -1544,7 +1544,7 @@ impl<'a> FnCompiler<'a> {
 
     fn symbol(&self, name: &str) -> Result<rua_core::span::SymbolId, CompileError> {
         self.names.get(name).ok_or_else(|| {
-            CompileError::new(format!("名字 `{name}` 不在符号表里（编译器内部错误）"))
+            CompileError::new(format!("name `{name}` is missing from the symbol table (compiler bug)"))
         })
     }
 
@@ -1561,11 +1561,16 @@ impl<'a> FnCompiler<'a> {
         match self.names.get(name) {
             Some(s) => Ok(s),
             None => {
+                // 名字印出来。以前只有 `Ty::Named` 印名字，内建类型统一落到
+                // "the type"，于是 `int` 上没有的字段报成"the type 上没有"，
+                // 读者看不出是哪个类型。`display()` 对 `Named` 已经是短名，
+                // 只有动态（以及"压根不知道"）要说成 `any` —— 那是能写回源码
+                // 的那个词，`display()` 给的 "dynamic" 抄不回去。
                 let on = match ty {
-                    Some(rua_analysis::Ty::Named(n)) => n.as_str(),
-                    _ => "该类型",
+                    Some(rua_analysis::Ty::Dynamic) | None => "any".to_string(),
+                    Some(t) => t.display(),
                 };
-                Err(CompileError::new(format!("`{on}` 没有字段 `{name}`")))
+                Err(CompileError::new(format!("`{on}` has no field `{name}`")))
             }
         }
     }
@@ -1636,7 +1641,7 @@ impl<'a> FnCompiler<'a> {
     fn alloc(&mut self) -> Result<u8, CompileError> {
         if self.next == u8::MAX {
             return Err(CompileError::new(
-                "寄存器溢出：单函数超过 255 个槽（M3 引入槽复用后解开）",
+                "register overflow: one function exceeds 255 slots (lifted once M3 adds slot reuse)",
             ));
         }
         let slot = self.next;
@@ -1657,7 +1662,7 @@ impl<'a> FnCompiler<'a> {
     fn bind(&mut self, name: String, slot: u8) {
         self.scopes
             .last_mut()
-            .expect("作用域已打开")
+            .expect("the scope is already open")
             .insert(name, slot);
     }
 
@@ -1980,7 +1985,7 @@ impl<'a> FnCompiler<'a> {
     /// `ExprKind::Assign` —— 见 `expr` 的 dispatcher。
     fn expr_assign(&mut self, e: &Expr, dst: u8, mark: u8) -> Result<u8, CompileError> {
         let ExprKind::Assign { op, target, value } = &e.kind else {
-            unreachable!("expr_assign 只处理 Assign")
+            unreachable!("expr_assign only handles Assign")
         };
         // 字段赋值：静态布局已知发 `StoreField`，否则 `SetFieldDyn`。
         // 两条都不经过"槽"，直接写对象里那一格。
@@ -2057,7 +2062,7 @@ impl<'a> FnCompiler<'a> {
         // `let total = total;` 显式拷一份就说得通了。
         if self.capture_slots.contains(&slot) {
             return Err(CompileError::new(
-                "不能给捕获的变量赋值：匿名函数捕获的是**快照**，改的只是它自己那份，外层看不见（要可变副本就在函数体里先 `let 新名字 = 它;`）",
+                "cannot assign to a captured variable: a closure captures a snapshot, so writing only changes its own copy and the outer one never sees it (for a mutable copy, start the body with `let new_name = it;`)",
             ));
         }
         // 特化必须先放 self 再求 value：`v += w` 里 value 会从 `dst+1`
@@ -2126,7 +2131,7 @@ impl<'a> FnCompiler<'a> {
     /// `ExprKind::For` —— 见 `expr` 的 dispatcher。
     fn expr_for(&mut self, e: &Expr, dst: u8, mark: u8) -> Result<u8, CompileError> {
         let ExprKind::For { bind, iter, body } = &e.kind else {
-            unreachable!("expr_for 只处理 For")
+            unreachable!("expr_for only handles For")
         };
         // `for i in a..b`：区间不进寄存器，直接发计数循环。
         // 区间**当值用**（`let r = 0..3`）仍然不支持（`..` 没有运行期表示），
@@ -2156,7 +2161,7 @@ impl<'a> FnCompiler<'a> {
                     }
                     None => {
                         return Err(CompileError::new(format!(
-                            "`{}` 没有 `next` 方法，不能 `for`：要迭代它就得写 `fn next(self) -> T?`",
+                            "`{}` has no `next` method and cannot be used with `for`: to iterate it, write `fn next(self) -> T?`",
                             ty.display()
                         )));
                     }
@@ -2170,7 +2175,7 @@ impl<'a> FnCompiler<'a> {
             }
             Some(t) => {
                 return Err(CompileError::new(format!(
-                    "`{}` 不能 `for`：只有数组和实现了 `next` 的类型可以迭代",
+                    "`{}` cannot be used with `for`: only arrays and types implementing `next` are iterable",
                     t.display()
                 )));
             }
@@ -2182,7 +2187,7 @@ impl<'a> FnCompiler<'a> {
     /// `ExprKind::Cast` —— 见 `expr` 的 dispatcher。
     fn expr_cast(&mut self, e: &Expr, dst: u8, mark: u8) -> Result<u8, CompileError> {
         let ExprKind::Cast { expr, ty } = &e.kind else {
-            unreachable!("expr_cast 只处理 Cast")
+            unreachable!("expr_cast only handles Cast")
         };
         let s = self.expr(expr)?;
         let target = TyRef::resolve(ty, self.aliases);
@@ -2212,12 +2217,11 @@ impl<'a> FnCompiler<'a> {
                                 });
                             return Err(CompileError::new(if is_trait {
                                 format!(
-                                    "`as` 不能用于 trait `{n}`：trait 在运行期没有身份。\
-                                     要收 trait 对象用形参标注 `impl {short}`"
+                                    "`as` cannot target trait `{n}`: traits have no runtime identity. To accept a trait object, annotate the parameter `impl {short}`"
                                 )
                             } else {
                                 format!(
-                                    "`as` 的目标类型 `{n}` 未定义（是 struct 吗？拼写对吗？）"
+                                    "`as` target type `{n}` is undefined (is it a struct? is the spelling right?)"
                                 )
                             }));
                         }
@@ -2263,7 +2267,7 @@ impl<'a> FnCompiler<'a> {
             // "某个元素不是 int" 更能定位到写错的那一处 —— 用户看的是
             // 自己写下的断言，前半句已经指明他在验什么。
             let msg = format!(
-                "`as` 断言失败：这个值不是 {}（或者它里面的元素不是）",
+                "`as` assertion failed: this value is not {} (or its elements are not)",
                 target.ty.display()
             );
             self.assert_tail(s, dst, fails, end_jumps, &msg, e.span)?;
@@ -2279,7 +2283,7 @@ impl<'a> FnCompiler<'a> {
     /// `ExprKind::Closure` —— 见 `expr` 的 dispatcher。
     fn expr_closure(&mut self, e: &Expr, dst: u8, mark: u8) -> Result<u8, CompileError> {
         let ExprKind::Closure { params, ret, body } = &e.kind else {
-            unreachable!("expr_closure 只处理 Closure")
+            unreachable!("expr_closure only handles Closure")
         };
         // 匿名函数 = 一个隐藏的具名函数 + 一个函数值（ADR-008）。
         // 带捕获时多一层环境（ADR-082）：捕获值**按值快照**进闭包，
@@ -2336,7 +2340,7 @@ impl<'a> FnCompiler<'a> {
         }
         sub.emit(Instr::unary(Op::Return, r, 0), body.span);
         if !sub.lambdas.is_empty() {
-            return Err(CompileError::new("匿名函数里暂不支持再嵌套匿名函数"));
+            return Err(CompileError::new("nested closures are not supported yet"));
         }
         let f = sub.finish(&lname, params.len() as u8);
         self.lambdas.push(f);
@@ -2368,7 +2372,7 @@ impl<'a> FnCompiler<'a> {
     /// `ExprKind::Binary` —— 见 `expr` 的 dispatcher。
     fn expr_binary(&mut self, e: &Expr, dst: u8, mark: u8) -> Result<u8, CompileError> {
         let ExprKind::Binary { op, lhs, rhs } = &e.kind else {
-            unreachable!("expr_binary 只处理 Binary")
+            unreachable!("expr_binary only handles Binary")
         };
         match op {
             BinOp::And | BinOp::Or => {
@@ -2404,7 +2408,7 @@ impl<'a> FnCompiler<'a> {
                     .cloned()
                     .or_else(|| self.static_ty_of(lhs));
                 if let Some(idx) = self.op_impl_index(lt.as_ref(), *op) {
-                    let want = lt.clone().expect("op_impl_index 只认具名类型");
+                    let want = lt.clone().expect("op_impl_index only accepts named types");
                     // 右操作数要和 `add` 的第二个形参对得上。对不上还硬调
                     // 进去，只会在函数体里靠字段名撞运气 —— 两个类型恰好都有
                     // `x` 时静默算出错的值（`p + q` 得到 `p.x + q.x`）。
@@ -2419,7 +2423,7 @@ impl<'a> FnCompiler<'a> {
                                 // 比字符串会让 `p + q` 声称自己类型不匹配。
                                 if !self.types.same_type(&rname, p) {
                                     return Err(CompileError::new(format!(
-                                        "`{method}` 的第二个参数是 `{p}`，这里是 `{rname}`"
+                                        "the second parameter of `{method}` is `{p}`, found `{rname}` here"
                                     )));
                                 }
                             }
@@ -2485,7 +2489,7 @@ impl<'a> FnCompiler<'a> {
     /// `ExprKind::Has` —— 见 `expr` 的 dispatcher。
     fn expr_has(&mut self, e: &Expr, dst: u8, mark: u8) -> Result<u8, CompileError> {
         let ExprKind::Has { expr: value, trait_name } = &e.kind else {
-            unreachable!("expr_has 只处理 Has")
+            unreachable!("expr_has only handles Has")
         };
         let v = self.expr(value)?;
         // 结果的静态类型 = 被断言值的静态类型（trait 不是类型，收窄不了）
@@ -2505,8 +2509,8 @@ impl<'a> FnCompiler<'a> {
         let base = self.alloc()?;
         let a0 = self.alloc()?;
         let a1 = self.alloc()?;
-        debug_assert_eq!(a0, base + 1, "`has` 的实参必须紧接返回值");
-        debug_assert_eq!(a1, base + 2, "`has` 的两个实参必须连续");
+        debug_assert_eq!(a0, base + 1, "the `has` argument must follow the return value");
+        debug_assert_eq!(a1, base + 2, "the two `has` arguments must be contiguous");
         if v != a0 {
             self.emit(Instr::new(Op::Move, a0, v, 0, 0), e.span);
         }
@@ -2519,7 +2523,7 @@ impl<'a> FnCompiler<'a> {
         // 失败跳、成功顺序走到收尾 —— 与 `as` 走同一个 `assert_tail`，
         // 两者严格对等（ADR-027 决定三）。
         let fail = self.jump(Op::JumpIfNot, base, e.span);
-        let msg = format!("`has` 断言失败：这个值没有实现 {}", trait_name);
+        let msg = format!("`has` assertion failed: this value does not implement {}", trait_name);
         self.assert_tail(v, dst, vec![fail], Vec::new(), &msg, e.span)?;
 
         self.expr_tys.insert(dst, vt);
@@ -2586,12 +2590,12 @@ impl<'a> FnCompiler<'a> {
                         let have: Vec<&str> =
                             info.variants.iter().map(|v| v.name.as_str()).collect();
                         return Err(CompileError::new(format!(
-                            "enum `{en}` 没有变体 `{var}`（它有：{}）",
+                            "enum `{en}` has no variant `{var}` (it has: {})",
                             have.join(", ")
                         )));
                     }
                     return Err(CompileError::new(format!(
-                        "未知的名字 `{}`（既不是局部变量，也不是可见的函数）",
+                        "unknown name `{}` (neither a local variable nor a visible function)",
                         p.segments.join("::")
                     )));
                 };
@@ -2600,7 +2604,7 @@ impl<'a> FnCompiler<'a> {
             ExprKind::SelfValue => {
                 let slot = self
                     .lookup("self")
-                    .ok_or_else(|| CompileError::new("`self` 只出现在 impl 方法里"))?;
+                    .ok_or_else(|| CompileError::new("`self` only exists inside impl methods"))?;
                 self.emit(Instr::three(Op::Move, dst, slot, 0), e.span);
             }
 
@@ -2697,7 +2701,7 @@ impl<'a> FnCompiler<'a> {
                     continues: Vec::new(),
                 });
                 self.block_void(body)?;
-                let ctx = self.loops.pop().expect("刚 push");
+                let ctx = self.loops.pop().expect("just pushed");
                 for at in ctx.continues {
                     self.patch(at);
                 }
@@ -2719,7 +2723,7 @@ impl<'a> FnCompiler<'a> {
                     continues: Vec::new(),
                 });
                 self.block_void(body)?;
-                let ctx = self.loops.pop().expect("刚 push");
+                let ctx = self.loops.pop().expect("just pushed");
                 for at in ctx.continues {
                     self.patch(at);
                 }
@@ -2768,13 +2772,13 @@ impl<'a> FnCompiler<'a> {
                 // 编译期就该拦住，不能让静态以为 `loop { break 5 }` 是 `int`。
                 if v.is_some() {
                     return Err(CompileError::new(
-                        "循环不产生值：`break` 不带值（`for` / `while` / `loop` 都只能跳出）",
+                        "a loop cannot produce a value: `break` takes no value (`for` / `while` / `loop` only break out)",
                     ));
                 }
                 let at = self.jump(Op::Jump, 0, e.span);
                 self.loops
                     .last_mut()
-                    .ok_or_else(|| CompileError::new("`break` 不在循环里"))?
+                    .ok_or_else(|| CompileError::new("`break` outside a loop"))?
                     .breaks
                     .push(at);
             }
@@ -2782,15 +2786,14 @@ impl<'a> FnCompiler<'a> {
                 let at = self.jump(Op::Jump, 0, e.span);
                 self.loops
                     .last_mut()
-                    .ok_or_else(|| CompileError::new("`continue` 不在循环里"))?
+                    .ok_or_else(|| CompileError::new("`continue` outside a loop"))?
                     .continues
                     .push(at);
             }
 
             ExprKind::Range { .. } => {
                 return Err(CompileError::new(
-                    "`..` 区间只能出现在 `for` 里：`for i in 0..n` 会编成计数循环，\
-                     但区间本身当值用（`let r = 0..3`）还没有运行期表示",
+                    "a `..` range is only allowed in `for`: `for i in 0..n` compiles to a counting loop, but using the range itself as a value (`let r = 0..3`) has no runtime representation yet",
                 ));
             }
             ExprKind::Field { obj, name, .. } => {
@@ -2821,7 +2824,7 @@ impl<'a> FnCompiler<'a> {
             ExprKind::Try(inner) => {
                 if !self.ret_try_ok {
                     return Err(CompileError::new(
-                        "`?` 只能用在返回可空标注（`T?` / `any?`）的函数里",
+                        "`?` is only allowed in functions whose return type is nullable (`T?` / `any?`)",
                     ));
                 }
                 // 静态已经证明非空（`int` / `str` / 具名……）：`?` 恒真，
@@ -2897,7 +2900,7 @@ impl<'a> FnCompiler<'a> {
             .push((b, bind.to_string(), TyRef::new(rua_analysis::Ty::Dynamic)));
         self.block_void(body)?;
         self.drop_scope();
-        let ctx = self.loops.pop().expect("刚 push");
+        let ctx = self.loops.pop().expect("just pushed");
         for at in ctx.continues {
             self.patch(at);
         }
@@ -2942,13 +2945,13 @@ impl<'a> FnCompiler<'a> {
         sp: Span,
     ) -> Result<(), CompileError> {
         let ExprKind::Range { start, end, inclusive } = &iter.kind else {
-            return Err(CompileError::new("`for_range` 只认区间"));
+            return Err(CompileError::new("`for_range` only accepts ranges"));
         };
         let inclusive = *inclusive;
         // 开放区间没有终点，`for` 不知道停在哪 —— 与其静默死循环，不如当场报
         let Some(end) = end else {
             return Err(CompileError::new(
-                "`for` 的区间要写终点：`0..n` 或 `0..=n`（`0..` 不知道停在哪）",
+                "the `for` range needs an end: `0..n` or `0..=n` (`0..` has no stopping point)",
             ));
         };
         let cur = self.alloc()?;
@@ -2983,7 +2986,7 @@ impl<'a> FnCompiler<'a> {
             .push((b, bind.to_string(), TyRef::new(rua_analysis::Ty::Int)));
         self.block_void(body)?;
         self.drop_scope();
-        let ctx = self.loops.pop().expect("刚 push");
+        let ctx = self.loops.pop().expect("just pushed");
         for at in ctx.continues {
             self.patch(at);
         }
@@ -3059,7 +3062,7 @@ impl<'a> FnCompiler<'a> {
         // `Call` 的窗口是"返回值在 a、接收者在 a+1"，两个槽必须相邻
         let v = self.alloc()?;
         let recv = self.alloc()?;
-        debug_assert_eq!(recv, v + 1, "`next` 的接收者必须紧接返回值");
+        debug_assert_eq!(recv, v + 1, "the `next` receiver must follow the return value");
 
         let start = self.here();
         self.emit(Instr::new(Op::Move, recv, it, 0, 0), sp);
@@ -3090,7 +3093,7 @@ impl<'a> FnCompiler<'a> {
             .push((b, bind.to_string(), TyRef::new(rua_analysis::Ty::Dynamic)));
         self.block_void(body)?;
         self.drop_scope();
-        let ctx = self.loops.pop().expect("刚 push");
+        let ctx = self.loops.pop().expect("just pushed");
         for at in ctx.continues {
             self.patch(at);
         }
@@ -3110,9 +3113,9 @@ impl<'a> FnCompiler<'a> {
         match &target.kind {
             ExprKind::Path(p) => self
                 .lookup(p.last())
-                .ok_or_else(|| CompileError::new(format!("赋值目标 `{}` 未定义", p.last()))),
+                .ok_or_else(|| CompileError::new(format!("assignment target `{}` is undefined", p.last()))),
             _ => Err(CompileError::new(
-                "只支持给变量赋值（字段 / 下标赋值随对象模型落地）",
+                "only variables can be assigned (field and index assignment arrive with the object model)",
             )),
         }
     }
@@ -3214,18 +3217,18 @@ impl<'a> FnCompiler<'a> {
                 match &shape {
                     rua_analysis::VariantShape::Unit => {
                         return Err(CompileError::new(format!(
-                            "`{q}` 是 enum 变体，不是函数：去掉括号直接写 `{q}`"
+                            "`{q}` is an enum variant, not a function: write `{q}` without parentheses"
                         )));
                     }
                     rua_analysis::VariantShape::Struct(_) => {
                         return Err(CompileError::new(format!(
-                            "变体 `{q}` 是结构变体，要用 `{q} {{ ... }}` 构造"
+                            "variant `{q}` is a struct variant: construct it with `{q} {{ ... }}`"
                         )));
                     }
                     rua_analysis::VariantShape::Tuple(tys) => {
                         if tys.len() != args.len() {
                             return Err(CompileError::new(format!(
-                                "变体 `{q}` 需要 {} 个载荷，实际传了 {} 个",
+                                "variant `{q}` takes {} payload(s), got {}",
                                 tys.len(),
                                 args.len()
                             )));
@@ -3286,7 +3289,7 @@ impl<'a> FnCompiler<'a> {
                 let sig = &self.hosts[hi];
                 if sig.arity != args.len() {
                     return Err(CompileError::new(format!(
-                        "宿主函数 `{}` 需要 {} 个参数，实际传了 {}",
+                        "host function `{}` takes {} argument(s), got {}",
                         sig.name,
                         sig.arity,
                         args.len()
@@ -3304,7 +3307,7 @@ impl<'a> FnCompiler<'a> {
             if let Some(b) = bare.and_then(rua_bytecode::Builtin::by_name) {
                 if b.arity() as usize != args.len() {
                     return Err(CompileError::new(format!(
-                        "内建 `{}` 需要 {} 个参数",
+                        "builtin `{}` takes {} argument(s)",
                         path.last(),
                         b.arity()
                     )));
@@ -3359,7 +3362,7 @@ impl<'a> FnCompiler<'a> {
             if let Some(b) = rua_bytecode::Builtin::by_path(&path.segments) {
                 if b.arity() as usize != args.len() {
                     return Err(CompileError::new(format!(
-                        "内建 `{}` 需要 {} 个参数，实际传了 {}",
+                        "builtin `{}` takes {} argument(s), got {}",
                         b.name(),
                         b.arity(),
                         args.len()
@@ -3376,9 +3379,7 @@ impl<'a> FnCompiler<'a> {
             // 单独给提示而不是笼统的"未知函数"—— 这个名字用过的人一定是从旧文档抄的。
             if path.last() == "implements" {
                 return Err(CompileError::new(
-                    "`reflect::implements` 已删除（ADR-027）：能力判断改用 `match` 的类型模式 \
-                     `match v { dyn Shape => .., _ => .. }`；\
-                     确定一定成立就直接写 `v has Shape`",
+                    "`reflect::implements` was removed (ADR-027): test capabilities with a `match` type pattern; if it always holds, just write `v has Shape`",
                 ));
             }
             if self.lookup(path.last()).is_some() {
@@ -3387,13 +3388,12 @@ impl<'a> FnCompiler<'a> {
             // `Option` 退役后的常见残留（ADR-025）：`Some(x)` 就是 `x` 本身
             if path.last() == "Some" {
                 return Err(CompileError::new(
-                    "没有 `Some`：它原来是恒等函数，`Some(x)` 直接写 `x`。\
-                     可能为空就把返回类型标成 `T?`"
+                    "there is no `Some`: it used to be the identity function, so write `x` instead of `Some(x)`. For something possibly empty, annotate the return type `T?`"
                         .to_string(),
                 ));
             }
             return Err(CompileError::new(format!(
-                "未知函数 `{}`（检查名字拼写、`use` 是否引入，以及 `pub`）",
+                "unknown function `{}` (check the spelling, whether `use` brings it in, and `pub`)",
                 path.segments.join("::")
             )));
         }
@@ -3494,7 +3494,7 @@ impl<'a> FnCompiler<'a> {
                 let q = format!("{en}::{vname}");
                 if !matches!(shape, rua_analysis::VariantShape::Struct(_)) {
                     return Err(CompileError::new(format!(
-                        "变体 `{q}` 不是结构变体，要用 `({q} 的位置载荷)` 构造"
+                        "variant `{q}` is not a struct variant: construct it with a positional payload"
                     )));
                 }
                 return self.variant_struct(dst, ti, tag, &vname, fields, span);
@@ -3504,7 +3504,7 @@ impl<'a> FnCompiler<'a> {
         let full = self.qualify_type_name(&path.segments.join("::"));
         let ti = self.types.by_name(&full).ok_or_else(|| {
             CompileError::new(format!(
-                "未知类型 `{}`（是 struct 吗？拼写对吗？）",
+                "unknown type `{}` (is it a struct? is the spelling right?)",
                 path.display()
             ))
         })?;
@@ -3525,7 +3525,7 @@ impl<'a> FnCompiler<'a> {
                     .filter_map(|d| self.names.name_of(d.name))
                     .collect();
                 return Err(CompileError::new(format!(
-                    "`{}` 没有字段 `{}`（它有：{}）",
+                    "`{}` has no field `{}` (it has: {})",
                     path.last(),
                     f.name,
                     have.join(", ")
@@ -3544,7 +3544,7 @@ impl<'a> FnCompiler<'a> {
             .collect();
         if !missing.is_empty() {
             return Err(CompileError::new(format!(
-                "`{}` 缺少字段 {}",
+                "`{}` is missing field {}",
                 path.last(),
                 missing.join(", ")
             )));
@@ -3667,7 +3667,7 @@ impl<'a> FnCompiler<'a> {
                     .map(|n| n.rsplit("::").next().unwrap_or(n))
                     .unwrap_or("<enum>");
                 return Err(CompileError::new(format!(
-                    "变体 `{ename}::{vname}` 没有字段 `{}`（它有：{}）",
+                    "variant `{ename}::{vname}` has no field `{}` (it has: {})",
                     f.name,
                     have.join(", ")
                 )));
@@ -3786,9 +3786,9 @@ impl<'a> FnCompiler<'a> {
             // 方法名可能在符号表里（impl 里的方法），也可能是内建方法
             // （`xs.push`、`"a".split`）—— 后者已经在 `compile_graph` 里预登记过。
             let sid = self.names.get(name).ok_or_else(|| match builtin_ty {
-                Some(t) => CompileError::new(format!("`{t}` 没有方法 `{name}`")),
+                Some(t) => CompileError::new(format!("`{t}` has no method `{name}`")),
                 None => CompileError::new(format!(
-                    "方法名 `{name}` 不在符号表里（加内建方法时要同步 `compile_graph` 的预登记表）"
+                    "method name `{name}` is missing from the symbol table (adding a builtin method also means updating the pre-registration table in `compile_graph`)"
                 )),
             })?;
             self.emit(
@@ -3814,7 +3814,7 @@ impl<'a> FnCompiler<'a> {
             let sid = self
                 .names
                 .get(name)
-                .ok_or_else(|| CompileError::new(format!("方法名 `{name}` 不在符号表里")))?;
+                .ok_or_else(|| CompileError::new(format!("method name `{name}` is missing from the symbol table")))?;
             self.emit(
                 Instr::new(Op::CallMethodDyn, dst, args.len() as u8 + 1, 0, sid.0),
                 span,
@@ -3834,7 +3834,7 @@ impl<'a> FnCompiler<'a> {
                 let sid = self
                     .names
                     .get(name)
-                    .ok_or_else(|| CompileError::new(format!("方法名 `{name}` 不在符号表里")))?;
+                    .ok_or_else(|| CompileError::new(format!("method name `{name}` is missing from the symbol table")))?;
                 self.emit(
                     Instr::new(Op::CallMethodDyn, dst, args.len() as u8 + 1, 0, sid.0),
                     span,
@@ -3843,14 +3843,13 @@ impl<'a> FnCompiler<'a> {
             }
             None => {
                 return Err(CompileError::new(format!(
-                    "`{short}` 没有方法 `{name}`（impl 里没写？）"
+                    "`{short}` has no method `{name}` (missing from the impl?)"
                 )));
             }
         };
         if !m.has_self {
             return Err(CompileError::new(format!(
-                "`{short}::{name}` 是关联函数（没有 `self`），不能当方法调：\
-                 写成 `{short}::{name}(...)`"
+                "`{short}::{name}` is an associated function (no `self`) and cannot be called as a method: write `{short}::{name}(...)`"
             )));
         }
 
@@ -3918,7 +3917,7 @@ impl<'a> FnCompiler<'a> {
                     Some(i) => self.types.descs[i].type_id.0,
                     None => {
                         return Err(CompileError::new(format!(
-                            "模式里的类型 `{n}` 未定义（是 struct 吗？拼写对吗？）"
+                            "type `{n}` in the pattern is undefined (is it a struct? is the spelling right?)"
                         )));
                     }
                 }
@@ -4036,7 +4035,7 @@ impl<'a> FnCompiler<'a> {
                 let q = path.segments.join("::");
                 let Some((ti, tag)) = self.enum_variant_of_path(path) else {
                     return Err(CompileError::new(format!(
-                        "`{q}` 不是 enum 变体（要写 `枚举::变体(...)`）"
+                        "`{q}` is not an enum variant (write `Enum::Variant(...)`)"
                     )));
                 };
                 self.enum_tag_miss(s, ti, tag, sp, misses)?;
@@ -4076,7 +4075,7 @@ impl<'a> FnCompiler<'a> {
             PatternKind::Or(alts) => {
                 if alts.iter().any(pat_has_binding) {
                     return Err(CompileError::new(
-                        "`A | B` 模式里不能绑定变量：各分支绑定的名字对不上，读到的槽是脏的",
+                        "an `A | B` pattern cannot bind variables: the arms bind different names, so the slot holds garbage",
                     ));
                 }
                 let mut oks: Vec<usize> = Vec::new();
@@ -4117,7 +4116,7 @@ impl<'a> FnCompiler<'a> {
                             .any(|d| self.names.name_of(d.name) == Some(f.name.as_str()))
                         {
                             return Err(CompileError::new(format!(
-                                "enum `{en}` 没有字段 `{}`",
+                                "enum `{en}` has no field `{}`",
                                 f.name
                             )));
                         }
@@ -4148,7 +4147,7 @@ impl<'a> FnCompiler<'a> {
                     .by_name(&name)
                     .or_else(|| self.types.by_name(&short))
                     .ok_or_else(|| {
-                        CompileError::new(format!("解构模式里的 `{name}` 不是已知类型"))
+                        CompileError::new(format!("`{name}` in the destructuring pattern is not a known type"))
                     })?;
                 let desc = self.types.descs[ti];
 
@@ -4160,7 +4159,7 @@ impl<'a> FnCompiler<'a> {
                         .any(|d| self.names.name_of(d.name) == Some(f.name.as_str()))
                     {
                         return Err(CompileError::new(format!(
-                            "类型 `{short}` 没有字段 `{}`",
+                            "type `{short}` has no field `{}`",
                             f.name
                         )));
                     }
@@ -4239,7 +4238,7 @@ impl<'a> FnCompiler<'a> {
         };
         if let Some(fmt) = fmt {
             let recv = self.alloc()?;
-            debug_assert_eq!(recv, s + 1, "`fmt` 的接收者必须紧接返回值");
+            debug_assert_eq!(recv, s + 1, "the `fmt` receiver must follow the return value");
             self.emit(Instr::new(Op::Move, recv, s, 0, 0), sp);
             self.emit(Instr::new(Op::Call, s, 1, 0, fmt), sp);
         }
@@ -4262,7 +4261,7 @@ impl<'a> FnCompiler<'a> {
         };
         if let Some(fmt) = fmt {
             let recv = self.alloc()?;
-            debug_assert_eq!(recv, s + 1, "`fmt` 的接收者必须紧接返回值");
+            debug_assert_eq!(recv, s + 1, "the `fmt` receiver must follow the return value");
             self.emit(Instr::new(Op::Move, recv, s, 0, 0), sp);
             self.emit(Instr::new(Op::Call, s, 1, 0, fmt), sp);
             self.emit(Instr::three(Op::ToString, dst, s, 0), sp);

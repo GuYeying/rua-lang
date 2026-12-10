@@ -91,7 +91,7 @@ impl Vm {
             other => {
                 return Err(RuaError::new(
                     ErrorKind::TypeMismatch,
-                    format!("这不是任务句柄（实际是 {}）", other.kind() as u8),
+                    format!("this is not a task handle (it is {})", other.kind() as u8),
                     Span::default(),
                 ));
             }
@@ -113,7 +113,7 @@ impl Vm {
             other => {
                 return Err(RuaError::new(
                     ErrorKind::TypeMismatch,
-                    format!("这不是任务句柄（实际是 {}）", other.kind() as u8),
+                    format!("this is not a task handle (it is {})", other.kind() as u8),
                     Span::default(),
                 ));
             }
@@ -132,7 +132,7 @@ impl Vm {
             other => {
                 return Err(RuaError::new(
                     ErrorKind::TypeMismatch,
-                    format!("这不是任务句柄（实际是 {}）", other.kind() as u8),
+                    format!("this is not a task handle (it is {})", other.kind() as u8),
                     Span::default(),
                 ));
             }
@@ -153,12 +153,12 @@ impl Vm {
             JobState::Done(w) => Ok(w.clone()),
             JobState::Pending => Err(RuaError::new(
                 ErrorKind::UserError,
-                "任务还没结束：先 join 再取结果",
+                "the task has not finished: join it before reading the result",
                 Span::default(),
             )),
             JobState::Failed(msg) => Err(RuaError::new(
                 ErrorKind::UserError,
-                format!("任务失败：{msg}"),
+                format!("task failed: {msg}"),
                 Span::default(),
             )),
         }
@@ -179,7 +179,7 @@ impl Vm {
 fn unusable_handle() -> RuaError {
     RuaError::new(
         ErrorKind::StaleObject,
-        "这个任务句柄不属于当前 Vm：要么它在别的 Vm 里创建、要么已经被回收",
+        "this task handle does not belong to the current VM: it was created in another VM or already collected",
         Span::default(),
     )
 }

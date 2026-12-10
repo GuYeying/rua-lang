@@ -29,18 +29,18 @@ fn errors(g: &rua::ModuleGraph) -> Vec<String> {
 fn run(files: &[(&str, &str)]) -> Value {
     let g = graph_of("main", files);
     let errs = errors(&g);
-    assert!(errs.is_empty(), "分析阶段不该有错：{errs:?}");
+    assert!(errs.is_empty(), "the analysis pass should report nothing: {errs:?}");
     let unit = Compiler::new(Box::new(MemoryLoader::new(Vec::new())))
         .compile_graph(&g)
-        .unwrap_or_else(|e| panic!("编译失败：{}", e.message));
+        .unwrap_or_else(|e| panic!("compilation failed: {}", e.message));
     let mut vm = Vm::new();
-    vm.call(&unit, "main::main").expect("运行时不该报错")
+    vm.call(&unit, "main::main").expect("the run should not fail")
 }
 
 fn run_int(files: &[(&str, &str)]) -> i64 {
     match run(files) {
         Value::Int(i) => i,
-        other => panic!("期望 int，实际 {other:?}"),
+        other => panic!("expected int, got {other:?}"),
     }
 }
 
@@ -59,7 +59,7 @@ fn inline_mod_and_file_mod_share_the_same_name() {
         ("a", "pub fn f() -> int { 1 }\n"),
     ]);
     assert_eq!(inline, 1);
-    assert_eq!(file, 1, "两种写法应当等价");
+    assert_eq!(file, 1, "the two spellings should be equivalent");
 }
 
 /// 同名两处定义必须报错，不再"各叫各的"。
@@ -74,7 +74,7 @@ fn inline_mod_and_file_with_same_name_conflict() {
     );
     let errs = errors(&g);
     assert!(
-        errs.iter().any(|e| e.contains("同名") || e.contains("两个来源")),
+        errs.iter().any(|e| e.contains("of the same name") || e.contains("two sources")),
         "{errs:?}"
     );
 }
@@ -89,7 +89,7 @@ fn mod_private_item_is_hidden_from_parent() {
             "mod m { fn f() -> int { 3 } }\nfn main() -> int { m::f() }\n",
         )],
     );
-    assert!(!errors(&g).is_empty(), "私有项不该能从父模块直接调用");
+    assert!(!errors(&g).is_empty(), "a private item must not be callable from the parent module");
 }
 
 /// `mod` 内 `use` 有独立作用域，`super::` 指父模块。
@@ -166,7 +166,7 @@ fn qualified_name_follows_the_module_tree() {
         .unwrap();
     assert!(
         unit.functions.iter().any(|f| f.name == "a::b::deep"),
-        "实际有：{:?}",
+        "actually got: {:?}",
         unit.functions.iter().map(|f| &f.name).collect::<Vec<_>>()
     );
 }
@@ -216,7 +216,7 @@ fn glob_on_plain_module_is_rejected() {
         &[("main", "mod a;\nuse a::*;\nfn main() -> int { 0 }\n"), ("a", "pub fn f() -> int { 1 }\n")],
     );
     assert!(
-        errors(&g).iter().any(|e| e.contains("只支持 `use self::*")),
+        errors(&g).iter().any(|e| e.contains("only `use self::*")),
         "{:?}",
         errors(&g)
     );
@@ -258,7 +258,7 @@ fn private_mod_is_not_reachable_from_outside() {
     let g = graph_of("main", files);
     let errs = errors(&g);
     assert!(
-        errs.iter().any(|e| e.contains("`a.b` 是私有的")),
+        errs.iter().any(|e| e.contains("is private")),
         "{errs:?}"
     );
 }
@@ -285,7 +285,7 @@ fn pub_mod_needs_every_segment_public() {
     ];
     let errs = errors(&graph_of("main", files));
     assert!(
-        errs.iter().any(|e| e.contains("`a.b` 是私有的")),
+        errs.iter().any(|e| e.contains("is private")),
         "{errs:?}"
     );
 }

@@ -14,7 +14,7 @@ use rua::{ExternalSymbols, Severity, StdLoader};
 
 fn main() {
     let Some(path) = std::env::args().nth(1) else {
-        eprintln!("用法：host_check <file.rua>");
+        eprintln!("usage: host_check <file.rua>");
         std::process::exit(2);
     };
 
@@ -56,8 +56,8 @@ fn main() {
         }
     }
     if errors > 0 {
-        eprintln!("\n检查失败：{errors} error(s)");
+        eprintln!("\ncheck failed: {errors} error(s)");
         std::process::exit(1);
     }
-    println!("检查通过：{} 个模块", graph.modules.len());
+    println!("check passed: {} module(s)", graph.modules.len());
 }

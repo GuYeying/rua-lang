@@ -24,12 +24,12 @@ fn unit_of(src: &str) -> Arc<rua::Unit> {
         .iter()
         .flat_map(|m| m.diagnostics.iter().map(|d| d.message.clone()))
         .collect();
-    assert!(errors.is_empty(), "分析阶段就错了：{errors:?}");
+    assert!(errors.is_empty(), "the analysis pass already failed: {errors:?}");
     let mut cc = Compiler::new(Box::new(loader));
     for h in rua::std::hosts() {
         cc = cc.with_host(h.name, h.params.len());
     }
-    cc.compile_graph(&graph).expect("编译失败")
+    cc.compile_graph(&graph).expect("compilation failed")
 }
 
 fn vm_for(unit: &Arc<rua::Unit>) -> Vm {
@@ -41,7 +41,7 @@ fn vm_for(unit: &Arc<rua::Unit>) -> Vm {
 
 /// 跑一个函数；入口是 `async fn` 时它会返回 `Future`，再 `await` 一次拆包。
 fn call(vm: &mut Vm, unit: &rua::Unit, name: &str, args: Vec<Value>) -> Result<Value, rua::RuaError> {
-    let idx = Vm::find(unit, name).unwrap_or_else(|| panic!("找不到 {name}"));
+    let idx = Vm::find(unit, name).unwrap_or_else(|| panic!("cannot find {name}"));
     let out = vm.run(unit, idx, args)?;
     match &out {
         Value::Future(_) => vm.await_value(&out),
@@ -52,7 +52,7 @@ fn call(vm: &mut Vm, unit: &rua::Unit, name: &str, args: Vec<Value>) -> Result<V
 fn int_of(v: &Value) -> i64 {
     match v {
         Value::Int(i) => *i,
-        other => panic!("期望 int，实际 {other:?}"),
+        other => panic!("expected int, got {other:?}"),
     }
 }
 
@@ -76,7 +76,7 @@ fn main() -> int {
 "#;
     let unit = unit_of(src);
     let mut vm = vm_for(&unit);
-    let out = call(&mut vm, &unit, "main::main", Vec::new()).expect("没 await 的 async fn 不该执行");
+    let out = call(&mut vm, &unit, "main::main", Vec::new()).expect("an unawaited async fn must not run");
     assert_eq!(int_of(&out), 42);
 }
 
@@ -96,7 +96,7 @@ async fn main() -> int {
 "#;
     let unit = unit_of(src);
     let mut vm = vm_for(&unit);
-    let out = call(&mut vm, &unit, "main::main", Vec::new()).expect("跑挂了");
+    let out = call(&mut vm, &unit, "main::main", Vec::new()).expect("the run failed");
     assert_eq!(int_of(&out), 3);
 }
 
@@ -122,7 +122,7 @@ async fn main() -> int {
 "#;
     let unit = unit_of(src);
     let mut vm = vm_for(&unit);
-    let out = call(&mut vm, &unit, "main::main", Vec::new()).expect("跑挂了");
+    let out = call(&mut vm, &unit, "main::main", Vec::new()).expect("the run failed");
     assert_eq!(int_of(&out), 21);
 }
 
@@ -146,7 +146,7 @@ async fn main() -> int {
 "#;
     let unit = unit_of(src);
     let mut vm = vm_for(&unit);
-    let out = call(&mut vm, &unit, "main::main", Vec::new()).expect("跑挂了");
+    let out = call(&mut vm, &unit, "main::main", Vec::new()).expect("the run failed");
     assert_eq!(int_of(&out), 14);
 }
 /// 5. **真挂起**：`await` 一个线程池任务，协程必须让出执行流再回来。
@@ -183,13 +183,13 @@ async fn main() -> int {
 "#;
     let unit = unit_of(src);
     let mut vm = vm_for(&unit);
-    let out = call(&mut vm, &unit, "main::main", Vec::new()).expect("跑挂了");
+    let out = call(&mut vm, &unit, "main::main", Vec::new()).expect("the run failed");
     // 0 + 1 + ... + 999
     assert_eq!(int_of(&out), 499500);
     // `slow` 挂一次、`main` 跟着挂一次：至少 2 次。
     assert!(
         vm.suspends >= 2,
-        "应当真的挂起过，实际 {} 次",
+        "should have suspended for real, got {} times",
         vm.suspends
     );
 }
@@ -221,10 +221,10 @@ async fn main() -> int {
 "#;
     let unit = unit_of(src);
     let mut vm = vm_for(&unit);
-    let out = call(&mut vm, &unit, "main::main", Vec::new()).expect("跑挂了");
+    let out = call(&mut vm, &unit, "main::main", Vec::new()).expect("the run failed");
     // (7+1)*100 + 14 = 814
     assert_eq!(int_of(&out), 814);
-    assert!(vm.suspends >= 2, "应当真的挂起过，实际 {} 次", vm.suspends);
+    assert!(vm.suspends >= 2, "should have suspended for real, got {} times", vm.suspends);
 }
 /// 7. 活跃槽分析在**真实编译产物**上不漏槽、也不是整帧照搬。
 ///
@@ -252,14 +252,14 @@ async fn step(n: int) -> int {
         .functions
         .iter()
         .find(|f| f.name.ends_with("step"))
-        .expect("找不到 step");
+        .expect("cannot find step");
     let pts = rua::bytecode::liveness::suspend_points(f);
-    assert_eq!(pts.len(), 1, "`step` 里只有一个 `await`");
+    assert_eq!(pts.len(), 1, "`step` has exactly one `await`");
     let live = &pts[0].live;
-    assert!(!live.is_empty(), "至少得有东西活着");
+    assert!(!live.is_empty(), "something must be alive");
     assert!(
         live.len() < f.frame_slots as usize,
-        "活跃槽 {} 不该等于整个窗口 {}",
+        "the live slots {} must not equal the whole window {}",
         live.len(),
         f.frame_slots
     );
@@ -268,7 +268,7 @@ async fn step(n: int) -> int {
         .functions
         .iter()
         .find(|f| f.name.ends_with("work"))
-        .expect("找不到 work");
+        .expect("cannot find work");
     assert!(rua::bytecode::liveness::suspend_points(w).is_empty());
 }
 /// 8. **无栈**：挂起时只存活跃槽，不是整条栈。
@@ -304,13 +304,13 @@ async fn main() -> int {
         .functions
         .iter()
         .find(|f| f.name.ends_with("step"))
-        .expect("找不到 step");
+        .expect("cannot find step");
     let mut vm = vm_for(&unit);
-    let out = call(&mut vm, &unit, "main::main", Vec::new()).expect("跑挂了");
+    let out = call(&mut vm, &unit, "main::main", Vec::new()).expect("the run failed");
     assert_eq!(int_of(&out), 814);
 
     let snaps = vm.coro_snapshots();
-    assert!(!snaps.is_empty(), "应当有协程留下挂起快照");
+    assert!(!snaps.is_empty(), "some coroutine should leave a suspend snapshot");
     let mut found = false;
     for (n_saved, state) in snaps {
         if n_saved < step.frame_slots as usize {
@@ -319,12 +319,12 @@ async fn main() -> int {
         // 状态号必须落在描述符范围内
         assert!(
             (state as usize) < rua::bytecode::liveness::suspend_points(step).len(),
-            "状态号 {state} 越界"
+            "state number {state} is out of bounds"
         );
     }
     assert!(
         found,
-        "没有任何协程的快照小于 frame_slots={} —— 又变回搬整条栈了",
+        "no coroutine snapshot is smaller than frame_slots={} — a whole stack is being copied again",
         step.frame_slots
     );
 }
@@ -356,20 +356,20 @@ fn main() {
         .functions
         .iter()
         .find(|f| f.name.ends_with("outer"))
-        .expect("找不到 outer");
-    assert_eq!(f.suspend.len(), 1, "一条 await 一个挂起点");
+        .expect("cannot find outer");
+    assert_eq!(f.suspend.len(), 1, "one await, one suspend point");
     let pt = &f.suspend[0];
     assert!(
         matches!(f.code[pt.ip as usize].op, Op::Await),
-        "挂起点 ip 应该正好指着 Await"
+        "the suspend point ip should point exactly at Await"
     );
     assert!(
         (pt.live.len() as u32) < f.frame_slots as u32,
-        "活跃集合 {} 不该顶满整窗 {}",
+        "the live set {} must not fill the whole window {}",
         pt.live.len(),
         f.frame_slots
     );
-    assert_eq!(pt.state, 0, "第一个挂起点状态号从 0 起");
+    assert_eq!(pt.state, 0, "the first suspend point starts at state 0");
 }
 
 // ─────────────────────────────────────────────── 调度器与定时器（ADR-067 §13）
@@ -416,9 +416,9 @@ async fn main() {
     let unit = unit_of(src);
     let mut vm = vm_for(&unit);
     let buf = capture(&mut vm);
-    call(&mut vm, &unit, "main::main", Vec::new()).expect("跑挂了");
+    call(&mut vm, &unit, "main::main", Vec::new()).expect("the run failed");
     let printed = buf.lock().unwrap().clone();
-    assert_eq!(printed, "A\nB\nA\nB\n", "两个协程该交替推进，实际：{printed:?}");
+    assert_eq!(printed, "A\nB\nA\nB\n", "the two coroutines should interleave, got: {printed:?}");
 }
 
 /// 10. `sleep` 睡的是**调度器**，不是线程。
@@ -460,16 +460,16 @@ async fn main() {
     let mut vm = vm_for(&unit);
     let buf = capture(&mut vm);
     let t0 = std::time::Instant::now();
-    call(&mut vm, &unit, "main::main", Vec::new()).expect("跑挂了");
+    call(&mut vm, &unit, "main::main", Vec::new()).expect("the run failed");
     let ms = t0.elapsed().as_millis();
     let printed = buf.lock().unwrap().clone();
     assert_eq!(
         printed, "quick\nslow\n",
-        "`quick` 该在 sleep 期间跑完，不该排在它后面：{printed:?}"
+        "`quick` should finish during the sleep instead of waiting behind it: {printed:?}"
     );
     assert!(
         ms < 200,
-        "总耗时 {ms}ms：`sleep(120)` 不该再把 `quick` 推到后面"
+        "took {ms}ms: `sleep(120)` must not push `quick` back"
     );
 }
 
@@ -490,10 +490,10 @@ async fn main() {
     let unit = unit_of(src);
     let mut vm = vm_for(&unit);
     let t0 = std::time::Instant::now();
-    call(&mut vm, &unit, "main::main", Vec::new()).expect("跑挂了");
+    call(&mut vm, &unit, "main::main", Vec::new()).expect("the run failed");
     let ms = t0.elapsed().as_millis();
-    assert!(ms >= 55, "睡了 {ms}ms，比要求的 60ms 短太多了");
-    assert!(ms < 500, "睡了 {ms}ms，超时太久（定时器醒不来？）");
+    assert!(ms >= 55, "slept {ms}ms, far less than the requested 60ms");
+    assert!(ms < 500, "slept {ms}ms, far too long (timer not waking up?)");
 }
 
 /// 12. **在协程里创建协程 = 提交任务**，不 `await` 也会跑。
@@ -521,11 +521,11 @@ async fn main() {
     let unit = unit_of(src);
     let mut vm = vm_for(&unit);
     let buf = capture(&mut vm);
-    call(&mut vm, &unit, "main::main", Vec::new()).expect("跑挂了");
+    call(&mut vm, &unit, "main::main", Vec::new()).expect("the run failed");
     let printed = buf.lock().unwrap().clone();
     assert_eq!(
         printed, "noise\nmain\n",
-        "创建即入队：`noise` 应当在 `main` 睡的时候跑完：{printed:?}"
+        "created means queued: `noise` should finish while `main` sleeps: {printed:?}"
     );
 }
 
@@ -561,38 +561,38 @@ fn plain(n: int) -> int {
 "#;
     let unit = unit_of(src);
     let bytes = rua::bytecode::image::encode(&unit);
-    let back = rua::bytecode::image::decode(&bytes).expect("解不回来");
+    let back = rua::bytecode::image::decode(&bytes).expect("cannot decode it back");
 
     let find = |u: &rua::Unit, name: &str| {
         u.functions
             .iter()
             .position(|f| f.name.ends_with(name))
-            .unwrap_or_else(|| panic!("找不到 {name}"))
+            .unwrap_or_else(|| panic!("cannot find {name}"))
     };
 
     let o = find(&back, "outer");
     let f = &back.functions[o];
-    assert!(f.is_async, "`outer` 过一趟镜像该还是 async");
-    assert_eq!(f.suspend.len(), 2, "`outer` 有两条 `await`");
+    assert!(f.is_async, "`outer` should still be async after a round trip through the image");
+    assert_eq!(f.suspend.len(), 2, "`outer` has two `await`s");
     assert!(
         f.suspend.iter().all(|p| back.functions[o]
             .code
             .get(p.ip as usize)
             .is_some_and(|i| matches!(i.op, Op::Await))),
-        "每个挂起点都该指着一条 `Await`"
+        "every suspend point should point at an `Await`"
     );
 
     let p = find(&back, "plain");
-    assert!(!back.functions[p].is_async, "同步函数不该被标成 async");
+    assert!(!back.functions[p].is_async, "a sync function must not be marked async");
     assert!(back.functions[p].suspend.is_empty());
 
     // 真的跑一遍：描述符对了但恢复路径错了的话，这里会挂。
     // 再解一份而不是复用 `back`：`attach_unit` 要 `Arc`，而上面那些断言
     // 借的是解码结果里的字段。
-    let run_unit = std::sync::Arc::new(rua::bytecode::image::decode(&bytes).expect("再解一次"));
+    let run_unit = std::sync::Arc::new(rua::bytecode::image::decode(&bytes).expect("decode once more"));
     let mut vm = Vm::new();
     rua::std::install(&mut vm);
     vm.attach_unit(std::sync::Arc::clone(&run_unit));
     let out = call(&mut vm, &run_unit, "main::main", Vec::new());
-    assert_eq!(int_of(&out.expect("跑挂了")), 45, "4*10 + (4+1)");
+    assert_eq!(int_of(&out.expect("the run failed")), 45, "4*10 + (4+1)");
 }

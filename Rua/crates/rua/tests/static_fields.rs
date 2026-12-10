@@ -19,7 +19,7 @@ fn unit_of(src: &str) -> std::sync::Arc<rua::Unit> {
     let program = rua::analyze_source(src);
     assert!(
         program.is_clean(),
-        "分析阶段不该有错：{:?}",
+        "the analysis pass should report nothing: {:?}",
         program
             .diagnostics
             .iter()
@@ -28,7 +28,7 @@ fn unit_of(src: &str) -> std::sync::Arc<rua::Unit> {
     );
     Compiler::new(Box::new(MemoryLoader::new(Vec::new())))
         .compile(&program)
-        .unwrap_or_else(|e| panic!("编译失败：{}", e.message))
+        .unwrap_or_else(|e| panic!("compilation failed: {}", e.message))
 }
 
 /// 该函数体里所有 `LoadField`，收成 `(类型下标, 字段下标)`。
@@ -37,7 +37,7 @@ fn loads(unit: &rua::Unit, func: &str) -> Vec<(u32, u8)> {
         .functions
         .iter()
         .find(|f| f.name == func)
-        .unwrap_or_else(|| panic!("没有函数 `{func}`"));
+        .unwrap_or_else(|| panic!("no function `{func}`"));
     f.code
         .iter()
         .filter(|i| i.op == Op::LoadField)
@@ -50,7 +50,7 @@ fn has_dyn(unit: &rua::Unit, func: &str) -> bool {
     unit.functions
         .iter()
         .find(|f| f.name == func)
-        .unwrap_or_else(|| panic!("没有函数 `{func}`"))
+        .unwrap_or_else(|| panic!("no function `{func}`"))
         .code
         .iter()
         .any(|i| i.op == Op::GetFieldDyn)
@@ -62,7 +62,7 @@ fn stores(unit: &rua::Unit, func: &str) -> Vec<(u32, u8)> {
         .functions
         .iter()
         .find(|f| f.name == func)
-        .unwrap_or_else(|| panic!("没有函数 `{func}`"));
+        .unwrap_or_else(|| panic!("no function `{func}`"));
     f.code
         .iter()
         .filter(|i| i.op == Op::StoreField)
@@ -75,7 +75,7 @@ fn has_dyn_store(unit: &rua::Unit, func: &str) -> bool {
     unit.functions
         .iter()
         .find(|f| f.name == func)
-        .unwrap_or_else(|| panic!("没有函数 `{func}`"))
+        .unwrap_or_else(|| panic!("no function `{func}`"))
         .code
         .iter()
         .any(|i| i.op == Op::SetFieldDyn)
@@ -86,7 +86,7 @@ fn type_name(unit: &rua::Unit, ti: u32) -> &'static str {
     let d = unit
         .types
         .get(ti as usize)
-        .unwrap_or_else(|| panic!("类型下标 {ti} 越界"));
+        .unwrap_or_else(|| panic!("type index {ti} is out of bounds"));
     unit.symbol(d.name)
 }
 
@@ -113,21 +113,21 @@ fn main() -> int {
 fn static_receiver_emits_load_field() {
     let unit = unit_of(P_SRC);
     let got = loads(&unit, "read_x");
-    assert_eq!(got.len(), 1, "`p.x` 应当且只应当发一条 LoadField：{got:?}");
+    assert_eq!(got.len(), 1, "`p.x` should emit exactly one LoadField: {got:?}");
     let (ti, c) = got[0];
-    assert_eq!(type_name(&unit, ti), "P", "类型下标应当指向 P");
-    assert_eq!(c, 0, "x 是第一个字段");
-    assert!(!has_dyn(&unit, "read_x"), "不应再有按名字查的 GetFieldDyn");
+    assert_eq!(type_name(&unit, ti), "P", "the type index should point at P");
+    assert_eq!(c, 0, "x is the first field");
+    assert!(!has_dyn(&unit, "read_x"), "GetFieldDyn (lookup by name) should be gone");
 }
 
 #[test]
 fn field_index_follows_declaration_order() {
     let unit = unit_of(P_SRC);
     let got = loads(&unit, "read_y");
-    assert_eq!(got.len(), 1, "`p.y` 应当发一条 LoadField：{got:?}");
+    assert_eq!(got.len(), 1, "`p.y` should emit one LoadField: {got:?}");
     let (ti, c) = got[0];
     assert_eq!(type_name(&unit, ti), "P");
-    assert_eq!(c, 1, "y 是第二个字段，下标必须按声明顺序");
+    assert_eq!(c, 1, "y is the second field; indices follow declaration order");
 }
 
 /// 两个结构体都有叫 `x` 的字段但位置不同。这条是第二层之前最重要的
@@ -163,8 +163,8 @@ fn main() -> int {
     let (tb, cb) = loads(&unit, "from_b")[0];
     assert_eq!(type_name(&unit, ta), "A");
     assert_eq!(type_name(&unit, tb), "B");
-    assert_eq!(ca, 0, "A.x 是第一个");
-    assert_eq!(cb, 1, "B.x 是第二个 —— 同名不同位，必须各自算对");
+    assert_eq!(ca, 0, "A.x is first");
+    assert_eq!(cb, 1, "B.x is second — same name, different slot, each must be right");
 }
 
 /// `p.x += 1` 的**读**那一半也走静态下标（写那一半仍是 `SetFieldDyn`）。
@@ -186,7 +186,7 @@ fn main() -> int {
 ",
     );
     let got = loads(&unit, "bump");
-    assert_eq!(got.len(), 1, "`p.x += 1` 的读应当发一条 LoadField：{got:?}");
+    assert_eq!(got.len(), 1, "the read in `p.x += 1` should emit one LoadField: {got:?}");
     assert_eq!(got[0].1, 0);
 }
 
@@ -211,11 +211,11 @@ fn main() -> int {
 ",
     );
     let got = stores(&unit, "set_x");
-    assert_eq!(got.len(), 1, "`p.x = 7` 应当发一条 StoreField：{got:?}");
+    assert_eq!(got.len(), 1, "`p.x = 7` should emit one StoreField: {got:?}");
     let (ti, c) = got[0];
     assert_eq!(type_name(&unit, ti), "P");
     assert_eq!(c, 0);
-    assert!(!has_dyn_store(&unit, "set_x"), "不应再有按名字写的 SetFieldDyn");
+    assert!(!has_dyn_store(&unit, "set_x"), "SetFieldDyn (store by name) should be gone");
 }
 
 /// `p.x += 1` 两半都是静态的：读一条 `LoadField`、写一条 `StoreField`。
@@ -237,9 +237,9 @@ fn main() -> int {
 }
 ",
     );
-    assert_eq!(stores(&unit, "bump").len(), 1, "写的那一半要发 StoreField");
-    assert_eq!(loads(&unit, "bump").len(), 1, "读的那一半要发 LoadField");
-    assert_eq!(stores(&unit, "bump")[0].1, 1, "y 是第二个字段");
+    assert_eq!(stores(&unit, "bump").len(), 1, "the write half emits StoreField");
+    assert_eq!(loads(&unit, "bump").len(), 1, "the read half emits LoadField");
+    assert_eq!(stores(&unit, "bump")[0].1, 1, "y is the second field");
     assert_eq!(loads(&unit, "bump")[0].1, 1);
     assert!(!has_dyn_store(&unit, "bump"));
 }
@@ -276,8 +276,8 @@ fn main() -> int {
     let (tb, cb) = stores(&unit, "put_b")[0];
     assert_eq!(type_name(&unit, ta), "A");
     assert_eq!(type_name(&unit, tb), "B");
-    assert_eq!(ca, 0, "A.x 是第一个");
-    assert_eq!(cb, 1, "B.x 是第二个 —— 写错这里会安静地改坏 pad");
+    assert_eq!(ca, 0, "A.x is first");
+    assert_eq!(cb, 1, "B.x is second — getting this wrong silently corrupts pad");
 }
 
 /// 写进去的值要真的落在字段上。
@@ -302,11 +302,11 @@ fn main() -> int {
 ",
     );
     let mut vm = rua::Vm::new();
-    match vm.call(&unit, "main").expect("运行时不报错") {
+    match vm.call(&unit, "main").expect("the run should not fail") {
         rua::Value::Int(v) => assert_eq!(v, 3 * 10 + 4),
-        other => panic!("期望 int，实际 {other:?}"),
+        other => panic!("expected int, got {other:?}"),
     }
-    assert_eq!(stores(&unit, "set").len(), 2, "两次写各一条 StoreField");
+    assert_eq!(stores(&unit, "set").len(), 2, "one StoreField per write");
 }
 
 /// 值是对的 —— 语义层面的门槛。发射断言立住了但值错了，等于换了个更快的错。
@@ -329,9 +329,9 @@ fn main() -> int {
 ",
     );
     let mut vm = rua::Vm::new();
-    match vm.call(&unit, "main").expect("运行时不报错") {
+    match vm.call(&unit, "main").expect("the run should not fail") {
         rua::Value::Int(v) => assert_eq!(v, 5 * 3 + 7 * 4),
-        other => panic!("期望 int，实际 {other:?}"),
+        other => panic!("expected int, got {other:?}"),
     }
-    assert_eq!(loads(&unit, "dot").len(), 2, "两个字段读各一条");
+    assert_eq!(loads(&unit, "dot").len(), 2, "one LoadField per field read");
 }

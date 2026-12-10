@@ -337,9 +337,9 @@ mod tests {
         for b in 0u16..=255 {
             if let Some(op) = crate::op::from_u8(b as u8) {
                 seen += 1;
-                assert_eq!(op as u8, b as u8, "编号必须回到原处");
+                assert_eq!(op as u8, b as u8, "the number must round-trip");
             }
         }
-        assert_eq!(seen, 67, "操作码总数变了就要一起改这个数");
+        assert_eq!(seen, 67, "update this count whenever the opcode set changes");
     }
 }

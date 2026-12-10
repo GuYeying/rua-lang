@@ -11,9 +11,9 @@ use std::process::{Command, Stdio};
 /// 一个临时目录里的脚本，用完不删（临时目录本来就是一次性的）。
 fn script(tag: &str, src: &str) -> PathBuf {
     let dir = std::env::temp_dir().join(format!("rua_cli_{tag}_{}", std::process::id()));
-    std::fs::create_dir_all(&dir).expect("建临时目录");
+    std::fs::create_dir_all(&dir).expect("create a temp directory");
     let path = dir.join("main.rua");
-    std::fs::write(&path, src).expect("写脚本");
+    std::fs::write(&path, src).expect("write the script");
     path
 }
 
@@ -22,11 +22,11 @@ fn rua(args: &[&str]) -> std::process::Output {
         .args(args)
         .stdin(Stdio::null())
         .output()
-        .expect("启动 rua")
+        .expect("start rua")
 }
 
 fn code(out: &std::process::Output) -> i32 {
-    out.status.code().expect("进程要被信号杀掉才算异常")
+    out.status.code().expect("the process must die by a signal to count as abnormal")
 }
 
 #[test]
@@ -52,9 +52,9 @@ fn main() -> int {
     let stdout = String::from_utf8_lossy(&out.stdout);
     assert!(
         stdout.contains("alpha|beta gamma"),
-        "`--` 之后要原样进脚本（含带空格的参数）：{stdout:?}"
+        "arguments after `--` must reach the script verbatim (spaces included): {stdout:?}"
     );
-    assert_eq!(code(&out), 5, "`fn main() -> int` 的返回值就是退出码");
+    assert_eq!(code(&out), 5, "the value returned by `fn main() -> int` is the exit code");
 }
 
 #[test]
@@ -86,15 +86,15 @@ use std::process;
 
 fn main() -> int {
     process::exit(7);
-    print("之后不该出现");
+    print("must not appear");
     return 0;
 }"#,
     );
     let out = rua(&["run", path.to_str().unwrap()]);
     assert_eq!(code(&out), 7);
     assert!(
-        !String::from_utf8_lossy(&out.stdout).contains("之后不该出现"),
-        "`exit` 之后的语句不该执行"
+        !String::from_utf8_lossy(&out.stdout).contains("must not appear"),
+        "statements after `exit` must not run"
     );
 }
 
@@ -119,19 +119,19 @@ fn main() -> int {
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .spawn()
-        .expect("启动 rua");
+        .expect("start rua");
     child
         .stdin
         .as_mut()
-        .expect("拿到 stdin")
+        .expect("obtain stdin")
         .write_all(b"one\ntwo\nthree\n")
-        .expect("喂输入");
-    let out = child.wait_with_output().expect("等 rua");
+        .expect("feed input");
+    let out = child.wait_with_output().expect("wait for rua");
     let stdout = String::from_utf8_lossy(&out.stdout).replace("\r\n", "\n");
-    assert!(stdout.contains("L:one"), "第一行要给出去：{stdout:?}");
+    assert!(stdout.contains("L:one"), "the first line must get through: {stdout:?}");
     assert!(
         stdout.contains("R:two\nthree\n"),
-        "剩下的要一次读到底，行尾的 `\\n` 要留着：{stdout:?}"
+        "the rest must be read to the end with the trailing `\\n` kept: {stdout:?}"
     );
     assert_eq!(code(&out), 0);
 }
@@ -153,7 +153,7 @@ fn main() -> int {
     );
     let out = rua(&["run", path.to_str().unwrap(), "--", "--time"]);
     let stdout = String::from_utf8_lossy(&out.stdout);
-    assert!(stdout.contains("--time"), "`--` 之后要归脚本：{stdout:?}");
+    assert!(stdout.contains("--time"), "anything after `--` belongs to the script: {stdout:?}");
 }
 
 #[test]
@@ -180,14 +180,14 @@ fn main() -> int {
     );
     let out = rua(&["run", path.to_str().unwrap()]);
     let printed = String::from_utf8_lossy(&out.stdout).trim().to_string();
-    assert_eq!(code(&out), 0, "不该走 None 分支：{printed:?}");
+    assert_eq!(code(&out), 0, "must not take the None branch: {printed:?}");
     assert!(
         std::path::Path::new(&printed).is_absolute(),
-        "要给绝对路径：{printed:?}"
+        "must be an absolute path: {printed:?}"
     );
     assert!(
         printed.replace('\\', "/").ends_with("main.rua"),
-        "要指到脚本本身：{printed:?}"
+        "must point at the script itself: {printed:?}"
     );
 }
 
@@ -204,7 +204,7 @@ fn main() -> int {
     let out = rua(&["check", path.to_str().unwrap(), "typo"]);
     assert_eq!(code(&out), 2);
     let stderr = String::from_utf8_lossy(&out.stderr);
-    assert!(stderr.contains("多余的参数"), "{stderr:?}");
+    assert!(stderr.contains("unexpected argument"), "{stderr:?}");
 }
 
 #[test]
@@ -236,6 +236,6 @@ fn main(n: int) -> int {
         "2",
     ]);
     let stderr = String::from_utf8_lossy(&out.stderr);
-    assert_eq!(code(&out), 0, "bench 该跑通，stderr: {stderr}");
-    assert!(!stderr.contains("没有注册"), "预热轮没装标准库：{stderr}");
+    assert_eq!(code(&out), 0, "bench should pass, stderr: {stderr}");
+    assert!(!stderr.contains("not registered"), "the warm-up round did not install the standard library: {stderr}");
 }

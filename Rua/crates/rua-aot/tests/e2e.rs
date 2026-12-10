@@ -73,7 +73,7 @@ fn main() {
 "#;
 
 fn unit_of(src: &str) -> std::sync::Arc<rua::Unit> {
-    try_unit_of(src).unwrap_or_else(|e| panic!("编译失败：{e}"))
+    try_unit_of(src).unwrap_or_else(|e| panic!("compilation failed: {e}"))
 }
 
 /// 同 [`unit_of`]，但把失败当返回值 —— 差分测试要能跳过编不过的样例。
@@ -89,7 +89,7 @@ fn try_unit_of(src: &str) -> Result<std::sync::Arc<rua::Unit>, String> {
         .flat_map(|m| m.diagnostics.iter().map(|d| d.message.clone()))
         .collect();
     if !errors.is_empty() {
-        return Err(format!("分析阶段就错了：{errors:?}"));
+        return Err(format!("the analysis pass already failed: {errors:?}"));
     }
     let mut cc = Compiler::new(Box::new(loader));
     for h in rua::std::hosts() {
@@ -117,7 +117,7 @@ fn run_interp(unit: &std::sync::Arc<rua::Unit>) -> (String, Option<String>) {
 
 fn temp_dir(tag: &str) -> std::path::PathBuf {
     let d = std::env::temp_dir().join(format!("rua-aot-{tag}-{}", std::process::id()));
-    std::fs::create_dir_all(&d).expect("建不了临时目录");
+    std::fs::create_dir_all(&d).expect("cannot create the temp directory");
     d
 }
 
@@ -126,62 +126,62 @@ fn build_exe(tag: &str, unit: &rua::Unit) -> (std::path::PathBuf, std::path::Pat
     let dir = temp_dir(tag);
     let out = dir.join(format!("app{}", std::env::consts::EXE_SUFFIX));
     let rep = rua_aot::build_image(&bytes, &out, &rua_aot::Options::default())
-        .unwrap_or_else(|e| panic!("AOT 构建失败：{e}"));
+        .unwrap_or_else(|e| panic!("AOT build failed: {e}"));
     assert!(
         rep.n > 0,
-        "一个函数都没进机器码，这条测试就退化成\"runner + 解释器\"了：{:?}",
+        "no function reached machine code, so this is interpreter against interpreter: {:?}",
         rep.skipped
     );
     (dir, out, rep.n)
 }
 
 #[test]
-#[ignore = "要调 cargo 链接一次运行时（十几秒）"]
+#[ignore = "invokes cargo to link the runtime once (about ten seconds)"]
 fn aot_exe_matches_the_interpreter() {
     let unit = unit_of(SRC);
     let (want, err) = run_interp(&unit);
-    assert!(err.is_none(), "解释器这边就不该错：{err:?}");
-    assert_eq!(want.lines().count(), 7, "程序应该打印七行：{want:?}");
+    assert!(err.is_none(), "the interpreter side should not fail: {err:?}");
+    assert_eq!(want.lines().count(), 7, "the program should print seven lines: {want:?}");
 
     let (dir, exe, n) = build_exe("same", &unit);
     let out = Command::new(&exe)
         .env("RUA_AOT_TRACE", "1")
         .output()
-        .expect("跑不了 AOT 产物");
+        .expect("cannot run the AOT artifact");
     let stdout = String::from_utf8_lossy(&out.stdout).replace("\r\n", "\n");
     let stderr = String::from_utf8_lossy(&out.stderr);
 
     assert!(
         out.status.success(),
-        "产物退出码 {:?}：{stderr}",
+        "artifact exit code {:?}: {stderr}",
         out.status.code()
     );
-    assert_eq!(stdout.trim_end(), want.trim_end(), "输出该逐字一致");
+    assert_eq!(stdout.trim_end(), want.trim_end(), "the output should match exactly");
     // 关键的一层：机器码真的装上了，不是悄悄退回解释器。
     assert!(
-        stderr.contains(&format!("装了 {n} 个 native 函数")),
-        "机器码没装上：{stderr}"
+        stderr.contains(&format!("installed {n} native functions")),
+        "machine code was not installed: {stderr}"
     );
 
     let _ = std::fs::remove_dir_all(dir);
 }
 
 #[test]
-#[ignore = "要调 cargo 链接一次运行时（十几秒）"]
+#[ignore = "invokes cargo to link the runtime once (about ten seconds)"]
 fn aot_exe_reports_the_same_runtime_error() {
     let unit = unit_of(DIV_ZERO);
     let (_, err) = run_interp(&unit);
-    let want = err.expect("解释器这边应该除零");
+    let want = err.expect("the interpreter side should divide by zero");
 
     let (dir, exe, _) = build_exe("err", &unit);
-    let out = Command::new(&exe).output().expect("跑不了 AOT 产物");
+    let out = Command::new(&exe).output().expect("cannot run the AOT artifact");
     let stderr = String::from_utf8_lossy(&out.stderr).replace("\r\n", "\n");
     // `print(bad(3))` 在打印之前就抛了，所以 stdout 应该空的。
-    assert!(out.stdout.is_empty(), "不该有输出");
-    assert_eq!(out.status.code(), Some(1), "抛错应该退出码 1");
+    assert!(out.stdout.is_empty(), "there should be no output");
+    assert_eq!(out.status.code(), Some(1), "a thrown error should exit with 1");
     assert!(
-        stderr.contains(&format!("运行时错误：{want}")),
-        "错误文案该一致\n想要：{want}\n实际：{stderr}"
+        stderr.contains(&format!("runtime error: {want}")),
+        "the messages should match\nexpected: {want}\nactual: {stderr}"
     );
 
     let _ = std::fs::remove_dir_all(dir);
@@ -194,18 +194,18 @@ fn aot_exe_reports_the_same_runtime_error() {
 /// 前提是"槽里一定是那个类型"这条契约成立。契约一旦被某个新的写槽路径破坏，
 /// AOT 会静默算错而不是抛错 —— 定点测试抓不到，只有全语料对跑才抓得到。
 #[test]
-#[ignore = "要调 cargo 链接一次运行时（每个样例十几秒）"]
+#[ignore = "invokes cargo to link the runtime once per sample (about ten seconds)"]
 fn aot_exe_matches_the_interpreter_on_examples() {
     let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../examples");
     let mut files: Vec<std::path::PathBuf> = std::fs::read_dir(&dir)
-        .expect("找不到 examples/")
+        .expect("cannot find examples/")
         .filter_map(|e| {
             let p = e.ok()?.path();
             (p.extension()? == "rua").then_some(p)
         })
         .collect();
     files.sort();
-    assert!(!files.is_empty(), "examples/ 里没有 .rua");
+    assert!(!files.is_empty(), "no .rua files in examples/");
 
     let mut compared = 0usize;
     let mut natives = 0usize;
@@ -213,7 +213,7 @@ fn aot_exe_matches_the_interpreter_on_examples() {
 
     for path in files {
         let name = path.file_stem().unwrap().to_string_lossy().to_string();
-        let src = std::fs::read_to_string(&path).expect("读不了样例");
+        let src = std::fs::read_to_string(&path).expect("cannot read the sample");
         let unit = match try_unit_of(&src) {
             Ok(u) => u,
             Err(e) => {
@@ -226,30 +226,30 @@ fn aot_exe_matches_the_interpreter_on_examples() {
         let out = Command::new(&exe)
             .env("RUA_AOT_TRACE", "1")
             .output()
-            .expect("跑不了 AOT 产物");
+            .expect("cannot run the AOT artifact");
         let got = String::from_utf8_lossy(&out.stdout).replace("\r\n", "\n");
         let errtxt = String::from_utf8_lossy(&out.stderr).replace("\r\n", "\n");
 
         assert_eq!(
             got.trim_end(),
             want.trim_end(),
-            "[{name}] 输出与解释器不一致\nAOT：{got:?}\n解释器：{want:?}\n产物 stderr：{errtxt}"
+            "[{name}] output differs from the interpreter\nAOT: {got:?}\ninterpreter: {want:?}\nartifact stderr: {errtxt}"
         );
         match &want_err {
             None => assert!(
                 out.status.success(),
-                "[{name}] 解释器没报错，产物却退出 {:?}\n{errtxt}",
+                "[{name}] the interpreter reported nothing, but the artifact exited {:?}\n{errtxt}",
                 out.status.code()
             ),
             Some(w) => {
                 assert_eq!(
                     out.status.code(),
                     Some(1),
-                    "[{name}] 解释器抛错，产物退出码应为 1\n{errtxt}"
+                    "[{name}] the interpreter threw, so the artifact should exit 1\n{errtxt}"
                 );
                 assert!(
-                    errtxt.contains(&format!("运行时错误：{w}")),
-                    "[{name}] 错误文案不一致\n想要：{w}\n实际：{errtxt}"
+                    errtxt.contains(&format!("runtime error: {w}")),
+                    "[{name}] the messages differ\nexpected: {w}\nactual: {errtxt}"
                 );
             }
         }
@@ -258,12 +258,12 @@ fn aot_exe_matches_the_interpreter_on_examples() {
         let _ = std::fs::remove_dir_all(tmp);
     }
 
-    eprintln!("差分对齐 {compared} 个样例，机器码函数合计 {natives} 个");
+    eprintln!("differential run: {compared} samples matched, {natives} functions in machine code");
     if !skipped.is_empty() {
-        eprintln!("跳过 {} 个：{skipped:?}", skipped.len());
+        eprintln!("skipped {}: {skipped:?}", skipped.len());
     }
-    assert!(compared >= 10, "对上的样例太少：{compared}");
-    assert!(natives > 0, "一个函数都没编进机器码");
+    assert!(compared >= 10, "too few samples matched: {compared}");
+    assert!(natives > 0, "no function reached machine code");
 }
 
 /// 含 `async` 的程序在 AOT 产物里**必须跑对**。
@@ -279,7 +279,7 @@ fn aot_exe_matches_the_interpreter_on_examples() {
 /// 第二条最容易坏：壳里少一句 `attach_unit`，异步入口就会报"推协程前要先把
 /// unit 装进来"，而纯同步的样例完全测不出来。
 #[test]
-#[ignore = "要调 cargo 链接一次运行时（十几秒）"]
+#[ignore = "invokes cargo to link the runtime once (about ten seconds)"]
 fn aot_exe_runs_async_the_same_way() {
     const ASYNC_SRC: &str = r#"
 use std::time;
@@ -317,25 +317,25 @@ async fn main() {
 "#;
     let unit = unit_of(ASYNC_SRC);
     let (want, err) = run_interp(&unit);
-    assert!(err.is_none(), "解释器这边就不该错：{err:?}");
-    assert_eq!(want.lines().count(), 3, "应该打印三行：{want:?}");
+    assert!(err.is_none(), "the interpreter side should not fail: {err:?}");
+    assert_eq!(want.lines().count(), 3, "the program should print three lines: {want:?}");
 
     let (dir, exe, n) = build_exe("async", &unit);
     let out = Command::new(&exe)
         .env("RUA_AOT_TRACE", "1")
         .output()
-        .expect("跑不了 AOT 产物");
+        .expect("cannot run the AOT artifact");
     let stdout = String::from_utf8_lossy(&out.stdout).replace("\r\n", "\n");
     let stderr = String::from_utf8_lossy(&out.stderr);
     assert!(
         out.status.success(),
-        "产物退出码 {:?}：{stderr}",
+        "artifact exit code {:?}: {stderr}",
         out.status.code()
     );
-    assert_eq!(stdout.trim_end(), want.trim_end(), "异步路径输出该逐字一致");
+    assert_eq!(stdout.trim_end(), want.trim_end(), "the async path output should match exactly");
     assert!(
-        stderr.contains(&format!("装了 {n} 个 native 函数")),
-        "机器码没装上：{stderr}"
+        stderr.contains(&format!("installed {n} native functions")),
+        "machine code was not installed: {stderr}"
     );
 
     let _ = std::fs::remove_dir_all(dir);

@@ -80,7 +80,7 @@ mod tests {
                 assert_eq!(pairs[0].0, Wire::Str("b".into()));
                 assert_eq!(pairs[1].0, Wire::Str("a".into()));
             }
-            _ => panic!("形状不对"),
+            _ => panic!("unexpected shape"),
         }
     }
 }

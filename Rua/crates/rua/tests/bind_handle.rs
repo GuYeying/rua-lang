@@ -85,7 +85,7 @@ fn run(src: &str) -> (String, Rc<RefCell<Counter>>) {
         .iter()
         .flat_map(|m| m.diagnostics.iter().map(|d| d.message.clone()))
         .collect();
-    assert!(diags.is_empty(), "分析期不该报错：{}", diags.join("；"));
+    assert!(diags.is_empty(), "the analysis pass should report nothing: {}", diags.join("; "));
 
     let mut cc = Compiler::new(Box::new(loader));
     for h in rua::std::hosts() {
@@ -96,7 +96,7 @@ fn run(src: &str) -> (String, Rc<RefCell<Counter>>) {
         .with_type_methods(__RUA_METHODS_COUNTER).with_type_methods(__RUA_METHODS_COUNTER_SINK)
         .with_externals(&ext)
         .compile_graph(&graph)
-        .unwrap_or_else(|e| panic!("编译失败：{}", e.message));
+        .unwrap_or_else(|e| panic!("compilation failed: {}", e.message));
 
     let mut vm = Vm::new();
     rua::std::install(&mut vm);
@@ -108,7 +108,7 @@ fn run(src: &str) -> (String, Rc<RefCell<Counter>>) {
     });
     vm.attach_unit(Arc::clone(&unit));
 
-    let v = vm.call(&unit, "main::main").expect("运行时不该报错");
+    let v = vm.call(&unit, "main::main").expect("the run should not fail");
     (vm.display_value(&v), shared)
 }
 
@@ -168,10 +168,10 @@ fn main() -> int {
         .iter()
         .flat_map(|m| m.diagnostics.iter().map(|d| d.message.clone()))
         .collect();
-    let all = diags.join("；");
+    let all = diags.join("; ");
     assert!(
-        all.contains("Counter") || all.contains("句柄") || all.contains("构造"),
-        "该报错说清楚造不出来，实际：{all}（handle 已登记={}，diag 条数={}）",
+        all.contains("Counter") || all.contains("host handle") || all.contains("cannot be built"),
+        "should report that it cannot be built, got: {all} (handle registered={}, diags={})",
         ext.is_handle("Counter"),
         diags.len()
     );
@@ -226,7 +226,7 @@ fn main() -> int {
         .iter()
         .flat_map(|m| m.diagnostics.iter().map(|d| d.message.clone()))
         .collect();
-    assert!(diags.is_empty(), "分析期不该报错：{}", diags.join("；"));
+    assert!(diags.is_empty(), "the analysis pass should report nothing: {}", diags.join("; "));
 
     let mut cc = Compiler::new(Box::new(loader));
     for h in rua::std::hosts() {
@@ -237,7 +237,7 @@ fn main() -> int {
         .with_type_methods(__RUA_METHODS_COUNTER).with_type_methods(__RUA_METHODS_COUNTER_SINK)
         .with_externals(&ext)
         .compile_graph(&graph)
-        .unwrap_or_else(|e| panic!("编译失败：{}", e.message));
+        .unwrap_or_else(|e| panic!("compilation failed: {}", e.message));
 
     let mut vm = Vm::new();
     rua::std::install(&mut vm);
@@ -258,8 +258,8 @@ fn main() -> int {
 
     let err = vm.call(&unit, "main::main").unwrap_err();
     assert!(
-        err.message.contains("正在被使用"),
-        "该说清楚是被借走了，实际：{}",
+        err.message.contains("is already in use"),
+        "should say the value is borrowed away, got: {}",
         err.message
     );
 }
@@ -316,7 +316,7 @@ fn main() -> int {
         .iter()
         .flat_map(|m| m.diagnostics.iter().map(|d| d.message.clone()))
         .collect();
-    assert!(diags.is_empty(), "分析期不该报错：{}", diags.join("；"));
+    assert!(diags.is_empty(), "the analysis pass should report nothing: {}", diags.join("; "));
 
     let mut cc = Compiler::new(Box::new(loader));
     for h in rua::std::hosts() {
@@ -327,7 +327,7 @@ fn main() -> int {
         .with_type_methods(__RUA_METHODS_GAUGE)
         .with_externals(&ext)
         .compile_graph(&graph)
-        .unwrap_or_else(|e| panic!("编译失败：{}", e.message));
+        .unwrap_or_else(|e| panic!("compilation failed: {}", e.message));
 
     let mut vm = Vm::new();
     rua::std::install(&mut vm);
@@ -338,7 +338,7 @@ fn main() -> int {
     });
     vm.attach_unit(Arc::clone(&unit));
 
-    let v = vm.call(&unit, "main::main").expect("运行时不该报错");
+    let v = vm.call(&unit, "main::main").expect("the run should not fail");
     assert_eq!(vm.display_value(&v), "10");
     // 值那一半是快照（改不到宿主），句柄那一半改的就是这一个。
     assert_eq!(shared.borrow().v, 3);
@@ -446,7 +446,7 @@ fn run_opt(src: &str) -> String {
         .iter()
         .flat_map(|m| m.diagnostics.iter().map(|d| d.message.clone()))
         .collect();
-    assert!(diags.is_empty(), "分析期不该报错：{}", diags.join("；"));
+    assert!(diags.is_empty(), "the analysis pass should report nothing: {}", diags.join("; "));
 
     let mut cc = Compiler::new(Box::new(loader));
     for h in rua::std::hosts() {
@@ -464,7 +464,7 @@ fn run_opt(src: &str) -> String {
         .with_type_methods(__RUA_METHODS_COUNTER_SINK)
         .with_externals(&ext)
         .compile_graph(&graph)
-        .unwrap_or_else(|e| panic!("编译失败：{}", e.message));
+        .unwrap_or_else(|e| panic!("compilation failed: {}", e.message));
 
     let mut vm = Vm::new();
     rua::std::install(&mut vm);
@@ -474,7 +474,7 @@ fn run_opt(src: &str) -> String {
     __rua_install_three_counters(&mut vm);
     __rua_install_echo_session(&mut vm);
     vm.attach_unit(Arc::clone(&unit));
-    let v = vm.call(&unit, "main::main").expect("运行时不该报错");
+    let v = vm.call(&unit, "main::main").expect("the run should not fail");
     vm.display_value(&v)
 }
 
@@ -580,12 +580,12 @@ fn a_handle_from_another_vm_is_refused() {
     assert_eq!(got, 999);
 
     let err = match <Counter as RuaHandle>::from_handle(&vm2, &mine) {
-        Ok(_) => panic!("跨 VM 的句柄不该取得到"),
+        Ok(_) => panic!("a handle from another VM must not be reachable"),
         Err(e) => e,
     };
     assert!(
-        err.message.contains("另一个 VM"),
-        "该说清楚是跨 VM，实际：{}",
+        err.message.contains("another VM"),
+        "should say it is cross-VM, got: {}",
         err.message
     );
 }

@@ -221,7 +221,7 @@ fn try_unit_of(src: &str) -> Result<std::sync::Arc<rua::Unit>, String> {
         .flat_map(|m| m.diagnostics.iter().map(|d| d.message.clone()))
         .collect();
     if !errors.is_empty() {
-        return Err(format!("分析阶段就错了：{errors:?}"));
+        return Err(format!("the analysis pass already failed: {errors:?}"));
     }
     let mut cc = Compiler::new(Box::new(loader));
     for h in rua::std::hosts() {
@@ -245,57 +245,57 @@ fn run_interp(unit: &rua::Unit) -> (String, Option<String>) {
 
 fn temp_dir(tag: &str) -> std::path::PathBuf {
     let d = std::env::temp_dir().join(format!("rua-hz-{tag}-{}", std::process::id()));
-    std::fs::create_dir_all(&d).expect("建不了临时目录");
+    std::fs::create_dir_all(&d).expect("cannot create the temp directory");
     d
 }
 
 #[test]
-#[ignore = "每个案例要调一次链接（十几秒）"]
+#[ignore = "each case links once (about ten seconds)"]
 fn aot_matches_the_interpreter_on_semantic_hazards() {
     let mut compared = 0usize;
     for (name, src) in HAZARDS {
-        let unit = try_unit_of(src).unwrap_or_else(|e| panic!("[{name}] 编译失败：{e}"));
+        let unit = try_unit_of(src).unwrap_or_else(|e| panic!("[{name}] compilation failed: {e}"));
         let (want, want_err) = run_interp(&unit);
 
         let bytes = rua::bytecode::image::encode(&unit);
         let dir = temp_dir(name);
         let exe = dir.join(format!("app{}", std::env::consts::EXE_SUFFIX));
         let rep = rua_aot::build_image(&bytes, &exe, &rua_aot::Options::default())
-            .unwrap_or_else(|e| panic!("[{name}] AOT 构建失败：{e}"));
+            .unwrap_or_else(|e| panic!("[{name}] AOT build failed: {e}"));
         // 这一条是这张表的命门：`probe` 没进机器码，测的就只是解释器。
         assert!(
             rep.n >= 1,
-            "[{name}] 一个函数都没进机器码，这条案例退化成解释器自测了：{:?}",
+            "[{name}] no function reached machine code, so this case only tests the interpreter: {:?}",
             rep.skipped
         );
 
         let out = Command::new(&exe)
             .env("RUA_AOT_TRACE", "1")
             .output()
-            .expect("跑不了 AOT 产物");
+            .expect("cannot run the AOT artifact");
         let got = String::from_utf8_lossy(&out.stdout).replace("\r\n", "\n");
         let errtxt = String::from_utf8_lossy(&out.stderr).replace("\r\n", "\n");
 
         assert_eq!(
             got.trim_end(),
             want.trim_end(),
-            "[{name}] 输出不一致\nAOT：{got:?}\n解释器：{want:?}\n解释器错误：{want_err:?}\n产物 stderr：{errtxt}"
+            "[{name}] output differs\nAOT: {got:?}\ninterpreter: {want:?}\ninterpreter error: {want_err:?}\nartifact stderr: {errtxt}"
         );
         match &want_err {
             None => assert!(
                 out.status.success(),
-                "[{name}] 解释器没报错，产物却退出 {:?}\n{errtxt}",
+                "[{name}] the interpreter reported nothing, but the artifact exited {:?}\n{errtxt}",
                 out.status.code()
             ),
             Some(w) => {
                 assert_eq!(
                     out.status.code(),
                     Some(1),
-                    "[{name}] 解释器抛错，产物退出码应为 1\n{errtxt}"
+                    "[{name}] the interpreter threw, so the artifact should exit 1\n{errtxt}"
                 );
                 assert!(
-                    errtxt.contains(&format!("运行时错误：{w}")),
-                    "[{name}] 错误文案不一致\n想要：{w}\n实际：{errtxt}"
+                    errtxt.contains(&format!("runtime error: {w}")),
+                    "[{name}] the messages differ\nexpected: {w}\nactual: {errtxt}"
                 );
             }
         }
@@ -303,5 +303,5 @@ fn aot_matches_the_interpreter_on_semantic_hazards() {
         compared += 1;
         let _ = std::fs::remove_dir_all(dir);
     }
-    eprintln!("语义危险点对拍 {compared} 条全一致");
+    eprintln!("all {compared} hazard cases agree");
 }

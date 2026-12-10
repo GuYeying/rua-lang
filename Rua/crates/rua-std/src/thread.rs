@@ -210,21 +210,21 @@ pub(crate) fn install(vm: &mut Vm, pool: Arc<Pool>) {
 fn spawn_impl(vm: &mut Vm, pool: &Arc<Pool>, args: &[Value]) -> Result<Value, RuaError> {
     if IN_WORKER.with(|c| c.get()) {
         return Err(err(
-            "任务里不能再 spawn：池容量固定，任务之间互相等待就是死锁",
+            "a task cannot spawn: the pool has a fixed size, so tasks waiting on each other would deadlock",
         ));
     }
     let func = match args.first() {
         Some(Value::Func(f)) => f.0 as usize,
         Some(other) => return Err(mismatch("spawn", "function", other)),
-        None => return Err(err("`spawn` 需要两个参数：函数、实参数组")),
+        None => return Err(err("`spawn` needs two arguments: the function and an array of arguments")),
     };
     // worker 要持有真的 `Arc<Unit>`：借来的 `&Unit` 在 `run` 返回时就没了。
     let unit = vm.unit_arc().ok_or_else(|| {
-        err("`spawn` 需要宿主交底产物：先 `Vm::attach_unit(Arc<Unit>)` 再 `run`")
+        err("`spawn` needs the artifact from the host: call `Vm::attach_unit(Arc<Unit>)` before `run`")
     })?;
     let arg_array = args
         .get(1)
-        .ok_or_else(|| err("`spawn` 需要两个参数：函数、实参数组"))?;
+        .ok_or_else(|| err("`spawn` needs two arguments: the function and an array of arguments"))?;
 
     // 实参在这里就过一遍 Wire：带 object / function 的实参**提交时**报错，
     // 而不是等 worker 崩在一半。
@@ -244,7 +244,7 @@ fn spawn_impl(vm: &mut Vm, pool: &Arc<Pool>, args: &[Value]) -> Result<Value, Ru
 }
 
 fn join_impl(vm: &mut Vm, pool: &Arc<Pool>, args: &[Value]) -> Result<Value, RuaError> {
-    let h = args.first().ok_or_else(|| err("`join` 需要一个任务句柄"))?;
+    let h = args.first().ok_or_else(|| err("`join` needs a task handle"))?;
 
     // 已经结束的（含失败）直接给；join 幂等。
     if !matches!(vm.job_state(h)?, JobState::Pending) {
@@ -253,14 +253,14 @@ fn join_impl(vm: &mut Vm, pool: &Arc<Pool>, args: &[Value]) -> Result<Value, Rua
 
     let ticket = vm
         .job_ticket(h)?
-        .ok_or_else(|| err("这个句柄不是线程池任务（是异步 future？那是下一步的事）"))?;
+        .ok_or_else(|| err("this handle is not a thread-pool task (an async future? that comes later)"))?;
     let rx = pool
         .take(ticket)
-        .ok_or_else(|| err("这个任务的结果已经被取走了"))?;
+        .ok_or_else(|| err("this task result was already taken"))?;
 
     let (res, out) = rx
         .recv()
-        .map_err(|_| err("worker 线程异常退出：结果没有送回来"))?;
+        .map_err(|_| err("the worker thread died: the result never came back"))?;
     // 输出按 worker 攒下的顺序补打，主线程这边看见的是一整段，不是交错的行。
     if !out.is_empty() {
         for line in out.lines() {
@@ -286,7 +286,7 @@ fn err(msg: &str) -> RuaError {
 fn mismatch(name: &str, want: &str, v: &Value) -> RuaError {
     RuaError::new(
         ErrorKind::TypeMismatch,
-        format!("`{name}` 需要 {want}，拿到 {:?}", v.kind()),
+        format!("`{name}` takes {want}, found {:?}", v.kind()),
         Span::default(),
     )
 }

@@ -208,7 +208,7 @@ impl Ty {
             Ty::Func(Some(s)) => Self::fn_shape("function", s),
             Ty::Type => "type".into(),
             Ty::Named(n) => last_seg(n).to_string(),
-            Ty::Dynamic => "动态".into(),
+            Ty::Dynamic => "dynamic".into(),
             Ty::Never => "never".into(),
         }
     }
@@ -856,7 +856,7 @@ impl<'a> Infer<'a> {
         if let Some(last) = last_value_expr(body) {
             if tail.ty != Ty::None {
                 let want = ret.clone();
-                fns.check_value(&tail, &want, last.span, "函数返回值");
+                fns.check_value(&tail, &want, last.span, "function return value");
             } else if matches!(last.kind, ExprKind::Lit(rua_syntax::lexer::Lit::None)) {
                 // 尾表达式**就是 `None`**，而返回类型不是 `None` —— 这是写错了。
                 //
@@ -869,7 +869,7 @@ impl<'a> Infer<'a> {
                 {
                     fns.owner.error(
                         format!(
-                            "函数返回值类型不匹配：期望 {}（非空），实际是 `None`",
+                            "function return value type mismatch: expected {} (non-null), found `None`",
                             ret.ty.display()
                         ),
                         last.span,
@@ -962,7 +962,7 @@ impl<'a> Infer<'a> {
             Some(None) => {
                 self.error(
                     format!(
-                        "struct `{}` 没有字段 `{}`",
+                        "struct `{}` has no field `{}`",
                         last_seg(name),
                         field
                     ),
@@ -988,7 +988,7 @@ impl<'a> Infer<'a> {
                     Some(true) => Ty::Dynamic,
                     Some(false) => {
                         self.error(
-                            format!("enum `{}` 没有字段 `{}`", last_seg(name), field),
+                            format!("enum `{}` has no field `{}`", last_seg(name), field),
                             span,
                         );
                         Ty::Dynamic
@@ -1358,7 +1358,7 @@ impl FnScope<'_, '_> {
         if sig.params.len() != args.len() {
             self.owner.error(
                 format!(
-                    "函数 `{name}` 需要 {} 个参数，实际传了 {} 个",
+                    "function `{name}` takes {} argument(s), got {}",
                     sig.params.len(),
                     args.len()
                 ),
@@ -1381,7 +1381,7 @@ impl FnScope<'_, '_> {
                 let al = self.owner.aliases;
                 let want = TyRef::resolve(&q, al);
                 let got = self.adopt_empty_literal(&arg_tys[i], a, &want);
-                self.check_value(&got, &want, a.span, "参数");
+                self.check_value(&got, &want, a.span, "argument");
             }
         }
         let ret = match &sig.ret {
@@ -1476,7 +1476,7 @@ impl FnScope<'_, '_> {
                     let value = self.expr(&l.value);
                     if l.ty.is_some() {
                         let value = self.adopt_empty_literal(&value, &l.value, &declared);
-                        self.check_value(&value, &declared, l.value.span, "局部变量");
+                        self.check_value(&value, &declared, l.value.span, "local variable");
                         self.record_local(l.name.clone(), declared.clone(), true, l.span);
                         self.define(l.name.clone(), declared, true, l.span);
                     } else {
@@ -1535,18 +1535,18 @@ impl FnScope<'_, '_> {
                     let q = format!("{en}::{vname}");
                     match &shape {
                         VariantShape::Unit => self.owner.error(
-                            format!("`{q}` 是 enum 变体，不是函数：去掉括号直接写 `{q}`"),
+                            format!("`{q}` is an enum variant, not a function: write `{q}` without parentheses"),
                             span,
                         ),
                         VariantShape::Struct(_) => self.owner.error(
-                            format!("`{q}` 是结构变体，要用 `{q} {{ ... }}` 构造"),
+                            format!("`{q}` is a struct variant: construct it with `{q} {{ ... }}`"),
                             span,
                         ),
                         VariantShape::Tuple(_) => {
                             if shape.arity() != args.len() {
                                 self.owner.error(
                                     format!(
-                                        "`{q}` 需要 {} 个载荷，实际传了 {} 个",
+                                        "`{q}` takes {} payload(s), got {}",
                                         shape.arity(),
                                         args.len()
                                     ),
@@ -1557,7 +1557,7 @@ impl FnScope<'_, '_> {
                                     let Some(t) = shape.field_ty(i) else { continue };
                                     let want = TyRef::resolve(t, self.owner.aliases);
                                     self.check_value(
-                                        &arg_tys[i], &want, args[i].span, "载荷",
+                                        &arg_tys[i], &want, args[i].span, "payload",
                                     );
                                 }
                             }
@@ -1575,7 +1575,7 @@ impl FnScope<'_, '_> {
                 if need != args.len() {
                     self.owner.error(
                         format!(
-                            "`{target}::{method}` 需要 {need} 个参数，实际传了 {} 个",
+                            "`{target}::{method}` takes {need} argument(s), got {}",
                             args.len()
                         ),
                         span,
@@ -1601,7 +1601,7 @@ impl FnScope<'_, '_> {
             if ft.params.len() != args.len() {
                 self.owner.error(
                     format!(
-                        "`{name}` 需要 {} 个参数，实际传了 {} 个",
+                        "`{name}` takes {} argument(s), got {}",
                         ft.params.len(),
                         args.len()
                     ),
@@ -1611,7 +1611,7 @@ impl FnScope<'_, '_> {
             }
             for (i, a) in args.iter().enumerate() {
                 let want = TyRef::new(ft.params[i].clone());
-                self.check_value(&arg_tys[i], &want, a.span, "参数");
+                self.check_value(&arg_tys[i], &want, a.span, "argument");
             }
             return TyRef::new((*ft.ret).clone());
         }
@@ -1627,19 +1627,19 @@ impl FnScope<'_, '_> {
                     for (i, t) in tys.iter().enumerate() {
                         let want = TyRef::resolve(t, self.owner.aliases);
                         let got = self.adopt_empty_literal(&arg_tys[i], &args[i], &want);
-                        self.check_value(&got, &want, args[i].span, "载荷");
+                        self.check_value(&got, &want, args[i].span, "payload");
                     }
                 }
                 VariantShape::Tuple(tys) => self.owner.error(
                     format!(
-                        "`{name}` 需要 {} 个载荷，实际传了 {} 个",
+                        "`{name}` takes {} payload(s), got {}",
                         tys.len(),
                         args.len()
                     ),
                     span,
                 ),
                 _ => self.owner.error(
-                    format!("`{name}` 是 enum 变体，不是函数：去掉括号直接写 `{name}`"),
+                    format!("`{name}` is an enum variant, not a function: write `{name}` without parentheses"),
                     span,
                 ),
             }
@@ -1673,7 +1673,7 @@ impl FnScope<'_, '_> {
                 if sig.arity != args.len() {
                     self.owner.error(
                         format!(
-                            "`{name}()` 需要 {} 个参数，实际传了 {} 个",
+                            "`{name}()` takes {} argument(s), got {}",
                             sig.arity,
                             args.len()
                         ),
@@ -1691,7 +1691,7 @@ impl FnScope<'_, '_> {
     /// `a + b` 这类二元运算：先看运算符是否由 trait 提供。
     fn expr_binary(&mut self, e: &Expr) -> TyRef {
         let ExprKind::Binary { op, lhs, rhs } = &e.kind else {
-            unreachable!("expr_binary 只处理 Binary")
+            unreachable!("expr_binary only handles Binary")
         };
         use rua_syntax::ast::BinOp as B;
         let l = self.expr(lhs);
@@ -1733,8 +1733,8 @@ impl FnScope<'_, '_> {
                 }
             }
             B::And | B::Or => {
-                self.expect_bool(&l, lhs.span, "`&&` / `||` 的操作数");
-                self.expect_bool(&r, rhs.span, "`&&` / `||` 的操作数");
+                self.expect_bool(&l, lhs.span, "operand of `&&` / `||`");
+                self.expect_bool(&r, rhs.span, "operand of `&&` / `||`");
                 TyRef::new(Ty::Bool)
             }
             // 位运算只认 int（ADR-042）：`& | ^ << >>` 对 float 没有
@@ -1743,13 +1743,13 @@ impl FnScope<'_, '_> {
             B::BitAnd | B::BitOr | B::BitXor | B::Shl | B::Shr => {
                 if !l.ty.is_dynamic() && l.ty != Ty::Int {
                     self.owner.error(
-                        format!("`{}` 的左操作数要是 int，这里是 {}", op.as_str(), l.ty.display()),
+                        format!("left operand of `{}` must be int, found {}", op.as_str(), l.ty.display()),
                         lhs.span,
                     );
                 }
                 if !r.ty.is_dynamic() && r.ty != Ty::Int {
                     self.owner.error(
-                        format!("`{}` 的右操作数要是 int，这里是 {}", op.as_str(), r.ty.display()),
+                        format!("right operand of `{}` must be int, found {}", op.as_str(), r.ty.display()),
                         rhs.span,
                     );
                 }
@@ -1769,7 +1769,7 @@ impl FnScope<'_, '_> {
     /// `recv.name(args)`：内建方法、impl 方法、结构化容器三路分派。
     fn expr_method_call(&mut self, e: &Expr) -> TyRef {
         let ExprKind::MethodCall { recv, name, args, .. } = &e.kind else {
-            unreachable!("expr_method_call 只处理 MethodCall")
+            unreachable!("expr_method_call only handles MethodCall")
         };
         let r = self.expr(recv);
         let arg_tys: Vec<TyRef> = args.iter().map(|a| self.expr(a)).collect();
@@ -1803,7 +1803,7 @@ impl FnScope<'_, '_> {
         // 认不出类型，放过去只会变成运行期的"宿主没挂这个实现"。
         if let Some(ty_name) = builtin_ty_name(&r.ty) {
             self.owner
-                .error(format!("`{ty_name}` 没有方法 `{name}`"), e.span);
+                .error(format!("`{ty_name}` has no method `{name}`"), e.span);
             return TyRef::new(Ty::Dynamic);
         }
         // 接收者类型已知就查方法签名：返回类型与**实参**都能查。
@@ -1828,7 +1828,7 @@ impl FnScope<'_, '_> {
                 let span = args.last().map(|a| a.span).unwrap_or(recv.span);
                 self.owner.error(
                     format!(
-                        "`{name}` 需要 {} 个参数，实际传了 {} 个",
+                        "`{name}` takes {} argument(s), got {}",
                         sig.arity,
                         arg_tys.len()
                     ),
@@ -1843,7 +1843,7 @@ impl FnScope<'_, '_> {
                         let al = self.owner.aliases;
                         let want = TyRef::resolve(pt, al);
                         let got = self.adopt_empty_literal(got, &args[i], &want);
-                        self.check_value(&got, &want, args[i].span, "参数");
+                        self.check_value(&got, &want, args[i].span, "argument");
                     }
                 }
             }
@@ -1876,7 +1876,7 @@ impl FnScope<'_, '_> {
     /// `Point { x: 1 }` / `Msg::Move { .. }`：字段逐个对类型。
     fn expr_struct_lit(&mut self, e: &Expr) -> TyRef {
         let ExprKind::StructLit { path, fields } = &e.kind else {
-            unreachable!("expr_struct_lit 只处理 StructLit")
+            unreachable!("expr_struct_lit only handles StructLit")
         };
         // `Msg::Move { x: 1 }`：enum 的结构变体。
         //
@@ -1896,10 +1896,10 @@ impl FnScope<'_, '_> {
                             Some((_, want)) => {
                                 let want = TyRef::resolve(want, self.owner.aliases);
                                 let v = self.adopt_empty_literal(&v, &f.value, &want);
-                                self.check_value(&v, &want, f.value.span, "字段");
+                                self.check_value(&v, &want, f.value.span, "field");
                             }
                             None => self.owner.error(
-                                format!("enum 变体 `{en}::{vname}` 没有字段 `{}`", f.name),
+                                format!("enum variant `{en}::{vname}` has no field `{}`", f.name),
                                 f.span,
                             ),
                         }
@@ -1912,7 +1912,7 @@ impl FnScope<'_, '_> {
                     if !missing.is_empty() {
                         self.owner.error(
                             format!(
-                                "enum 变体 `{en}::{vname}` 缺少字段 {}",
+                                "enum variant `{en}::{vname}` is missing field {}",
                                 missing.join(", ")
                             ),
                             e.span,
@@ -1921,7 +1921,7 @@ impl FnScope<'_, '_> {
                 } else {
                     self.owner.error(
                         format!(
-                            "enum 变体 `{en}::{vname}` 不是结构变体，要用 `(...)` 构造"
+                            "enum variant `{en}::{vname}` is not a struct variant: construct it with `(...)`"
                         ),
                         e.span,
                     );
@@ -1938,10 +1938,10 @@ impl FnScope<'_, '_> {
                 match decl.iter().find(|(n, _)| n == &f.name) {
                     Some((_, want)) => {
                         let v = self.adopt_empty_literal(&v, &f.value, want);
-                        self.check_value(&v, want, f.value.span, "字段");
+                        self.check_value(&v, want, f.value.span, "field");
                     }
                     None => self.owner.error(
-                        format!("struct `{shown}` 没有字段 `{}`", f.name),
+                        format!("struct `{shown}` has no field `{}`", f.name),
                         f.span,
                     ),
                 }
@@ -1951,8 +1951,7 @@ impl FnScope<'_, '_> {
             // 字面量构造出来的是个"没有实体"的空壳，不能放行。
             self.owner.error(
                 format!(
-                    "`{shown}` 是宿主句柄，脚本造不出来：它由宿主对象支撑，\
-                     只能用宿主给的函数拿到（比如返回 `{shown}` 的那个）"
+                    "`{shown}` is a host handle and cannot be built from script code: it is backed by a host object, so reach it through a host-provided function (the one returning `{shown}`, for example)"
                 ),
                 e.span,
             );
@@ -1970,7 +1969,7 @@ impl FnScope<'_, '_> {
     /// `match` 表达式：所有分支类型的公共上界。
     fn expr_match(&mut self, e: &Expr) -> TyRef {
         let ExprKind::Match { scrutinee, arms } = &e.kind else {
-            unreachable!("expr_match 只处理 Match")
+            unreachable!("expr_match only handles Match")
         };
         let s = self.expr(scrutinee);
         // 必须穷尽。漏一个分支是真正的 bug，静默退回 `None` 会把
@@ -2005,7 +2004,7 @@ impl FnScope<'_, '_> {
                 None => {
                     let at = arms.last().map(|a| a.span).unwrap_or(scrutinee.span);
                     self.owner.error(
-                        "`match` 不穷尽：补一个 `_ => ...` 或 `v => ...` 兜住剩下的情况"
+                        "`match` is not exhaustive: add a `_ => ...` or `v => ...` arm to cover the rest"
                             .to_string(),
                         at,
                     );
@@ -2067,7 +2066,7 @@ impl FnScope<'_, '_> {
                     } else {
                         self.owner.error(
                             format!(
-                                "`match` 分支类型不一致：{} / {}",
+                                "`match` arms have different types: {} / {}",
                                 prev.display(),
                                 t.ty.display()
                             ),
@@ -2102,7 +2101,7 @@ impl FnScope<'_, '_> {
                 // 位置检查先做：即便类型这块也错了，也不该只报类型不报位置。
                 if !self.owner.in_async {
                     self.owner.error(
-                        "`await` 只能出现在 `async fn` 里：把外层函数改成 `async fn`"
+                        "`await` is only allowed inside `async fn`: make the enclosing function `async fn`"
                             .to_string(),
                         e.span,
                     );
@@ -2114,8 +2113,7 @@ impl FnScope<'_, '_> {
                     other => {
                         self.owner.error(
                             format!(
-                                "`await` 只能用在 Future 上：这里推出来是 {}，\
-                                 `async fn` 的调用才给 Future",
+                                "`await` only works on a Future: this is inferred as {}, and only calling an `async fn` produces a Future",
                                 other.display()
                             ),
                             e.span,
@@ -2209,7 +2207,7 @@ impl FnScope<'_, '_> {
                     && !implemented
                 {
                     self.owner
-                        .error(format!("未定义的 trait `{trait_name}`"), e.span);
+                        .error(format!("undefined trait `{trait_name}`"), e.span);
                 }
                 // 和 `as` 同构：断言通过后交出的**是原值**（运行期不变）。
                 // 静态上收窄成 trait：`p has Shape` 之后能直接调 `p.area()`，
@@ -2224,7 +2222,7 @@ impl FnScope<'_, '_> {
                     rua_syntax::ast::UnOp::Neg => {
                         if !t.ty.is_numeric() && !t.ty.is_dynamic() {
                             self.owner.error(
-                                format!("一元 `-` 不能用于 {} 类型", t.ty.display()),
+                                format!("unary `-` cannot be applied to {}", t.ty.display()),
                                 e.span,
                             );
                             return TyRef::new(Ty::Dynamic);
@@ -2232,7 +2230,7 @@ impl FnScope<'_, '_> {
                         TyRef::new(t.ty)
                     }
                     rua_syntax::ast::UnOp::Not => {
-                        self.expect_bool(&t, rhs.span, "`!` 的操作数");
+                        self.expect_bool(&t, rhs.span, "operand of `!`");
                         TyRef::new(Ty::Bool)
                     }
                 }
@@ -2250,7 +2248,7 @@ impl FnScope<'_, '_> {
                     if self.is_annotated(name) {
                         let declared = self.lookup(name);
                         let v = self.adopt_empty_literal(&v, value, &declared);
-                        self.check_value(&v, &declared, value.span, "赋值");
+                        self.check_value(&v, &declared, value.span, "assignment");
                     } else {
                         self.widen_local(name, &v);
                     }
@@ -2297,7 +2295,7 @@ impl FnScope<'_, '_> {
                         _ => "int".to_string(),
                     };
                     self.owner.error(
-                        format!("下标必须是 {want}，实际是 {}", i.ty.display()),
+                        format!("index must be {want}, found {}", i.ty.display()),
                         index.span,
                     );
                 }
@@ -2335,7 +2333,7 @@ impl FnScope<'_, '_> {
 
             ExprKind::If { cond, then, else_ } => {
                 let c = self.expr(cond);
-                self.expect_bool(&c, cond.span, "`if` 的条件");
+                self.expect_bool(&c, cond.span, "`if` condition");
                 let t = self.block(then);
                 let ety = match else_ {
                     Some(e) => self.expr(e),
@@ -2355,7 +2353,7 @@ impl FnScope<'_, '_> {
                 if !t.ty.compatible(&ety.ty) {
                     self.owner.error(
                         format!(
-                            "`if` 两个分支类型不一致：{} / {}",
+                            "`if` branches have different types: {} / {}",
                             t.ty.display(),
                             ety.ty.display()
                         ),
@@ -2373,7 +2371,7 @@ impl FnScope<'_, '_> {
 
             ExprKind::While { cond, body } => {
                 let c = self.expr(cond);
-                self.expect_bool(&c, cond.span, "`while` 的条件");
+                self.expect_bool(&c, cond.span, "`while` condition");
                 self.block(body);
                 TyRef::new(Ty::None)
             }
@@ -2410,13 +2408,13 @@ impl FnScope<'_, '_> {
                                 self.owner.diags.push(
                                     Diagnostic::error(
                                         format!(
-                                            "`{n}::next` 返回 `{}`，`for` 没法判断何时结束",
+                                            "`{n}::next` returns `{}`, so `for` cannot tell when to stop",
                                             TyRef::resolve(r, self.owner.aliases).ty.display()
                                         ),
                                         e.span,
                                     )
                                     .with_note(
-                                        "迭代器的 `next` 要返回 `T?`：用 `None` 表示没有下一个了",
+                                        "an iterator's `next` must return `T?`: use `None` to mean there is no next item",
                                     ),
                                 );
                                 TyRef::new(Ty::Dynamic)
@@ -2444,7 +2442,7 @@ impl FnScope<'_, '_> {
                     Some(v) => self.adopt_empty_literal(&ty, v, &want),
                     None => ty,
                 };
-                self.check_value(&ty, &want, e.span, "返回值");
+                self.check_value(&ty, &want, e.span, "return value");
                 // `return` 的值类型是 **never**，不是 `None`。
                 //
                 // 以前这里是 `Ty::None`，于是 `match` 里"某分支 `return`"被当成
@@ -2465,7 +2463,7 @@ impl FnScope<'_, '_> {
                 if let Some(v) = v {
                     self.expr(v);
                     self.owner.error(
-                        "循环不产生值：`break` 不带值（`for` / `while` / `loop` 都只能跳出）"
+                        "a loop cannot produce a value: `break` takes no value (`for` / `while` / `loop` only break out)"
                             .to_string(),
                         v.span,
                     );
@@ -2514,7 +2512,7 @@ impl FnScope<'_, '_> {
                         {
                             self.owner.error(
                                 format!(
-                                    "匿名函数标注返回 `{}`，但函数体推出来是 `{}`",
+                                    "the closure is annotated to return `{}`, but its body is inferred as `{}`",
                                     want.display(),
                                     body_ty.ty.display()
                                 ),
@@ -2576,7 +2574,7 @@ impl FnScope<'_, '_> {
                                 .unwrap_or("?");
                             self.owner.error(
                                 format!(
-                                    "变体 `{short}::{name}` 前面已经完整匹配过，这个分支不会命中"
+                                    "variant `{short}::{name}` is already covered exhaustively above, so this arm can never match"
                                 ),
                                 arm.span,
                             );
@@ -2596,7 +2594,7 @@ impl FnScope<'_, '_> {
             let at = arms.last().map(|a| a.span).unwrap_or(scrutinee_span);
             self.owner.error(
                 format!(
-                    "`match` 不穷尽：enum `{short}` 还有变体 `{}` 没有分支（补上它们，或加一个 `_ => ...`）",
+                    "`match` is not exhaustive: enum `{short}` still has variant(s) `{}` without an arm (add them, or add a `_ => ...` arm)",
                     missing.join("`、`")
                 ),
                 at,
@@ -2634,7 +2632,7 @@ impl FnScope<'_, '_> {
                         if shape != VariantShape::Unit {
                             self.owner.error(
                                 format!(
-                                    "变体 `{name}` 带载荷，要写 `{name}(...)` 或 `{name} {{ ... }}`"
+                                    "variant `{name}` carries a payload: write `{name}(...)` or `{name} {{ ... }}`"
                                 ),
                                 p.span,
                             );
@@ -2648,10 +2646,10 @@ impl FnScope<'_, '_> {
                 } else if self.owner.is_known_trait(&name) {
                     self.owner.diags.push(
                         Diagnostic::error(
-                            format!("trait `{name}` 当模式要写 `dyn {name}`"),
+                            format!("trait `{name}` as a pattern must be written `dyn {name}`"),
                             p.span,
                         )
-                        .with_note("`dyn Shape` 匹配\"实现了 Shape 的\"；具体类型直接写 `Sq`"),
+                        .with_note("`dyn Shape` matches anything implementing Shape; write the concrete type `Sq` directly"),
                     );
                 } else {
                     // enum 名对了、变体名拼错：报得具体一点
@@ -2667,7 +2665,7 @@ impl FnScope<'_, '_> {
                     match have {
                         Some(have) => self.owner.error(
                             format!(
-                                "enum `{}` 没有变体 `{}`（它有：{}）",
+                                "enum `{}` has no variant `{}` (it has: {})",
                                 names.0,
                                 names.1,
                                 have.join(", ")
@@ -2676,8 +2674,7 @@ impl FnScope<'_, '_> {
                         ),
                         None => self.owner.error(
                             format!(
-                                "`{name}` 不能作为模式（类型模式直接写 `{name}`，\
-                                 能力模式写 `dyn Trait`，变体写 `枚举::变体`）"
+                                "`{name}` cannot be a pattern (write the type `{name}` directly, `dyn Trait` for a capability, `Enum::Variant` for a variant)"
                             ),
                             p.span,
                         ),
@@ -2697,7 +2694,7 @@ impl FnScope<'_, '_> {
                 });
                 let Some((en_full, vname, shape)) = hit else {
                     self.owner.error(
-                        format!("`{q}` 不是 enum 变体（要写 `枚举::变体(...)`）"),
+                        format!("`{q}` is not an enum variant (write `Enum::Variant(...)`)"),
                         p.span,
                     );
                     for i in items {
@@ -2709,7 +2706,7 @@ impl FnScope<'_, '_> {
                     VariantShape::Tuple(tys) => tys.clone(),
                     _ => {
                         self.owner.error(
-                            format!("变体 `{vname}` 不是元组变体，要用 `{vname} {{ ... }}` 解构"),
+                            format!("variant `{vname}` is not a tuple variant: destructure with `{vname} {{ ... }}`"),
                             p.span,
                         );
                         Vec::new()
@@ -2718,7 +2715,7 @@ impl FnScope<'_, '_> {
                 if !tys.is_empty() && tys.len() != items.len() {
                     self.owner.error(
                         format!(
-                            "变体 `{vname}` 有 {} 个载荷，模式里绑了 {} 个",
+                            "variant `{vname}` has {} payload(s), but the pattern binds {}",
                             tys.len(),
                             items.len()
                         ),
@@ -2770,7 +2767,7 @@ impl FnScope<'_, '_> {
                             _ => {
                                 self.owner.error(
                                     format!(
-                                        "变体 `{vname}` 不是结构变体，要用 `{vname}(...)` 解构"
+                                        "variant `{vname}` is not a struct variant: destructure with `{vname}(...)`"
                                     ),
                                     p.span,
                                 );
@@ -2784,7 +2781,7 @@ impl FnScope<'_, '_> {
                                 .map(|(_, t)| TyRef::resolve(t, self.owner.aliases));
                             if ty.is_none() && !fs.is_empty() {
                                 self.owner.error(
-                                    format!("变体 `{vname}` 没有字段 `{}`", f.name),
+                                    format!("variant `{vname}` has no field `{}`", f.name),
                                     f.span,
                                 );
                             }
@@ -2843,7 +2840,7 @@ impl FnScope<'_, '_> {
         if !t.ty.is_dynamic() && t.ty != Ty::Bool {
             self.owner.error(
                 format!(
-                    "{what}必须是 bool，实际是 {}（Rua 没有 truthiness）",
+                    "{what} must be bool, found {} (Rua has no truthiness)",
                     t.ty.display()
                 ),
                 span,
@@ -2873,8 +2870,8 @@ impl FnScope<'_, '_> {
             .any(|(t, target)| t.as_deref().map(last_seg) == Some(tr) && last_seg(target) == tg);
         if !ok {
             self.owner.diags.push(
-                Diagnostic::error(format!("`{tg}` 没有实现 trait `{tr}`"), span).with_note(
-                    format!("`impl {tr} for {tg}` 写在任一模块里都算数；也可以换成更宽的形参类型"),
+                Diagnostic::error(format!("`{tg}` does not implement trait `{tr}`"), span).with_note(
+                    format!("an `impl {tr} for {tg}` in any module counts; you can also widen the parameter type"),
                 ),
             );
         }
@@ -2913,7 +2910,7 @@ impl FnScope<'_, '_> {
                     _ => {
                         self.owner.error(
                             format!(
-                                "array 没有方法 `{name}`（有：len / push / pop / contains / insert / remove / map / filter / flat_map / reduce / sort / sort_by）"
+                                "array has no method `{name}` (available: len / push / pop / contains / insert / remove / map / filter / flat_map / reduce / sort / sort_by)"
                             ),
                             recv.span,
                         );
@@ -2922,12 +2919,12 @@ impl FnScope<'_, '_> {
                 };
                 if got.len() < arity.0 || got.len() > arity.1 {
                     let want = if arity.0 == arity.1 {
-                        format!("{} 个参数", arity.0)
+                        format!("{} argument(s)", arity.0)
                     } else {
-                        format!("{}~{} 个参数", arity.0, arity.1)
+                        format!("{}..{} arguments", arity.0, arity.1)
                     };
                     self.owner.error(
-                        format!("`array.{name}` 需要 {want}，实际传了 {} 个", got.len()),
+                        format!("`array.{name}` takes {want}, got {}", got.len()),
                         recv.span,
                     );
                     return TyRef::new(Ty::Dynamic);
@@ -2936,8 +2933,8 @@ impl FnScope<'_, '_> {
                 if let Some(e) = &elem {
                     let want = TyRef::new(e.clone());
                     match name {
-                        "push" | "contains" => self.check_value(&got[0], &want, at(0), "参数"),
-                        "insert" => self.check_value(&got[1], &want, at(1), "参数"),
+                        "push" | "contains" => self.check_value(&got[0], &want, at(0), "argument"),
+                        "insert" => self.check_value(&got[1], &want, at(1), "argument"),
                         _ => {}
                     }
                 }
@@ -2953,7 +2950,7 @@ impl FnScope<'_, '_> {
                     && !g.ty.is_dynamic()
                 {
                     self.owner.error(
-                        format!("`{name}` 需要函数，这里是 {}", g.ty.display()),
+                        format!("`{name}` takes a function, found {}", g.ty.display()),
                         at(fpos),
                     );
                     return TyRef::new(Ty::Dynamic);
@@ -2985,7 +2982,7 @@ impl FnScope<'_, '_> {
                             if *ft.ret != Ty::Int && !ft.ret.is_dynamic() {
                                 self.owner.error(
                                     format!(
-                                        "比较函数要返回 int（负数 / 0 / 正数），这里是 {}",
+                                        "the comparison function must return int (negative / 0 / positive), found {}",
                                         ft.ret.display()
                                     ),
                                     at(0),
@@ -2998,7 +2995,7 @@ impl FnScope<'_, '_> {
                                         &TyRef::new(e.clone()),
                                         &TyRef::new(p.clone()),
                                         at(0),
-                                        "比较函数的参数",
+                                        "comparison function argument",
                                     );
                                 }
                             }
@@ -3026,7 +3023,7 @@ impl FnScope<'_, '_> {
                         {
                             self.owner.error(
                                 format!(
-                                    "`filter` 的函数要返回 bool，这里是 {}",
+                                    "`filter` needs a function returning bool, found {}",
                                     ft.ret.display()
                                 ),
                                 at(0),
@@ -3075,7 +3072,7 @@ impl FnScope<'_, '_> {
                     _ => {
                         self.owner.error(
                             format!(
-                                "dict 没有方法 `{name}`（有：len / has / keys / values / entries / get / remove / merge）"
+                                "dict has no method `{name}` (available: len / has / keys / values / entries / get / remove / merge)"
                             ),
                             recv.span,
                         );
@@ -3085,7 +3082,7 @@ impl FnScope<'_, '_> {
                 if got.len() != arity {
                     self.owner.error(
                         format!(
-                            "`dict.{name}` 需要 {arity} 个参数，实际传了 {} 个",
+                            "`dict.{name}` takes {arity} argument(s), got {}",
                             got.len()
                         ),
                         recv.span,
@@ -3094,7 +3091,7 @@ impl FnScope<'_, '_> {
                 }
                 if name == "has" || name == "remove" || name == "get" {
                     if let Some(k) = &k {
-                        self.check_value(&got[0], &TyRef::new(k.clone()), at(0), "参数");
+                        self.check_value(&got[0], &TyRef::new(k.clone()), at(0), "argument");
                     }
                 }
                 // 默认值要和值类型同一条线：`dict<string, float>` 里给 `"x"`
@@ -3104,7 +3101,7 @@ impl FnScope<'_, '_> {
                     && let (Some(vt), Some(d)) = (&v, got.get(1))
                     && d.ty != Ty::None
                 {
-                    self.check_value(d, &TyRef::new(vt.clone()), at(1), "默认值");
+                    self.check_value(d, &TyRef::new(vt.clone()), at(1), "default value");
                 }
                 let arr_of = |t: &Option<Ty>| match t {
                     Some(t) => Ty::ArrayOf(Box::new(t.clone())),
@@ -3139,18 +3136,18 @@ impl FnScope<'_, '_> {
                                         &TyRef::new((**ok).clone()),
                                         &TyRef::new(kk.clone()),
                                         at(0),
-                                        "合并的键",
+                                        "merged key",
                                     );
                                     self.check_value(
                                         &TyRef::new((**ov).clone()),
                                         &TyRef::new(vv.clone()),
                                         at(0),
-                                        "合并的值",
+                                        "merged value",
                                     );
                                 }
                                 (Ty::Dict | Ty::DictOf(_, _), _, _) => {}
                                 _ => self.owner.error(
-                                    format!("`dict.merge` 需要 dict，这里是 {}", g.ty.display()),
+                                    format!("`dict.merge` takes a dict, found {}", g.ty.display()),
                                     at(0),
                                 ),
                             }
@@ -3232,7 +3229,7 @@ impl FnScope<'_, '_> {
     fn cast_fails(&mut self, got: &TyRef, want: &TyRef, span: Span) {
         self.owner.error(
             format!(
-                "`as` 一定失败：这个值的静态类型是 {}，不是 {}",
+                "`as` always fails: the static type here is {}, not {}",
                 got.ty.display(),
                 want.ty.display()
             ),
@@ -3289,8 +3286,7 @@ impl FnScope<'_, '_> {
             (Ty::Array, Ty::ArrayOf(_)) | (Ty::Dict, Ty::DictOf(..)) => {
                 self.owner.error(
                     format!(
-                        "{what}类型不匹配：期望 {}，实际 {}（元素类型未知）。\
-                         要传进这里得写 `as {}` 断言，让它逐个元素验",
+                        "{what} type mismatch: expected {}, found {} (element type unknown): add an `as {}` assertion so each element gets checked",
                         want.ty.display(),
                         got.ty.display(),
                         want.ty.display()
@@ -3308,7 +3304,7 @@ impl FnScope<'_, '_> {
         if !want.nullable && got.may_be_none() {
             self.owner.error(
                 format!(
-                    "{what}类型不匹配：期望 {}（非空），实际可能为 None",
+                    "{what} type mismatch: expected {} (non-null), found something possibly None",
                     want.ty.display()
                 ),
                 span,
@@ -3319,7 +3315,7 @@ impl FnScope<'_, '_> {
         if got.ty == Ty::None {
             return;
         }
-        // 具名类型先单独走：`Named` 在 `is_dynamic` 里算"动态"，会在这里被提前
+        // 具名类型先单独走：`Named` 在 `is_dynamic` 里算"dynamic"，会在这里被提前
         // 放行 —— 但它其实**有名字可比**。拼错的名字和传错的 struct 就在这一步拦下。
         if let (Ty::Named(g), Ty::Named(w)) = (&got.ty, &want.ty) {
             if !self.owner.same_named(g, w) {
@@ -3330,7 +3326,7 @@ impl FnScope<'_, '_> {
                     }
                 } else if self.owner.known.is_struct(g) && self.owner.known.is_struct(w) {
                     self.owner.error(
-                        format!("{what}类型不匹配：期望 {w}，实际 {g}"),
+                        format!("{what} type mismatch: expected {w}, found {g}"),
                         span,
                     );
                 }
@@ -3348,7 +3344,7 @@ impl FnScope<'_, '_> {
         if got.ty == Ty::Dynamic {
             self.owner.error(
                 format!(
-                    "{what}类型未知：这里推不出类型，要传进 `{}` 得写 `as {}` 断言",
+                    "{what} type is unknown: it cannot be inferred here — to pass it to `{}`, add an `as {}` assertion",
                     want.ty.display(),
                     want.ty.display()
                 ),
@@ -3369,7 +3365,7 @@ impl FnScope<'_, '_> {
         if !got.ty.compatible(&want.ty) {
             self.owner.error(
                 format!(
-                    "{what}类型不匹配：期望 {}，实际 {}",
+                    "{what} type mismatch: expected {}, found {}",
                     want.ty.display(),
                     got.ty.display()
                 ),
@@ -3388,7 +3384,7 @@ impl FnScope<'_, '_> {
         }
         self.owner.error(
             format!(
-                "`{}` 不能用于 {} 和 {}",
+                "`{}` cannot be used with {} and {}",
                 op.as_str(),
                 l.ty.display(),
                 r.ty.display()
@@ -3417,7 +3413,7 @@ impl FnScope<'_, '_> {
             }
         }
         self.owner.error(
-            format!("无法比较 {} 和 {}", l.ty.display(), r.ty.display()),
+            format!("cannot compare {} and {}", l.ty.display(), r.ty.display()),
             span,
         );
     }

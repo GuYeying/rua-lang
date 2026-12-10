@@ -70,7 +70,7 @@ fn a_trait_impl_method_is_registered_as_a_method_of_the_type() {
     assert!(
         ext.builtin_methods
             .contains_key(&("demo::Enc".to_string(), "encode".to_string())),
-        "trait impl 的 encode 没挂到 demo::Enc 上"
+        "encode from the trait impl is not attached to demo::Enc"
     );
     assert!(
         ext.builtin_methods
@@ -98,7 +98,7 @@ fn main() -> int {
         .iter()
         .flat_map(|m| m.diagnostics.iter().map(|d| d.message.clone()))
         .collect();
-    assert!(diags.is_empty(), "分析阶段不该有错：{diags:?}");
+    assert!(diags.is_empty(), "the analysis pass should report nothing: {diags:?}");
 
     let mut cc = Compiler::new(Box::new(loader));
     for h in rua::std::hosts() {
@@ -107,14 +107,14 @@ fn main() -> int {
     cc = cc
         .with_hosts(__RUA_HOSTS_DEMO)
         .with_type_methods(__RUA_METHODS_DEMO);
-    let unit = cc.compile_graph(&graph).expect("编译不该失败");
+    let unit = cc.compile_graph(&graph).expect("compilation should not fail");
 
     let mut vm = rua::Vm::new();
     rua::std::install(&mut vm);
     __rua_demo_install(&mut vm);
     vm.attach_unit(Arc::clone(&unit));
 
-    let v = vm.call(&unit, "main::main").expect("运行时不该报错");
+    let v = vm.call(&unit, "main::main").expect("the run should not fail");
     // "7!" → 2；2*100 + 8 = 208
     assert_eq!(vm.display_value(&v), "208");
 }

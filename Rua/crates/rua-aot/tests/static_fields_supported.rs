@@ -42,7 +42,7 @@ fn unit_of(src: &str) -> std::sync::Arc<rua::Unit> {
     let program = rua::analyze_source(src);
     assert!(
         program.is_clean(),
-        "分析阶段不该有错：{:?}",
+        "the analysis pass should report nothing: {:?}",
         program
             .diagnostics
             .iter()
@@ -51,26 +51,26 @@ fn unit_of(src: &str) -> std::sync::Arc<rua::Unit> {
     );
     Compiler::new(Box::new(MemoryLoader::new(Vec::new())))
         .compile(&program)
-        .unwrap_or_else(|e| panic!("编译失败：{}", e.message))
+        .unwrap_or_else(|e| panic!("compilation failed: {}", e.message))
 }
 
 fn index_of(unit: &rua::Unit, func: &str) -> usize {
     unit.functions
         .iter()
         .position(|f| f.name == func)
-        .unwrap_or_else(|| panic!("没有函数 `{func}`"))
+        .unwrap_or_else(|| panic!("no function `{func}`"))
 }
 
 #[test]
 fn load_field_is_in_the_supported_surface() {
     assert!(
         rua_codegen::supported(Op::LoadField),
-        "`LoadField` 不在 AOT 支持面里：含字段读的函数会整个退回解释器，\
-         症状是输出正确但慢好几倍，非常难注意到"
+        "`LoadField` is outside the AOT supported set: a function with a field read falls back to the interpreter,\
+         and the symptom is correct output that is several times slower, which is very easy to miss"
     );
     assert!(
         rua_codegen::supported(Op::StoreField),
-        "`StoreField` 同理 —— 漏了它的症状和漏 `LoadField` 一模一样"
+        "`StoreField` is the same: missing it looks exactly like missing `LoadField`"
     );
 }
 
@@ -83,18 +83,18 @@ fn field_reading_probe_is_actually_compilable() {
     let code = &unit.functions[i].code;
     assert!(
         code.iter().any(|x| x.op == Op::LoadField),
-        "探针里没有 `LoadField`，这条测试就没在测支持面"
+        "the probe has no `LoadField`, so this test is not testing the supported set"
     );
     assert!(
         code.iter().any(|x| x.op == Op::StoreField),
-        "探针里没有 `StoreField`，写那一侧就没被覆盖"
+        "the probe has no `StoreField`, so the write side is not covered"
     );
     assert!(
         rua_codegen::can_compile(&unit, i),
-        "含 `LoadField` / `StoreField` 的探针应当能编成机器码"
+        "a probe with `LoadField` / `StoreField` should compile to machine code"
     );
     assert!(
         rua_codegen::type_ok(&unit, i),
-        "`type_ok` 也不该把带字段读写的函数排除在外"
+        "`type_ok` must not exclude functions with field reads and writes"
     );
 }

@@ -56,12 +56,12 @@ fn unit_of(src: &str) -> Arc<rua::Unit> {
         .iter()
         .flat_map(|m| m.diagnostics.iter().map(|d| d.message.clone()))
         .collect();
-    assert!(errors.is_empty(), "分析阶段就错了：{errors:?}");
+    assert!(errors.is_empty(), "the analysis pass already failed: {errors:?}");
     let mut cc = Compiler::new(Box::new(loader));
     for h in rua::std::hosts() {
         cc = cc.with_host(h.name, h.params.len());
     }
-    cc.compile_graph(&graph).expect("编译失败")
+    cc.compile_graph(&graph).expect("compilation failed")
 }
 
 fn vm_for(unit: &Arc<rua::Unit>) -> Vm {
@@ -72,7 +72,7 @@ fn vm_for(unit: &Arc<rua::Unit>) -> Vm {
 }
 
 fn call(vm: &mut Vm, unit: &rua::Unit, name: &str, args: Vec<Value>) -> Result<Value, rua::RuaError> {
-    let idx = Vm::find(unit, name).unwrap_or_else(|| panic!("找不到 {name}"));
+    let idx = Vm::find(unit, name).unwrap_or_else(|| panic!("cannot find {name}"));
     vm.run(unit, idx, args)
 }
 
@@ -83,10 +83,10 @@ fn parallel_sum_matches_serial() {
 
     // 串行
     let serial = call(&mut vm, &unit, "main::sum", vec![Value::Int(0), Value::Int(400_000)])
-        .expect("串行报错");
+        .expect("the serial run failed");
     let serial = match serial {
         Value::Int(n) => n,
-        other => panic!("应该是 int，实际 {:?}", other.kind()),
+        other => panic!("should be int, got {:?}", other.kind()),
     };
 
     // 并行：四块，join 回来相加（结果过 Wire，再喂给一个脚本里的加法）
@@ -115,10 +115,10 @@ fn main() {
     vm2.set_output(move |s| {
         sink.lock().unwrap().push_str(&format!("{s}\n"));
     });
-    let out = call(&mut vm2, &script, "main::main", vec![]).expect("并行报错");
-    assert!(matches!(out, Value::None), "main 应该没返回值");
+    let out = call(&mut vm2, &script, "main::main", vec![]).expect("the parallel run failed");
+    assert!(matches!(out, Value::None), "main should return nothing");
     let printed = buf.lock().unwrap().trim().to_string();
-    assert_eq!(printed, serial.to_string(), "并行分块合计与串行不一致");
+    assert_eq!(printed, serial.to_string(), "the parallel chunk sums differ from the serial one");
 }
 
 #[test]
@@ -151,7 +151,7 @@ fn main() {
     vm2.set_output(move |s| {
         sink2.lock().unwrap().push_str(&format!("{s}\n"));
     });
-    call(&mut vm2, &script, "main::main", vec![]).expect("跑挂了");
+    call(&mut vm2, &script, "main::main", vec![]).expect("the run failed");
     let printed = buf2.lock().unwrap().clone();
     // worker 的输出由主线程补打，join 幂等 → 42 出现两次。
     assert_eq!(printed, "worker 21\n42\n42\n");
@@ -181,9 +181,9 @@ fn main() {
     );
     let mut vm = vm_for(&script);
     let idx = Vm::find(&script, "main::main").unwrap();
-    let err = vm.run(&script, idx, vec![]).expect_err("任务里 spawn 必须报错");
+    let err = vm.run(&script, idx, vec![]).expect_err("spawn inside a task must fail");
     let msg = err.to_string();
-    assert!(msg.contains("任务里不能再 spawn"), "实际：{msg}");
+    assert!(msg.contains("a task cannot spawn"), "got: {msg}");
 }
 
 #[test]
@@ -199,10 +199,10 @@ fn main() { let h = thread::spawn(one, [1]); print(thread::join(h)); }
 "#,
     );
     let idx = Vm::find(&script, "main::main").unwrap();
-    let err = vm.run(&script, idx, vec![]).expect_err("没交底必须报错");
+    let err = vm.run(&script, idx, vec![]).expect_err("without attach_unit it must fail");
     assert!(
         err.to_string().contains("attach_unit"),
-        "实际：{}",
+        "got: {}",
         err.to_string()
     );
 }
@@ -219,10 +219,10 @@ fn main() { let h = thread::spawn(one, [takes_fn]); print(thread::join(h)); }
     );
     let mut vm2 = vm_for(&script);
     let idx = Vm::find(&script, "main::main").unwrap();
-    let err = vm2.run(&script, idx, vec![]).expect_err("函数不能当实参");
+    let err = vm2.run(&script, idx, vec![]).expect_err("a function cannot be passed as an argument");
     assert!(
-        err.to_string().contains("不能跨线程"),
-        "实际：{}",
+        err.to_string().contains("cannot cross threads"),
+        "got: {}",
         err.to_string()
     );
     // 顺带确认 Wire 的拒绝面在这里生效（不是别的原因崩的）。
@@ -259,7 +259,7 @@ fn main() {
     vm2.set_output(move |s| {
         sink.lock().unwrap().push_str(&format!("{s}\n"));
     });
-    call(&mut vm2, &script, "main::main", vec![]).expect("跑挂了");
+    call(&mut vm2, &script, "main::main", vec![]).expect("the run failed");
     assert_eq!(buf.lock().unwrap().trim(), "42");
-    assert!(vm2.gc_runs() > 0, "应该真的扫过 GC");
+    assert!(vm2.gc_runs() > 0, "the GC should really have run");
 }

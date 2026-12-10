@@ -60,7 +60,7 @@ fn expand_interface(tr: &ItemTrait, module: Option<&str>) -> syn::Result<Ts> {
     if !tr.generics.params.is_empty() {
         return Err(syn::Error::new(
             tr.generics.span(),
-            "`#[rua::interface]` 不支持泛型 trait：Rua 的类型参数只有 array/dict/Result 三种写法",
+            "`#[rua::interface]` does not support generic traits: the only parameterized types in Rua are array/dict/Result",
         ));
     }
     // `where` 单独出现时上面的 `params` 是空的，得单独拦 —— 否则会被静默忽略，
@@ -68,7 +68,7 @@ fn expand_interface(tr: &ItemTrait, module: Option<&str>) -> syn::Result<Ts> {
     if let Some(w) = &tr.generics.where_clause {
         return Err(syn::Error::new(
             syn::spanned::Spanned::span(w),
-            "`#[rua::interface]` 不支持 `where` 子句：Rua 的 trait 只有方法",
+            "`#[rua::interface]` does not support `where` clauses: a Rua trait holds only methods",
         ));
     }
 
@@ -82,7 +82,7 @@ fn expand_interface(tr: &ItemTrait, module: Option<&str>) -> syn::Result<Ts> {
         let syn::TypeParamBound::Trait(tb) = s else {
             return Err(syn::Error::new(
                 s.span(),
-                "`#[rua::interface]` 的超 trait 只支持普通 trait 约束（不支持生命周期约束）",
+                "supertraits of `#[rua::interface]` may only be plain trait bounds (lifetime bounds are not supported)",
             ));
         };
         if let Some(seg) = tb.path.segments.last() {
@@ -102,19 +102,19 @@ fn expand_interface(tr: &ItemTrait, module: Option<&str>) -> syn::Result<Ts> {
             TraitItem::Type(t) => {
                 return Err(syn::Error::new(
                     t.span(),
-                    "`#[rua::interface]` 不支持关联类型：Rua 的 trait 只有方法",
+                    "`#[rua::interface]` does not support associated types: a Rua trait holds only methods",
                 ));
             }
             TraitItem::Const(c) => {
                 return Err(syn::Error::new(
                     c.span(),
-                    "`#[rua::interface]` 不支持关联常量：Rua 的 trait 只有方法",
+                    "`#[rua::interface]` does not support associated constants: a Rua trait holds only methods",
                 ));
             }
             other => {
                 return Err(syn::Error::new(
                     other.span(),
-                    "`#[rua::interface]` 只支持方法",
+                    "`#[rua::interface]` supports methods only",
                 ));
             }
         };
@@ -129,13 +129,13 @@ fn expand_interface(tr: &ItemTrait, module: Option<&str>) -> syn::Result<Ts> {
         if !m.sig.generics.params.is_empty() {
             return Err(syn::Error::new(
                 m.sig.generics.span(),
-                "`#[rua::interface]` 不支持泛型方法：Rua 的 trait 方法没有类型参数",
+                "`#[rua::interface]` does not support generic methods: Rua trait methods take no type parameters",
             ));
         }
         if let Some(w) = &m.sig.generics.where_clause {
             return Err(syn::Error::new(
                 syn::spanned::Spanned::span(w),
-                "`#[rua::interface]` 不支持方法上的 `where` 子句：Rua 的 trait 方法没有类型参数",
+                "`#[rua::interface]` does not support `where` clauses on methods: Rua trait methods take no type parameters",
             ));
         }
 
@@ -145,7 +145,7 @@ fn expand_interface(tr: &ItemTrait, module: Option<&str>) -> syn::Result<Ts> {
             match arg {
                 FnArg::Receiver(r) => {
                     if i != 0 {
-                        return Err(syn::Error::new(r.span(), "`self` 必须是第一个参数"));
+                        return Err(syn::Error::new(r.span(), "`self` must be the first parameter"));
                     }
                     // `&self` / `&mut self` / `self` 都收。Rua 的对象住在 GC 堆上，
                     // 脚本方法本来就能直接改字段；`&mut` 在这里只是 Rust 侧的独占承诺，
@@ -164,7 +164,7 @@ fn expand_interface(tr: &ItemTrait, module: Option<&str>) -> syn::Result<Ts> {
                     let Pat::Ident(id) = &*t.pat else {
                         return Err(syn::Error::new(
                             t.pat.span(),
-                            "参数要写成 `名字: 类型`（不支持模式解构）",
+                            "parameters must be written `name: type` (no pattern destructuring)",
                         ));
                     };
                     params.push((id.ident.clone(), (*t.ty).clone()));
@@ -174,7 +174,7 @@ fn expand_interface(tr: &ItemTrait, module: Option<&str>) -> syn::Result<Ts> {
         let Some(recv) = recv else {
             return Err(syn::Error::new(
                 m.sig.span(),
-                "`#[rua::interface]` 只支持实例方法（第一个参数 `self`）",
+                "`#[rua::interface]` supports instance methods only (first parameter `self`)",
             ));
         };
 
@@ -227,7 +227,7 @@ fn reject_nested(m: &Map, span: proc_macro2::Span) -> syn::Result<()> {
     if matches!(**inner, Map::Opt(_) | Map::Res(_)) {
         return Err(syn::Error::new(
             span,
-            "`Option` / `Result` 不支持嵌套：脚本侧只有一层 `T?`，`Result` 也只有一层",
+            "`Option` / `Result` cannot nest: the script side has one level of `T?` and one level of `Result`",
         ));
     }
     reject_nested(inner, span)
@@ -268,7 +268,7 @@ fn impl_method(
         fn #mname(#(#sig_inputs),*) -> #out_ty {
             let __args: ::std::vec::Vec<::rua::Value> = ::std::vec![#(#pack),*];
             let __out = self.call(#mname_s, __args)
-                .unwrap_or_else(|e| panic!("{}::{}{}", #tr_s, #mname_s, format!(" 在脚本里失败：{e}")));
+                .unwrap_or_else(|e| panic!("{}::{}{}", #tr_s, #mname_s, format!(" failed in the script: {e}")));
             #unpack
         }
     })
@@ -276,23 +276,23 @@ fn impl_method(
 
 /// `Value` → trait 方法声明的 Rust 返回类型。
 fn unpack_expr(m: &Map, tr: &syn::Ident, mn: &syn::Ident) -> Ts {
-    let msg = format!("{tr}::{mn} 的返回值");
+    let msg = format!("the return value of {tr}::{mn}");
     match m {
         Map::Int => quote!(match &__out {
             ::rua::Value::Int(i) => *i,
-            other => panic!("{}不是 int，拿到 {:?}", #msg, other.kind()),
+            other => panic!("{} is not int, got {:?}", #msg, other.kind()),
         }),
         Map::Float => quote!(match &__out {
             ::rua::Value::Float(f) => *f,
-            other => panic!("{}不是 float，拿到 {:?}", #msg, other.kind()),
+            other => panic!("{} is not float, got {:?}", #msg, other.kind()),
         }),
         Map::Bool => quote!(match &__out {
             ::rua::Value::Bool(b) => *b,
-            other => panic!("{}不是 bool，拿到 {:?}", #msg, other.kind()),
+            other => panic!("{} is not bool, got {:?}", #msg, other.kind()),
         }),
         Map::OwnedStr | Map::Str => quote!(
             self.expect_text(&__out)
-                .unwrap_or_else(|| panic!("{}不是 string", #msg))
+                .unwrap_or_else(|| panic!("{} is not string", #msg))
         ),
         Map::Value => quote!(__out),
         Map::Opt(t) => {
@@ -309,12 +309,12 @@ fn unpack_expr(m: &Map, tr: &syn::Ident, mn: &syn::Ident) -> Ts {
                 Map::Seq(t, _) | Map::Dict(t, _) => {
                     quote!(v => Some(self.unpack_of::<#t>(v)))
                 }
-                _ => quote!(v => panic!("trait 方法的嵌套 Option 暂不支持")),
+                _ => quote!(v => panic!("a nested Option in a trait method is not supported yet")),
             };
             quote!(match &__out {
                 ::rua::Value::None => None,
                 #arm,
-                other => panic!("{}不是 {}?，拿到 {:?}", #msg, #want, other.kind()),
+                other => panic!("{} is not {}?, got {:?}", #msg, #want, other.kind()),
             })
         }
         // 脚本侧的 `Result` 是普通 enum：`$tag` 0=Ok、1=Err，载荷在 `$0`。
@@ -330,23 +330,23 @@ fn unpack_expr(m: &Map, tr: &syn::Ident, mn: &syn::Ident) -> Ts {
                 Map::Value => quote!(v => v.clone()),
                 Map::Ty(ty) => quote!(v => self.unpack_of::<#ty>(v)),
                 Map::Seq(t, _) | Map::Dict(t, _) => quote!(v => self.unpack_of::<#t>(v)),
-                _ => quote!(v => panic!("trait 方法的嵌套 Result 暂不支持")),
+                _ => quote!(v => panic!("a nested Result in a trait method is not supported yet")),
             };
             quote!({
                 let __tag = self.field_of(&__out, "$tag");
                 let __p = self
                     .field_of(&__out, "$0")
-                    .unwrap_or_else(|| panic!("{}不是 Result（没有 `$0`）", #msg));
+                    .unwrap_or_else(|| panic!("{} is not a Result (no `$0`)", #msg));
                 if let ::core::option::Option::Some(::rua::Value::Int(0)) = __tag {
                     ::std::result::Result::Ok(match &__p {
                         #inner,
-                        other => panic!("{}的 Ok 载荷类型不对，拿到 {:?}", #msg, other.kind()),
+                        other => panic!("{} has the wrong Ok payload type, got {:?}", #msg, other.kind()),
                     })
                 } else if let ::core::option::Option::Some(::rua::Value::Int(1)) = __tag {
                     let __e = self.expect_text(&__p).unwrap_or_default();
                     ::std::result::Result::Err(::std::convert::From::from(__e))
                 } else {
-                    panic!("{}不是 Result（`$tag` 不对）", #msg)
+                    panic!("{} is not a Result (bad `$tag`)", #msg)
                 }
             })
         }
@@ -368,7 +368,7 @@ pub fn module(attr: TokenStream, item: TokenStream) -> TokenStream {
             tag = Some(meta.value()?.parse::<syn::LitStr>()?.value());
             Ok(())
         } else {
-            Err(meta.error("未知选项（支持 name）"))
+            Err(meta.error("unknown option (only name is supported)"))
         }
     });
     if let Err(e) = syn::parse::Parser::parse(parser, attr) {
@@ -398,7 +398,7 @@ fn expand_module(m: &syn::ItemMod, tag: Option<&str>) -> syn::Result<Ts> {
     if m.content.is_none() {
         return Err(syn::Error::new(
             m.span(),
-            "`#[rua::module]` 要跟内联 `mod x { ... }`：`mod x;` 的内容在别的文件里，宏看不到成员",
+            "`#[rua::module]` must precede an inline `mod x { ... }`: the contents of `mod x;` live in another file, which the macro cannot see",
         ));
     }
 
@@ -410,7 +410,7 @@ fn expand_module(m: &syn::ItemMod, tag: Option<&str>) -> syn::Result<Ts> {
         apply_module_prefix(items, &tag);
     }
 
-    let (_, items) = m.content.as_ref().expect("上面刚检查过");
+    let (_, items) = m.content.as_ref().expect("checked just above");
 
     // 注册分两组：类型与 trait 先，函数与 impl 后。
     //
@@ -782,7 +782,7 @@ fn parse_module_opt(attr: TokenStream, what: &str) -> syn::Result<Option<String>
             found = Some(meta.value()?.parse::<syn::LitStr>()?.value());
             Ok(())
         } else {
-            Err(meta.error(::std::format!("{what} 未知选项（支持 module）")))
+            Err(meta.error(::std::format!("{what}: unknown option (only module is supported)")))
         }
     });
     syn::parse::Parser::parse2(parser, proc_macro2::TokenStream::from(attr))?;
@@ -975,7 +975,7 @@ pub fn func(attr: TokenStream, item: TokenStream) -> TokenStream {
             method = Some(meta.value()?.parse::<syn::LitStr>()?.value());
             Ok(())
         } else {
-            Err(meta.error("未知选项（支持 module / name / method）"))
+            Err(meta.error("unknown option (supports module / name / method)"))
         }
     });
     if let Err(e) = syn::parse::Parser::parse(parser, attr) {
@@ -1003,13 +1003,13 @@ fn expand_func(
             let Some((ty, m)) = spec.rsplit_once('.') else {
                 return Err(syn::Error::new(
                     proc_macro2::Span::call_site(),
-                    "`method` 要写成 `类型.方法名`，例如 `int.abs`",
+                    "`method` must be written `Type.method`, for example `int.abs`",
                 ));
             };
             if ty.is_empty() || m.is_empty() {
                 return Err(syn::Error::new(
                     proc_macro2::Span::call_site(),
-                    "`method` 要写成 `类型.方法名`，例如 `int.abs`",
+                    "`method` must be written `Type.method`, for example `int.abs`",
                 ));
             }
             Some((ty.to_string(), m.to_string()))
@@ -1053,10 +1053,10 @@ fn expand_func(
 
     for (i, arg) in f.sig.inputs.iter().enumerate() {
         let FnArg::Typed(t) = arg else {
-            return Err(syn::Error::new(arg.span(), "不支持 `self` 参数"));
+            return Err(syn::Error::new(arg.span(), "`self` parameters are not supported"));
         };
         let Pat::Ident(pi) = &*t.pat else {
-            return Err(syn::Error::new(t.pat.span(), "参数要写成 `名字: 类型`"));
+            return Err(syn::Error::new(t.pat.span(), "parameters must be written `name: type`"));
         };
         let id = &pi.ident;
         // 原函数的 `mut x: T` 要带过来：`&mut self` 的方法要在 by-value 参数上调。
@@ -1278,7 +1278,7 @@ fn map_ty(ty: &Type) -> syn::Result<Map> {
             }
             Err(syn::Error::new(
                 r.span(),
-                "不支持的引用类型（原型只支持 `&str`）",
+                "unsupported reference type (only `&str` is supported)",
             ))
         }
         Type::Path(p) => {
@@ -1286,7 +1286,7 @@ fn map_ty(ty: &Type) -> syn::Result<Map> {
                 .path
                 .segments
                 .last()
-                .ok_or_else(|| syn::Error::new(p.span(), "空类型路径"))?;
+                .ok_or_else(|| syn::Error::new(p.span(), "empty type path"))?;
             match seg.ident.to_string().as_str() {
                 "i64" => Ok(Map::Int),
                 "f64" => Ok(Map::Float),
@@ -1314,7 +1314,7 @@ fn map_ty(ty: &Type) -> syn::Result<Map> {
                     if !matches!(k, Type::Path(p) if p.path.is_ident("String")) {
                         return Err(syn::Error::new(
                             k.span(),
-                            "dict 的键只能是 `String`（脚本 dict 的键就是 string）",
+                            "dict keys can only be `String` (a script dict key is a string)",
                         ));
                     }
                     Ok(Map::Dict(ty.clone(), Box::new(map_ty(v)?)))
@@ -1327,16 +1327,16 @@ fn map_ty(ty: &Type) -> syn::Result<Map> {
                     let Type::Path(cell) = inner else {
                         return Err(syn::Error::new(
                             inner.span(),
-                            "句柄要写成 `Rc<RefCell<T>>`（宿主对象要能被 `&mut self` 改到）",
+                            "handles must be `Rc<RefCell<T>>` (the host object must be reachable through `&mut self`)",
                         ));
                     };
                     let Some(cell_seg) = cell.path.segments.last() else {
-                        return Err(syn::Error::new(inner.span(), "空类型路径"));
+                        return Err(syn::Error::new(inner.span(), "empty type path"));
                     };
                     if cell_seg.ident != "RefCell" {
                         return Err(syn::Error::new(
                             inner.span(),
-                            "句柄要写成 `Rc<RefCell<T>>`（宿主对象要能被 `&mut self` 改到）",
+                            "handles must be `Rc<RefCell<T>>` (the host object must be reachable through `&mut self`)",
                         ));
                     }
                     Ok(Map::Handle(ty.clone()))
@@ -1345,20 +1345,20 @@ fn map_ty(ty: &Type) -> syn::Result<Map> {
                 "i8" | "i16" | "i32" | "u8" | "u16" | "u32" | "u64" | "isize" | "usize"
                 | "f32" => Err(syn::Error::new(
                     seg.span(),
-                    format!("脚本只有 `i64` / `f64`，`{}` 请换掉", seg.ident),
+                    format!("scripts only have `i64` / `f64`; replace `{}`", seg.ident),
                 )),
                 // 其余一律当"用 `#[rua::ty]` 导出过的类型"：没实现 `RuaTy`
                 // 会在编译期报未满足的 trait bound，指向的是真原因。
                 _ => Ok(Map::Ty(ty.clone())),
             }
         }
-        _ => Err(syn::Error::new(ty.span(), "不支持的类型")),
+        _ => Err(syn::Error::new(ty.span(), "unsupported type")),
     }
 }
 
 fn first_generic(args: &PathArguments, span: proc_macro2::Span) -> syn::Result<&Type> {
     let PathArguments::AngleBracketed(ab) = args else {
-        return Err(syn::Error::new(span, "缺少类型参数"));
+        return Err(syn::Error::new(span, "missing a type argument"));
     };
     ab.args
         .iter()
@@ -1366,13 +1366,13 @@ fn first_generic(args: &PathArguments, span: proc_macro2::Span) -> syn::Result<&
             GenericArgument::Type(t) => Some(t),
             _ => None,
         })
-        .ok_or_else(|| syn::Error::new(span, "缺少类型参数"))
+        .ok_or_else(|| syn::Error::new(span, "missing a type argument"))
 }
 
 /// 取前两个类型参数：`HashMap<K, V>` → `(K, V)`。
 fn two_generics(args: &PathArguments, span: proc_macro2::Span) -> syn::Result<(&Type, &Type)> {
     let PathArguments::AngleBracketed(ab) = args else {
-        return Err(syn::Error::new(span, "缺少类型参数"));
+        return Err(syn::Error::new(span, "missing a type argument"));
     };
     let mut it = ab.args.iter().filter_map(|a| match a {
         GenericArgument::Type(t) => Some(t),
@@ -1380,7 +1380,7 @@ fn two_generics(args: &PathArguments, span: proc_macro2::Span) -> syn::Result<(&
     });
     match (it.next(), it.next()) {
         (Some(k), Some(v)) => Ok((k, v)),
-        _ => Err(syn::Error::new(span, "需要两个类型参数：键和值")),
+        _ => Err(syn::Error::new(span, "needs two type arguments: key and value")),
     }
 }
 
@@ -1457,7 +1457,7 @@ fn pack_one(t: &Map, v: &syn::Ident) -> Ts {
         Map::Ty(ty) | Map::Handle(ty) => quote!(self.pack_of::<#ty>(#v)),
         Map::Seq(t, _) | Map::Dict(t, _) => quote!(self.pack_of::<#t>(#v)),
         _ => quote!(panic!(
-            "trait 方法的 `Option<T>` / `Result<T, _>` 内层只支持基础类型、`any` 和 `#[rua::ty]` 类型"
+            "inside `Option<T>` / `Result<T, _>` in a trait method, only primitives, `any`, and `#[rua::ty]` types are supported"
         )),
     }
 }
@@ -1511,7 +1511,7 @@ fn unpack_arg(
                 .host_text(#at)
                 .ok_or_else(|| ::rua::RuaError::new(
                     ::rua::ErrorKind::TypeMismatch,
-                    ::std::format!("参数 `{}` 需要 string", ::std::stringify!(#id)),
+                    ::std::format!("parameter `{}` needs string", ::std::stringify!(#id)),
                     ::rua::Span::empty(),
                 ))?
                 .to_string();
@@ -1556,7 +1556,7 @@ fn unpack_arg(
                     _ => return Err(::rua::RuaError::new(
                         ::rua::ErrorKind::TypeMismatch,
                         ::std::format!(
-                            "参数 `{}` 不是 Result（没有 `$tag`）",
+                            "parameter `{}` is not a Result (no `$tag`)",
                             ::std::stringify!(#id)
                         ),
                         ::rua::Span::empty(),
@@ -1565,7 +1565,7 @@ fn unpack_arg(
                 let __p = vm.get_field(__r, "$0").ok_or_else(|| ::rua::RuaError::new(
                     ::rua::ErrorKind::TypeMismatch,
                     ::std::format!(
-                        "参数 `{}` 的 Result 没有载荷 `$0`",
+                        "the Result of parameter `{}` has no payload `$0`",
                         ::std::stringify!(#id)
                     ),
                     ::rua::Span::empty(),
@@ -1586,7 +1586,7 @@ fn unpack_arg(
         _ => {
             return Err(syn::Error::new(
                 proc_macro2::Span::call_site(),
-                "参数不支持这个类型写法",
+                "parameters do not support this type form",
             ));
         }
     };
@@ -1595,7 +1595,7 @@ fn unpack_arg(
             #pat(v) => *v,
             other => return Err(::rua::RuaError::new(
                 ::rua::ErrorKind::TypeMismatch,
-                ::std::format!("参数 `{}` 需要 {}，拿到 {:?}", ::std::stringify!(#id), #want, other.kind()),
+                ::std::format!("parameter `{}` needs {}, got {:?}", ::std::stringify!(#id), #want, other.kind()),
                 ::rua::Span::empty(),
             )),
         };
@@ -1610,7 +1610,7 @@ fn ret_ty(out: &ReturnType) -> syn::Result<Option<Map>> {
             if let Map::Str = m {
                 return Err(syn::Error::new(
                     t.span(),
-                    "返回值请用 `String`（`&str` 借不出 GC 堆里的字符串）",
+                    "return `String` instead (`&str` cannot borrow a string out of the GC heap)",
                 ));
             }
             Ok(Some(m))
@@ -1669,7 +1669,7 @@ pub fn ty(attr: TokenStream, item: TokenStream) -> TokenStream {
         syn::Item::Enum(e) => expand_ty_enum(e, module.as_deref()),
         other => Err(syn::Error::new(
             other.span(),
-            "`#[rua::ty]` 只支持 struct 和 enum",
+            "`#[rua::ty]` supports only struct and enum",
         )),
     };
     match r {
@@ -1691,7 +1691,7 @@ fn expand_ty_enum(e: &syn::ItemEnum, module: Option<&str>) -> syn::Result<Ts> {
     if !e.generics.params.is_empty() {
         return Err(syn::Error::new(
             e.generics.span(),
-            "`#[rua::ty]` 不支持泛型：Rua 的类型参数只有 array/dict/Result 三种写法",
+            "`#[rua::ty]` does not support generics: the only parameterized types in Rua are array/dict/Result",
         ));
     }
 
@@ -1758,7 +1758,7 @@ fn expand_ty_enum(e: &syn::ItemEnum, module: Option<&str>) -> syn::Result<Ts> {
                 let mut payload: Vec<Ts> = Vec::new();
                 let mut unpack: Vec<Ts> = Vec::new();
                 for f in n.named.iter() {
-                    let fid = f.ident.as_ref().expect("具名字段");
+                    let fid = f.ident.as_ref().expect("a named field");
                     let m = map_ty(&f.ty)?;
                     let s = format!("{}:{}", fid, rua_ty(&m));
                     ty_strs.push(quote!(#s));
@@ -1821,7 +1821,7 @@ fn expand_ty_enum(e: &syn::ItemEnum, module: Option<&str>) -> syn::Result<Ts> {
                         ::rua::RuaError::new(
                             ::rua::ErrorKind::TypeMismatch,
                             ::std::format!(
-                                "`{}` 需要字段 `{field}`，拿到 {:?}",
+                                "`{}` needs field `{field}`, got {:?}",
                                 <Self as ::rua::bridge::RuaTy>::NAME,
                                 v.kind()
                             ),
@@ -1835,7 +1835,7 @@ fn expand_ty_enum(e: &syn::ItemEnum, module: Option<&str>) -> syn::Result<Ts> {
                         return ::std::result::Result::Err(::rua::RuaError::new(
                             ::rua::ErrorKind::TypeMismatch,
                             ::std::format!(
-                                "`{}` 的 `$tag` 缺失或不是 int",
+                                "`{}` has a missing or non-int `$tag`",
                                 <Self as ::rua::bridge::RuaTy>::NAME
                             ),
                             ::rua::Span::empty(),
@@ -1848,7 +1848,7 @@ fn expand_ty_enum(e: &syn::ItemEnum, module: Option<&str>) -> syn::Result<Ts> {
                         return ::std::result::Result::Err(::rua::RuaError::new(
                             ::rua::ErrorKind::TypeMismatch,
                             ::std::format!(
-                                "`{}` 没有 tag 为 {other} 的变体",
+                                "`{}` has no variant with tag {other}",
                                 <Self as ::rua::bridge::RuaTy>::NAME
                             ),
                             ::rua::Span::empty(),
@@ -1872,13 +1872,13 @@ fn expand_ty(s: &syn::ItemStruct, module: Option<&str>) -> syn::Result<Ts> {
     let syn::Fields::Named(named) = &s.fields else {
         return Err(syn::Error::new(
             s.span(),
-            "`#[rua::ty]` 只支持具名字段的 struct（Rua 的 `struct` 没有元组形式）",
+            "`#[rua::ty]` supports only structs with named fields (a Rua `struct` has no tuple form)",
         ));
     };
     if !s.generics.params.is_empty() {
         return Err(syn::Error::new(
             s.generics.span(),
-            "`#[rua::ty]` 不支持泛型：Rua 的类型参数只有 array/dict/Result 三种写法",
+            "`#[rua::ty]` does not support generics: the only parameterized types in Rua are array/dict/Result",
         ));
     }
 
@@ -1886,7 +1886,7 @@ fn expand_ty(s: &syn::ItemStruct, module: Option<&str>) -> syn::Result<Ts> {
     let mut push: Vec<Ts> = Vec::new();
     let mut build: Vec<Ts> = Vec::new();
     for f in named.named.iter() {
-        let fid = f.ident.as_ref().expect("具名字段");
+        let fid = f.ident.as_ref().expect("a named field");
         let m = map_ty(&f.ty)?;
         let ty_s = ty_str_expr(&m);
         field_strs.push(quote!((::std::stringify!(#fid), #ty_s)));
@@ -1941,7 +1941,7 @@ fn expand_ty(s: &syn::ItemStruct, module: Option<&str>) -> syn::Result<Ts> {
                         ::rua::RuaError::new(
                             ::rua::ErrorKind::TypeMismatch,
                             ::std::format!(
-                                "`{}` 需要字段 `{field}`，拿到 {:?}",
+                                "`{}` needs field `{field}`, got {:?}",
                                 <Self as ::rua::bridge::RuaTy>::NAME,
                                 v.kind()
                             ),
@@ -2038,13 +2038,13 @@ fn expand_impls_as(
     if !imp.generics.params.is_empty() {
         return Err(syn::Error::new(
             imp.generics.span(),
-            format!("{attr} 不支持泛型 impl：Rua 的类型参数只有 array/dict/Result 三种写法"),
+            format!("{attr} does not support generic impls: the only parameterized types in Rua are array/dict/Result"),
         ));
     }
     let syn::Type::Path(tp) = &*imp.self_ty else {
         return Err(syn::Error::new(
             imp.self_ty.span(),
-            format!("{attr} 的 self 类型要写成简单路径（`impl Point`）"),
+            format!("the self type of {attr} must be a simple path (`impl Point`)"),
         ));
     };
     let ty_ident = tp
@@ -2052,7 +2052,7 @@ fn expand_impls_as(
         .segments
         .last()
         .map(|s| s.ident.clone())
-        .ok_or_else(|| syn::Error::new(imp.self_ty.span(), "空类型路径"))?;
+        .ok_or_else(|| syn::Error::new(imp.self_ty.span(), "empty type path"))?;
     let ty_name = ty_ident.to_string();
     let script_ty = script_type_name(module, &ty_name);
     let ty_ty = &*imp.self_ty;
@@ -2112,13 +2112,13 @@ fn expand_impls_as(
         let syn::ImplItem::Fn(m) = item else {
             return Err(syn::Error::new(
                 item.span(),
-                format!("{attr} 只支持方法，不支持关联常量 / 类型"),
+                format!("{attr} supports methods only, not associated constants / types"),
             ));
         };
         if !m.sig.generics.params.is_empty() {
             return Err(syn::Error::new(
                 m.sig.generics.span(),
-                format!("{attr} 不支持泛型方法：Rua 的方法没有类型参数"),
+                format!("{attr} does not support generic methods: Rua methods take no type parameters"),
             ));
         }
         let mname = &m.sig.ident;
@@ -2131,7 +2131,7 @@ fn expand_impls_as(
             match arg {
                 FnArg::Receiver(r) => {
                     if i != 0 {
-                        return Err(syn::Error::new(r.span(), "`self` 必须是第一个参数"));
+                        return Err(syn::Error::new(r.span(), "`self` must be the first parameter"));
                     }
                     recv = Some(r);
                 }
@@ -2139,7 +2139,7 @@ fn expand_impls_as(
                     let Pat::Ident(pi) = &*t.pat else {
                         return Err(syn::Error::new(
                             t.pat.span(),
-                            "参数要写成 `名字: 类型`（不支持模式解构）",
+                            "parameters must be written `name: type` (no pattern destructuring)",
                         ));
                     };
                     params.push((pi.ident.clone(), (*t.ty).clone(), pi.mutability));
@@ -2155,7 +2155,7 @@ fn expand_impls_as(
             // 那该用 `#[rua::func]` 或固有 `impl` —— 别在这里猜。
             return Err(syn::Error::new(
                 m.sig.span(),
-                "trait impl 里的方法必须有 `self`；要导出关联函数请用固有 `impl` 或 `#[rua::func]`",
+                "methods in a trait impl must take `self`; to export an associated function, use an inherent `impl` or `#[rua::func]`",
             ));
         }
         let bind = match (mode, recv) {
@@ -2167,7 +2167,7 @@ fn expand_impls_as(
                 if r.reference.is_none() {
                     return Err(syn::Error::new(
                         r.span(),
-                        "句柄类型的方法必须写 `&self` 或 `&mut self`：按值取走会掉出宿主对象",
+                        "methods on handle types must take `&self` or `&mut self`: taking the value by move drops the host object",
                     ));
                 }
                 let borrow = if by_mut {
@@ -2175,13 +2175,13 @@ fn expand_impls_as(
                 } else {
                     quote!(__h.try_borrow())
                 };
-                let what = if by_mut { "可写借用" } else { "借用" };
+                let what = if by_mut { "a mutable borrow" } else { "a borrow" };
                 let m = quote! {
                     let __h =
                         <#ty_ty as ::rua::bridge::RuaHandle>::from_handle(vm, &args[0])?;
                     let mut __self_ = #borrow.map_err(|_| ::rua::RuaError::new(
                         ::rua::ErrorKind::HostError,
-                        ::std::format!("`{}` 正在被使用，拿不到{}", #script_ty, #what),
+                        ::std::format!("`{}` is already in use; cannot get {}", #script_ty, #what),
                         ::rua::Span::empty(),
                     ))?;
                 };
@@ -2365,7 +2365,7 @@ fn pack_field(m: &Map, v: &Ts, ty: &Type) -> syn::Result<Ts> {
         Map::Str => {
             return Err(syn::Error::new(
                 ty.span(),
-                "字段用 `String`：`&str` 借不到自己身上",
+                "use `String` for fields: `&str` cannot borrow from the object itself",
             ));
         }
         // 取引用再 `match`：`v` 可能是 `self.field`（借出去的字段），不能 move
@@ -2397,13 +2397,13 @@ fn pack_field(m: &Map, v: &Ts, ty: &Type) -> syn::Result<Ts> {
 
 /// 字段：`Value` → Rust 值。
 fn unpack_field(m: &Map, got: &Ts, tyname: &syn::Ident, ty: &Type) -> syn::Result<Ts> {
-    let msg = format!("`{tyname}` 的字段");
+    let msg = format!("field of `{tyname}`");
     Ok(match m {
         Map::Int => quote!(match #got {
             ::rua::Value::Int(i) => i,
             other => return ::std::result::Result::Err(::rua::RuaError::new(
                 ::rua::ErrorKind::TypeMismatch,
-                ::std::format!("{}不是 int，拿到 {:?}", #msg, other.kind()),
+                ::std::format!("{} is not int, got {:?}", #msg, other.kind()),
                 ::rua::Span::empty(),
             )),
         }),
@@ -2411,7 +2411,7 @@ fn unpack_field(m: &Map, got: &Ts, tyname: &syn::Ident, ty: &Type) -> syn::Resul
             ::rua::Value::Float(f) => f,
             other => return ::std::result::Result::Err(::rua::RuaError::new(
                 ::rua::ErrorKind::TypeMismatch,
-                ::std::format!("{}不是 float，拿到 {:?}", #msg, other.kind()),
+                ::std::format!("{} is not float, got {:?}", #msg, other.kind()),
                 ::rua::Span::empty(),
             )),
         }),
@@ -2419,7 +2419,7 @@ fn unpack_field(m: &Map, got: &Ts, tyname: &syn::Ident, ty: &Type) -> syn::Resul
             ::rua::Value::Bool(b) => b,
             other => return ::std::result::Result::Err(::rua::RuaError::new(
                 ::rua::ErrorKind::TypeMismatch,
-                ::std::format!("{}不是 bool，拿到 {:?}", #msg, other.kind()),
+                ::std::format!("{} is not bool, got {:?}", #msg, other.kind()),
                 ::rua::Span::empty(),
             )),
         }),
@@ -2427,7 +2427,7 @@ fn unpack_field(m: &Map, got: &Ts, tyname: &syn::Ident, ty: &Type) -> syn::Resul
             .host_text(&#got)
             .ok_or_else(|| ::rua::RuaError::new(
                 ::rua::ErrorKind::TypeMismatch,
-                ::std::format!("{}不是 string", #msg),
+                ::std::format!("{} is not string", #msg),
                 ::rua::Span::empty(),
             ))?
             .to_string()),
@@ -2454,13 +2454,13 @@ fn unpack_field(m: &Map, got: &Ts, tyname: &syn::Ident, ty: &Type) -> syn::Resul
                         ::core::option::Option::Some(::rua::Value::Int(t)) => t,
                         _ => return ::std::result::Result::Err(::rua::RuaError::new(
                             ::rua::ErrorKind::TypeMismatch,
-                            ::std::format!("{}不是 Result（没有 `$tag`）", #msg),
+                            ::std::format!("{} is not a Result (no `$tag`)", #msg),
                             ::rua::Span::empty(),
                         )),
                     };
                     let __p = vm.get_field(&__r, "$0").ok_or_else(|| ::rua::RuaError::new(
                         ::rua::ErrorKind::TypeMismatch,
-                        ::std::format!("{}的 Result 没有载荷 `$0`", #msg),
+                        ::std::format!("the Result of {} has no payload `$0`", #msg),
                         ::rua::Span::empty(),
                     ))?;
                     if __tag == 0 {
@@ -2476,7 +2476,7 @@ fn unpack_field(m: &Map, got: &Ts, tyname: &syn::Ident, ty: &Type) -> syn::Resul
         Map::Str => {
             return Err(syn::Error::new(
                 ty.span(),
-                "字段暂不支持 `&str`（借不到自己身上，用 `String`）",
+                "fields do not support `&str` yet (it cannot borrow from the object itself; use `String`)",
             ));
         }
     })

@@ -35,19 +35,19 @@ pub enum ErrorKind {
 impl ErrorKind {
     pub const fn as_str(self) -> &'static str {
         match self {
-            ErrorKind::TypeMismatch => "类型不匹配",
-            ErrorKind::FieldNotFound => "字段不存在",
-            ErrorKind::NullAccess => "对 None 取值",
-            ErrorKind::Arity => "参数个数不符",
-            ErrorKind::DivideByZero => "除零",
-            ErrorKind::Overflow => "整数溢出",
-            ErrorKind::IndexOutOfBounds => "下标越界",
-            ErrorKind::TraitNotImplemented => "未实现所需 trait",
-            ErrorKind::StaleObject => "对象所属模块已重载，布局失效",
-            ErrorKind::UserError => "脚本抛出的错误",
-            ErrorKind::HostError => "宿主函数出错",
-            ErrorKind::StepLimit => "指令步数超限",
-            ErrorKind::MemoryLimit => "内存超限",
+            ErrorKind::TypeMismatch => "type mismatch",
+            ErrorKind::FieldNotFound => "field not found",
+            ErrorKind::NullAccess => "cannot read a value from None",
+            ErrorKind::Arity => "wrong number of arguments",
+            ErrorKind::DivideByZero => "divide by zero",
+            ErrorKind::Overflow => "integer overflow",
+            ErrorKind::IndexOutOfBounds => "index out of bounds",
+            ErrorKind::TraitNotImplemented => "required trait not implemented",
+            ErrorKind::StaleObject => "module was reloaded, object layout is stale",
+            ErrorKind::UserError => "error raised by script",
+            ErrorKind::HostError => "host function failed",
+            ErrorKind::StepLimit => "instruction step limit exceeded",
+            ErrorKind::MemoryLimit => "memory limit exceeded",
         }
     }
 }

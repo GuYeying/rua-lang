@@ -272,7 +272,7 @@ pub fn load_opts(
                     continue;
                 }
                 if hit.is_some() {
-                    return None; // 歧义：两个模块各导出一个同名 trait
+                    return None; // ambiguous: two modules each export a trait with this name
                 }
                 hit = Some(k);
             }
@@ -294,12 +294,12 @@ pub fn load_opts(
                 l.modules[root_idx].diagnostics.push(
                     Diagnostic::error(
                         format!(
-                            "宿主导出 `{owner}` 的{}类型串 `{}` 不是合法类型：`dyn {}` 后面不能跟 `{bad}`",
+                            "host export `{owner}` has an invalid {} type string `{}`: `dyn {}` cannot be followed by `{bad}`",
                             slot, r.ty, r.trait_name
                         ),
                         Span::empty(),
                     )
-                    .with_note("`?` 只能跟在完整类型后面（`string?`），不能跟在 `dyn X` 后面"),
+                    .with_note("`?` may only follow a complete type (`string?`), not a `dyn X`"),
                 );
                 continue;
             }
@@ -314,11 +314,11 @@ pub fn load_opts(
             l.modules[root_idx].diagnostics.push(
                 Diagnostic::error(
                     format!(
-                        "宿主导出 `{owner}` 的{slot}声明了 `dyn {trait_name}`，但 trait `{trait_name}` 没有导出"
+                        "host export `{owner}` declares `dyn {trait_name}` in its {slot}, but trait `{trait_name}` is not exported"
                     ),
                     Span::empty(),
                 )
-                .with_note("用 `#[rua::interface]` 导出它，或 `ExternalSymbols::declare_trait` 手写声明"),
+                .with_note("export it with `#[rua::interface]`, or declare it by hand via `ExternalSymbols::declare_trait`"),
             );
         }
     }
@@ -519,7 +519,7 @@ impl Loader<'_> {
             return true;
         }
         let Some(p) = self.modules[x].parent else {
-            return true; // 根模块
+            return true; // the root module
         };
         if self.modules[x].is_pub {
             self.module_visible(p, from)
@@ -556,7 +556,7 @@ impl Loader<'_> {
 
     fn topo_visit(&self, i: usize, mark: &mut [u8], out: &mut Vec<usize>) {
         if mark[i] != 0 {
-            return; // 已完成，或正在栈上（环，交给 SCC 报）
+            return; // done, or on the stack (a cycle, reported by SCC)
         }
         mark[i] = 1;
         let cur = self.modules[i].logical.clone();
@@ -610,7 +610,7 @@ impl Loader<'_> {
                     continue;
                 }
                 self.modules[idx].diagnostics.push(Diagnostic::error(
-                    format!("模块 `{child}` 定义了两遍：`mod {name}` 与另一处同名模块冲突"),
+                    format!("module `{child}` is defined twice: `mod {name}` conflicts with another module of the same name"),
                     span,
                 ));
                 continue;
@@ -643,13 +643,13 @@ impl Loader<'_> {
                         let rel = child.replace('.', "/");
                         let msg = match e {
                             rua_core::LoaderError::NotFound => format!(
-                                "`mod {name};` 找不到模块 `{child}`（期望文件 {rel}.rua）"
+                                "`mod {name};` cannot find module `{child}` (expected the file {rel}.rua)"
                             ),
                             rua_core::LoaderError::Io(why) => {
-                                format!("`mod {name};` 读取 `{child}` 失败：{why}")
+                                format!("`mod {name};` failed to read `{child}`: {why}")
                             }
                             rua_core::LoaderError::Refused(why) => {
-                                format!("`mod {name};` 被拒绝加载 `{child}`：{why}")
+                                format!("`mod {name};` refused to load `{child}`: {why}")
                             }
                         };
                         self.modules[idx]
@@ -663,12 +663,12 @@ impl Loader<'_> {
                     self.modules[idx].diagnostics.push(
                         Diagnostic::error(
                             format!(
-                                "`mod {name}` 与文件 `{}.rua` 同名：同一模块不能有两个来源",
+                                "`mod {name}` has the same name as the file `{}.rua`: a module cannot have two sources",
                                 child.replace('.', "/")
                             ),
                             span,
                         )
-                        .with_note("删掉其中一个；要跨文件复用就保留文件版本"),
+                        .with_note("drop one of them; keep the file version if you want to share it across files"),
                     );
                 }
                 let view = Module { items, span };
@@ -715,7 +715,7 @@ impl Loader<'_> {
             }
             seen[i] = true;
             if !self.module_visible(i, from) {
-                continue; // 连这个模块本身都穿不过去，子树更不用说
+                continue; // cannot even reach this module, let alone its subtree
             }
             export_into(
                 &self.modules[i].logical,
@@ -811,13 +811,13 @@ impl Loader<'_> {
 
             let diag = Diagnostic::error(
                 format!(
-                    "初始化环：`{}` 与 {others} 互相依赖，且环内含有模块初始化代码",
+                    "initialization cycle: `{}` and {others} depend on each other, and the cycle contains module initializer code",
                     self.modules[bad].logical
                 ),
                 span,
             )
-            .with_note("环内模块在加载时都要先执行初始化，先后顺序无法定义")
-            .with_note("把初始化写进函数、由入口显式调用；或断开这个环");
+            .with_note("every module in the cycle must run its initializer at load time, so no order can be defined")
+            .with_note("move the initialization into a function called explicitly from the entry, or break the cycle");
             self.modules[bad].diagnostics.push(diag);
         }
     }
@@ -855,25 +855,23 @@ impl Loader<'_> {
                     let builtin_ns = logical.starts_with("std.") && logical.split('.').count() == 2;
                     let mut d = if builtin_ns {
                         Diagnostic::error(
-                            format!("模块 `{logical}` 未找到：这个构建没有编入它"),
+                            format!("module `{logical}` was not found: it is not compiled into this build"),
                             span,
                         )
                         .with_note(
-                            "`std` 下的模块由 `rua-std` 的 Cargo feature 决定\
-                             （`math` / `string` / `std-time` / `io`）；名字拼错也会落到这里",
+                            "modules under `std` are gated by `rua-std` Cargo features (`math` / `string` / `std-time` / `io`); a misspelled name also lands here",
                         )
                     } else {
                         Diagnostic::error(
-                            format!("模块 `{logical}` 未找到（期望文件 {path}）"),
+                            format!("module `{logical}` was not found (expected the file {path})"),
                             span,
                         )
-                        .with_note("检查 `use` 路径拼写，或确认文件在 loader 的根目录下")
+                        .with_note("check the `use` path, or make sure the file is under the loader root")
                     };
                     // Rust 用户的肌肉记忆是 `mod.rs`，这里给一条能直接照做的提示
                     if !builtin_ns && self.loader.exists(&format!("{logical}.mod")) {
                         d = d.with_note(format!(
-                            "发现 `{rel}/mod.rua`：Rua 没有 `mod.rs`，把它改名为 `{rel}.rua`，\
-                             目录留给子模块"
+                            "found `{rel}/mod.rua`: Rua has no `mod.rs` — rename it to `{rel}.rua` and keep the directory for submodules"
                         ));
                     }
                     self.modules[i].diagnostics.push(d);
@@ -883,7 +881,7 @@ impl Loader<'_> {
             Err(rua_core::LoaderError::Io(e)) => {
                 if let Some(i) = importer {
                     self.modules[i].diagnostics.push(Diagnostic::error(
-                        format!("模块 `{logical}` 读取失败：{e}"),
+                        format!("failed to read module `{logical}`: {e}"),
                         span,
                     ));
                 }
@@ -892,7 +890,7 @@ impl Loader<'_> {
             Err(rua_core::LoaderError::Refused(why)) => {
                 if let Some(i) = importer {
                     self.modules[i].diagnostics.push(Diagnostic::error(
-                        format!("模块 `{logical}` 被拒绝加载：{why}"),
+                        format!("refused to load module `{logical}`: {why}"),
                         span,
                     ));
                 }
@@ -1121,7 +1119,7 @@ impl Loader<'_> {
                         Some(t) => format!("impl {t} for {}", key.1),
                         None => format!("impl {}", key.1),
                     };
-                    let msg = format!("`{what}` 重复定义：`{prev}` 里已经实现过一次");
+                    let msg = format!("`{what}` is defined twice: `{prev}` already implements it");
                     match out.iter_mut().find(|(i, _)| *i == idx) {
                         Some((_, list)) => list.push(Diagnostic::error(msg, span)),
                         None => out.push((idx, vec![Diagnostic::error(msg, span)])),

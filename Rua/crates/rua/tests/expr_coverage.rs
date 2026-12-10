@@ -15,7 +15,7 @@ use std::path::Path;
 
 fn read(rel: &str) -> String {
     let p = Path::new(env!("CARGO_MANIFEST_DIR")).join(rel);
-    std::fs::read_to_string(&p).unwrap_or_else(|e| panic!("读不到 {}: {e}", p.display()))
+    std::fs::read_to_string(&p).unwrap_or_else(|e| panic!("cannot read {}: {e}", p.display()))
 }
 
 /// `pub enum ExprKind {` 到下一个顶格 `}` 之间，缩进恰好 4 空格的标识符。
@@ -52,7 +52,7 @@ fn variants(src: &str) -> BTreeSet<String> {
 fn handled(src: &str) -> BTreeSet<String> {
     let start = src
         .find("\n    fn expr(&mut self")
-        .expect("找不到 fn expr(&mut self");
+        .expect("cannot find fn expr(&mut self");
     let rest = &src[start + 1..];
     let end = rest.find("\n    fn ").unwrap_or(rest.len());
     let seg = &rest[..end];
@@ -79,7 +79,7 @@ fn both_dispatchers_cover_every_expr_kind() {
     let all = variants(&read("../rua-syntax/src/ast.rs"));
     assert!(
         all.len() >= 30,
-        "变体解析疑似失败，只读到 {} 个：{all:?}",
+        "variant parsing looks wrong, only {} read: {all:?}",
         all.len()
     );
 
@@ -92,11 +92,11 @@ fn both_dispatchers_cover_every_expr_kind() {
         let extra: Vec<_> = have.difference(&all).collect();
         assert!(
             missing.is_empty(),
-            "{who} 的 fn expr 没有显式处理这些变体（很大可能是补了 `_ =>` 兜底）：{missing:?}"
+            "{who}: fn expr does not match these variants explicitly (probably hidden behind a `_ =>` arm): {missing:?}"
         );
         assert!(
             extra.is_empty(),
-            "{who} 的 fn expr 提到了不算变体的名字：{extra:?}"
+            "{who}: fn expr mentions names that are not variants: {extra:?}"
         );
     }
 }

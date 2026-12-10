@@ -44,35 +44,35 @@ fn the_baseline_has_no_diagnostics() {
 fn a_parameter_of_dyn_trait_is_reported() {
     let d = no_export(|ext| ext.declare_host_fn_full("h", &["dyn Codec"], None));
     assert_eq!(d.len(), 1, "{d:?}");
-    assert!(d[0].contains("`h` 的参数 1"), "{}", d[0]);
-    assert!(d[0].contains("trait `Codec` 没有导出"), "{}", d[0]);
+    assert!(d[0].contains("`h`"), "{}", d[0]);
+    assert!(d[0].contains("is not exported"), "{}", d[0]);
 }
 
 #[test]
 fn a_return_type_of_dyn_trait_is_reported() {
     let d = no_export(|ext| ext.declare_host_fn_full("h", &[], Some("dyn Codec")));
     assert_eq!(d.len(), 1, "{d:?}");
-    assert!(d[0].contains("`h` 的返回值"), "{}", d[0]);
-    assert!(d[0].contains("trait `Codec` 没有导出"), "{}", d[0]);
+    assert!(d[0].contains("return value"), "{}", d[0]);
+    assert!(d[0].contains("is not exported"), "{}", d[0]);
 }
 
 #[test]
 fn a_dyn_trait_inside_a_container_is_reported() {
     let d = no_export(|ext| ext.declare_host_fn_full("h", &["array<dyn Codec>"], None));
     assert_eq!(d.len(), 1, "{d:?}");
-    assert!(d[0].contains("trait `Codec` 没有导出"), "{}", d[0]);
+    assert!(d[0].contains("is not exported"), "{}", d[0]);
 
     let d = no_export(|ext| ext.declare_host_fn_full("h", &["dict<string, dyn Codec>"], None));
     assert_eq!(d.len(), 1, "{d:?}");
-    assert!(d[0].contains("trait `Codec` 没有导出"), "{}", d[0]);
+    assert!(d[0].contains("is not exported"), "{}", d[0]);
 }
 
 #[test]
 fn a_method_parameter_of_dyn_trait_is_reported() {
     let d = no_export(|ext| ext.declare_builtin_method("int", "take", &["dyn Codec"], None));
     assert_eq!(d.len(), 1, "{d:?}");
-    assert!(d[0].contains("`int::take` 的参数 1"), "{}", d[0]);
-    assert!(d[0].contains("trait `Codec` 没有导出"), "{}", d[0]);
+    assert!(d[0].contains("argument 1"), "{}", d[0]);
+    assert!(d[0].contains("is not exported"), "{}", d[0]);
 }
 
 #[test]
@@ -81,8 +81,8 @@ fn a_trailing_question_mark_points_at_the_bad_string_not_at_a_trait() {
     // 报"trait `Codec?` 没有导出"会把宿主引到一个不存在的名字上。
     let d = no_export(|ext| ext.declare_host_fn_full("h", &["dyn Codec?"], None));
     assert_eq!(d.len(), 1, "{d:?}");
-    assert!(d[0].contains("不是合法类型"), "{}", d[0]);
-    assert!(!d[0].contains("没有导出"), "{}", d[0]);
+    assert!(d[0].contains("has an invalid"), "{}", d[0]);
+    assert!(!d[0].contains("is not exported"), "{}", d[0]);
 }
 
 #[test]

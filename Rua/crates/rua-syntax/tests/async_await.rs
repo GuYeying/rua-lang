@@ -8,7 +8,7 @@ use rua_syntax::{parse_expr_source, parse_source};
 
 fn only_fn(src: &str) -> rua_syntax::ast::FnDecl {
     let (m, bag) = parse_source(src);
-    assert!(!bag.has_errors(), "不该有诊断：{}", src);
+    assert!(!bag.has_errors(), "should have no diagnostics: {}", src);
     let mut fns: Vec<_> = m
         .items
         .into_iter()
@@ -17,14 +17,14 @@ fn only_fn(src: &str) -> rua_syntax::ast::FnDecl {
             _ => None,
         })
         .collect();
-    assert_eq!(fns.len(), 1, "应该有且只有一个函数：{}", src);
+    assert_eq!(fns.len(), 1, "there should be exactly one function: {}", src);
     fns.pop().unwrap()
 }
 
 fn expr(src: &str) -> Expr {
     let (e, bag) = parse_expr_source(src);
-    assert!(!bag.has_errors(), "不该有诊断：{}", src);
-    e.expect("应能解析")
+    assert!(!bag.has_errors(), "should have no diagnostics: {}", src);
+    e.expect("it should parse")
 }
 
 #[test]
@@ -43,7 +43,7 @@ fn async_fn_sets_the_flag() {
 #[test]
 fn async_without_fn_is_reported() {
     let (_m, bag) = parse_source("async struct S { }");
-    assert!(bag.has_errors(), "`async` 后面不是 `fn` 就该报错");
+    assert!(bag.has_errors(), "something other than `fn` after `async` should be reported");
 }
 
 #[test]
@@ -54,22 +54,22 @@ fn await_binds_the_primary_only() {
             assert!(matches!(lhs.kind, ExprKind::Await(_)));
             assert!(matches!(rhs.kind, ExprKind::Int(1)));
         }
-        other => panic!("顶层应当是二元运算，实际是 {other:?}"),
+        other => panic!("the top level should be a binary operation, got {other:?}"),
     }
 
     // 字段链跟着 primary 一起进 await：`await p.next` 里 `.next` 是操作数的一部分
     match expr("await p.next").kind {
         ExprKind::Await(inner) => assert!(matches!(inner.kind, ExprKind::Field { .. })),
-        other => panic!("实际是 {other:?}"),
+        other => panic!("got {other:?}"),
     }
 
     // 嵌套调用只 await 外层
     match expr("await f(g(x))").kind {
         ExprKind::Await(inner) => match inner.kind {
             ExprKind::Call { .. } => {}
-            other => panic!("操作数应当是调用，实际是 {other:?}"),
+            other => panic!("the operand should be a call, got {other:?}"),
         },
-        other => panic!("实际是 {other:?}"),
+        other => panic!("got {other:?}"),
     }
 }
 
@@ -80,18 +80,18 @@ fn await_without_operand_is_reported() {
     assert!(!!bag.has_errors());
     // `await -x` 不是合法写法：await 只接受 primary，不接受一元表达式
     let (e, bag) = parse_expr_source("await -x");
-    assert!(e.is_none(), "`await -x` 不该通过");
+    assert!(e.is_none(), "`await -x` must not pass");
     assert!(!!bag.has_errors());
 }
 
 #[test]
 fn await_inside_async_fn_body() {
     let f = only_fn("async fn f() { await g(); }");
-    let body = f.body.expect("有函数体");
+    let body = f.body.expect("it has a body");
     assert_eq!(body.stmts.len(), 1);
     match &body.stmts[0] {
         Stmt::Value { expr, .. } => assert!(matches!(expr.kind, ExprKind::Await(_))),
-        other => panic!("实际是 {other:?}"),
+        other => panic!("got {other:?}"),
     }
 }
 /// `return await f(x)`：`await` 必须能当 `return` 的操作数起头。
@@ -102,12 +102,12 @@ fn await_inside_async_fn_body() {
 #[test]
 fn return_await_parses() {
     let f = only_fn("async fn f() -> int { return await g(5); }");
-    let body = f.body.expect("有函数体");
+    let body = f.body.expect("it has a body");
     match &body.stmts[0] {
         Stmt::Value { expr, .. } => match &expr.kind {
             ExprKind::Return(Some(v)) => assert!(matches!(v.kind, ExprKind::Await(_))),
-            other => panic!("实际是 {other:?}"),
+            other => panic!("got {other:?}"),
         },
-        other => panic!("实际是 {other:?}"),
+        other => panic!("got {other:?}"),
     }
 }

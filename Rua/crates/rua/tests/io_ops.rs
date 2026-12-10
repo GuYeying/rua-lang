@@ -27,12 +27,12 @@ fn unit_of(src: &str) -> Arc<rua::Unit> {
         .iter()
         .flat_map(|m| m.diagnostics.iter().map(|d| d.message.clone()))
         .collect();
-    assert!(errors.is_empty(), "分析阶段就错了：{errors:?}");
+    assert!(errors.is_empty(), "the analysis pass already failed: {errors:?}");
     let mut cc = Compiler::new(Box::new(loader));
     for h in rua::std::hosts() {
         cc = cc.with_host(h.name, h.params.len());
     }
-    cc.compile_graph(&graph).expect("编译失败")
+    cc.compile_graph(&graph).expect("compilation failed")
 }
 
 fn run(src: &str) -> Vec<String> {
@@ -43,13 +43,13 @@ fn run(src: &str) -> Vec<String> {
     let buf = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
     let sink = Arc::clone(&buf);
     vm.set_output(move |s| sink.lock().unwrap().push(s.to_string()));
-    let idx = Vm::find(&unit, "main::main").expect("找不到入口");
+    let idx = Vm::find(&unit, "main::main").expect("cannot find the entry point");
     let out = vm
         .run(&unit, idx, Vec::new())
-        .unwrap_or_else(|e| panic!("运行出错：{}", e.message));
+        .unwrap_or_else(|e| panic!("the run failed: {}", e.message));
     if matches!(out, rua::Value::Future(_)) {
         vm.await_value(&out)
-            .unwrap_or_else(|e| panic!("运行出错：{}", e.message));
+            .unwrap_or_else(|e| panic!("the run failed: {}", e.message));
     }
     let out = buf.lock().unwrap().clone();
     out
@@ -61,9 +61,9 @@ fn run_err(src: &str) -> String {
     let mut vm = Vm::new();
     rua::std::install(&mut vm);
     vm.attach_unit(Arc::clone(&unit));
-    let idx = Vm::find(&unit, "main::main").expect("找不到入口");
+    let idx = Vm::find(&unit, "main::main").expect("cannot find the entry point");
     match vm.run(&unit, idx, Vec::new()) {
-        Ok(_) => panic!("这条应该报错"),
+        Ok(_) => panic!("this one should fail"),
         Err(e) => e.message,
     }
 }
@@ -123,7 +123,7 @@ fn main() {{ io::remove("{base}/nope.txt"); }}
 "#
     );
     let e = run_err(&src);
-    assert!(e.contains("不存在"), "{e}");
+    assert!(e.contains("not found"), "{e}");
 }
 
 #[test]
@@ -152,7 +152,7 @@ fn rename_overwrites_an_existing_file() {
     // `MoveFileExW(MOVEFILE_REPLACE_EXISTING)` 都覆盖已存在的**文件**。
     // 这条曾经在文档里写成"Windows 不覆盖"，实测是错的。
     let base = temp_dir("overwrite");
-    std::fs::create_dir_all(&base).expect("建临时目录");
+    std::fs::create_dir_all(&base).expect("create the temp directory");
     let src = format!(
         r#"
 use std::io;
@@ -185,7 +185,7 @@ fn main() {{
 "#
     );
     let e = run_err(&src);
-    assert!(e.contains("已经是一个目录"), "{e}");
+    assert!(e.contains("is a directory"), "{e}");
     assert!(std::path::Path::new(&format!("{base}/src/sub")).is_dir());
 }
 
@@ -194,11 +194,11 @@ fn read_text_drops_a_leading_utf8_bom() {
     // 记事本 / Excel 导出 / PowerShell `-Encoding utf8` 都会写 BOM。
     // 留着它，`starts_with("a")` 就是 false —— 而且只在 Windows 上出错。
     let base = temp_dir("bom");
-    std::fs::create_dir_all(&base).expect("建临时目录");
+    std::fs::create_dir_all(&base).expect("create the temp directory");
     let p = format!("{base}/bom.txt");
     let mut bytes = vec![0xEF, 0xBB, 0xBF];
     bytes.extend_from_slice("abc\n".as_bytes());
-    std::fs::write(&p, bytes).expect("写 BOM 文件");
+    std::fs::write(&p, bytes).expect("write the BOM file");
 
     let src = format!(
         r#"

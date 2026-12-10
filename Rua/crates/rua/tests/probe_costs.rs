@@ -14,7 +14,7 @@
 use std::time::Instant;
 
 #[test]
-#[ignore = "基准探测：只打数字、不打断言，用 --ignored --nocapture 跑"]
+#[ignore = "benchmark probe: prints numbers, asserts nothing; run with --ignored --nocapture"]
 fn probe_assembly_costs() {
     let n = 2000;
 
@@ -63,7 +63,7 @@ fn probe_assembly_costs() {
         }
         let e = t.elapsed();
         println!(
-            "Wire {size} 元素数组来回     {:>8.2} µs  （{:.1} ns/元素）",
+            "Wire round trip of {size} elements  {:>8.2} µs  ({:.1} ns/element)",
             e.as_secs_f64() * 1e6 / reps as f64,
             e.as_secs_f64() * 1e9 / (reps * size) as f64
         );
@@ -75,11 +75,11 @@ fn probe_assembly_costs() {
     }
     let par = t.elapsed();
 
-    println!("--- 每次 op（{} 次）---", n);
+    println!("--- per op ({} times) ---", n);
     println!("available_parallelism()   {:>8.2} µs", par.as_secs_f64() * 1e6 / n as f64);
     println!("Vm::new()                  {:>8.2} µs", bare.as_secs_f64() * 1e6 / n as f64);
     println!("Vm::new() + std::install   {:>8.2} µs", full.as_secs_f64() * 1e6 / n as f64);
-    println!("install 那一半             {:>8.2} µs", (full.as_secs_f64() - bare.as_secs_f64()) * 1e6 / n as f64);
-    println!("Wire 标量来回（x5）        {:>8.2} µs", wire.as_secs_f64() * 1e6 / (n * 5) as f64);
-    println!("Wire 两元素数组来回        {:>8.2} µs", arr_wire.as_secs_f64() * 1e6 / n as f64);
+    println!("install half               {:>8.2} µs", (full.as_secs_f64() - bare.as_secs_f64()) * 1e6 / n as f64);
+    println!("Wire scalar round trip (x5) {:>8.2} µs", wire.as_secs_f64() * 1e6 / (n * 5) as f64);
+    println!("Wire two-element array     {:>8.2} µs", arr_wire.as_secs_f64() * 1e6 / n as f64);
 }

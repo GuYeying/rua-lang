@@ -43,33 +43,33 @@ fn main() -> ExitCode {
         Some("bench") => bench(&args[1..]),
         // 帮助：`--help` / `-h` / 干脆不给子命令，三种都打同一份。
         Some("--help") | Some("-h") | None => {
-            println!("rua {} — 前端 + 模块图 + 字节码", rua::VERSION);
-            println!("用法:");
+            println!("rua {} — front end + module graph + bytecode", rua::VERSION);
+            println!("usage:");
             println!("  rua check <file.rua> [--cache]");
             println!(
-                "  rua run <file.rua|file.ruab> [--cache] [--no-check] [--time] [--profile] [-- <脚本参数>…]"
+                "  rua run <file.rua|file.ruab> [--cache] [--no-check] [--time] [--profile] [-- <script args>...]"
             );
             println!("  rua export <file.rua> [-o out.ruab] [--cache]");
             println!("  rua disasm <file.rua|file.ruab>");
-            println!("  rua bench <file.rua> [--n <次数>] [--iters <轮数>] [--no-check]");
+            println!("  rua bench <file.rua> [--n <count>] [--iters <rounds>] [--no-check]");
             println!("  rua parse <file.rua>");
             println!();
-            println!("`ruac/` 是缓存目录（`--cache`）");
+            println!("`ruac/` is the cache directory (`--cache`)");
             println!(
-                "`--no-check` 让静态错误不阻断执行（推导照跑，代码不变）；`--time` 打阶段耗时"
+                "`--no-check` keeps static errors from blocking execution (inference still runs, code is unchanged); `--time` prints per-stage timings"
             );
-            println!("`.ruab` 是编译产物镜像：跑它不需要源码，也不需要编译器");
+            println!("`.ruab` is a compiled artifact image: running it needs neither sources nor a compiler");
             println!(
-                "`run` 里脚本路径之后的位置参数归脚本（`std.env.args()`）；要以 `-` 开头的参数给脚本，写在 `--` 之后"
+                "in `run`, positional arguments after the script path go to the script (`std.env.args()`); to pass an argument that starts with `-`, put it after `--`"
             );
             println!(
-                "退出码：`fn main() -> int` 的返回值，或 `std.process.exit(n)`；运行时错误给 1"
+                "exit code: the value returned by `fn main() -> int`, or `std.process.exit(n)`; runtime errors give 1"
             );
             ExitCode::SUCCESS
         }
         Some(cmd) => {
             eprintln!(
-                "rua: 未知子命令 `{cmd}`（可用：check / parse / run / export / disasm / bench，`--help` 看用法）"
+                "rua: unknown subcommand `{cmd}` (available: check / parse / run / export / disasm / bench; see `--help`)"
             );
             ExitCode::from(2)
         }
@@ -127,7 +127,7 @@ fn parse_args(cmd: &str, args: &[String]) -> Option<Invocation> {
                 match args.get(i) {
                     Some(s) => out = Some(s.clone()),
                     None => {
-                        eprintln!("rua {cmd}: --out 后面要跟落盘路径");
+                        eprintln!("rua {cmd}: --out needs a destination path");
                         return None;
                     }
                 }
@@ -136,7 +136,7 @@ fn parse_args(cmd: &str, args: &[String]) -> Option<Invocation> {
             // `run` 的多余位置参数是**给脚本的**，不是打错字
             other if cmd == "run" => script_args.push(other.to_string()),
             other => {
-                eprintln!("rua {cmd}: 多余的参数 `{other}`");
+                eprintln!("rua {cmd}: unexpected argument `{other}`");
                 return None;
             }
         }
@@ -144,11 +144,11 @@ fn parse_args(cmd: &str, args: &[String]) -> Option<Invocation> {
     }
 
     let Some(path) = path else {
-        eprintln!("rua {cmd}: 缺少文件路径");
+        eprintln!("rua {cmd}: missing a file path");
         return None;
     };
     if !Path::new(&path).exists() {
-        eprintln!("rua: 找不到文件 `{path}`");
+        eprintln!("rua: cannot find file `{path}`");
         return None;
     }
     Some(Invocation {
@@ -199,7 +199,7 @@ fn check(args: &[String]) -> ExitCode {
     };
     // `check` 就是来查错的，关掉检查再声称"通过"是自欺
     if inv.no_check {
-        eprintln!("rua check: `--no-check` 在这里没有意义（要跑程序请用 `rua run --no-check`）");
+        eprintln!("rua check: `--no-check` means nothing here (use `rua run --no-check` to run a program)");
         return ExitCode::from(2);
     }
     let (root, entry) = package_root(&inv.path);
@@ -221,10 +221,10 @@ fn check(args: &[String]) -> ExitCode {
 
     if cycles > 0 {
         println!(
-            "检查通过：{modules} 个模块，{warnings} warning(s)，{cycles} 个声明环（已按 SCC 检查）"
+            "check passed: {modules} modules, {warnings} warning(s), {cycles} declaration cycle(s) (checked as SCCs)"
         );
     } else {
-        println!("检查通过：{modules} 个模块，{warnings} warning(s)");
+        println!("check passed: {modules} modules, {warnings} warning(s)");
     }
     ExitCode::SUCCESS
 }
@@ -256,7 +256,7 @@ fn report(graph: &rua::ModuleGraph, entry: &str, path: &str) -> Option<(usize, u
     let modules = graph.modules.len();
     let cycles = graph.cycles.len();
     if errors > 0 {
-        eprintln!("\n检查失败：{errors} error(s), {warnings} warning(s)，{modules} 个模块");
+        eprintln!("\ncheck failed: {errors} error(s), {warnings} warning(s), {modules} modules");
         None
     } else {
         Some((warnings, modules, cycles))
@@ -310,7 +310,7 @@ fn build(inv: &Invocation) -> Option<std::sync::Arc<rua::Unit>> {
         }
     }
     if errors > 0 {
-        eprintln!("编译失败：{errors} error(s)");
+        eprintln!("compilation failed: {errors} error(s)");
         return None;
     }
 
@@ -326,7 +326,7 @@ fn build(inv: &Invocation) -> Option<std::sync::Arc<rua::Unit>> {
         // `ruac/` 是这个包的缓存位置：定死它，缓存就永远是"这一份"，不会散
         let dir = root.join(RUAC_DIR);
         if let Err(e) = std::fs::create_dir_all(&dir) {
-            eprintln!("warning: 建不了缓存目录 `{}`：{e}", dir.display());
+            eprintln!("warning: cannot create the cache directory `{}`: {e}", dir.display());
         }
         compiler = compiler.with_cache(rua::CompileCache::new());
     }
@@ -349,7 +349,7 @@ fn build(inv: &Invocation) -> Option<std::sync::Arc<rua::Unit>> {
     match out {
         Ok(unit) => Some(unit),
         Err(e) => {
-            eprintln!("编译失败：{}", e.message);
+            eprintln!("compilation failed: {}", e.message);
             None
         }
     }
@@ -361,7 +361,7 @@ fn load_image(path: &str, time: bool) -> Option<std::sync::Arc<rua::Unit>> {
     let bytes = match std::fs::read(path) {
         Ok(b) => b,
         Err(e) => {
-            eprintln!("rua: 读不了镜像 `{path}`：{e}");
+            eprintln!("rua: cannot read the image `{path}`: {e}");
             return None;
         }
     };
@@ -370,7 +370,7 @@ fn load_image(path: &str, time: bool) -> Option<std::sync::Arc<rua::Unit>> {
         Ok(unit) => {
             if time {
                 eprintln!(
-                    "time: image {:.2}ms  {} 字节  {} 个函数",
+                    "time: image {:.2}ms  {} bytes  {} functions",
                     t0.elapsed().as_secs_f64() * 1000.0,
                     bytes.len(),
                     unit.functions.len()
@@ -379,7 +379,7 @@ fn load_image(path: &str, time: bool) -> Option<std::sync::Arc<rua::Unit>> {
             Some(std::sync::Arc::new(unit))
         }
         Err(e) => {
-            eprintln!("rua: 镜像 `{path}` 不可用：{e}");
+            eprintln!("rua: the image `{path}` is unusable: {e}");
             None
         }
     }
@@ -414,7 +414,7 @@ fn print_profile(unit: &rua::Unit, vm: &rua::Vm) {
             let saw = if is_pair {
                 match (slot.dominant_pair(), slot.second_pair()) {
                     (Some((a, b)), Some((c2, d))) if slot.counts[1] > 0 => {
-                        format!("{a:?}+{b:?} / {c2:?}+{d:?}（双态）")
+                        format!("{a:?}+{b:?} / {c2:?}+{d:?} (two states)")
                     }
                     (Some((a, b)), _) => format!("{a:?}+{b:?}"),
                     _ => "?".to_string(),
@@ -422,13 +422,13 @@ fn print_profile(unit: &rua::Unit, vm: &rua::Vm) {
             } else {
                 match slot.dominant() {
                     Some(id) => match op {
-                        "GetFieldDyn" | "SetFieldDyn" => format!("字段槽 #{id}"),
-                        "CallDyn" => format!("函数 #{id}"),
+                        "GetFieldDyn" | "SetFieldDyn" => format!("field slot #{id}"),
+                        "CallDyn" => format!("function #{id}"),
                         // 高位是内建/宿主标记（`BUILTIN_BIT` / `HOST_BIT`）
-                        _ if id & 0x8000_0000 != 0 => "内建 / 宿主".to_string(),
-                        _ => format!("目标 #{id}"),
+                        _ if id & 0x8000_0000 != 0 => "builtin / host".to_string(),
+                        _ => format!("target #{id}"),
                     },
-                    None => format!("多态（另一目标 {} 次）", slot.counts[2]),
+                    None => format!("polymorphic (another target {} times)", slot.counts[2]),
                 }
             };
             let total = slot.counts[0] + slot.counts[1];
@@ -436,18 +436,18 @@ fn print_profile(unit: &rua::Unit, vm: &rua::Vm) {
         }
     }
     if rows.is_empty() {
-        println!("类型反馈：这次执行没有产生可记录的指令");
+        println!("type feedback: this run produced no recordable instruction");
         return;
     }
     rows.sort_by(|a, b| b.0.cmp(&a.0));
     println!();
-    println!("类型反馈（旁表，共 {} 个点，按命中次数）", rows.len());
-    println!("{:>10}  {:<30}  {}", "次数", "位置", "指令 / 观察");
+    println!("type feedback (side table, {} sites, by hit count)", rows.len());
+    println!("{:>10}  {:<30}  {}", "hits", "site", "instruction / observation");
     for (n, at, what) in rows.iter().take(20) {
         println!("{n:>10}  {at:<30}  {what}");
     }
     if rows.len() > 20 {
-        println!("… 其余 {} 个点略", rows.len() - 20);
+        println!("… {} more sites elided", rows.len() - 20);
     }
 }
 
@@ -479,11 +479,11 @@ fn print_op_stats(vm: &rua::Vm) {
 
     println!();
     println!(
-        "操作码直方图（动态执行 {} 条，{} 种操作码）",
+        "opcode histogram ({} dynamic instructions, {} opcodes)",
         total,
         rows.len()
     );
-    println!("{:>12}  {:>7}  {}", "次数", "占比", "指令");
+    println!("{:>12}  {:>7}  {}", "hits", "share", "instruction");
     for (n, name) in rows.iter().take(15) {
         println!(
             "{n:>12}  {:>6.2}%  {name}",
@@ -493,7 +493,7 @@ fn print_op_stats(vm: &rua::Vm) {
     if rows.len() > 15 {
         let rest: u64 = rows[15..].iter().map(|(n, _)| *n).sum();
         println!(
-            "{:>12}  {:>6.2}%  … 其余 {} 种",
+            "{:>12}  {:>6.2}%  … {} more opcodes",
             rest,
             rest as f64 * 100.0 / total as f64,
             rows.len() - 15
@@ -503,7 +503,7 @@ fn print_op_stats(vm: &rua::Vm) {
 
 #[cfg(not(feature = "jit-hooks"))]
 fn print_profile(_unit: &rua::Unit, _vm: &rua::Vm) {
-    eprintln!("--profile 需要带类型反馈的构建：cargo build -p rua-cli --features jit-hooks");
+    eprintln!("--profile needs a build with type feedback: cargo build -p rua-cli --features jit-hooks");
 }
 
 /// JIT 干了什么：编了几个、拒了几个。
@@ -514,9 +514,9 @@ fn print_profile(_unit: &rua::Unit, _vm: &rua::Vm) {
 fn print_jit_stats(vm: &rua::Vm) {
     match vm.jit_stats() {
         Some((compiled, refused)) => {
-            eprintln!("jit: 编了 {compiled} 个函数，{refused} 个不含支持的指令（走解释器）");
+            eprintln!("jit: compiled {compiled} functions, {refused} contain unsupported instructions (interpreted)");
         }
-        None => eprintln!("jit: 没开"),
+        None => eprintln!("jit: off"),
     }
 }
 
@@ -545,7 +545,7 @@ fn run(args: &[String]) -> ExitCode {
     }
     #[cfg(not(feature = "jit"))]
     if inv.jit {
-        eprintln!("--jit 需要带 JIT 的构建：cargo build -p rua-cli --features jit");
+        eprintln!("--jit needs a build with JIT: cargo build -p rua-cli --features jit");
     }
     // 函数名带模块前缀：`main.rua` 的入口是 `main::main`。
     // 镜像也走这一条：`Unit::name` 就是编译时的入口模块名，产物不额外记。
@@ -580,7 +580,7 @@ fn run(args: &[String]) -> ExitCode {
             ExitCode::from(exit_code_of(&v))
         }
         Err(e) => {
-            eprintln!("运行时错误：{e}");
+            eprintln!("runtime error: {e}");
             ExitCode::FAILURE
         }
     }
@@ -596,7 +596,7 @@ fn exit_code_of(v: &rua::Value) -> u8 {
         rua::Value::Int(i) => (*i).clamp(0, 255) as u8,
         other => {
             eprintln!(
-                "rua: `main` 返回了 {:?}，只有 `int` 会当退出码（当 0 处理）",
+                "rua: `main` returned {:?}; only `int` becomes the exit code (treated as 0)",
                 other.kind()
             );
             0
@@ -613,7 +613,7 @@ fn export(args: &[String]) -> ExitCode {
         return ExitCode::from(2);
     };
     if is_image(&inv.path) {
-        eprintln!("rua export: 输入已经是 `.ruab`，没有可导出的东西");
+        eprintln!("rua export: the input is already a `.ruab`, nothing to export");
         return ExitCode::from(2);
     }
     let Some(unit) = build(&inv) else {
@@ -631,11 +631,11 @@ fn export(args: &[String]) -> ExitCode {
             .into_owned()
     });
     if let Err(e) = std::fs::write(&out, &bytes) {
-        eprintln!("rua export: 写不了 `{out}`：{e}");
+        eprintln!("rua export: cannot write `{out}`: {e}");
         return ExitCode::FAILURE;
     }
     println!(
-        "导出 {out}：{} 字节，{} 个函数，{} 个符号，{} 个类型（编码 {ms:.2}ms）",
+        "exported {out}: {} bytes, {} functions, {} symbols, {} types (encoded in {ms:.2}ms)",
         bytes.len(),
         unit.functions.len(),
         unit.symbols.len(),
@@ -687,7 +687,7 @@ fn bench(args: &[String]) -> ExitCode {
                 match args.get(i).and_then(|s| s.parse::<i64>().ok()) {
                     Some(v) => n = v,
                     None => {
-                        eprintln!("rua bench: --n 后面要跟整数");
+                        eprintln!("rua bench: --n needs an integer");
                         return ExitCode::from(2);
                     }
                 }
@@ -697,7 +697,7 @@ fn bench(args: &[String]) -> ExitCode {
                 match args.get(i).and_then(|s| s.parse::<u32>().ok()) {
                     Some(v) if v > 0 => iters = v,
                     _ => {
-                        eprintln!("rua bench: --iters 后面要跟正整数");
+                        eprintln!("rua bench: --iters needs a positive integer");
                         return ExitCode::from(2);
                     }
                 }
@@ -709,7 +709,7 @@ fn bench(args: &[String]) -> ExitCode {
             "--jit" => jit = true,
             other if path.is_none() => path = Some(other.to_string()),
             other => {
-                eprintln!("rua bench: 多余的参数 `{other}`");
+                eprintln!("rua bench: unexpected argument `{other}`");
                 return ExitCode::from(2);
             }
         }
@@ -717,11 +717,11 @@ fn bench(args: &[String]) -> ExitCode {
     }
 
     let Some(path) = path else {
-        eprintln!("rua bench: 缺少文件路径");
+        eprintln!("rua bench: missing a file path");
         return ExitCode::from(2);
     };
     if !Path::new(&path).exists() {
-        eprintln!("rua: 找不到文件 `{path}`");
+        eprintln!("rua: cannot find file `{path}`");
         return ExitCode::from(2);
     }
 
@@ -741,14 +741,14 @@ fn bench(args: &[String]) -> ExitCode {
 
     let entry = format!("{}::main", unit.name);
     let Some(idx) = rua::Vm::find(&unit, &entry) else {
-        eprintln!("rua bench: `{path}` 里没有 `fn main`");
+        eprintln!("rua bench: `{path}` has no `fn main`");
         return ExitCode::FAILURE;
     };
     let want = unit.functions[idx].params;
     if want != 1 {
         eprintln!(
-            "rua bench: `{entry}` 需要 1 个 int 参数（内层次数），实际声明了 {want} 个\n\
-             \x20 约定写法：`fn main(n: int) -> int {{ ... }}`"
+            "rua bench: `{entry}` takes one int argument (the inner iteration count) but declares {want}\n\
+             \x20  conventional form: `fn main(n: int) -> int {{ ... }}`"
         );
         return ExitCode::from(2);
     }
@@ -761,13 +761,13 @@ fn bench(args: &[String]) -> ExitCode {
     rua::std::install(&mut warm);
     warm.attach_unit(unit.clone());
     if let Err(e) = warm.run(&unit, idx, vec![rua::Value::Int(n)]) {
-        eprintln!("运行时错误：{e}");
+        eprintln!("runtime error: {e}");
         return ExitCode::FAILURE;
     }
 
     if cfg!(debug_assertions) {
         eprintln!(
-            "警告：这是 debug 构建，数字没有参考价值。用 `cargo run --release -p rua-cli -- bench ...`"
+            "warning: this is a debug build, so the numbers mean nothing. Use `cargo run --release -p rua-cli -- bench ...`"
         );
     }
 
@@ -800,7 +800,7 @@ fn bench(args: &[String]) -> ExitCode {
                 last = Some(vm);
             }
             Err(e) => {
-                eprintln!("运行时错误：{e}");
+                eprintln!("runtime error: {e}");
                 return ExitCode::FAILURE;
             }
         }
@@ -819,7 +819,7 @@ fn bench(args: &[String]) -> ExitCode {
     println!("{path}  n={n}  iters={iters}");
     println!(
         "{:>4}  {:>12}  {:>14}  {:>12}  {:>10}",
-        "轮", "耗时", "指令/秒", "ns/指令", "ns/次"
+        "round", "time", "instr/s", "ns/instr", "ns/iter"
     );
     for (i, s) in samples.iter().enumerate() {
         let (ips, nsi, nsc) = rates(s, n);
@@ -875,7 +875,7 @@ fn rates(s: &Sample, n: i64) -> (String, String, String) {
 /// 把 AST 的形状打出来。调语法时用，不是给最终用户的功能。
 fn parse(path: Option<&str>) -> ExitCode {
     let Some(path) = path else {
-        eprintln!("rua parse: 缺少文件路径");
+        eprintln!("rua parse: missing a file path");
         return ExitCode::from(2);
     };
     let Some(src) = read(path) else {
@@ -898,13 +898,13 @@ fn parse(path: Option<&str>) -> ExitCode {
 
 fn read(path: &str) -> Option<String> {
     if !Path::new(path).exists() {
-        eprintln!("rua: 找不到文件 `{path}`");
+        eprintln!("rua: cannot find file `{path}`");
         return None;
     }
     match std::fs::read_to_string(path) {
         Ok(s) => Some(s),
         Err(e) => {
-            eprintln!("rua: 读不了 `{path}`：{e}");
+            eprintln!("rua: cannot read `{path}`: {e}");
             None
         }
     }

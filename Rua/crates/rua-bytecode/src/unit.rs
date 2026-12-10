@@ -105,7 +105,7 @@ impl Unit {
         self.symbols
             .get(id.0 as usize)
             .copied()
-            .unwrap_or("<未知符号>")
+            .unwrap_or("<unknown symbol>")
     }
 
     /// 按**本次编译的下标**取 descriptor。`NewObject` 的 `aux` 就是这个下标。
