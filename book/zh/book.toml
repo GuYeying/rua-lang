@@ -1,0 +1,12 @@
+[book]
+title = "Rua 语言手册"
+authors = ["Rua 项目"]
+language = "zh-CN"
+src = "src"
+description = "一门给 Rust 程序用的嵌入式脚本语言"
+
+[output.html]
+default-theme = "light"
+preferred-dark-theme = "navy"
+git-repository-url = "https://github.com/GuYeying/rua-lang"
+site-url = "/rua-lang/zh/"

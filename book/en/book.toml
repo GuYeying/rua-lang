@@ -1,0 +1,12 @@
+[book]
+title = "The Rua Language Manual"
+authors = ["The Rua Project"]
+language = "en"
+src = "src"
+description = "An embeddable scripting language for Rust programs"
+
+[output.html]
+default-theme = "light"
+preferred-dark-theme = "navy"
+git-repository-url = "https://github.com/GuYeying/rua-lang"
+site-url = "/rua-lang/"

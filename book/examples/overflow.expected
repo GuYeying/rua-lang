@@ -1,0 +1,2 @@
+exit:1
+runtime error: integer overflow (3:11): `9223372036854775807 + 1` is outside the 64-bit integer range

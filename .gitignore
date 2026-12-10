@@ -6,7 +6,9 @@
 *.ruac
 
 # mdbook 构建产物
+book/site/
 book/book/
+book/en/book/
 
 # 第三方参考源码：Rune 0.15.0（仅本地对照，不随仓库分发）
 rune-main/
