@@ -36,6 +36,7 @@ fn main() -> ExitCode {
             ExitCode::SUCCESS
         }
         Some("check") => check(&args[1..]),
+        Some("bindings") => bindings(),
         Some("parse") => parse(args.get(1).map(String::as_str)),
         Some("run") => run(&args[1..]),
         Some("export") => export(&args[1..]),
@@ -46,6 +47,7 @@ fn main() -> ExitCode {
             println!("rua {} — front end + module graph + bytecode", rua::VERSION);
             println!("usage:");
             println!("  rua check <file.rua> [--cache]");
+            println!("  rua bindings");
             println!(
                 "  rua run <file.rua|file.ruab> [--cache] [--no-check] [--time] [--profile] [-- <script args>...]"
             );
@@ -187,6 +189,18 @@ fn package_root(path: &str) -> (PathBuf, String) {
 }
 
 // ---------------------------------------------------------------- check
+
+/// 打印标准库对外导出的接口清单（`render_rua` 的 CLI 出口）。
+///
+/// 只覆盖 `rua::std`：CLI 进程里没有第三方宿主的 `declare`，你自己的
+/// `#[rua::ty]` / `#[rua::func]` 要由宿主自己渲染（`ext.render_rua()`）。
+/// 这份输出是给人看的，不参与编译，也不要回灌给编译器。
+fn bindings() -> ExitCode {
+    let mut ext = ExternalSymbols::default();
+    rua::std::declare(&mut ext);
+    print!("{}", ext.render_rua());
+    ExitCode::SUCCESS
+}
 
 /// 语法 + 语义检查（含模块图）**加**一次代码生成。
 ///

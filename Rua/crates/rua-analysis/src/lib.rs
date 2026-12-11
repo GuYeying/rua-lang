@@ -566,7 +566,217 @@ pub struct ModuleExports {
     pub private: HashSet<String>,
 }
 
+/// 类型引用的源码形状：`array<int>?`、`dyn Shape`、`function(int) -> int`。
+fn ty_text(t: &TypeRef) -> String {
+    if let Some(sig) = &t.fn_sig {
+        let ps: Vec<String> = sig.params.iter().map(ty_text).collect();
+        return match &sig.ret {
+            Some(r) => format!("function({}) -> {}", ps.join(", "), ty_text(r)),
+            None => format!("function({})", ps.join(", ")),
+        };
+    }
+    let mut s = String::new();
+    if t.is_dyn {
+        s.push_str("dyn ");
+    }
+    s.push_str(&t.name);
+    if !t.args.is_empty() {
+        let args: Vec<String> = t.args.iter().map(ty_text).collect();
+        s.push('<');
+        s.push_str(&args.join(", "));
+        s.push('>');
+    }
+    if t.nullable {
+        s.push('?');
+    }
+    s
+}
+
+/// 这个键是不是另一条限定名键的裸名别名（`P` 之于 `demo::P`）。
+fn is_alias(k: &str, keys: &std::collections::HashSet<String>) -> bool {
+    let suffix = format!("::{k}");
+    keys.iter().any(|o| o != k && o.ends_with(&suffix))
+}
+
+fn method_text(m: &MethodSig) -> String {
+    let mut ps: Vec<String> = Vec::new();
+    if m.has_self {
+        ps.push("self".to_string());
+    }
+    for p in &m.params {
+        ps.push(p.as_ref().map(ty_text).unwrap_or_else(|| "any".to_string()));
+    }
+    let ret = m
+        .ret
+        .as_ref()
+        .map(|r| format!(" -> {}", ty_text(r)))
+        .unwrap_or_default();
+    format!("fn {}({}){}", m.name, ps.join(", "), ret)
+}
+
+fn fn_text(name: &str, f: &FnSig) -> String {
+    let ps: Vec<String> = f
+        .params
+        .iter()
+        .map(|p| match &p.ty {
+            Some(t) => format!("{}: {}", p.name, ty_text(t)),
+            None => p.name.clone(),
+        })
+        .collect();
+    let ret = f
+        .ret
+        .as_ref()
+        .map(|r| format!(" -> {}", ty_text(r)))
+        .unwrap_or_default();
+    format!(
+        "{}fn {}({}){}",
+        if f.is_async { "async " } else { "" },
+        name,
+        ps.join(", "),
+        ret
+    )
+}
+
 impl ExternalSymbols {
+    /// 渲染成一份 Rua 语法的接口清单。
+    ///
+    /// 这是给**人**看的产物，不是输入：它不进 `load_module_graph`，删掉也不影响
+    /// 编译，永远不要回灌给编译器 —— 一旦回灌就回到"两份声明要同步"的老路。
+    /// 存在的意义只有一个：`.ruai` 作为输入下线之后，宿主导出了哪些类型、
+    /// 字段、方法、句柄，得有个地方能读，而不是回 Rust 源码翻宏。
+    ///
+    /// 表里限定名与裸名各存一份（`P` 与 `demo::P`），这里按"谁是谁的后缀"
+    /// 去重只留限定名；输出按名字排序，保证两次调用逐字节一致 —— 否则快照
+    /// 测试会因为 `HashMap` 的迭代顺序随机而假红。
+    pub fn render_rua(&self) -> String {
+        let mut out = String::from(
+            "// generated from the host's declarations — do not edit, do not compile\n\n",
+        );
+
+        // ---- 类型：struct 与 enum 共用 `structs` 表登记名字，按 `enums` 分开
+        let struct_keys: std::collections::HashSet<String> = self.structs.keys().cloned().collect();
+        let mut structs: Vec<&String> = self
+            .structs
+            .keys()
+            .filter(|k| !self.enums.contains_key(*k))
+            .filter(|k| !is_alias(k, &struct_keys))
+            .collect();
+        structs.sort();
+        for name in structs {
+            match self.fields.get(name) {
+                Some(fields) if !fields.is_empty() => {
+                    let fs: Vec<String> = fields
+                        .iter()
+                        .map(|f| format!("{}: {}", f.name, ty_text(&f.ty)))
+                        .collect();
+                    out.push_str(&format!("struct {name} {{ {} }}\n", fs.join(", ")));
+                }
+                _ => out.push_str(&format!("struct {name}\n")),
+            }
+        }
+
+        let enum_keys: std::collections::HashSet<String> = self.enums.keys().cloned().collect();
+        let mut enums: Vec<&String> = self
+            .enums
+            .keys()
+            .filter(|k| !is_alias(k, &enum_keys))
+            .collect();
+        enums.sort();
+        for name in enums {
+            let variants: Vec<String> = self.enums[name]
+                .variants
+                .iter()
+                .map(|v| match &v.shape {
+                    VariantShape::Unit => v.name.clone(),
+                    VariantShape::Tuple(ts) => {
+                        let ts: Vec<String> = ts.iter().map(ty_text).collect();
+                        format!("{}({})", v.name, ts.join(", "))
+                    }
+                    VariantShape::Struct(fs) => {
+                        let fs: Vec<String> = fs
+                            .iter()
+                            .map(|(n, t)| format!("{n}: {}", ty_text(t)))
+                            .collect();
+                        format!("{} {{ {} }}", v.name, fs.join(", "))
+                    }
+                })
+                .collect();
+            out.push_str(&format!("enum {name} {{ {} }}\n", variants.join(", ")));
+        }
+
+        // ---- 句柄：能标注、能调方法，但脚本造不出来
+        let mut handles: Vec<&String> = self.handles.iter().collect();
+        handles.sort();
+        for h in handles {
+            out.push_str(&format!("handle {h}\n"));
+        }
+
+        // ---- trait
+        let mut traits: Vec<&String> = self.traits.keys().collect();
+        traits.sort();
+        for name in traits {
+            let t = &self.traits[name];
+            let supers = if t.supers.is_empty() {
+                String::new()
+            } else {
+                format!(": {}", t.supers.join(" + "))
+            };
+            let ms: Vec<String> = t.methods.iter().map(method_text).collect();
+            out.push_str(&format!("trait {name}{supers} {{ {} }}\n", ms.join("; ")));
+        }
+
+        // ---- 宿主函数
+        let mut fns: Vec<&String> = self.fns.keys().collect();
+        fns.sort();
+        for name in fns {
+            out.push_str(&fn_text(name, &self.fns[name]));
+            out.push('\n');
+        }
+
+        // ---- impl 方法：键是 `类型::方法`，按类型分组
+        let mut groups: std::collections::HashMap<&str, Vec<&MethodSig>> =
+            std::collections::HashMap::new();
+        for (key, m) in &self.methods {
+            if let Some((ty, _)) = key.rsplit_once("::") {
+                groups.entry(ty).or_default().push(m);
+            }
+        }
+        let mut tys: Vec<&&str> = groups.keys().collect();
+        tys.sort();
+        for ty in tys {
+            let mut ms = groups[*ty].clone();
+            ms.sort_by(|a, b| a.name.cmp(&b.name));
+            let body: Vec<String> = ms.iter().map(|m| method_text(m)).collect();
+            out.push_str(&format!("impl {ty} {{ {} }}\n", body.join("; ")));
+        }
+
+        // ---- 内建类型上的方法（`"a,b".split(",")`、`p.norm()` 那一类）
+        //
+        // 这张表按定义就是"类型上的方法"，所以 `self` 一律补上；参数名宿主管道
+        // 里只有 `a0` / `a1`（`declare_builtin_method` 只收类型），照原样印。
+        let mut builtin: Vec<&(String, String)> = self.builtin_methods.keys().collect();
+        builtin.sort();
+        for (ty, name) in builtin {
+            let f = &self.builtin_methods[&(ty.clone(), name.clone())];
+            let mut ps: Vec<String> = vec!["self".to_string()];
+            for p in &f.params {
+                ps.push(p.ty.as_ref().map(ty_text).unwrap_or_else(|| "any".to_string()));
+            }
+            let ret = f
+                .ret
+                .as_ref()
+                .map(|r| format!(" -> {}", ty_text(r)))
+                .unwrap_or_default();
+            out.push_str(&format!(
+                "impl {ty} {{ fn {name}({}){} }}\n",
+                ps.join(", "),
+                ret
+            ));
+        }
+
+        out
+    }
+
     /// 把宿主 `globals` 的能力表并入某个模块的外部表。
     ///
     /// 用**完整解构**而不是逐个 `into.x` 搬运：以后 `ExternalSymbols` 加字段，
