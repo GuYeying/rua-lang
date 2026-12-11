@@ -64,6 +64,15 @@ pub struct Compiler {
     /// 宿主导出的结构：`(脚本全名, 字段表)`。给编译器补 descriptor 用 ——
     /// 有了它，脚本侧不用再手写一份 `struct` 声明。
     externals: Vec<(String, Vec<rua_analysis::FieldInfo>)>,
+    /// 宿主导出的句柄类型名（`#[rua::handle]`）。
+    ///
+    /// 只用来给 `as Chunk` 发一个运行期能比的 `type_id`，不参与字段布局 ——
+    /// 句柄在 `Unit.types` 里是一个零字段的 `TypeKind::Handle`。
+    handles: Vec<String>,
+    /// 句柄构造器：`Counter { n: 5 }` 编成一次宿主工厂调用。
+    ///
+    /// 空表意味着所有句柄都构造不了，`Counter { … }` 报"不是 struct"。
+    handle_ctors: std::collections::HashMap<String, rua_analysis::HandleCtor>,
 }
 
 impl Compiler {
@@ -75,6 +84,8 @@ impl Compiler {
             hosts: Vec::new(),
             type_methods: Vec::new(),
             externals: Vec::new(),
+            handles: Vec::new(),
+            handle_ctors: std::collections::HashMap::new(),
         }
     }
 
@@ -150,7 +161,39 @@ impl Compiler {
         for (name, fields) in &ext.fields {
             self.externals.push((name.clone(), fields.clone()));
         }
+        // 句柄只登记名字：它们没有字段，进类型表是为了 `as` 能判。
+        for name in &ext.handles {
+            self.handles.push(name.clone());
+        }
+        for (ty, ctor) in &ext.handle_ctors {
+            self.handle_ctors.insert(ty.clone(), ctor.clone());
+        }
         self
+    }
+
+    /// 单独声明一个句柄构造器（不经过 `ExternalSymbols` 的场景）。
+    pub fn with_handle_ctor(mut self, ty: impl Into<String>, factory: impl Into<String>, params: &[&str]) -> Self {
+        self.handle_ctors.insert(
+            ty.into(),
+            rua_analysis::HandleCtor {
+                factory: factory.into(),
+                params: params.iter().map(|p| p.to_string()).collect(),
+            },
+        );
+        self
+    }
+
+    /// 单独声明一个宿主句柄类型。
+    ///
+    /// 走 `with_externals` 时自动带上，这个方法只给手工拼 `Compiler` 的场景用
+    /// （例如不经过 `ExternalSymbols` 的测试或 AOT 工具）。
+    pub fn with_handle(mut self, name: impl Into<String>) -> Self {
+        self.handles.push(name.into());
+        self
+    }
+
+    pub fn handles(&self) -> &[String] {
+        &self.handles
     }
 
     pub fn externals(&self) -> &[(String, Vec<rua_analysis::FieldInfo>)] {
@@ -195,6 +238,8 @@ impl Compiler {
             &self.hosts,
             &self.type_methods,
             &self.externals,
+            &self.handles,
+            &self.handle_ctors,
         )
         .map(Arc::new)
     }

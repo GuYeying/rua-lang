@@ -657,6 +657,48 @@ impl Types {
             }
         }
     }
+
+    /// 把宿主句柄登记成"零字段类型"。
+    ///
+    /// 句柄**不是** struct：字段表为空，静态检查阶段 `is_struct` 不认它，所以
+    /// 脚本写不出 `Chunk { … }`。它进 `Unit.types` 只有一个目的 —— 给
+    /// `as Chunk` 一个运行期能比的编号（`Op::IsType` 的载荷是 `type_id`）。
+    ///
+    /// 布局哈希用哨兵 `u64::MAX`，和真实的零字段 struct 区分开：后者是
+    /// `layout_hash(&[])`，如果撞号，`#[rua::ty] struct Empty {}` 和
+    /// `handle Empty` 就会共用一个 `type_id`，`as` 分不开。
+    pub(crate) fn add_handles(&mut self, handles: &[String], names: &mut Names) {
+        for name in handles {
+            let short = name.rsplit("::").next().unwrap_or(name).to_string();
+            if self.index.contains_key(name) || self.index.contains_key(&short) {
+                continue;
+            }
+            let type_id = intern_type_id((name.clone(), u64::MAX, 0));
+            let desc = ClassDescriptor {
+                type_id: TypeId(type_id),
+                kind: TypeKind::Handle,
+                name: names.intern(name),
+                size: 0,
+                layout_hash: u64::MAX,
+                module: ModuleId(0),
+                fields: &[],
+                variants: &[],
+                methods: &[],
+                traits: &[],
+                gc_layout: GcLayout {
+                    may_cycle: true,
+                    ref_slots: NO_REF_SLOTS,
+                },
+                finalizer: NO_FINALIZER,
+            };
+            let idx = self.descs.len();
+            self.descs.push(Box::leak(Box::new(desc)));
+            self.index.insert(name.clone(), idx);
+            if short != *name {
+                self.index.insert(short, idx);
+            }
+        }
+    }
 }
 
 /// `mod a` 里的 `Point` → `("Point", "a::Point")`。

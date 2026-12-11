@@ -125,6 +125,15 @@ impl KnownTypes {
         let s = short_name(name);
         self.traits.contains(s) || builtin_trait(s).is_some()
     }
+
+    /// 宿主导出的句柄类型（`#[rua::handle]`）。
+    ///
+    /// 它和 `struct` 的唯一差别是"脚本构造不了"：`is_struct` 不认它。但作为
+    /// `match` 的类型模式是合法的 —— `Value::Host` 的槽里就记着类型名，
+    /// `IsType` 能判。
+    pub fn is_handle(&self, name: &str) -> bool {
+        self.handles.contains(short_name(name))
+    }
 }
 
 fn known_types(symbols: &Symbols, external: &ExternalSymbols) -> KnownTypes {
@@ -217,6 +226,18 @@ pub struct FieldInfo {
     pub name: String,
     pub ty: TypeRef,
     pub span: Span,
+}
+
+/// 句柄的构造器：`Counter { n: 5 }` 该调哪个宿主函数、实参怎么排。
+///
+/// 句柄没有字段布局（对象在宿主那边），所以这里的 `params` 是**函数参数名**，
+/// 不是字段名。`Counter { n: 5 }` 里的 `n` 只是借用了字面量的外形。
+#[derive(Debug, Clone)]
+pub struct HandleCtor {
+    /// 宿主函数全名，`Counter::new`。
+    pub factory: String,
+    /// 参数名，按声明顺序。名字 → 位次在编译期定死。
+    pub params: Vec<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -509,6 +530,12 @@ pub struct ExternalSymbols {
     /// - 类型名认得，能当参数 / 返回值标注
     /// - 方法走宿主挂的（`declare_builtin_method`），不查 descriptor
     pub handles: HashSet<String>,
+    /// 句柄的构造器：`Counter { n: 5 }` 编译成一次宿主工厂调用。
+    ///
+    /// 键是脚本侧的句柄类型名；值说清"调哪个工厂""参数名怎么排"。
+    /// 没有登记的句柄**构造不了** —— `File { … }` 还是报"不是 struct"，
+    /// 这条通道只对写了 `fn new(...) -> Self` 的类型开门。
+    pub handle_ctors: HashMap<String, HandleCtor>,
     /// 内建类型上的方法签名，键是 `(类型名, 方法名)`（`("string", "split")`）。
     ///
     /// `string` 没有 `impl` 也没有 descriptor，`"a,b".split(",")` 的类型推导
@@ -726,7 +753,15 @@ impl ExternalSymbols {
         }
 
         // ---- 宿主函数
-        let mut fns: Vec<&String> = self.fns.keys().collect();
+        //
+        // 跳过 `__std_*`：那是 `rua-std` 注册实现用的内部名，脚本里直接调用
+        // 等于绕过类型契约（`std/math.rua` 的注释原话）。标准库对外的可读
+        // 接口是 `std/*.rua` 的 `pub fn`，本来就在仓库里，不需要从这里导。
+        let mut fns: Vec<&String> = self
+            .fns
+            .keys()
+            .filter(|k| !k.starts_with("__std_"))
+            .collect();
         fns.sort();
         for name in fns {
             out.push_str(&fn_text(name, &self.fns[name]));
@@ -814,6 +849,7 @@ impl ExternalSymbols {
             assume_complete: _,
             impls: _,
             host_trait_refs: _,
+            handle_ctors,
         } = from;
 
         // `prelude` 是"不需要 `use` 就能见"的名字集合，按集合语义并进去
@@ -843,6 +879,13 @@ impl ExternalSymbols {
         // 宿主导出的句柄类型同样是"全局能力"：漏了这一句，`ExternalSymbols` 里
         // 明明登记了 `File`，分析期却当它是未知名字。
         self.handles.extend(handles.iter().cloned());
+        // 构造器同理：少了它，脚本侧 `Counter { n: 5 }` 会报"不能由脚本构造"，
+        // 即使宿主明明写了 `fn new`。
+        for (ty, ctor) in handle_ctors {
+            self.handle_ctors
+                .entry(ty.clone())
+                .or_insert_with(|| ctor.clone());
+        }
         for (name, info) in enums {
             self.enums
                 .entry(name.clone())
@@ -950,9 +993,19 @@ impl ExternalSymbols {
     ///
     /// 类型串写脚本里的样子（`"int"`、`"string?"`、`"Point"`）。宿主类型的
     /// 末段名会按已知表补全成全名（`Point` → `demo::Point`，见 [`Self::resolve_name`]）。
-    pub fn declare_host_fn_full(&mut self, name: &str, params: &[&str], ret: Option<&str>) {
+    /// 带参数名的宿主函数声明。
+    ///
+    /// `params` 每项是 `(参数名, 类型串)`。名字只用于两处：`render_rua` 输出
+    /// 可读签名（否则一律印 `a0`），以及句柄构造按名取实参（`Counter{n: 5}`
+    /// 得知道 `n` 排在参数表第几位）。运行期不看名字。
+    pub fn declare_host_fn_named(
+        &mut self,
+        name: &str,
+        params: &[(&str, &str)],
+        ret: Option<&str>,
+    ) {
         // 记下每个 `dyn Trait`（参数和返回值都算），等分析入口统一核对导出没导出
-        for (i, p) in params.iter().enumerate() {
+        for (i, (_, p)) in params.iter().enumerate() {
             for (trait_name, malformed) in dyn_trait_refs(p) {
                 self.host_trait_refs.push(HostTraitRef {
                     owner: name.to_string(),
@@ -976,9 +1029,8 @@ impl ExternalSymbols {
         }
         let params: Vec<ParamSig> = params
             .iter()
-            .enumerate()
-            .map(|(i, p)| ParamSig {
-                name: format!("a{i}"),
+            .map(|(n, p)| ParamSig {
+                name: (*n).to_string(),
                 ty: self.ty_ref(p),
             })
             .collect();
@@ -993,6 +1045,17 @@ impl ExternalSymbols {
                 span: Span::empty(),
             },
         );
+    }
+
+    /// 不带参数名的版本：名字填 `a0` / `a1`，旧调用方不用改。
+    pub fn declare_host_fn_full(&mut self, name: &str, params: &[&str], ret: Option<&str>) {
+        let owned: Vec<String> = (0..params.len()).map(|i| format!("a{i}")).collect();
+        let named: Vec<(&str, &str)> = owned
+            .iter()
+            .map(String::as_str)
+            .zip(params.iter().copied())
+            .collect();
+        self.declare_host_fn_named(name, &named, ret);
     }
 
     /// 内建类型的方法声明（`string.split`）。
@@ -1225,6 +1288,31 @@ impl ExternalSymbols {
         self.claim(name, "handle");
         self.handles.insert(name.to_string());
         self.prelude.insert(name.to_string());
+    }
+
+    /// 给句柄登记一个构造器：`Counter { n: 5 }` → `Counter::new(5)` 那一次调用。
+    ///
+    /// `params` 是**参数名**，按位置排。脚本侧 `Counter { n: 5 }` 靠它把名字映射
+    /// 到实参位次；顺序写错、名字拼错都在编译期报，不到运行期。
+    ///
+    /// 只有返回自身的那一个关联函数该调这里。普通关联函数（`Point::origin`）
+    /// 走 `declare_host_fn_named` —— 它们不产生句柄。
+    pub fn declare_handle_ctor(&mut self, ty: &str, factory: &str, params: &[&str]) {
+        self.handle_ctors.insert(
+            ty.to_string(),
+            HandleCtor {
+                factory: factory.to_string(),
+                params: params.iter().map(|p| p.to_string()).collect(),
+            },
+        );
+    }
+
+    /// 这个句柄类型的构造器（没有就是 `None`，脚本构造不了）。
+    pub fn handle_ctor(&self, ty: &str) -> Option<&HandleCtor> {
+        self.handle_ctors.get(ty).or_else(|| {
+            let short = ty.rsplit("::").next().unwrap_or(ty);
+            self.handle_ctors.get(short)
+        })
     }
 
     /// 这个名字是不是宿主导出的句柄类型。

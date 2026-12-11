@@ -27,6 +27,14 @@ struct Counter {
 
 #[rua::handle]
 impl Counter {
+    /// 构造器：返回自身的关联函数。脚本侧 `Counter { n: 5 }` 就调它。
+    fn new(n: i64) -> Counter {
+        Counter {
+            n,
+            label: "new".to_string(),
+        }
+    }
+
     /// `&mut self`：改的是宿主那个对象。
     fn add(&mut self, d: i64) -> i64 {
         self.n += d;
@@ -92,6 +100,8 @@ fn run(src: &str) -> (String, Rc<RefCell<Counter>>) {
         cc = cc.with_host(h.name, h.params.len());
     }
     cc = cc.with_host("new_counter", 0);
+    // `Counter::new` 由宏生成的清单带进来，不用手抄。
+    cc = cc.with_hosts(__RUA_HOSTS_COUNTER);
     let unit = cc
         .with_type_methods(__RUA_METHODS_COUNTER).with_type_methods(__RUA_METHODS_COUNTER_SINK)
         .with_externals(&ext)
@@ -106,6 +116,8 @@ fn run(src: &str) -> (String, Rc<RefCell<Counter>>) {
     vm.register("new_counter", move |vm: &mut Vm, _args: &[Value]| {
         Ok(<Counter as RuaHandle>::share_rc(Rc::clone(&give), vm))
     });
+    // `Counter { n: 5 }` 背后的工厂：宏把它登记成 `Counter::new`，
+    // `__rua_methods_Counter(vm)` 里已经 register 过了。
     vm.attach_unit(Arc::clone(&unit));
 
     let v = vm.call(&unit, "main::main").expect("the run should not fail");
@@ -146,9 +158,12 @@ fn main() -> string {
     assert_eq!(shared.borrow().n, 0);
 }
 
-/// 脚本造不出句柄：对象在 Rust 那边，字面量构造没有意义。
+/// 没有构造器的句柄造不出来：对象在 Rust 那边，字面量没有实体。
+///
+/// 这里故意**不**声明构造器 —— 同一份脚本在声明了 `Counter { n }` 的情况下
+/// 是合法的（见 `a_handle_can_be_built_with_a_literal`）。
 #[test]
-fn script_cannot_construct_a_handle() {
+fn script_cannot_construct_a_handle_without_a_ctor() {
     let inner = MemoryLoader::new(vec![(
         "main".to_string(),
         r#"
@@ -162,6 +177,7 @@ fn main() -> int {
     let loader = rua::StdLoader::new(Box::new(inner));
     let mut ext = ExternalSymbols::default();
     declare(&mut ext);
+    ext.handle_ctors.clear();
     let graph = rua::load_module_graph_with("main", &loader, &ext);
     let diags: Vec<String> = graph
         .modules
@@ -624,5 +640,92 @@ fn the_same_rc_reuses_one_slot() {
     assert!(
         Rc::strong_count(&other) > other_count,
         "a different object must still get its own slot"
+    );
+}
+
+/// `v as Counter` 判得出来。
+///
+/// 句柄在 `Unit.types` 里是一个零字段的 `TypeKind::Handle`，目的只有一个：
+/// 让 `Op::IsType` 有一个编号可带。运行期按槽里的类型名回查 —— `Value::Host`
+/// 本身不带编号。
+#[test]
+fn a_handle_can_be_checked_with_as() {
+    let (out, _) = run(
+        r#"
+fn probe(v: any) -> string {
+    match v {
+        Counter => "yes",
+        _ => "no",
+    }
+}
+
+fn main() -> string {
+    let c = new_counter();
+    probe(c)
+}
+"#,
+    );
+    assert_eq!(out, "yes");
+}
+
+/// 不是句柄时必须为假 —— 否则这条通道退化成"永远通过"。
+#[test]
+fn as_handle_is_false_for_other_values() {
+    let (out, _) = run(
+        r#"
+fn probe(v: any) -> string {
+    match v {
+        Counter => "yes",
+        _ => "no",
+    }
+}
+
+fn main() -> string {
+    probe(42)
+}
+"#,
+    );
+    assert_eq!(out, "no");
+}
+
+/// `Counter { n: 20 }`：句柄字面量是一次宿主工厂调用，不是写内存。
+///
+/// 生成的代码和手写 `Counter::new(20)` 逐字节相同 —— 名字到位置的映射
+/// 在编译期就消失了。
+#[test]
+fn a_handle_can_be_built_with_a_literal() {
+    let (out, _) = run(
+        r#"
+fn main() -> int {
+    let c = Counter { n: 20 };
+    c.add(2)
+}
+"#,
+    );
+    assert_eq!(out, "22");
+}
+
+/// 参数名拼错：编译期报，不到运行期。
+#[test]
+fn a_handle_literal_rejects_unknown_parameter() {
+    let src = r#"
+fn main() -> int {
+    let c = Counter { m: 20 };
+    c.get()
+}
+"#;
+    let inner = MemoryLoader::new(vec![("main".to_string(), src.to_string())]);
+    let loader = rua::StdLoader::new(Box::new(inner));
+    let mut ext = ExternalSymbols::default();
+    declare(&mut ext);
+    let graph = rua::load_module_graph_with("main", &loader, &ext);
+    let diags: Vec<String> = graph
+        .modules
+        .iter()
+        .flat_map(|m| m.diagnostics.iter().map(|d| d.message.clone()))
+        .collect();
+    assert!(
+        diags.iter().any(|d| d.contains("no parameter `m`")),
+        "expected a constructor parameter error, got: {diags:?}"
     );
 }

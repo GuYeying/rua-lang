@@ -1947,16 +1947,60 @@ impl FnScope<'_, '_> {
                 }
             }
         } else if self.owner.is_handle(&shown) {
-            // 句柄：对象在 Rust 那边，脚本手里只有一个引用 ——
-            // 字面量构造出来的是个"没有实体"的空壳，不能放行。
-            self.owner.error(
-                format!(
-                    "`{shown}` is a host handle and cannot be built from script code: it is backed by a host object, so reach it through a host-provided function (the one returning `{shown}`, for example)"
-                ),
-                e.span,
-            );
-            for f in fields {
-                self.expr(&f.value);
+            // 句柄带构造器：`Counter { n: 5 }` 是一次宿主工厂调用。
+            //
+            // 这里的名字是**参数名**，不是字段名 —— 句柄没有字段，对象在宿主
+            // 那边。按构造器签名核，拼错 / 缺参当场报。
+            let ctor = self
+                .owner
+                .external
+                .handle_ctor(&name)
+                .or_else(|| self.owner.external.handle_ctor(&shown))
+                .cloned();
+            match ctor {
+                Some(ctor) => {
+                    for f in fields {
+                        if !ctor.params.iter().any(|p| *p == f.name) {
+                            self.owner.error(
+                                format!(
+                                    "`{shown}` constructor has no parameter `{}` (it takes: {})",
+                                    f.name,
+                                    ctor.params.join(", ")
+                                ),
+                                f.span,
+                            );
+                        }
+                        self.expr(&f.value);
+                    }
+                    let missing: Vec<&str> = ctor
+                        .params
+                        .iter()
+                        .map(String::as_str)
+                        .filter(|p| !fields.iter().any(|f| f.name == *p))
+                        .collect();
+                    if !missing.is_empty() {
+                        self.owner.error(
+                            format!(
+                                "`{shown}` is missing constructor parameter(s): {}",
+                                missing.join(", ")
+                            ),
+                            e.span,
+                        );
+                    }
+                }
+                None => {
+                    // 没有构造器的句柄：对象在 Rust 那边，脚本手里只有一个引用 ——
+                    // 字面量构造出来的是个"没有实体"的空壳，不能放行。
+                    self.owner.error(
+                        format!(
+                            "`{shown}` is a host handle and cannot be built from script code: it is backed by a host object, so reach it through a host-provided function (the one returning `{shown}`, for example)"
+                        ),
+                        e.span,
+                    );
+                    for f in fields {
+                        self.expr(&f.value);
+                    }
+                }
             }
         } else {
             for f in fields {
@@ -2642,6 +2686,10 @@ impl FnScope<'_, '_> {
                     }
                 }
                 if self.owner.known.is_struct(&name) {
+                    self.narrow(&TyRef::new(Ty::Named(name)), src, p.span);
+                } else if self.owner.known.is_handle(&name) {
+                    // 句柄当类型模式：`Value::Host` 槽里记着宿主声明的类型名，
+                    // `IsType` 按名字回查 descriptor 判得出来。分支内同样收窄。
                     self.narrow(&TyRef::new(Ty::Named(name)), src, p.span);
                 } else if self.owner.is_known_trait(&name) {
                     self.owner.diags.push(

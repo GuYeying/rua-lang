@@ -12,6 +12,7 @@
 
 use std::collections::HashMap;
 use std::sync::Arc;
+use std::sync::LazyLock;
 
 use rua_analysis::{AnalyzedProgram, LoadedModule, ModuleGraph, TyRef, TypeTable};
 use rua_bytecode::{
@@ -21,6 +22,13 @@ use rua_bytecode::{
 
 use crate::HostSig;
 use rua_syntax::Span;
+
+/// 没有句柄构造器的空表。
+///
+/// 单文件编译（`compile_program_with`）拿不到 `ExternalSymbols`，所以那边
+/// 一律"句柄构造不了"。模块图那条路走真实的表。
+static NO_HANDLE_CTORS: LazyLock<HashMap<String, rua_analysis::HandleCtor>> =
+    LazyLock::new(HashMap::new);
 use rua_syntax::ast::{
     BinOp, Block, Expr, ExprKind, FnDecl, MatchArm, Param, Path, Pattern, PatternKind, Stmt,
     StrPiece, UnOp,
@@ -213,6 +221,7 @@ pub fn compile_program_with(
             &program.symbols.aliases,
             host_sigs,
             type_methods,
+            &NO_HANDLE_CTORS,
         )?;
         let base = decls.len() + lambda_buffer.len();
         for (cidx, k) in fixups {
@@ -638,16 +647,21 @@ pub fn compile_graph_with(
     host_sigs: &[HostSig],
     type_methods: &[(&'static str, &'static str)],
 ) -> Result<Unit, CompileError> {
-    compile_graph_with_externals(graph, host_sigs, type_methods, &[])
+    compile_graph_with_externals(graph, host_sigs, type_methods, &[], &[], &NO_HANDLE_CTORS)
 }
 
 /// 带"宿主导出的类型"的版本：`externals` 是 `(脚本全名, 字段表)`，
 /// 补进类型表之后脚本侧 `P { x: 1 }` 能直接构造，不需要再声明一份 `struct`。
+///
+/// `handles` 是宿主句柄类型名：只补零字段的类型号，让 `as Chunk` 有东西可判。
+/// 它们**不**进 `externals`，因为那个通道的语义是"可构造的字段布局"。
 pub fn compile_graph_with_externals(
     graph: &ModuleGraph,
     host_sigs: &[HostSig],
     type_methods: &[(&'static str, &'static str)],
     externals: &[(String, Vec<rua_analysis::FieldInfo>)],
+    handles: &[String],
+    handle_ctors: &HashMap<String, rua_analysis::HandleCtor>,
 ) -> Result<Unit, CompileError> {
     let hosts: Vec<&'static str> = host_sigs
         .iter()
@@ -707,6 +721,9 @@ pub fn compile_graph_with_externals(
         .collect();
     let (mut types, mut names) = crate::types::build(&mods, &by_module)?;
     types.add_externals(externals, &mut names);
+    // 句柄：零字段、不可构造，只为了给 `as` 发一个编号。排在 `externals` 之后，
+    // 脚本/宿主的真 struct 同名时它那一份优先（`add_handles` 见名跳过）。
+    types.add_handles(handles, &mut names);
 
     // 内建方法名先登记：`array` / `dict` 没有 impl，`xs.push(..)` 的方法名
     // 不会出现在任何 impl 里，等编译到那一句再查就晚了（符号表是只读的）。
@@ -813,6 +830,7 @@ pub fn compile_graph_with_externals(
             &job.module.symbols.aliases,
             host_sigs,
             type_methods,
+            handle_ctors,
         )?;
         // 回填匿名函数的真实下标：具名函数占 `0..jobs.len()`，其余按出现顺序排在后面
         let base = jobs.len() + lambda_buffer.len();
@@ -851,6 +869,7 @@ fn compile_fn<'a>(
     aliases: &'a HashMap<String, rua_analysis::TypeAliasInfo>,
     host_sigs: &'a [HostSig],
     type_methods: &'a [(&'static str, &'static str)],
+    handle_ctors: &'a HashMap<String, rua_analysis::HandleCtor>,
 ) -> Result<(Function, Vec<Function>, Vec<(u32, usize)>), CompileError> {
     let mut c = FnCompiler::new(
         index,
@@ -860,6 +879,7 @@ fn compile_fn<'a>(
         aliases,
         host_sigs,
         type_methods,
+        handle_ctors,
     );
     c.fn_name = name.to_string();
     c.entry_checks = entry_checks;
@@ -1091,6 +1111,10 @@ struct FnCompiler<'a> {
     /// 纯静态调用的函数，每个调用点的实参类型编译期已经查过（ADR-032），
     /// 入口再查一遍等于给每次调用白加一条指令。
     entry_checks: bool,
+    /// 句柄构造器表：`Counter { n: 5 }` 编成一次宿主工厂调用。
+    ///
+    /// 空表 = 所有句柄都构造不了（`Counter { … }` 报"不是 struct"）。
+    handle_ctors: &'a HashMap<String, rua_analysis::HandleCtor>,
 }
 
 impl<'a> FnCompiler<'a> {
@@ -1102,6 +1126,7 @@ impl<'a> FnCompiler<'a> {
         aliases: &'a HashMap<String, rua_analysis::TypeAliasInfo>,
         hosts: &'a [HostSig],
         type_methods: &'a [(&'static str, &'static str)],
+        handle_ctors: &'a HashMap<String, rua_analysis::HandleCtor>,
     ) -> Self {
         Self {
             index,
@@ -1111,6 +1136,7 @@ impl<'a> FnCompiler<'a> {
             aliases,
             hosts,
             type_methods,
+            handle_ctors,
             fn_name: String::new(),
             self_ty: None,
             types_table: None,
@@ -2298,6 +2324,7 @@ impl<'a> FnCompiler<'a> {
             self.aliases,
             self.hosts,
             self.type_methods,
+            self.handle_ctors,
         );
         sub.fn_name = lname.clone();
         // 闭包看得见外层的 `self`：把"我属于哪个类型"一起带过去，
@@ -3474,6 +3501,90 @@ impl<'a> FnCompiler<'a> {
         name.to_string()
     }
 
+    /// `Counter { n: 5 }`：句柄字面量 = 一次宿主工厂调用。
+    ///
+    /// 句柄没有字段布局（对象在宿主那边），所以这里只能按构造器签名把**具名**
+    /// 实参重排成**位置**实参，再发一条 `CallHost`。名字到位置的映射在编译期
+    /// 就消失了 —— 生成的代码与手写 `Counter::new(5)` 逐字节相同。
+    fn handle_lit(
+        &mut self,
+        dst: u8,
+        path: &Path,
+        fields: &[rua_syntax::ast::FieldInit],
+        full: &str,
+        span: Span,
+    ) -> Result<(), CompileError> {
+        let short = full.rsplit("::").next().unwrap_or(full);
+        let ctor = self
+            .handle_ctors
+            .get(full)
+            .or_else(|| self.handle_ctors.get(short))
+            .ok_or_else(|| {
+                CompileError::new(format!(
+                    "handle `{}` has no constructor: add `fn new(...) -> Self` to its `#[rua::handle] impl`, or use a host function that returns it",
+                    path.display()
+                ))
+            })?;
+        let params = ctor.params.clone();
+        let factory = ctor.factory.clone();
+
+        // 具名实参 → 位置实参。拼错、重复、缺一个，都当场报。
+        let mut ordered: Vec<Option<&Expr>> = vec![None; params.len()];
+        for f in fields {
+            let Some(i) = params.iter().position(|p| *p == f.name) else {
+                return Err(CompileError::new(format!(
+                    "`{}` has no constructor parameter `{}` (it takes: {})",
+                    path.display(),
+                    f.name,
+                    params.join(", ")
+                )));
+            };
+            if ordered[i].is_some() {
+                return Err(CompileError::new(format!(
+                    "constructor parameter `{}` of `{}` given twice",
+                    f.name,
+                    path.display()
+                )));
+            }
+            ordered[i] = Some(&f.value);
+        }
+        let missing: Vec<&str> = params
+            .iter()
+            .zip(&ordered)
+            .filter(|(_, v)| v.is_none())
+            .map(|(p, _)| p.as_str())
+            .collect();
+        if !missing.is_empty() {
+            return Err(CompileError::new(format!(
+                "`{}` is missing constructor parameter(s): {}",
+                path.display(),
+                missing.join(", ")
+            )));
+        }
+
+        let Some(hi) = self.hosts.iter().position(|h| h.name == factory) else {
+            return Err(CompileError::new(format!(
+                "handle constructor `{factory}` is not declared as a host function (pass it to `Compiler::with_host`)"
+            )));
+        };
+        if self.hosts[hi].arity != params.len() {
+            return Err(CompileError::new(format!(
+                "host function `{factory}` takes {} argument(s), but the constructor declares {}",
+                self.hosts[hi].arity,
+                params.len()
+            )));
+        }
+        for slot in &ordered {
+            let v = self.expr(slot.expect("checked above"))?;
+            debug_assert_eq!(v, self.next - 1);
+        }
+        self.emit(call_host(dst, params.len() as u8, hi as u32), span);
+        // 构造出来就是一个句柄，静态类型就是它自己。
+        self.expr_tys
+            .insert(dst, rua_analysis::Ty::Named(full.to_string()));
+        Ok(())
+    }
+
     fn struct_lit(
         &mut self,
         dst: u8,
@@ -3509,6 +3620,11 @@ impl<'a> FnCompiler<'a> {
             ))
         })?;
         let desc = self.types.descs[ti];
+
+        // 句柄：对象在宿主那边，`Counter { n: 5 }` 只能编成一次工厂调用。
+        if desc.kind == rua_core::descriptor::TypeKind::Handle {
+            return self.handle_lit(dst, path, fields, &full, span);
+        }
 
         self.emit(Instr::unary(Op::NewObject, dst, ti as u32), span);
         self.expr_tys.insert(dst, rua_analysis::Ty::Named(full));

@@ -2205,6 +2205,7 @@ fn expand_impls_as(
         };
 
         let mut rua_params: Vec<Ts> = Vec::new();
+        let mut param_names: Vec<Ts> = Vec::new();
         let mut unpack: Vec<Ts> = Vec::new();
         let mut call_args: Vec<Ts> = Vec::new();
         for (i, (id, ty, pmut)) in params.iter().enumerate() {
@@ -2212,6 +2213,7 @@ fn expand_impls_as(
             let at = quote!(&args[#slot]);
             let mp = map_ty(ty)?;
             rua_params.push(ty_str_expr(&mp));
+            param_names.push(quote!(stringify!(#id)));
             unpack.push(unpack_arg(&mp, id, pmut.as_ref(), &at)?);
             call_args.push(if let Map::Str = mp {
                 quote!(&#id)
@@ -2229,8 +2231,36 @@ fn expand_impls_as(
             None => quote!(#ty_ty::#mname(#(#call_args),*)),
         };
 
+        let is_assoc = recv.is_none();
         let ret = ret_ty(&m.sig.output)?;
-        let (ret_decl, finish) = match &ret {
+        // 构造器：无接收者、返回类型就是自己。`Counter { n: 5 }` 编成一次
+        // `Counter::new(5)` —— 声明进 `handle_ctors`，不进宿主函数表（它返回的
+        // 是句柄，不是脚本能自己装箱的值）。
+        let is_ctor = is_assoc
+            && mode == SelfMode::Handle
+            && matches!(
+                &m.sig.output,
+                syn::ReturnType::Type(_, t)
+                    if match &**t {
+                        syn::Type::Path(p) => p.path.segments.last().is_some_and(
+                            |s| s.ident == ty_ident || s.ident == "Self"
+                        ),
+                        _ => false,
+                    }
+            );
+        let (ret_decl, finish) = if is_ctor {
+            (
+                quote!(::core::option::Option::<&str>::None),
+                quote! {
+                    let __out = #call;
+                    Ok(<#ty_ty as ::rua::bridge::RuaHandle>::share_rc(
+                        ::std::rc::Rc::new(::std::cell::RefCell::new(__out)),
+                        vm,
+                    ))
+                },
+            )
+        } else {
+            match &ret {
             None => (
                 quote!(::core::option::Option::<&str>::None),
                 quote! {
@@ -2249,9 +2279,9 @@ fn expand_impls_as(
                     },
                 )
             }
+        }
         };
 
-        let is_assoc = recv.is_none();
         let wrapper = if is_assoc {
             format_ident!("__rua_assoc_{}_{}", ty_ident, mname)
         } else {
@@ -2277,12 +2307,19 @@ fn expand_impls_as(
             let full = format!("{script_ty}::{mname}");
             assoc.push(quote! { (#full, #arity) });
             installs.push(quote!(vm.register(#full, #wrapper);));
-            declares.push(quote! {
-                {
-                    let __ps: ::std::vec::Vec<&str> =
-                        ::std::vec![#(#rua_params),*];
-                    let __ret: ::core::option::Option<&str> = #ret_decl;
-                    ext.declare_host_fn_full(#full, &__ps, __ret.as_deref());
+            declares.push(if is_ctor {
+                quote! {
+                    ext.declare_handle_ctor(#script_ty, #full, &[#(#param_names),*]);
+                }
+            } else {
+                // 带名字声明：`render_rua` 才能印出可读签名（否则一律 `a0`）。
+                quote! {
+                    {
+                        let __ps: ::std::vec::Vec<(&str, &str)> =
+                            ::std::vec![#((#param_names, #rua_params)),*];
+                        let __ret: ::core::option::Option<&str> = #ret_decl;
+                        ext.declare_host_fn_named(#full, &__ps, __ret.as_deref());
+                    }
                 }
             });
         } else {

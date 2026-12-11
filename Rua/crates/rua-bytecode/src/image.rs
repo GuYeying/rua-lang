@@ -133,6 +133,7 @@ impl Writer {
             TypeKind::Enum => 1,
             TypeKind::Trait => 2,
             TypeKind::Builtin => 3,
+            TypeKind::Handle => 4,
         });
         self.u32(d.name.0);
         self.u32(d.size);
@@ -595,6 +596,7 @@ impl<'a> Reader<'a> {
             1 => TypeKind::Enum,
             2 => TypeKind::Trait,
             3 => TypeKind::Builtin,
+            4 => TypeKind::Handle,
             other => {
                 return Err(ImageError::new(format!(
                     "type {} has unknown kind number {other}",

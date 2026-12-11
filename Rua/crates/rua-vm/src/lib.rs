@@ -2749,6 +2749,25 @@ impl Vm {
                 .get(*g)
                 .is_some_and(|o| o.desc.type_id.0 == type_id);
         }
+        // 宿主句柄（`#[rua::handle]`）：`Value::Host` 本身不带编号，槽里记的是
+        // 宿主声明时给的类型名。按名字回查 descriptor —— 句柄在 `Unit.types`
+        // 里是一个零字段的 `TypeKind::Handle`，存在的唯一理由就是这条比对。
+        //
+        // 比短名：宿主写 `Chunk`，脚本可能写 `world::Chunk`，同一份声明两种拼法。
+        if let Value::Host(r) = v {
+            let Some(unit) = self.unit.as_deref() else {
+                return false;
+            };
+            let Some(slot) = self.host_slots.get(*r) else {
+                return false;
+            };
+            fn short(s: &str) -> &str {
+                s.rsplit("::").next().unwrap_or(s)
+            }
+            return unit.types.iter().any(|d| {
+                d.type_id.0 == type_id && short(unit.symbol(d.name)) == short(slot.name)
+            });
+        }
         // `0x105` 是 `number`（`Ty::type_id()` 的 `BUILTIN + 5`）。它是**纯静态
         // 标注**：没有任何值带 `Kind::Number`（ADR-015），运行期只可能是 `Int`
         // 或 `Float`，所以这里特判一次，下面那条公式不再适用。

@@ -21,6 +21,12 @@ pub enum TypeKind {
     Trait,
     /// 内建类型（int / string / array …）。
     Builtin,
+    /// 宿主句柄（`#[rua::handle]`）：对象在宿主那边，脚本只拿一个 `GcRef`。
+    ///
+    /// **没有字段，也不能被构造**（`Chunk { … }` 在静态检查阶段就报"不是 struct"）。
+    /// 它进 `Unit.types` 只为一件事：`as Chunk` 需要一个运行期能比的类型号 ——
+    /// `Value::Host` 本身不带编号，靠槽里的类型名回查。
+    Handle,
 }
 
 /// 字段描述。`offset` 是相对字段区起点的字节偏移。
