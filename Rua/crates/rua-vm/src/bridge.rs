@@ -104,7 +104,8 @@ pub trait RuaHandle: Sized + 'static {
 /// 有了这条，句柄才能出现在需要 `RuaTy` 的位置 —— `Option<Rc<RefCell<Conn>>>`
 /// 映射成 `Conn?`（"可能没打开"），`Vec<Rc<RefCell<Conn>>>` 映射成 `array<Conn>`，
 /// `#[rua::ty]` 的字段里也能放一个句柄。过边界时递的仍是那个 `GcRef`，不是对象：
-/// `to_value` 是 `Rc::clone` 加一次槽分配，`from_value` 是 `from_handle`。
+/// `to_value` 是 `Rc::clone` + 查一次槽表（同一个 `Rc` 复用同一个槽，见
+/// `Vm::alloc_host`），`from_value` 是 `from_handle`。
 ///
 /// 注意它**不是** `T` 的 `RuaTy`：`&T` 手里没有宿主那份 `Rc`，硬映射只能靠
 /// `clone` 出一个新对象 —— 那是值语义，正好是句柄要避免的事。

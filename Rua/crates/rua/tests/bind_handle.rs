@@ -589,3 +589,40 @@ fn a_handle_from_another_vm_is_refused() {
         err.message
     );
 }
+
+/// 同一个 `Rc` 反复交给脚本，只占一个槽。
+///
+/// 判据用 `Rc::strong_count`：复用槽意味着传进去的那个 clone 被丢掉，
+/// 计数不会一次比一次高。宿主高频回调里每次递同一个连接就是这种形状，
+/// 以前每递一次插一个槽，要等 GC 才回收。
+#[test]
+fn the_same_rc_reuses_one_slot() {
+    let mut vm = Vm::new();
+    rua::std::install(&mut vm);
+    let c = Rc::new(RefCell::new(Counter {
+        n: 0,
+        label: "c".to_string(),
+    }));
+
+    let _first = <Counter as RuaHandle>::share_rc(Rc::clone(&c), &mut vm);
+    let after_first = Rc::strong_count(&c);
+    let _second = <Counter as RuaHandle>::share_rc(Rc::clone(&c), &mut vm);
+    let after_second = Rc::strong_count(&c);
+
+    assert_eq!(
+        after_first, after_second,
+        "handing over the same Rc twice must not add a second slot (count went {after_first} -> {after_second})"
+    );
+
+    // 不同对象照旧各有各的槽。
+    let other = Rc::new(RefCell::new(Counter {
+        n: 7,
+        label: "d".to_string(),
+    }));
+    let other_count = Rc::strong_count(&other);
+    let _third = <Counter as RuaHandle>::share_rc(Rc::clone(&other), &mut vm);
+    assert!(
+        Rc::strong_count(&other) > other_count,
+        "a different object must still get its own slot"
+    );
+}

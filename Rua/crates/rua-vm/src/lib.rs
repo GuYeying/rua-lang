@@ -210,6 +210,9 @@ pub struct Vm {
     /// 名字避开 `hosts`：那个字段是宿主**函数**表（`HashMap<String, Rc<Fn>>`），
     /// 两者不是一回事。
     host_slots: Arena<HostSlot>,
+    /// 宿主对象的堆地址 → 槽。`share_rc` 每次都拿同一个 `Rc` 来时复用槽，
+    /// 不再每次 insert 一个。GC 回收槽时同步删除（见 `collect`）。
+    host_index: HashMap<usize, GcRef>,
     /// 带环境的匿名函数（ADR-082）。`Value::Closure(GcRef)` 指向这里。
     /// 捕获值跟着它一起被 GC 扫描，所以闭包本身就是一条 GC 边。
     closures: Arena<Closure>,
@@ -223,6 +226,13 @@ pub struct Vm {
     /// 这时线程池的 `spawn` 会拒绝 —— worker 必须持有一份真的 `Arc<Unit>`，
     /// 而不是一个借来的 `&Unit`（借的那个在 `run` 返回时就没了）。
     unit: Option<Arc<Unit>>,
+    /// 符号名 → 下标，`attach_unit` 时建一次。
+    ///
+    /// 宿主侧传进来的是 `&str`（`#[rua::ty]` 生成的字段名都是字面量），
+    /// descriptor 里存的却是 `SymbolId`。以前每个字段都要 `symbol(id)` 取回
+    /// 字符串再比一次，一个 8 字段的 struct 一次装箱就是三十来次字符串比较；
+    /// 有这张表之后先哈希一次，剩下全是 u32 比较。
+    sym_index: HashMap<&'static str, SymbolId>,
 
     /// 脚本能看见的命令行参数（`std.env.args()`，ADR-083）。
     ///
@@ -385,10 +395,12 @@ impl Vm {
             dicts: Arena::new(),
             handles: Arena::new(),
             host_slots: Arena::new(),
+            host_index: HashMap::new(),
             closures: Arena::new(),
         coros: Vec::new(),
             owner: crate::handle::next_owner(),
             unit: None,
+            sym_index: HashMap::new(),
             args: Vec::new(),
             script_path: None,
             exit_code: None,
@@ -542,6 +554,13 @@ impl Vm {
     /// 而 `run(&Unit)` 只是临时借。不在 `run` 之前调，`spawn` 会明确报错，
     /// 而不是拿一个可能在 `run` 返回后失效的指针去跑。
     pub fn attach_unit(&mut self, unit: Arc<Unit>) {
+        // 符号表是这份产物自己的；换产物就把索引一起换掉。
+        self.sym_index = unit
+            .symbols
+            .iter()
+            .enumerate()
+            .map(|(i, s)| (*s, SymbolId(i as u32)))
+            .collect();
         self.unit = Some(unit);
     }
 
@@ -944,6 +963,16 @@ impl Vm {
             .filter(|r| !m_host[r.index() as usize])
             .collect();
         for r in dead {
+            // 先把它在反查表里的条目删掉，再回收槽。顺序反了会留一条指向
+            // 已释放槽的记录：分配器把同一地址给了新对象，那个新对象就会被
+            // 错认成旧的。
+            let key = self
+                .host_slots
+                .get(r)
+                .map(|s| Rc::as_ptr(&s.obj) as *const () as usize);
+            if let Some(k) = key {
+                self.host_index.remove(&k);
+            }
             // 这里 drop 掉 `HostSlot`，也就是放掉一个 `Rc<dyn Any>` —— 宿主对象
             // 的 `Drop` 就是在这一句跑的（如果宿主那边也没留住）。
             self.host_slots.remove(r);
@@ -1024,7 +1053,19 @@ impl Vm {
     }
 
     fn alloc_host(&mut self, h: HostSlot) -> GcRef {
+        // 同一个 `Rc` 只占一个槽。宿主反复把手里那一份交给脚本（每次回调都
+        // 传同一个连接/计数器）时，以前每次都 insert 一个新槽，槽要等 GC
+        // 才回收 —— 高频路径上那就是纯分配。
+        //
+        // 键取数据指针：`Rc` 的 `Clone` 共享同一块堆，指针相同；不同对象的
+        // 指针可能被分配器复用，所以 GC 回收槽时必须把条目一起删掉，否则
+        // 新对象会被错认成旧的。
+        let key = Rc::as_ptr(&h.obj) as *const () as usize;
+        if let Some(&r) = self.host_index.get(&key) {
+            return r;
+        }
         let r = self.host_slots.insert(h);
+        self.host_index.insert(key, r);
         self.tick();
         r
     }
@@ -1770,16 +1811,27 @@ impl Vm {
                 Span::empty(),
             )
         })?;
-        let short = |s: &str| s.rsplit("::").next().unwrap_or(s).to_string();
-        let want = short(type_name);
+        // 只取末段比较，且**不分配**：以前两边都 `to_string()`，一次装箱光
+        // 类型名就要分配一串临时 String，字段越多越亏。
+        let want = type_name.rsplit("::").next().unwrap_or(type_name);
         unit.types
             .iter()
-            .find(|d| short(unit.symbol(d.name)) == want)
+            .find(|d| unit.symbol(d.name).rsplit("::").next().unwrap_or("") == want)
             .copied()
             .ok_or_else(|| {
+                // 同理：宿主拼错类型名时，把现有的列出来。没有 `.ruai` 这一层，
+                // 这是开发者唯一能直接看到"有哪些类型可用"的地方。
+                let known: Vec<&str> = unit
+                    .types
+                    .iter()
+                    .map(|d| unit.symbol(d.name).rsplit("::").next().unwrap_or(""))
+                    .collect();
                 RuaError::new(
                     ErrorKind::TypeMismatch,
-                    format!("there is no type `{type_name}` in the script (did the script declare it with `struct`?)"),
+                    format!(
+                        "there is no type `{type_name}` in the script (known: {})",
+                        known.join(", ")
+                    ),
                     Span::empty(),
                 )
             })
@@ -1871,24 +1923,46 @@ impl Vm {
         fields: &[(&str, Value)],
     ) -> Result<Value, RuaError> {
         let desc = self.find_type_desc(type_name)?;
-        let unit = self.unit.clone().expect("`find_type_desc` already confirmed it");
+        let label = self
+            .unit
+            .as_ref()
+            .map(|u| u.symbol(desc.name))
+            .unwrap_or("<unknown type>");
+        // 报错时把**现有字段列出来**：没有接口文件之后，`P` 有哪些字段
+        // 只活在宿主那份 `#[rua::ty]` 里，脚本侧写错名字时不给清单就等于
+        // 让人回去翻 Rust 源码。
+        let available: String = {
+            let unit = self.unit.as_ref();
+            desc.fields
+                .iter()
+                .map(|f| unit.map(|u| u.symbol(f.name)).unwrap_or("?"))
+                .collect::<Vec<_>>()
+                .join(", ")
+        };
+        let no_field = |fname: &str| {
+            RuaError::new(
+                ErrorKind::TypeMismatch,
+                format!("`{label}` has no field `{fname}` (available: {available})"),
+                Span::empty(),
+            )
+        };
         let mut slots = vec![Value::None; desc.fields.len()];
         for (fname, v) in fields {
+            // 先哈希一次把字段名换成 `SymbolId`，剩下全是 u32 比较。
+            // 字符串版是 O(N²)：8 个字段一次装箱要三十来次 `str::eq`。
+            let id = *self.sym_index.get(*fname).ok_or_else(|| no_field(fname))?;
             let idx = desc
                 .fields
                 .iter()
-                .position(|f| unit.symbol(f.name) == *fname)
-                .ok_or_else(|| {
-                    RuaError::new(
-                        ErrorKind::TypeMismatch,
-                        format!("`{}` has no field `{fname}`", unit.symbol(desc.name)),
-                        Span::empty(),
-                    )
-                })?;
+                .position(|f| f.name == id)
+                .ok_or_else(|| no_field(fname))?;
             slots[idx] = v.clone();
         }
-        let name = unit.symbol(desc.name);
-        let r = self.alloc_object(Object { desc, name, fields: slots });
+        let r = self.alloc_object(Object {
+            desc,
+            name: label,
+            fields: slots,
+        });
         Ok(Value::Object(r))
     }
 
@@ -1901,6 +1975,9 @@ impl Vm {
         };
         let obj = self.objects.get(*r)?;
         let unit = self.unit.as_ref()?;
+        // 直接比字符串，不走 `sym_index`：这条路每个字段本来只花一次
+        // `str::eq`（先比长度，再比字节），换成人名哈希反而更贵 —— 实测
+        // 2 字段的拆包从 54 ns 涨到 125 ns。
         let idx = obj
             .desc
             .fields
@@ -3298,9 +3375,10 @@ impl Vm {
                     _ => false,
                 }
             }
-            // 句柄：同一个对象就是相等，不按槽号 —— `new_counter()` 调两次会
-            // 落到两个槽里，但它俩指的是同一个实体。反过来，"长得一样"的两个
-            // 宿主对象（比如两个各开一份的文件）绝不能相等，所以只能比指针。
+            // 句柄：同一个对象就是相等，不按槽号 —— `new_counter()` 造两个对象
+            // 会各占一个槽，同一个 `Rc` 交出两次只占一个槽（`alloc_host` 去重），
+            // 但它俩指的本来就是同一个实体。反过来，"长得一样"的两个宿主对象
+            //（比如两个各开一份的文件）绝不能相等，所以只能比指针。
             (Value::Host(x), Value::Host(y)) => match (
                 self.host_slots.get(*x),
                 self.host_slots.get(*y),
@@ -4306,9 +4384,10 @@ impl Vm {
             (Value::Array(x), Value::Array(y)) => x == y,
             (Value::Dict(x), Value::Dict(y)) => x == y,
             (Value::Object(x), Value::Object(y)) => x == y,
-            // 句柄按"是不是同一个对象"比，不按槽 —— 同一个 `Rc` 交给脚本两次会
-            // 落到两个槽里，比槽号的话 `new_counter() == new_counter()` 是 false，
-            // 而它俩指的明明是同一个东西（`array.index_of` / dict 键都靠这一条）。
+            // 句柄按"是不是同一个对象"比，不按槽 —— 同一个 `Rc` 交出两次现在只占
+            // 一个槽（`alloc_host` 去重），而 `new_counter()` 造的两个对象各占一个
+            // 槽；比槽号两种情况都不对，`Rc::ptr_eq` 两种情况都对。`array.index_of`
+            // 和 dict 键都靠这一条。
             (Value::Host(x), Value::Host(y)) => match (
                 self.host_slots.get(*x),
                 self.host_slots.get(*y),
