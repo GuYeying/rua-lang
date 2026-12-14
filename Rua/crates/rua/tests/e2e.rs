@@ -3459,7 +3459,6 @@ fn graph_err(src: &str) -> String {
     }
 }
 
-#[cfg(feature = "math")]
 #[test]
 fn std_math_is_usable_from_scripts() {
     let src = "\
@@ -3527,7 +3526,6 @@ fn main() -> int {
 }
 
 /// 宿主函数的参数标注（ADR-035）在 std 上是真的在检查，不是写着好看。
-#[cfg(feature = "math")]
 #[test]
 fn std_host_functions_are_type_checked() {
     let msg = graph_err("use std::math;\nfn main() -> int { let x = math::sqrt(\"x\"); 0 }\n");
@@ -3550,7 +3548,6 @@ fn missing_std_module_is_reported_at_the_use_line() {
 
 /// `min` / `max` 保留数值种类：两个 `int` 给 `int`，任一侧是 `float` 就给
 /// `float`。混类型那条尤其要测 —— 走的是 `f64` 提升分支。
-#[cfg(feature = "math")]
 #[test]
 fn math_min_and_max_keep_the_number_kind() {
     let src = "\

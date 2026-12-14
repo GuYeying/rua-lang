@@ -4,9 +4,10 @@
 //!
 //! 1. **语言核心**（`rua-core` / `rua-vm`）：不知道 std 存在。VM 里唯一的
 //!    外部假设是 `print` 写哪儿——那个已经改成可替换的 sink（`Vm::set_output`）。
-//! 2. **这一层**：`std.result`（纯脚本）、`std.math` / `std.string`（纯计算，
-//!    经宿主函数）、`std.time`（要操作系统时钟，feature 控制）。全部关掉之后
-//!    语言照样能跑，只是没有预先写好的函数可用。
+//! 2. **这一层**：`std.result`（纯脚本，只有类型）、`std.path` / `std.math`
+//!    （**恒在**，纯计算，不碰操作系统）、`std.string`（纯计算，经宿主函数）、
+//!    `std.time`（要操作系统时钟，feature 控制）。全部关掉之后语言照样能跑，
+//!    只是没有预先写好的函数可用。
 //! 3. **宿主**：文件、控制台、网络。设计文档 §12.8 明确说这些不进标准库
 //!    ——"脚本核心不假设有文件系统"。宿主想要就自己注册。
 //!
@@ -14,15 +15,10 @@
 //! 永久契约），而是走**宿主函数**通道：`rua-std` 声明签名（编译期能查类型）、
 //! 注册实现（运行期真正干活）。这样 `no_std` 宿主可以整层不要。
 
-// 四个 feature 全关（`no_std` 最小面）时，实现代码整片消失，只剩空壳：
+// 三个 feature 全关（`no_std` 最小面）时，实现代码整片消失，只剩空壳：
 // 辅助函数没人用、`install` 的 `vm` 没人碰。那些"未使用"警告在这里没有意义。
 #![cfg_attr(
-    not(any(
-        feature = "math",
-        feature = "string",
-        feature = "std-time",
-        feature = "io"
-    )),
+    not(any(feature = "string", feature = "std-time", feature = "io")),
     allow(unused_imports, unused_variables, unused_mut, dead_code)
 )]
 
@@ -79,7 +75,9 @@ pub const SOURCES: &[StdModule] = &[
         path: "std.process",
         body: include_str!("../../../std/process.rua"),
     },
-    #[cfg(feature = "math")]
+    // `std.math` **不挂 feature**（ADR-087）：它的九条里七条和 `float` 上的方法
+    // 是同一批 f64 运算，关掉也只少 `pow` / `pi` 两样 —— 一个只值两条函数的
+    // 配置维度，不值当。开着它反而让"同一段代码换个构建就编译不过"消失。
     StdModule {
         path: "std.math",
         body: include_str!("../../../std/math.rua"),
@@ -161,7 +159,9 @@ pub struct HostDecl {
     pub ret: Option<&'static str>,
 }
 
-#[cfg(feature = "math")]
+// **不挂 feature**：九条里七条和 `float` 上的方法是同一批 f64 运算，关掉只少
+// `pow` / `pi`。为一个只值两条函数的差异留一个配置维度，换来的是"同一段脚本
+// 换个构建就编译不过"—— 不划算（ADR-087）。
 const MATH_HOSTS: &[HostDecl] = &[
     HostDecl { name: "__std_math_sqrt", params: &["float"], ret: Some("float") },
     HostDecl { name: "__std_math_pow", params: &["float", "float"], ret: Some("float") },
@@ -285,10 +285,11 @@ fn string_method_of(host: &str) -> Option<(&'static str, &'static str)> {
     })
 }
 
-/// 不挂在任何 feature 下的一组：`int` 上的方法与 `array.slice`（ADR-043）。
+/// 不挂在任何 feature 下的一组：`int` / `float` 上的方法、`array.slice`
+/// 与 `std.path`（ADR-043、ADR-081）。
 ///
 /// 不设 feature 的理由：这几个是"语言基本盘"而不是可选能力 —— `x.abs()` 在
-/// 任何构建里都该能写。挂在 `math` 下的话，`--no-default-features` 之后就只剩
+/// 任何构建里都该能写。挂成 feature 的话，`--no-default-features` 之后就只剩
 /// `math::abs(x)` 一种写法，同一门语言两副脸。
 const CORE_HOSTS: &[HostDecl] = &[
     HostDecl { name: "__std_int_abs", params: &["int"], ret: Some("int") },
@@ -297,9 +298,8 @@ const CORE_HOSTS: &[HostDecl] = &[
     HostDecl { name: "__std_int_max", params: &["int", "int"], ret: Some("int") },
     HostDecl { name: "__std_int_to_string", params: &["int"], ret: Some("string") },
     HostDecl { name: "__std_int_to_float", params: &["int"], ret: Some("float") },
-    // `float` 上的方法。**不挂 math feature**：`1.5.abs()` 和 `x.abs()` 是同一门
-    // 语言的两半，一边开会一边关就变成"同一段代码换个构建就编译不过"。
-    // 这里只有 f64 自带的东西，不需要 libm 之外的支持。
+    // `float` 上的方法：`1.5.abs()` 和 `x.abs()` 是同一门语言的两半，一边开会
+    // 一边关就变成"同一段代码换个构建就编译不过"。这里只有 f64 自带的东西。
     HostDecl { name: "__std_float_abs", params: &["float"], ret: Some("float") },
     HostDecl { name: "__std_float_floor", params: &["float"], ret: Some("float") },
     HostDecl { name: "__std_float_ceil", params: &["float"], ret: Some("float") },
@@ -385,7 +385,6 @@ pub fn hosts() -> Vec<&'static HostDecl> {
     v.extend(CORE_HOSTS.iter());
     #[cfg(feature = "host-env")]
     v.extend(HOST_ENV_HOSTS.iter());
-    #[cfg(feature = "math")]
     v.extend(MATH_HOSTS.iter());
     #[cfg(feature = "string")]
     v.extend(STRING_HOSTS.iter());
@@ -429,7 +428,6 @@ pub fn install(vm: &mut Vm) {
     install_env(vm);
     #[cfg(feature = "host-env")]
     install_process(vm);
-    #[cfg(feature = "math")]
     install_math(vm);
     #[cfg(feature = "string")]
     install_string(vm);
@@ -471,9 +469,9 @@ fn need_int(name: &str, v: &Value) -> Result<i64, RuaError> {
     }
 }
 
-/// `float` 实参。**不挂 `math` feature**：`float` 的方法形式是语言基本盘，
-/// 和 `int` 的方法同一条线（CORE_HOSTS），不该跟着可选能力开关一起消失 ——
-/// 否则 `1.5.abs()` 会变成"换个构建就编译不过"。
+/// `float` 实参。`float` 的方法形式是语言基本盘，和 `int` 的方法同一条线
+/// （CORE_HOSTS），不由任何 feature 控制 —— 否则 `1.5.abs()` 会变成"换个构建
+/// 就编译不过"。
 fn need_float(name: &str, v: &Value) -> Result<f64, RuaError> {
     match v {
         Value::Float(f) => Ok(*f),
@@ -481,7 +479,6 @@ fn need_float(name: &str, v: &Value) -> Result<f64, RuaError> {
     }
 }
 
-#[cfg(feature = "math")]
 fn need_number(name: &str, v: &Value) -> Result<f64, RuaError> {
     match v {
         Value::Int(i) => Ok(*i as f64),
@@ -965,7 +962,6 @@ fn install_path(vm: &mut Vm) {
 
 // ---------------------------------------------------------------- std.math
 
-#[cfg(feature = "math")]
 fn install_math(vm: &mut Vm) {
     // `sqrt(-1)` 给 `NaN` 而不是报错：IEEE 的语义就是 NaN，脚本侧用
     // `x != x` 判它。要"非法输入就中断"的语义是业务判断，该写在脚本里。
@@ -1781,7 +1777,6 @@ mod tests {
     fn enabled_modules_are_listed() {
         let names: Vec<_> = StdLoader::modules().collect();
         assert!(names.contains(&"std.result"));
-        #[cfg(feature = "math")]
         assert!(names.contains(&"std.math"));
         #[cfg(not(feature = "std-time"))]
         assert!(!names.contains(&"std.time"), "std.time should not exist without the std-time feature");

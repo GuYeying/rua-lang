@@ -94,7 +94,7 @@ rua = { path = "…", default-features = false, features = ["string"] }
 现在 `rua-std` 以 `default-features = false` 进来，`rua` 自己把每条转发写出来：
 
 ```toml
-default = ["math", "string", "std-time", "thread"]
+default = ["string", "std-time", "thread"]     # 当时的形态含 `math`，见 §6
 ```
 
 默认面 = **桌面宿主**（CLI / AOT 用这一档）。`host-env` 与 `io` 都**不在**默认面
@@ -113,16 +113,20 @@ default = ["math", "string", "std-time", "thread"]
 ## 4. 影响
 
 - `default-features = false, features = ["string"]` 得到的默认面：
-  标量方法 + `array.slice` + `std::result` + `std::path` + `std::string`。
-  没有 math、时钟、线程、文件、env。世界访问、日志、帧时间、随机种子一律由宿主
+  标量方法 + `array.slice` + `std::result` + `std::path` + `std::math` + `std::string`。
+  没有时钟、线程、文件、env。世界访问、日志、帧时间、随机种子一律由宿主
   用 `#[rua::func]` / `#[rua::handle]` 注入。
 - `rua-cli` 与 AOT 生成的 app 必须显式要 `host-env`，否则 `rua run tool.rua a b c`
   拿不到参数。两个地方都已经写上了。
-- 测试按 feature 门控：`math` / `std-time` / `host-env` 各自的用例带
-  `#[cfg(feature = "…")]`。所以三种配置都是绿的：
-  `cargo test -p rua`（292 passed，6 个 env 用例跳过）、
-  `cargo test --workspace`（713 passed，`rua-cli` 把 `host-env` 带进来后特征统一）、
-  `cargo test -p rua --no-default-features --features string`（288 passed）。
+- 测试按 feature 门控：`std-time` / `host-env` 各自的用例带
+  `#[cfg(feature = "…")]`；`tests/async.rs` 与 `tests/thread.rs` 整份文件按 crate
+  门控（`#![cfg(all(feature = "std-time", feature = "thread"))]` /
+  `#![cfg(feature = "thread")]`）—— 它们测的就是被关掉的那两个模块，逐条 `cfg`
+  只是噪音。三种配置全绿：
+  `cargo test -p rua`（442 passed，23 个测试目标）、
+  `cargo test --workspace`（713 passed，60 suites，`rua-cli` 把 `host-env` 带进来
+  后特征统一）、
+  `cargo test -p rua --no-default-features --features string`（421 passed）。
   不再靠"失败即证明门控生效"。
 
 ## 5. 没有采纳的方向
@@ -131,6 +135,39 @@ default = ["math", "string", "std-time", "thread"]
   项，运行期再分一次没有用户。而且它的语义是"声明了但没实现"（运行期报错），比
   feature 的"模块不存在"（编译期报错）弱。
 - **把 `math` 做成默认开**：引擎自带数学库，脚本该调引擎的 `sin` / `cos`。Rua
-  核心不做三角函数。
+  核心不做三角函数。（§6 又往前走了一步：连 feature 一起删了。）
 - **`std` 自带随机数**：两套随机源会直接破坏回滚 —— 录 demo 只回放其中一套，另
   一套对不上。随机数必须只有一个源，而它只能是宿主。
+
+## 6. 追补：`math` 这个 feature 整个删掉
+
+定稿后又核了一遍 `MATH_HOSTS` 那九条，发现结论比"默认开"更强：**它几乎没有
+可关的东西**。
+
+| `math::*` | 和谁重复 |
+| --- | --- |
+| `sqrt` `floor` `ceil` `round` `abs` `min` `max`（7 条） | `float` 上同名方法，且 `float` 方法在 `CORE_HOSTS` 里恒在 |
+| `pow` | 无（`f64::powf`） |
+| `pi` | 无（常量） |
+
+也就是说关掉 `math`，脚本**只少 `pow` 和 `pi`**，而 `1.5.sqrt()` 照旧能写。一个
+配置维度只值两条函数，代价却是"同一段脚本换个构建就编译不过"——这正是 ADR-043
+给 `int` / `float` 方法定的那条底线。既然七条已经靠 `float` 方法无条件在，剩下
+两条也没有理由单独设闸。
+
+处置：
+
+- `rua-std/Cargo.toml` 删 `math = []`，`default` 变成 `["string"]`；
+  `rua/Cargo.toml` 删 `math = ["rua-std/math"]`，`default` 变成
+  `["string", "std-time", "thread"]`。
+- `SOURCES` 里 `std.math` 去掉 `#[cfg]`，`MATH_HOSTS` / `install_math` 同样去掉，
+  `hosts()` 里无条件 `extend`。
+- `rua-wasm` 的 `features = ["math", "string"]` 改成 `["string"]`。
+- 三个 `#[cfg(feature = "math")]` 用例去掉门控（它们此后在任何构建里都成立）。
+- 最小面（`default-features = false`）从 24 条涨到 **33 条**宿主函数、2 个模块涨到
+  **3 个**（`std.result` / `std.path` / `std.math`）。这是这个决定的代价，坦然付：
+  多出来的九条全是纯 f64 运算，不碰任何宿主状态，`no_std` 上也只要 `libm`
+  （`sqrt` / `floor` / `ceil` / `round` 四条）。
+
+同时更正 §3.4 的一个口径：`default` 里从来没有过"`math` 要不要给"的选择，因为
+`float` 方法早就把七条无条件给出去了。

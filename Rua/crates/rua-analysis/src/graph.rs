@@ -859,7 +859,7 @@ impl Loader<'_> {
                             span,
                         )
                         .with_note(
-                            "modules under `std` are gated by `rua-std` Cargo features (`math` / `string` / `std-time` / `io`); a misspelled name also lands here",
+                            "modules under `std` are gated by `rua-std` Cargo features (`string` / `std-time` / `io` / `thread` / `host-env`); a misspelled name also lands here",
                         )
                     } else {
                         Diagnostic::error(

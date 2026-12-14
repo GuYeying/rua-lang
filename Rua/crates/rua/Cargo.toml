@@ -15,19 +15,21 @@ license.workspace = true
 #   全是**宿主能力**。想要就得写 `features = ["host-env"]`，见 `rua-cli`。
 #
 # 嵌入方要最小集就关掉默认：`default-features = false, features = ["string"]`
-# 拿到的是"标量方法 + array.slice + result + path + string"，没有 math、
-# 没有时钟、没有线程、没有文件、没有 env —— 也就是一个游戏引擎的脚本该看到
-# 的全部。世界访问、日志、帧时间、随机种子一律由引擎用 `#[rua::func]` /
+# 拿到的是"标量方法 + array.slice + result + path + math + string"，没有时钟、
+# 没有线程、没有文件、没有 env —— 也就是一个游戏引擎的脚本该看到的全部。
+# 世界访问、日志、帧时间、随机种子一律由引擎用 `#[rua::func]` /
 # `#[rua::handle]` 注入。
 #
 # 这条默认面是**显式写出来的**，不是继承来的：`rua-std` 以
 # `default-features = false` 进来，下面每一条都是明确的取舍。
-default = ["math", "string", "std-time", "thread"]
+default = ["string", "std-time", "thread"]
 # 下面这几条都是**转发**。`rua-std` 必须以 `default-features = false` 进来，
 # 否则 Cargo 会继承 rua-std 的默认面，而继承来的依赖**不允许下游用
 # `default-features = false` 覆盖**（Cargo 的限制）—— 那样任何写
-# `rua = "…"` 的人都必然拿到 math，一个都去不掉。
-math = ["rua-std/math"]
+# `rua = "…"` 的人都必然拿到 string，一个都去不掉。
+#
+# `std.math` 没有对应的一条：它恒在（ADR-087），七条和 `float` 方法重复，
+# 关掉也只少 `pow` / `pi`。
 string = ["rua-std/string"]
 std-time = ["rua-std/std-time"]
 # 文件读写默认**不开**（`doc/05` §1）。CLI 自己开，因为它就是一个完整宿主。

@@ -25,11 +25,13 @@ source = []
 # 关掉 `std-time` / `thread`：时钟在 `wasm32-unknown-unknown` 上会**运行期
 # panic**（`std::time` 没有实现），线程在 wasm 单线程模型下用不上。
 #
-# `math` / `string` 要**显式点名**：`rua` 已经把转发改成显式的了（它的
-# `default-features = false` 传到 `rua-std`），所以"不写就等于没有"。这两个
-# 只依赖 `&str` 与 `Vec`，wasm 上没有任何问题 —— 浏览器的宿主是页面，没有
-# 引擎替脚本算三角函数。
+# `string` 要**显式点名**：`rua` 已经把转发改成显式的了（它的
+# `default-features = false` 传到 `rua-std`），所以"不写就等于没有"。它只依赖
+# `&str` 与 `Vec`，wasm 上没有任何问题。
+#
+# `std.math` 不用点名：它恒在（ADR-087），且只依赖 `f64` 自带运算 —— 浏览器
+# 的宿主是页面，没有引擎替脚本算三角函数。
 #
 # `io` / `host-env` 不开：wasm 上没有文件系统，`env::cwd()` 在那里必然抛错、
 # `env::args()` 会静默返回空数组（错得无声）。
-rua = { path = "../rua", default-features = false, features = ["math", "string"] }
+rua = { path = "../rua", default-features = false, features = ["string"] }

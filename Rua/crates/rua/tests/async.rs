@@ -7,6 +7,11 @@
 //! 2. **`await` 取值**：`await` 拿到的是 `Future<T>` 里面的 `T`，不是句柄本身。
 //! 3. **嵌套**：`async fn` 里 `await` 另一个 `async fn`，驱动是递归的。
 //! 4. **幂等**：同一个句柄 `await` 两次拿同一个值，不重跑、不报"任务还没结束"。
+//!
+//! 整份文件靠 `std.time` 的定时器（`await sleep`）和 `std.thread` 的池线程推进，
+//! 两者都是 feature。关掉之后这些用例没有可跑的东西 —— 不是"失败了"，是
+//! "这个构建里不存在"，所以按 crate 门控而不是逐条 `#[cfg]`。
+#![cfg(all(feature = "std-time", feature = "thread"))]
 
 use std::sync::Arc;
 

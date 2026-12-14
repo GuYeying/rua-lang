@@ -6,6 +6,10 @@
 //! 2. 嵌套 `spawn` 被拦住（否则 N 个任务互相等 = 死锁）；
 //! 3. 宿主没交底 `Arc<Unit>` 时明确报错（否则 worker 拿着借来的指针跑）；
 //! 4. 实参里带 `function` / `object` 时**提交时**就报错（否则 worker 崩在一半）。
+//!
+//! 整份文件测的就是 `std.thread`，关掉 `thread` feature 之后它没有可跑的东西，
+//! 所以按 crate 门控而不是逐条 `#[cfg]`。
+#![cfg(feature = "thread")]
 
 use std::sync::Arc;
 

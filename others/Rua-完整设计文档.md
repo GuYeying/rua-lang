@@ -1415,7 +1415,7 @@ pub trait JitBackend {
 | L0 | `std.gc` | VM 内建 | 做 | `use` 放行，符号未落地 |
 | L0 | `std.reflect` | VM 内建 | 做 | 已做（4 个只读接口） |
 | L1 | `std.result` | `.rua` 源码 | （后加） | 已做，恒在 |
-| L1 | `std.math` | Rust 绑定 | 做 | 已做（feature `math`，默认开） |
+| L1 | `std.math` | Rust 绑定 | 做 | 已做（**恒在**，无 feature，ADR-087 §6） |
 | L1 | `std.string` | Rust 绑定 | （后加） | 已做（feature `string`，默认开） |
 | L1 | `std.time` | Rust 绑定 | 做（最小） | 已做（feature `std-time`） |
 | L2 | `std.io` | 宿主注入（Rust，feature `io`） | 后加 | 已做：默认关，CLI 打开；无 `remove` / `rename` |
