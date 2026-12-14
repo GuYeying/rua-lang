@@ -65,12 +65,16 @@ pub const SOURCES: &[StdModule] = &[
         path: "std.path",
         body: include_str!("../../../std/path.rua"),
     },
-    // `std.env` / `std.process` 也不挂 feature：读参数和交退出码不碰文件系统，
-    // 它们是"脚本当命令行工具用"的最小条件（ADR-083）
+    // `std.env` / `std.process`（ADR-083）：**宿主能力**，不挂默认面。
+    // `env::cwd` 是文件系统的坐标、`args` 是宿主进程的命令行、`exit` 改进程
+    // 状态 —— 嵌进引擎的脚本不该有。关掉之后 `use std::env` 是"模块未找到"，
+    // 不是编译过、运行期才说没注册。
+    #[cfg(feature = "host-env")]
     StdModule {
         path: "std.env",
         body: include_str!("../../../std/env.rua"),
     },
+    #[cfg(feature = "host-env")]
     StdModule {
         path: "std.process",
         body: include_str!("../../../std/process.rua"),
@@ -303,6 +307,9 @@ const CORE_HOSTS: &[HostDecl] = &[
     HostDecl { name: "__std_float_sqrt", params: &["float"], ret: Some("float") },
     HostDecl { name: "__std_float_min", params: &["float", "float"], ret: Some("float") },
     HostDecl { name: "__std_float_max", params: &["float", "float"], ret: Some("float") },
+    // `x.clamp(0.0, 1.0)`：和 `int.clamp` 对称。没有它，"把比例夹进 0..1"
+    // 这种最常写的三行就得手写 if，而 `float` 是内建类型、`int` 有这个方法。
+    HostDecl { name: "__std_float_clamp", params: &["float", "float", "float"], ret: Some("float") },
     HostDecl { name: "__std_float_to_int", params: &["float"], ret: Some("int") },
     HostDecl { name: "__std_float_to_string", params: &["float"], ret: Some("string") },
     // 切片是**新数组**，不是视图：语言里没有引用语义（`array` 是值语义的
@@ -317,8 +324,28 @@ const CORE_HOSTS: &[HostDecl] = &[
     HostDecl { name: "__std_path_stem", params: &["string"], ret: Some("string?") },
     HostDecl { name: "__std_path_is_absolute", params: &["string"], ret: Some("bool") },
     HostDecl { name: "__std_path_separator", params: &[], ret: Some("string") },
-    // `std.env` / `std.process`（ADR-083）：脚本当命令行工具用的最小条件。
-    // 和 `path` 一样不碰文件系统，进 `CORE_HOSTS`。
+];
+
+/// `std.env` / `std.process`（ADR-083）：**脚本当命令行工具用**的最小条件。
+///
+/// **默认关，`host-env` 打开。** 判据是"是不是宿主能力"，不是"碰不碰文件系统"：
+///
+/// - `env::args()` 读的是宿主进程的命令行；
+/// - `env::var()` 读的是宿主进程的环境；
+/// - `env::cwd()` 是文件系统上的一个坐标 —— 它跟 `path::join` 拼出绝对路径
+///   就能交给 `io`，所以 `env` 本来就是 `io` 的前置侦察；
+/// - `env::script_path()` 是宿主主动交底的信息；
+/// - `process::exit()` 改的是宿主进程的状态。
+///
+/// ADR-081/083 把它们放进 `CORE_HOSTS` 的理由是"不碰文件系统"。那条判据只
+/// 覆盖了一层，而"脚本跑在别人的进程里"对 `env::var` 成立的程度和对
+/// `io::read_text` 一样。嵌进游戏引擎的脚本一样都不该有：引擎不需要脚本自己
+/// 去问表、自己退进程。
+///
+/// 对 `wasm32-unknown-unknown` 也是必须的：`cwd()` 在那里必然抛错，
+/// `args()` 静默返回空数组 —— 后者错得无声，比报错更糟。
+#[cfg(feature = "host-env")]
+const HOST_ENV_HOSTS: &[HostDecl] = &[
     HostDecl { name: "__std_env_args", params: &[], ret: Some("array<string>") },
     HostDecl { name: "__std_env_var", params: &["string"], ret: Some("string?") },
     HostDecl { name: "__std_env_cwd", params: &[], ret: Some("string") },
@@ -344,6 +371,7 @@ fn core_method_of(host: &str) -> Option<(&'static str, &'static str)> {
         "__std_float_sqrt" => ("float", "sqrt"),
         "__std_float_min" => ("float", "min"),
         "__std_float_max" => ("float", "max"),
+        "__std_float_clamp" => ("float", "clamp"),
         "__std_float_to_int" => ("float", "to_int"),
         "__std_float_to_string" => ("float", "to_string"),
         "__std_array_slice" => ("array", "slice"),
@@ -355,6 +383,8 @@ fn core_method_of(host: &str) -> Option<(&'static str, &'static str)> {
 pub fn hosts() -> Vec<&'static HostDecl> {
     let mut v: Vec<&'static HostDecl> = Vec::new();
     v.extend(CORE_HOSTS.iter());
+    #[cfg(feature = "host-env")]
+    v.extend(HOST_ENV_HOSTS.iter());
     #[cfg(feature = "math")]
     v.extend(MATH_HOSTS.iter());
     #[cfg(feature = "string")]
@@ -395,6 +425,10 @@ pub fn declare(ext: &mut ExternalSymbols) {
 /// 把实现挂到 VM 上。**必须在编译之后**——编译产物只记名字，实现随时可换。
 pub fn install(vm: &mut Vm) {
     install_core(vm);
+    #[cfg(feature = "host-env")]
+    install_env(vm);
+    #[cfg(feature = "host-env")]
+    install_process(vm);
     #[cfg(feature = "math")]
     install_math(vm);
     #[cfg(feature = "string")]
@@ -640,6 +674,27 @@ fn install_core(vm: &mut Vm) {
         }),
     );
 
+    // 与 `int.clamp` 同一条取舍：下界大于上界是**写错了**，静默夹一个值会
+    // 把参数颠倒的 bug 变成一个合法数（ADR-032 的饱和取舍）。
+    both(
+        vm,
+        "__std_float_clamp",
+        "clamp",
+        Rc::new(|_vm: &mut Vm, args: &[Value]| {
+            let x = need_float("float.clamp", &args[0])?;
+            let lo = need_float("float.clamp", &args[1])?;
+            let hi = need_float("float.clamp", &args[2])?;
+            if lo > hi {
+                return Err(RuaError::new(
+                    ErrorKind::TypeMismatch,
+                    format!("the lower bound of `float.clamp({lo}, {hi})` cannot exceed the upper bound"),
+                    Span::empty(),
+                ));
+            }
+            Ok(Value::Float(x.clamp(lo, hi)))
+        }),
+    );
+
     // 截断（向零取整），和 `to_int(x)` 一致：`2.7.to_int()` 是 2，`-2.7` 是 -2。
     // 不做"四舍五入"—— 那是 `round` 的事，两个名字不能干同一件事。
     both(
@@ -694,17 +749,16 @@ fn install_core(vm: &mut Vm) {
     );
 
     install_path(vm);
-    install_env(vm);
 }
 
 // ---------------------------------------------------------------- std.env / std.process
 
-/// `std.env` 与 `std.process`（ADR-083）：**脚本当命令行工具用**的最小条件。
+/// `std.env`（ADR-083）：读宿主进程给的那几样东西。
 ///
-/// 没有这两个模块的时候，脚本只能靠写死的绝对路径干活、也无法向 shell
-/// 表达失败 —— 一个拿不到参数、返回不了退出码的语言只能算演示。
-///
-/// 三者都不碰文件系统，所以进 `install_core`（和 `std.path` 一起）。
+/// 没有这个模块的时候，脚本只能靠写死的绝对路径干活、也拿不到命令行参数。
+/// 但它**是宿主能力**：`args` 是宿主进程的命令行、`var` 是宿主进程的环境、
+/// `cwd` 是文件系统上的坐标。所以挂在 `host-env` 下，默认不给。
+#[cfg(feature = "host-env")]
 fn install_env(vm: &mut Vm) {
     vm.register("__std_env_args", |vm: &mut Vm, _args: &[Value]| {
         // 先拷一份 `argv`：要一边读 VM、一边往它堆上分配
@@ -742,7 +796,14 @@ fn install_env(vm: &mut Vm) {
             None => Ok(Value::None),
         }
     });
+}
 
+/// `std.process`（ADR-083）：只为了"脚本当命令行工具"能向 shell 表达失败。
+///
+/// 和 `env` 分开挂：`env` 是读，`exit` 是**改宿主进程状态**，两者的授权等级
+/// 不同，将来要给"只读环境、不许退出"的宿主留一个口子。
+#[cfg(feature = "host-env")]
+fn install_process(vm: &mut Vm) {
     vm.register("__std_process_exit", |vm: &mut Vm, args: &[Value]| {
         let code = need_int("process.exit", &args[0])?;
         // 先落到 VM 上（不杀进程，见 Vm::exit_code 的说明），再用一个错误把

@@ -16,8 +16,10 @@ name = "rua"
 path = "src/main.rs"
 
 [dependencies]
-# CLI 是一个完整宿主：它自己就活在文件系统上，所以把 `io` 打开。
-# 嵌入式宿主想保持"脚本碰不到文件"就别开（`rua` 的默认面没有它）。
-rua = { workspace = true, features = ["io", "thread"] }
+# CLI 是一个完整宿主：它自己就活在文件系统上，所以把 `io` 打开；
+# `host-env` 也开 —— `rua run tool.rua a b c` 里的 `a b c` 全靠它（ADR-083）。
+# 嵌入式宿主想保持"脚本碰不到文件、看不到宿主怎么被启动"就别开这两个
+# （`rua` 的默认面里没有它们）。
+rua = { workspace = true, features = ["io", "thread", "host-env"] }
 
 

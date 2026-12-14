@@ -15,7 +15,7 @@
 
 ## 三个必须先知道的事实
 
-1. **标准库是最小集**。宿主内建 `print` / `to_string` / `to_int` / `to_float` / `reflect::*`；`.rua` 标准库有 `math` / `string` / 容器方法（`len` / `substr` / `split` / `map` / `filter` / `sort` / `slice` 等）。**没有文件、网络、进程、时间**（`std-time` / `io` 是可选 feature）。
+1. **标准库是最小集**。宿主内建 `print` / `to_string` / `to_int` / `to_float` / `reflect::*`；`.rua` 标准库有 `math` / `string` / 容器方法（`len` / `substr` / `split` / `map` / `filter` / `sort` / `slice` 等）。**没有文件、时钟、线程、进程环境**——`io` / `std-time` / `thread` / `host-env` 都是要显式打开的 feature（ADR-087）。
 2. **没有泛型、继承、`async`、宏**。这不是"还没做"，是"不做"（`enum` 已有，见 ADR-028）。
 3. **宿主函数要显式注册**。编译期 `Compiler::with_host(名字, 参数个数)`、运行期 `Vm::register(名字, 实现)`，两边名字对齐才能跑；漏了注册是运行期一句"宿主函数没有注册"，不是编译期失败。
 

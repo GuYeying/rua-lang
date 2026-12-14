@@ -5,16 +5,40 @@ edition.workspace = true
 license.workspace = true
 
 [features]
-default = ["dynamic-module", "std-time", "thread"]
-dynamic-module = []
-jit-hooks = ["rua-vm/jit-hooks"]
-jit = ["rua-vm/jit"]
-# AOT 运行期（ADR-047）：机器码由 `rua-aot` 离线编好，这里只打开"装表 + 直调"。
-aot = ["rua-vm/aot"]
+# **默认面 = 桌面宿主**（CLI / AOT / 本 crate 自己的测试用这一档）。
+#
+# 只有两条不在默认面上，都要显式点名：
+#
+# - `io`：那条闸最硬（"脚本跑在别人的进程里，文件系统不是它天然有的能力"，
+#   `doc/05` §1）。
+# - `host-env`：脚本的命令行参数 / 环境变量 / 当前目录 / 退出码（ADR-087）——
+#   全是**宿主能力**。想要就得写 `features = ["host-env"]`，见 `rua-cli`。
+#
+# 嵌入方要最小集就关掉默认：`default-features = false, features = ["string"]`
+# 拿到的是"标量方法 + array.slice + result + path + string"，没有 math、
+# 没有时钟、没有线程、没有文件、没有 env —— 也就是一个游戏引擎的脚本该看到
+# 的全部。世界访问、日志、帧时间、随机种子一律由引擎用 `#[rua::func]` /
+# `#[rua::handle]` 注入。
+#
+# 这条默认面是**显式写出来的**，不是继承来的：`rua-std` 以
+# `default-features = false` 进来，下面每一条都是明确的取舍。
+default = ["math", "string", "std-time", "thread"]
+# 下面这几条都是**转发**。`rua-std` 必须以 `default-features = false` 进来，
+# 否则 Cargo 会继承 rua-std 的默认面，而继承来的依赖**不允许下游用
+# `default-features = false` 覆盖**（Cargo 的限制）—— 那样任何写
+# `rua = "…"` 的人都必然拿到 math，一个都去不掉。
+math = ["rua-std/math"]
+string = ["rua-std/string"]
 std-time = ["rua-std/std-time"]
 # 文件读写默认**不开**（`doc/05` §1）。CLI 自己开，因为它就是一个完整宿主。
 io = ["rua-std/io"]
 thread = ["rua-std/thread"]
+# 脚本的命令行参数 / 环境 / 退出码（ADR-087）。默认关：宿主能力。
+host-env = ["rua-std/host-env"]
+jit-hooks = ["rua-vm/jit-hooks"]
+jit = ["rua-vm/jit"]
+# AOT 运行期（ADR-047）：机器码由 `rua-aot` 离线编好，这里只打开"装表 + 直调"。
+aot = ["rua-vm/aot"]
 
 [dependencies]
 rua-core.workspace = true
@@ -23,7 +47,7 @@ rua-syntax.workspace = true
 rua-analysis.workspace = true
 rua-compile.workspace = true
 rua-vm.workspace = true
-rua-std.workspace = true
+rua-std = { path = "../rua-std", default-features = false }
 rua-macros.workspace = true
 
 

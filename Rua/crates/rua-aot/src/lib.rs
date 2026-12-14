@@ -259,9 +259,9 @@ publish = false
 [workspace]
 
 [dependencies]
-# `io` matches the CLI (scripts can read files); `aot` turns on
-# the table-install + direct-call half of the runtime.
-rua = {{ path = "{deps}", features = ["io", "aot"] }}
+# `io` / `host-env` match the CLI (scripts can read files and see their own
+# argv); `aot` turns on the table-install + direct-call half of the runtime.
+rua = {{ path = "{deps}", features = ["io", "host-env", "aot"] }}
 "#
     );
     std::fs::write(work.join("Cargo.toml"), manifest).map_err(|e| e.to_string())?;

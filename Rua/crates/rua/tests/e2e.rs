@@ -3459,6 +3459,7 @@ fn graph_err(src: &str) -> String {
     }
 }
 
+#[cfg(feature = "math")]
 #[test]
 fn std_math_is_usable_from_scripts() {
     let src = "\
@@ -3511,6 +3512,7 @@ fn main() -> int {
     assert_eq!(run_graph_int(src), 1);
 }
 
+#[cfg(feature = "std-time")]
 #[test]
 fn std_time_monotonic_never_goes_back() {
     let src = "\
@@ -3525,6 +3527,7 @@ fn main() -> int {
 }
 
 /// 宿主函数的参数标注（ADR-035）在 std 上是真的在检查，不是写着好看。
+#[cfg(feature = "math")]
 #[test]
 fn std_host_functions_are_type_checked() {
     let msg = graph_err("use std::math;\nfn main() -> int { let x = math::sqrt(\"x\"); 0 }\n");
@@ -3547,6 +3550,7 @@ fn missing_std_module_is_reported_at_the_use_line() {
 
 /// `min` / `max` 保留数值种类：两个 `int` 给 `int`，任一侧是 `float` 就给
 /// `float`。混类型那条尤其要测 —— 走的是 `f64` 提升分支。
+#[cfg(feature = "math")]
 #[test]
 fn math_min_and_max_keep_the_number_kind() {
     let src = "\
@@ -4353,7 +4357,7 @@ fn method_on_the_wrong_builtin_type_is_a_check_error() {
             "fn main() { let n = 3; print(n.split(\",\")); }",
             "`int` has no method `split`",
         ),
-        ("fn main() { print(1.5.clamp(0, 1)); }", "`float` has no method `clamp`"),
+        ("fn main() { print(1.5.split(\",\")); }", "`float` has no method `split`"),
     ] {
         let inner = MemoryLoader::new(vec![("main".to_string(), src.to_string())]);
         let loader = rua::StdLoader::new(Box::new(inner));
@@ -4389,6 +4393,59 @@ fn main() -> float {
         Value::Float(f) => assert!((f - (2.7 + 2.0 + 3.0 + 3.0)).abs() < 1e-9, "{f}"),
         other => panic!("expected float, got {other:?}"),
     }
+}
+
+#[test]
+fn float_clamp_sits_between_the_bounds_like_int_clamp() {
+    // 和 `int.clamp` 对称：夹在区间内、两端各取边界值。
+    let (_, v) = run_graph_src(
+        "fn main() -> float { 1.5.clamp(0.0, 1.0) + (-2.0).clamp(0.0, 1.0) + (9.0).clamp(0.0, 1.0) }",
+    );
+    match v {
+        Value::Float(f) => assert!((f - (1.0 + 0.0 + 1.0)).abs() < 1e-9, "{f}"),
+        other => panic!("expected float, got {other:?}"),
+    }
+}
+
+#[test]
+fn float_clamp_rejects_an_inverted_range() {
+    // 上下界颠倒算**写错了**，不静默夹一个值（同 `int.clamp` 的取舍）。
+    let inner = MemoryLoader::new(vec![(
+        "main".to_string(),
+        "fn main() { print(1.5.clamp(1.0, 0.0)); }".to_string(),
+    )]);
+    let loader = rua::StdLoader::new(Box::new(inner));
+    let mut ext = rua::ExternalSymbols::default();
+    rua::std::declare(&mut ext);
+    let graph = rua::load_module_graph_with("main", &loader, &ext);
+    assert!(
+        graph
+            .modules
+            .iter()
+            .flat_map(|m| m.diagnostics.iter())
+            .next()
+            .is_none(),
+        "this should be a run-time error, not a static one"
+    );
+    let mut cc = rua::Compiler::new(Box::new(loader));
+    for h in rua::std::hosts() {
+        cc = cc.with_host(h.name, h.params.len());
+    }
+    let unit = cc
+        .with_externals(&ext)
+        .compile_graph(&graph)
+        .unwrap_or_else(|e| panic!("compile: {}", e.message));
+    let mut vm = rua::Vm::new();
+    rua::std::install(&mut vm);
+    vm.attach_unit(unit.clone());
+    let e = vm
+        .call(&unit, "main::main")
+        .expect_err("an inverted range must fail");
+    assert!(
+        e.message.contains("cannot exceed the upper bound"),
+        "got: {}",
+        e.message
+    );
 }
 
 #[test]
@@ -5381,6 +5438,7 @@ fn run_graph_with_args(src: &str, args: &[&str]) -> (Vm, Value) {
     (vm, v)
 }
 
+#[cfg(feature = "host-env")]
 #[test]
 fn script_args_reach_std_env_args() {
     let (_, v) = run_graph_with_args(
@@ -5399,6 +5457,7 @@ fn main() -> int {
     assert!(matches!(v, Value::Int(42)), "argument count and contents should reach the script in order: {v:?}");
 }
 
+#[cfg(feature = "host-env")]
 #[test]
 fn env_args_is_a_copy_not_the_live_list() {
     // 脚本改自己的那份不该影响下一轮：`args()` 每次都给新的数组。
@@ -5418,6 +5477,7 @@ fn main() -> int {
     assert!(matches!(v, Value::Int(0)), "the second `args()` must not see what the script wrote: {v:?}");
 }
 
+#[cfg(feature = "host-env")]
 #[test]
 fn std_env_var_gives_none_when_unset() {
     let (_, v) = run_graph_with_args(
@@ -5433,6 +5493,7 @@ fn main() -> int {
     assert!(matches!(v, Value::Int(0)), "an undefined argument gives None, not an empty string: {v:?}");
 }
 
+#[cfg(feature = "host-env")]
 #[test]
 fn process_exit_records_the_code_and_stops_the_script() {
     let (vm, v) = run_graph_with_args(
@@ -5449,6 +5510,7 @@ fn main() -> int {
     assert!(matches!(v, Value::None), "the `return 3` after `exit` must not run: {v:?}");
 }
 
+#[cfg(feature = "host-env")]
 #[test]
 fn process_exit_clamps_to_a_byte() {
     // OS 只认 8 位；越界就近收敛，而不是静默取模。
@@ -5495,6 +5557,7 @@ fn main() -> int {
     assert_eq!(vm.exit_code(), None, "a new run must not carry the previous exit code");
 }
 
+#[cfg(feature = "host-env")]
 #[test]
 fn std_env_script_path_is_whatever_the_host_told_it() {
     // 宿主交底就是那句路径（CLI 给绝对路径，AOT 给 exe），不交底就是 `None`。

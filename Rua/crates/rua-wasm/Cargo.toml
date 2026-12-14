@@ -22,8 +22,14 @@ source = []
 # 不走 `workspace = true`：那个继承不允许这里再用 `default-features = false`
 # 覆盖（Cargo 的限制）。所以写显式 path，只要 `rua` 不自带默认 feature。
 #
-# 关掉 `dynamic-module` / `std-time` / `thread`：前两个在
-# `wasm32-unknown-unknown` 上会**运行期 panic**（`std::time` 没有实现），
-# 线程在 wasm 单线程模型下用不上。`rua-std` 的 `math` / `string` 仍开着
-# —— 那两个只依赖 `&str` 与 `Vec`，wasm 上没有任何问题。
-rua = { path = "../rua", default-features = false }
+# 关掉 `std-time` / `thread`：时钟在 `wasm32-unknown-unknown` 上会**运行期
+# panic**（`std::time` 没有实现），线程在 wasm 单线程模型下用不上。
+#
+# `math` / `string` 要**显式点名**：`rua` 已经把转发改成显式的了（它的
+# `default-features = false` 传到 `rua-std`），所以"不写就等于没有"。这两个
+# 只依赖 `&str` 与 `Vec`，wasm 上没有任何问题 —— 浏览器的宿主是页面，没有
+# 引擎替脚本算三角函数。
+#
+# `io` / `host-env` 不开：wasm 上没有文件系统，`env::cwd()` 在那里必然抛错、
+# `env::args()` 会静默返回空数组（错得无声）。
+rua = { path = "../rua", default-features = false, features = ["math", "string"] }
