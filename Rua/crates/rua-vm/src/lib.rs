@@ -3775,21 +3775,43 @@ impl Vm {
         plan
     }
 
-    /// 这份计划能不能用在**这批元素**上：全部是句柄、`host_slots` 找得到、
-    /// 且**同一个类型**。
+    /// 这份计划能不能用在**这批元素**上：每个元素都有宿主方法表、且是**同一个类型**。
     ///
     /// 同一类型是硬条件，不是优化：方法解析要在循环外做一次，只有类型一致才成立。
     /// 混批（`Counter` 和 `Bullet` 在一个数组里）整体回退 —— 也不做"前半段融合、
     /// 后半段解释"，那种"融了哪几条"没法推理。
-    fn fused_applicable(&self, items: &[Value]) -> Option<&'static str> {
+    ///
+    /// 值投影对象还要多查一步：**脚本自己的 `impl` 优先**（和解释器的分派顺序一致），
+    /// 被覆盖了就不能融合，否则批量路径会调到宿主那份实现上。
+    fn fused_applicable(
+        &self,
+        unit: &Unit,
+        plan: &fuse::Fused,
+        items: &[Value],
+    ) -> Option<&'static str> {
         let mut ty: Option<&'static str> = None;
+        let mut desc: Option<&'static crate::ClassDescriptor> = None;
         for it in items {
-            let Value::Host(r) = it else { return None };
-            let name = self.host_slots.get(*r)?.name;
+            let name = self.receiver_type_name(unit, it)?;
             match ty {
-                None => ty = Some(name),
+                None => {
+                    ty = Some(name);
+                    if let Value::Object(r) = it {
+                        desc = self.objects.get(*r).map(|o| o.desc);
+                    }
+                }
                 Some(t) if std::ptr::eq(t, name) => {}
                 Some(_) => return None,
+            }
+        }
+        if let Some(d) = desc {
+            for c in &plan.calls {
+                if d.methods
+                    .iter()
+                    .any(|m| m.name == SymbolId(c.sym) && m.has_self)
+                {
+                    return None;
+                }
             }
         }
         ty
@@ -3838,8 +3860,8 @@ impl Vm {
         let mut failure: Option<RuaError> = None;
         // 接收者与实参放在**栈外的本地缓冲**里，不碰 `self.stack` —— 后者要
         // `ensure` 扩容、还要按帧基址算偏移，批量路径不需要这些。
-        let mut buf: [Value; 6] = std::array::from_fn(|_| Value::None);
-        debug_assert!(max_args + 1 <= 6, "fusion plan with more than 5 args");
+        // 一批只分配一次，不是一元素一次。
+        let mut buf: Vec<Value> = vec![Value::None; max_args + 1];
         for it in items {
             let mut val = Value::None;
             for (i, hf) in targets.iter().enumerate() {
@@ -3892,7 +3914,7 @@ impl Vm {
         if who == "map"
             && let Some(plan) = self.fused_plan(unit, idx)
             && plan.result.is_some()
-            && let Some(ty) = self.fused_applicable(&items)
+            && let Some(ty) = self.fused_applicable(unit, &plan, &items)
             && let Some(func) = unit.functions.get(idx).map(Arc::clone)
         {
             let out = self.run_fused(unit, &plan, ty, &func, &items)?;
@@ -5402,6 +5424,39 @@ impl Vm {
         None
     }
 
+    /// 一个值当方法接收者时，它的**类型标识** —— 宿主方法表（`type_methods`）按它查。
+    ///
+    /// 这一条是"哪些类型有宿主方法、查哪张表"的**唯一**答案，`method_host_on_object`
+    /// 和融合（`fused_applicable`）都调它。以前这段判断在对象分支和句柄分支各写了一遍，
+    /// 于是融合只认得句柄 —— 值投影和字符串明明走的是同一张表，却接不上。
+    ///
+    /// 返回 `None`：这个值没有宿主方法表可查（数组/字典的方法在 VM 里，不在表里）。
+    fn receiver_type_name(&self, unit: &Unit, v: &Value) -> Option<&'static str> {
+        match v {
+            // 句柄：对象在宿主那边，没有 descriptor —— 类型名就在槽里
+            // （`#[rua::handle]` 生成的 `RuaHandle::NAME`）。
+            Value::Host(r) => Some(self.host_slots.get(*r)?.name),
+            // 值投影：类型名在 descriptor 里，可能带模块前缀（`main::Vec2`），
+            // 而注册用的是清单里的名字 —— 两个都试。
+            Value::Object(r) => {
+                let full = unit.symbol(self.objects.get(*r)?.desc.name);
+                let short = full.rsplit("::").next().unwrap_or(full);
+                if self.type_methods.contains_key(full) {
+                    Some(full)
+                } else if self.type_methods.contains_key(short) {
+                    Some(short)
+                } else {
+                    None
+                }
+            }
+            // 内建标量/字符串：`"a,b".split(",")`、`(-3).abs()` 这些也是宿主方法。
+            Value::Str(_) => Some("string"),
+            Value::Int(_) => Some("int"),
+            Value::Float(_) => Some("float"),
+            _ => None,
+        }
+    }
+
     /// 宿主挂在**具名类型**上的方法（`#[rua::impls]` 生成的 `register_type_method`）。
     ///
     /// descriptor 里没有这份 —— 它是宿主的，脚本源码看不见。只做兜底：
@@ -5417,27 +5472,8 @@ impl Vm {
         ip: usize,
     ) -> Option<Result<Value, RuaError>> {
         let recv = a + 1;
-        let ty: &'static str = match &self.stack[recv] {
-            Value::Object(r) => {
-                let desc = self.objects.get(*r)?.desc;
-                let full = unit.symbol(desc.name);
-                // descriptor 里的名字可能带模块前缀（`main::Vec2`），注册用的是裸名
-                let short = full.rsplit("::").next().unwrap_or(full);
-                if self.type_methods.contains_key(full) {
-                    full
-                } else if self.type_methods.contains_key(short) {
-                    short
-                } else {
-                    return None;
-                }
-            }
-            // 句柄：对象在宿主那边，没有 descriptor —— 类型名就在槽里
-            // （`#[rua::handle]` 生成的 `RuaHandle::NAME`），直接拿去查。
-            // 这也是句柄方法唯一的分派路径：静态调用点先按 descriptor 找，
-            // 找不到就降级到这里。
-            Value::Host(r) => self.host_slots.get(*r)?.name,
-            _ => return None,
-        };
+        // 实际只会有句柄和值投影走到这里：内建接收者在 `method_fast` 就返回了。
+        let ty = self.receiver_type_name(unit, &self.stack[recv])?;
         let hooked = self.method_entry(ty, unit.symbol(name)).is_some();
         if !hooked {
             return None;

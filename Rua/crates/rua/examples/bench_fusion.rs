@@ -1,10 +1,11 @@
-//! 临时基准：句柄 `map` 融合前后的每元素成本。跑完即删。
+//! 闭包体融合（ADR-088）的基准：**每类元素单独跑一个进程**。
 //!
-//! 三档对照：
-//! - `ints.map(|x| x + 1)`   —— 无融合（元素不是句柄），基线
-//! - `hs.map(|h| h.get())`   —— 融合（闭包体是纯方法调用序列）
-//! - `hs.map(|h| h.get()+1)` —— 回退（体内有算术，不在白名单）
-//! - 再各跑一遍 `for` 手写循环，验证融合与非融合结果一致。
+//! 为什么分开跑：一批 20 万个元素会明显改变分配压力，混在一起量出来的数会互相污染
+//! （实测混跑时句柄那条从 37 ns 涨到 69 ns，纯粹是同一进程里还躺着一批字符串）。
+//! 所以按参数选一类：`cargo run --release --example bench_fusion -- string`。
+//!
+//! 每类都量两个：能融合的写法、以及只差一个 `+ 0` 从而回退的写法 —— 两者语义相同，
+//! 差的只有"走不走批量内核"，所以这组差值就是融合的净收益。
 
 use std::cell::RefCell;
 use std::rc::Rc;
@@ -80,64 +81,95 @@ fn build(src: &str) -> (Arc<rua::Unit>, Vm) {
 }
 
 fn main() {
-    for n in [50_000usize, 200_000] {
-        let src = format!(
-            r#"
-
-fn make(n: int) -> array<Counter> {{
+    let which = std::env::args().nth(1).unwrap_or_else(|| "handle".to_string());
+    let src = match which.as_str() {
+        // 句柄：融合 / 回退 / 一趟多条调用
+        "handle" => r#"
+fn main() -> int {
+    let REP = 10;
     let hs: array<Counter> = [];
     let j = 0;
-    while j < n {{
-        hs.push(new_counter());
-        j = j + 1;
-    }}
-    hs
-}}
+    while j < 200000 { hs.push(new_counter()); j = j + 1; }
 
-fn main() -> int {{
+    hs.map(|h: Counter| -> int { h.get() });
+    hs.map(|h: Counter| -> int { h.get() + 1 });
+    hs.map(|h: Counter| -> int { h.take(0); h.get(); h.get() });
+
+    let t = now_us();
+    let r = 0;
+    while r < REP { hs.map(|h: Counter| -> int { h.get() }); r = r + 1; }
+    print((now_us() - t) / REP);
+
+    let t = now_us();
+    let r = 0;
+    while r < REP { hs.map(|h: Counter| -> int { h.get() + 1 }); r = r + 1; }
+    print((now_us() - t) / REP);
+
+    let t = now_us();
+    let r = 0;
+    while r < REP { hs.map(|h: Counter| -> int { h.take(0); h.get(); h.get() }); r = r + 1; }
+    print((now_us() - t) / REP);
+    hs.len()
+}
+"#,
+        // 字符串：`s.len()` 是宿主方法，融合；加个 `+ 0` 就回退
+        "string" => r#"
+fn main() -> int {
     let REP = 10;
-    let hs = make({n});
-    let ints: array<int> = [];
+    let ss: array<string> = [];
     let j = 0;
-    while j < {n} {{ ints.push(1); j = j + 1; }}
+    while j < 200000 { ss.push("abcd"); j = j + 1; }
 
-    // 热起来
-    let w = hs.map(|h: Counter| -> int {{ h.get() }});
-    let wi = ints.map(|x: int| -> int {{ x + 1 }});
-    let wf = hs.map(|h: Counter| -> int {{ h.get() + 1 }});
+    ss.map(|s: string| -> int { s.len() });
+    ss.map(|s: string| -> int { s.len() + 0 });
 
     let t = now_us();
     let r = 0;
-    while r < REP {{ ints.map(|x: int| -> int {{ x + 1 }}); r = r + 1; }}
-    let ti = now_us() - t;
+    while r < REP { ss.map(|s: string| -> int { s.len() }); r = r + 1; }
+    print((now_us() - t) / REP);
 
     let t = now_us();
     let r = 0;
-    while r < REP {{ hs.map(|h: Counter| -> int {{ h.get() }}); r = r + 1; }}
-    let th = now_us() - t;
+    while r < REP { ss.map(|s: string| -> int { s.len() + 0 }); r = r + 1; }
+    print((now_us() - t) / REP);
+    ss.len()
+}
+"#,
+        // int：`x.abs()` 是宿主方法，融合；`x + 1` 是纯算术，本来就没得融
+        "int" => r#"
+fn main() -> int {
+    let REP = 10;
+    let xs: array<int> = [];
+    let j = 0;
+    while j < 200000 { xs.push(0 - j); j = j + 1; }
+
+    xs.map(|x: int| -> int { x.abs() });
+    xs.map(|x: int| -> int { x.abs() + 0 });
 
     let t = now_us();
     let r = 0;
-    while r < REP {{ hs.map(|h: Counter| -> int {{ h.get() + 1 }}); r = r + 1; }}
-    let tf = now_us() - t;
+    while r < REP { xs.map(|x: int| -> int { x.abs() }); r = r + 1; }
+    print((now_us() - t) / REP);
 
-    // 一趟干三件事：扣血、读取、再读一次（最后一个是返回值）
     let t = now_us();
     let r = 0;
-    while r < REP {{ hs.map(|h: Counter| -> int {{ h.take(0); h.get(); h.get() }}); r = r + 1; }}
-    let tm = now_us() - t;
+    while r < REP { xs.map(|x: int| -> int { x.abs() + 0 }); r = r + 1; }
+    print((now_us() - t) / REP);
+    xs.len()
+}
+"#,
+        other => {
+            eprintln!("usage: bench_fusion [handle|string|int] (got {other})");
+            return;
+        }
+    };
 
-    print(ti / REP);
-    print(th / REP);
-    print(tf / REP);
-    print(tm / REP);
-    ints.len() + w.len() + wi.len() + wf.len()
-}}
-"#
-        );
-
-        let (unit, mut vm) = build(&src);
-        let out = vm.call(&unit, "main::main").expect("run");
-        println!("n={n} out={} fused_runs={}", vm.display_value(&out), vm.fused_runs);
-    }
+    let (unit, mut vm) = build(src);
+    let out = vm.call(&unit, "main::main").expect("run");
+    println!(
+        "{} out={} fused_runs={}",
+        which,
+        vm.display_value(&out),
+        vm.fused_runs
+    );
 }

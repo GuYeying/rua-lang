@@ -141,9 +141,9 @@ fn every_call_in_the_body_runs() {
     assert_eq!(shared.borrow().n, 300, "副作用必须落到宿主对象上");
 }
 
-/// 元素不是句柄（这里是 int）时整体回退，不计数。
+/// 闭包体里没有方法调用（只有算术）时整体回退，不计数。
 #[test]
-fn non_handle_elements_do_not_fuse() {
+fn a_closure_without_method_calls_does_not_fuse() {
     let (out, fused, _) = run(
         r#"
 fn main() -> int {
@@ -154,7 +154,155 @@ fn main() -> int {
 "#,
     );
     assert_eq!(out, "9");
-    assert_eq!(fused, 0, "int 元素不该进批量内核");
+    assert_eq!(fused, 0, "没有方法调的闭包没有可批量化的东西");
+}
+
+/// `int` 上的宿主方法（`abs`）也能融合 —— 元素不是句柄也可以。
+#[test]
+fn int_method_calls_fuse_too() {
+    let (out, fused, _) = run(
+        r#"
+fn main() -> int {
+    let xs: array<int> = [-1, -2, -3];
+    let r = xs.map(|x: int| -> int { x.abs() });
+    r[0] + r[1] + r[2]
+}
+"#,
+    );
+    assert_eq!(out, "6");
+    assert!(fused > 0, "int 的 abs 也是宿主方法，应当融合");
+}
+
+/// 字符串的方法（`len` / `split` …）也是宿主方法，走的是同一张表 —— 所以也融合。
+#[test]
+fn string_elements_fuse_too() {
+    let (out, fused, _) = run(
+        r#"
+fn main() -> int {
+    let ss: array<string> = ["a", "bb", "ccc"];
+    let r = ss.map(|s: string| -> int { s.len() });
+    r[0] + r[1] + r[2]
+}
+"#,
+    );
+    assert_eq!(out, "6");
+    assert!(fused > 0, "字符串方法走同一张宿主方法表，应当融合");
+}
+
+// ---------------------------------------------------------------- 值投影
+
+#[rua::module(name = "demo")]
+mod demo {
+    #[rua::ty]
+    pub struct Enc {
+        pub n: i64,
+    }
+
+    /// 宿主侧已有的实现，导出成 `demo::Enc` 的方法（`#[rua::impls]`）。
+    #[rua::impls]
+    impl Enc {
+        fn bump(&self) -> i64 {
+            self.n + 1
+        }
+    }
+}
+
+/// 值投影对象（`#[rua::ty]`）的宿主方法也在同一张表里，所以也融合。
+#[test]
+fn value_projection_elements_fuse_too() {
+    let src = r#"
+mod demo { struct Enc { n: int } }
+
+fn main() -> int {
+    let xs = [demo::Enc { n: 1 }, demo::Enc { n: 2 }, demo::Enc { n: 3 }];
+    let r = xs.map(|e: demo::Enc| -> int { e.bump() });
+    r[0] + r[1] + r[2]
+}
+"#;
+    let inner = MemoryLoader::new(vec![("main".to_string(), src.to_string())]);
+    let loader = rua::StdLoader::new(Box::new(inner));
+    let mut ext = ExternalSymbols::default();
+    rua::std::declare(&mut ext);
+    __rua_demo_declare(&mut ext);
+    let graph = rua::load_module_graph_with("main", &loader, &ext);
+    let diags: Vec<String> = graph
+        .modules
+        .iter()
+        .flat_map(|m| m.diagnostics.iter().map(|d| d.message.clone()))
+        .collect();
+    assert!(diags.is_empty(), "分析阶段不该报错：{}", diags.join("; "));
+
+    let mut cc = Compiler::new(Box::new(loader));
+    for h in rua::std::hosts() {
+        cc = cc.with_host(h.name, h.params.len());
+    }
+    cc = cc
+        .with_hosts(__RUA_HOSTS_DEMO)
+        .with_type_methods(__RUA_METHODS_DEMO);
+    let unit = cc
+        .compile_graph(&graph)
+        .unwrap_or_else(|e| panic!("编译失败：{}", e.message));
+
+    let mut vm = Vm::new();
+    rua::std::install(&mut vm);
+    __rua_demo_install(&mut vm);
+    vm.attach_unit(Arc::clone(&unit));
+
+    let v = vm.call(&unit, "main::main").expect("运行不该失败");
+    assert_eq!(vm.display_value(&v), "9");
+    assert!(vm.fused_runs > 0, "值投影的宿主方法应当融合");
+}
+
+/// 脚本自己写的同名方法**优先**（和解释器的分派顺序一致），这时绝对不能融合 ——
+/// 融合路径只会看到宿主那份实现，融了就等于把脚本的 `impl` 悄悄跳过。
+#[test]
+fn a_script_impl_shadows_the_host_method_and_blocks_fusion() {
+    let src = r#"
+mod demo {
+    pub struct Enc { n: int }
+    impl Enc {
+        fn bump(self) -> int { 1000 }
+    }
+}
+
+fn main() -> int {
+    let xs = [demo::Enc { n: 1 }, demo::Enc { n: 2 }];
+    let r = xs.map(|e: demo::Enc| -> int { e.bump() });
+    r[0] + r[1]
+}
+"#;
+    let inner = MemoryLoader::new(vec![("main".to_string(), src.to_string())]);
+    let loader = rua::StdLoader::new(Box::new(inner));
+    let mut ext = ExternalSymbols::default();
+    rua::std::declare(&mut ext);
+    __rua_demo_declare(&mut ext);
+    let graph = rua::load_module_graph_with("main", &loader, &ext);
+    let diags: Vec<String> = graph
+        .modules
+        .iter()
+        .flat_map(|m| m.diagnostics.iter().map(|d| d.message.clone()))
+        .collect();
+    assert!(diags.is_empty(), "分析阶段不该报错：{}", diags.join("; "));
+
+    let mut cc = Compiler::new(Box::new(loader));
+    for h in rua::std::hosts() {
+        cc = cc.with_host(h.name, h.params.len());
+    }
+    cc = cc
+        .with_hosts(__RUA_HOSTS_DEMO)
+        .with_type_methods(__RUA_METHODS_DEMO);
+    let unit = cc
+        .compile_graph(&graph)
+        .unwrap_or_else(|e| panic!("编译失败：{}", e.message));
+
+    let mut vm = Vm::new();
+    rua::std::install(&mut vm);
+    __rua_demo_install(&mut vm);
+    vm.attach_unit(Arc::clone(&unit));
+
+    let v = vm.call(&unit, "main::main").expect("运行不该失败");
+    assert_eq!(vm.display_value(&v), "2000", "必须调到脚本那份，不是宿主那份");
+    assert_eq!(vm.fused_runs, 0, "脚本 impl 覆盖了同名方法，不能融合");
 }
 
 /// 闭包体里有算术 → 判不出来 → 回退，但结果仍然对。

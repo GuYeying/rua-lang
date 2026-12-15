@@ -46,7 +46,7 @@ Rust 侧深拷成自己的结构体
 
 ## 批量遍历不按元素付钱
 
-`hs.map(|h: Counter| -> int { h.get() })` 会走批量内核：不开帧、不进解释器，20 万元素 **37 ns/元素**（逐元素是 495–575 ns）。闭包里多写几条调用也只在同一趟里做完：
+`hs.map(|h: Counter| -> int { h.get() })` 会走批量内核：不开帧、不进解释器，20 万元素 **33–37 ns/元素**（逐元素约 270 ns）。句柄、值投影、`string`/`int`/`float` 都能走这条，`array`/`dict` 的方法在 VM 里，不参与。闭包里多写几条调用也只在同一趟里做完：
 
 ```rua
 let left = hs.map(|h: Counter| -> int { h.damage(10); h.get() });
