@@ -27,6 +27,10 @@
 //! 一样，只是省掉了每元素那次槽拷贝。
 //!
 //! 除此之外的一切 —— 算术、分支、局部变量、嵌套闭包 —— 都不认，回退。
+//!
+//! 唯一的例外是**折叠**（`reduce` 的闭包有两个参数）：`acc + <元素上的一步>` 这种
+//! 一条算子在末尾的形状被单独认出来（`Step::Fold`）。它不复制算术语义 —— 算子交给
+//! 调用方的 `Vm::arith`，和解释器执行 `Op::Add` 是同一份代码。
 
 use crate::unit::{Function, Unit};
 use crate::op::Op;
@@ -39,13 +43,14 @@ use crate::op::Op;
 pub struct Fused {
     /// 按顺序要做的步骤（每个元素一遍）。
     pub steps: Vec<Step>,
-    /// 哪一步的值是元素结果。`None` = 闭包返回空（只能用于 `for_each`）。
+    /// 哪一步的值是元素结果。`None` = 闭包返回空（只能用于 `for_each`），
+    /// 或者这是个**折叠计划**（`steps` 末尾是 `Step::Fold`，喂给它的就是各步跑完的值）。
     pub result: Option<usize>,
 }
 
 /// 计划里的一步。
 ///
-/// 两步都以**元素本身**为接收者 —— 不做链式（`e.pos.x`、`e.name.len()`）。链式要
+/// 前两步都以**元素本身**为接收者 —— 不做链式（`e.pos.x`、`e.name.len()`）。链式要
 /// 知道中间值的类型才能定方法目标，而那个类型只能是运行期的；一条"第一批元素刚好
 /// 同型、第二批不同型"的路径不值得为一层语法糖开。链式一律回退。
 #[derive(Clone, Debug)]
@@ -54,6 +59,12 @@ pub enum Step {
     Call(FusedCall),
     /// 字段读（`e.hp`）。对象侧的成本是"查一次字段下标"，批量路径把它提到批外。
     Field(FusedField),
+    /// 折叠算子（只有 `reduce` 的闭包会有，且必定是**最后一步**）：
+    /// 把前面各步跑出来的值按 `op` 折进累积值。
+    ///
+    /// `acc_first`：算子写的是 `acc <op> 值` 还是 `值 <op> acc`。字符串拼接、
+    /// 数组拼接这类不满足交换律，顺序必须照字节码来。
+    Fold(FusedFold),
 }
 
 impl Step {
@@ -62,8 +73,31 @@ impl Step {
         match self {
             Step::Call(c) => c.ip,
             Step::Field(f) => f.ip,
+            Step::Fold(f) => f.ip,
         }
     }
+}
+
+/// 计划里的折叠算子。
+#[derive(Clone, Copy, Debug)]
+pub struct FusedFold {
+    /// `Add` / `Sub` / `Mul` / `Div` / `Rem` 之一。语义不在这里实现 ——
+    /// 批量内核把它交回 `Vm::arith`，和解释器执行同一条指令是同一份代码。
+    pub op: Op,
+    /// 累积值是不是左操作数。
+    pub acc_first: bool,
+    /// 参与折叠的那个值从哪来。
+    pub value: FoldValue,
+    pub ip: u32,
+}
+
+/// 折叠的另一个操作数。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FoldValue {
+    /// 元素本身（`xs.reduce(0, |a, b| -> int { a + b })` 里的 `b`）。
+    Element,
+    /// 元素上跑完各步的结果（`|a, p| -> int { a + p.hp }` 里的 `p.hp`）。
+    LastStep,
 }
 
 /// 一个实参从哪来。
@@ -108,6 +142,14 @@ impl Fused {
         self.steps.iter().any(|s| matches!(s, Step::Field(_)))
     }
 
+    /// 折叠算子在哪（只有 `reduce` 的计划有）。
+    pub fn fold(&self) -> Option<&FusedFold> {
+        match self.steps.last() {
+            Some(Step::Fold(f)) => Some(f),
+            _ => None,
+        }
+    }
+
     /// 用到了几个捕获槽（最大的那个 + 1）。调用方拿它和自己的 `ups` 长度比 ——
     /// 不够就**不能**走批量内核，否则会读到别的槽。
     pub fn captures_needed(&self) -> usize {
@@ -115,7 +157,7 @@ impl Fused {
             .iter()
             .filter_map(|s| match s {
                 Step::Call(c) => Some(&c.args),
-                Step::Field(_) => None,
+                Step::Field(_) | Step::Fold(_) => None,
             })
             .flat_map(|args| args.iter())
             .filter_map(|a| match a {
@@ -153,10 +195,30 @@ impl Fused {
                         s.push_str(&format!("{name}({})", a.join(", ")));
                     }
                 }
+                Step::Fold(f) => {
+                    let sym = match f.op {
+                        Op::Add => "+",
+                        Op::Sub => "-",
+                        Op::Mul => "*",
+                        Op::Div => "/",
+                        Op::Rem => "%",
+                        _ => "?",
+                    };
+                    let v = match f.value {
+                        FoldValue::Element => "元素",
+                        FoldValue::LastStep => "前一步",
+                    };
+                    if f.acc_first {
+                        s.push_str(&format!("累积 {sym} {v}"));
+                    } else {
+                        s.push_str(&format!("{v} {sym} 累积"));
+                    }
+                }
             }
         }
         match self.result {
             Some(r) => s.push_str(&format!(" → 第 {} 步的结果", r + 1)),
+            None if self.fold().is_some() => s.push_str(" → 折成一个值"),
             None => s.push_str(" → 无返回值（只能用于 for_each 一类）"),
         }
         s
@@ -165,14 +227,19 @@ impl Fused {
 
 /// 判定一个函数体能不能融合。`Err` 里是**给开发者看的**理由。
 pub fn analyze(func: &Function) -> Result<Fused, &'static str> {
-    // 数组方法传进来的闭包只有一个参数（元素）。多参数的不在这个机制的适用面里。
-    if func.params != 1 {
-        return Err("闭包参数不是 1 个");
+    // 数组方法传进来的闭包：`map` / `filter` / `for_each` / `sort_by` / `flat_map`
+    // 是 1 个参数（元素），`reduce` 是 2 个（累积值 + 元素）。再多的不在适用面里。
+    if func.params == 0 || func.params > 2 {
+        return Err("闭包参数不是 1 个或 2 个");
     }
     let code = &func.code;
     if code.is_empty() {
         return Err("函数体是空的");
     }
+    // 元素在第几个槽：1 参数的闭包是 `r0`，`reduce` 的闭包是 `r1`（`r0` 是累积值）。
+    let elem: u8 = func.params - 1;
+    // 累积值槽（只有 `reduce` 的闭包有）。
+    let acc: Option<u8> = if func.params == 2 { Some(0) } else { None };
 
     let mut steps: Vec<Step> = Vec::new();
     // 上一步的结果槽 —— 收尾那一句 `Move r1, rLast` 靠它认。
@@ -184,14 +251,15 @@ pub fn analyze(func: &Function) -> Result<Fused, &'static str> {
     // 读到上一轮的值，比回退更糟。
     let mut written: Vec<u8> = Vec::new();
     let mut result = None;
+    let mut folded = false;
     let mut i = 0usize;
 
     while i < code.len() {
         let ins = &code[i];
 
-        // 形态零：`GetFieldDyn dst, r0` —— 字段读，接收者是元素本身。
-        // 没有接收者搬运那一句：`e.hp` 直接拿 r0 当输入。
-        if ins.op == Op::GetFieldDyn && ins.b == 0 {
+        // 形态零：`GetFieldDyn dst, rElem` —— 字段读，接收者是元素本身。
+        // 没有接收者搬运那一句：`e.hp` 直接拿元素槽当输入。
+        if ins.op == Op::GetFieldDyn && ins.b == elem {
             steps.push(Step::Field(FusedField {
                 sym: ins.aux,
                 ip: i as u32,
@@ -202,8 +270,42 @@ pub fn analyze(func: &Function) -> Result<Fused, &'static str> {
             continue;
         }
 
+        // 形态二：折叠算子（`reduce`）——`Add rD, rAcc, rX` / `Add rD, rX, rAcc`，
+        // 其中 `rX` 是前一步的结果（`a + p.hp`）或者元素本身（`a + b`）。
+        // 只认"累积值原样参与"这一种；累积值自己也有字段读（`acc.hp + p.hp`）时
+        // 那是两条数据流，回退。
+        if matches!(ins.op, Op::Add | Op::Sub | Op::Mul | Op::Div | Op::Rem)
+            && let Some(acc) = acc
+        {
+            let (value, other) = match last {
+                Some(prev) => (FoldValue::LastStep, prev),
+                None => (FoldValue::Element, elem),
+            };
+            let acc_first = if ins.b == acc && ins.c == other {
+                Some(true)
+            } else if ins.b == other && ins.c == acc {
+                Some(false)
+            } else {
+                None
+            };
+            let Some(acc_first) = acc_first else {
+                return Err("折叠里累积值参与了别的运算（只有 `累积 算子 一步的结果` 认）");
+            };
+            steps.push(Step::Fold(FusedFold {
+                op: ins.op,
+                acc_first,
+                value,
+                ip: i as u32,
+            }));
+            folded = true;
+            written.push(ins.a);
+            last = Some(ins.a);
+            i += 1;
+            continue;
+        }
+
         // 形态一：接收者搬运 + 实参（常量 / 捕获）+ 调用。整段一起消费。
-        if ins.op == Op::Move && ins.b == 0 {
+        if ins.op == Op::Move && ins.b == elem {
             let recv = ins.a as usize;
             let mut j = i + 1;
             let mut args: Vec<Arg> = Vec::new();
@@ -267,7 +369,12 @@ pub fn analyze(func: &Function) -> Result<Fused, &'static str> {
                 if steps.is_empty() {
                     return Err("闭包体里没有方法调用或字段读");
                 }
-                result = Some(steps.len() - 1);
+                // 折叠计划：结果是"折成一个值"，不是"取第几步的值"。
+                result = if steps.iter().any(|s| matches!(s, Step::Fold(_))) {
+                    None
+                } else {
+                    Some(steps.len() - 1)
+                };
                 break;
             }
             Op::ReturnNone => {
@@ -281,8 +388,15 @@ pub fn analyze(func: &Function) -> Result<Fused, &'static str> {
         }
     }
 
-    if steps.is_empty() {
+    if steps.is_empty() && !folded {
         return Err("闭包体里没有方法调用或字段读");
+    }
+    // 折叠算子必定在最后一步；它前面是元素上的步骤，后面不会再有步骤
+    // （如果有，说明累积值又被拿去算了别的，那种形状回退）。
+    if let Some(pos) = steps.iter().position(|s| matches!(s, Step::Fold(_)))
+        && pos + 1 != steps.len()
+    {
+        return Err("折叠之后还有别的运算");
     }
     Ok(Fused { steps, result })
 }

@@ -3860,6 +3860,72 @@ impl Vm {
         })
     }
 
+    /// 能不能走批量内核 + 走了就返回每个元素的结果。`None` = 判不出来，回退。
+    ///
+    /// 五个消费者（`map` / `filter` / `for_each` / `sort_by` / `flat_map`）只差**收集方式**，
+    /// 取数这一层共用：谁想加一个内建，写的是"怎么收集"，不该再抄一遍门禁。
+    /// `needs_value` = 这个内建要读闭包的返回值（`for_each` 不要）。
+    fn fused_values(
+        &mut self,
+        unit: &Unit,
+        idx: usize,
+        ups: &[Value],
+        items: &[Value],
+        needs_value: bool,
+    ) -> Result<Option<Vec<Value>>, RuaError> {
+        let Some(plan) = self.fused_plan(unit, idx) else {
+            return Ok(None);
+        };
+        // 折叠计划是另一个形状（结果是一个值，不是一批值），由 `fused_fold` 接。
+        if plan.fold().is_some() {
+            return Ok(None);
+        }
+        if needs_value && plan.result.is_none() {
+            return Ok(None);
+        }
+        if plan.captures_needed() > ups.len() {
+            return Ok(None);
+        }
+        let Some(target) = self.fused_applicable(unit, &plan, items) else {
+            return Ok(None);
+        };
+        let Some(func) = unit.functions.get(idx).map(Arc::clone) else {
+            return Ok(None);
+        };
+        Ok(Some(
+            self.run_fused(unit, &plan, &target, &func, ups, items)?,
+        ))
+    }
+
+    /// `reduce` 的融合入口：能融就折成一个值，判不出来给 `None`。
+    fn fused_fold(
+        &mut self,
+        unit: &Unit,
+        idx: usize,
+        ups: &[Value],
+        items: &[Value],
+        init: Value,
+    ) -> Result<Option<Value>, RuaError> {
+        let Some(plan) = self.fused_plan(unit, idx) else {
+            return Ok(None);
+        };
+        if plan.fold().is_none() {
+            return Ok(None);
+        }
+        if plan.captures_needed() > ups.len() {
+            return Ok(None);
+        }
+        let Some(target) = self.fused_applicable(unit, &plan, items) else {
+            return Ok(None);
+        };
+        let Some(func) = unit.functions.get(idx).map(Arc::clone) else {
+            return Ok(None);
+        };
+        Ok(Some(self.run_fused_fold(
+            unit, &plan, &target, &func, ups, items, init,
+        )?))
+    }
+
     /// 批量内核：按计划把每个元素过一遍，返回每个元素的结果。
     ///
     /// 和 `array_map_filter` 的区别只有两点：**不开帧、不进解释器**，
@@ -3874,15 +3940,85 @@ impl Vm {
         ups: &[Value],
         items: &[Value],
     ) -> Result<Vec<Value>, RuaError> {
+        let (prepared, mut buf) = self.prepare_fused(unit, plan, target, func, ups)?;
+
+        self.fused_runs += 1;
+
+        let mut out = Vec::with_capacity(items.len());
+        for it in items {
+            match self.eval_steps(&prepared, &mut buf, it, plan.result) {
+                Ok(v) => out.push(v),
+                Err(e) => return Err(e),
+            }
+        }
+        Ok(out)
+    }
+
+    /// 折叠内核（`reduce`）：跑完元素上的步骤，把结果按算子折进累积值。
+    ///
+    /// 算术语义**不在这里实现** —— 交给 `Vm::arith`，和解释器执行 `Op::Add` 是
+    /// 同一份代码，所以溢出报错、字符串拼接、数组拼接、错误位置全都一致。
+    fn run_fused_fold(
+        &mut self,
+        unit: &Unit,
+        plan: &fuse::Fused,
+        target: &FusedTarget,
+        func: &Function,
+        ups: &[Value],
+        items: &[Value],
+        init: Value,
+    ) -> Result<Value, RuaError> {
+        let Some(fold) = plan.fold().copied() else {
+            return Err(RuaError::new(
+                ErrorKind::HostError,
+                "fusion plan has no fold operator".to_string(),
+                Span::empty(),
+            ));
+        };
+        let (prepared, mut buf) = self.prepare_fused(unit, plan, target, func, ups)?;
+
+        self.fused_runs += 1;
+
+        let mut acc = init;
+        for it in items {
+            // 折叠的另一个操作数：元素本身（`a + b`）或元素上跑完各步的结果（`a + p.hp`）。
+            // 前者时 `plan.steps` 里只有那一条算子，`prepared` 是空的。
+            let v = match fold.value {
+                fuse::FoldValue::Element => it.clone(),
+                fuse::FoldValue::LastStep => self.eval_steps(&prepared, &mut buf, it, plan.result)?,
+            };
+            // `acc_first` 不是装饰：`-` / 字符串拼接不满足交换律。
+            acc = if fold.acc_first {
+                self.arith(fold.op, &acc, &v, func, fold.ip as usize)?
+            } else {
+                self.arith(fold.op, &v, &acc, func, fold.ip as usize)?
+            };
+        }
+        Ok(acc)
+    }
+
+    /// 整批预处理一次：方法目标、实参（常量 + 捕获）、字段下标。
+    ///
+    /// `Prepared` 与 `plan.steps` 一一对应 —— 折叠算子不进 `prepared`（它由
+    /// `run_fused_fold` 自己消费），而折叠计划的 `result` 恒为 `None`，
+    /// 所以下标不会错位。
+    fn prepare_fused(
+        &mut self,
+        unit: &Unit,
+        plan: &fuse::Fused,
+        target: &FusedTarget,
+        func: &Function,
+        ups: &[Value],
+    ) -> Result<(Vec<Prepared>, Vec<Value>), RuaError> {
         // `ip` 用**第一步**的位置：整批只可能因为闭包体本身写错而失败，
         // 那第一处就是最该指的地方。
         let first_ip = plan.steps.first().map(|s| s.ip() as usize).unwrap_or(0);
 
-        // 整批预处理一次：实参（常量 + 捕获）与字段下标。
         let mut prepared: Vec<Prepared> = Vec::with_capacity(plan.steps.len());
         let mut max_args = 0usize;
         for step in &plan.steps {
             match step {
+                fuse::Step::Fold(_) => {}
                 fuse::Step::Field(fld) => {
                     let Some(desc) = target.desc else {
                         // 判定层已经保证带字段读的计划必有 desc（否则不会返回
@@ -3941,59 +4077,55 @@ impl Vm {
             }
         }
 
-        self.fused_runs += 1;
-
-        let mut out = Vec::with_capacity(items.len());
-        let mut failure: Option<RuaError> = None;
         // 接收者与实参放在**栈外的本地缓冲**里，不碰 `self.stack` —— 后者要
         // `ensure` 扩容、还要按帧基址算偏移，批量路径不需要这些。
         // 一批只分配一次，不是一元素一次。
-        let mut buf: Vec<Value> = vec![Value::None; max_args + 1];
-        for it in items {
-            let mut res = Value::None;
-            for (i, p) in prepared.iter().enumerate() {
-                let v = match p {
-                    Prepared::Field(idx) => {
-                        let Value::Object(r) = it else { unreachable!("判定层挡过非对象") };
-                        match self.objects.get(*r) {
-                            Some(o) => o.fields[*idx].clone(),
-                            None => {
-                                failure = Some(RuaError::new(
-                                    ErrorKind::HostError,
-                                    "the object reference is stale".to_string(),
-                                    Span::empty(),
-                                ));
-                                break;
-                            }
+        Ok((prepared, vec![Value::None; max_args + 1]))
+    }
+
+    /// 一个元素按计划走一遍，返回它这一步应该产出的值。
+    ///
+    /// `result` = `Some(i)` 取第 i 步的值；`None` 取**最后一步**的值
+    /// （折叠计划用得上，`for_each` 里这个值反正会被丢掉）。
+    fn eval_steps(
+        &mut self,
+        prepared: &[Prepared],
+        buf: &mut [Value],
+        it: &Value,
+        result: Option<usize>,
+    ) -> Result<Value, RuaError> {
+        let mut res = Value::None;
+        for (i, p) in prepared.iter().enumerate() {
+            let v = match p {
+                Prepared::Field(idx) => {
+                    let Value::Object(r) = it else {
+                        unreachable!("判定层挡过非对象")
+                    };
+                    match self.objects.get(*r) {
+                        Some(o) => o.fields[*idx].clone(),
+                        None => {
+                            return Err(RuaError::new(
+                                ErrorKind::HostError,
+                                "the object reference is stale".to_string(),
+                                Span::empty(),
+                            ));
                         }
                     }
-                    Prepared::Call { hf, args } => {
-                        buf[0] = it.clone();
-                        for (k, a) in args.iter().enumerate() {
-                            buf[k + 1] = a.clone();
-                        }
-                        match hf(self, &buf[..args.len() + 1]) {
-                            Ok(v) => v,
-                            Err(e) => {
-                                failure = Some(e);
-                                break;
-                            }
-                        }
-                    }
-                };
-                if plan.result == Some(i) {
-                    res = v;
                 }
+                Prepared::Call { hf, args } => {
+                    buf[0] = it.clone();
+                    for (k, a) in args.iter().enumerate() {
+                        buf[k + 1] = a.clone();
+                    }
+                    hf(self, &buf[..args.len() + 1])?
+                }
+            };
+            if result == Some(i) {
+                return Ok(v);
             }
-            if failure.is_some() {
-                break;
-            }
-            out.push(res);
+            res = v;
         }
-        match failure {
-            Some(e) => Err(e),
-            None => Ok(out),
-        }
+        Ok(res)
     }
 
     fn array_map_filter(&mut self, r: GcRef, base: usize, who: &str, unit: &Unit, f: &Function, ip: usize) -> Result<Value, RuaError> {
@@ -4013,44 +4145,39 @@ impl Vm {
         // 的不可变借用不能跨过它。`Value` 是 16 字节标签，拷贝很便宜。
         let items: Vec<Value> = self.arrays.get(r).map(|v| v.to_vec()).unwrap_or_default();
 
-        // 融合快路径（ADR-088）：闭包体是"一串方法调用 / 字段读"时整批交给
-        // `run_fused`，不开帧、不进解释器。`map` / `filter` / `for_each` 共用内核，
-        // 只差收集方式（`map` 收结果、`filter` 按结果真假收元素、`for_each` 全丢）。
-        // 判不出来 / 元素不同型 —— 一律回退。
-        if (who == "map" || who == "filter" || who == "for_each")
-            && let Some(plan) = self.fused_plan(unit, idx)
-            && (who == "for_each" || plan.result.is_some())
-            && plan.captures_needed() <= ups.len()
-            && let Some(target) = self.fused_applicable(unit, &plan, &items)
-            && let Some(func) = unit.functions.get(idx).map(Arc::clone)
-        {
-            let vals = self.run_fused(unit, &plan, &target, &func, &ups, &items)?;
-            match who {
-                "for_each" => return Ok(Value::None),
-                "map" => return Ok(Value::Array(self.alloc_array(vals))),
-                _ => {}
-            }
-            // `filter`：保留让闭包返回 `true` 的元素，其它真假值按逐元素路径同一套
-            // 规则处理 —— 包括"返回的不是 bool 就报错"，报的位置也一致。
-            let mut kept: Vec<Value> = Vec::with_capacity(vals.len());
-            for (it, v) in items.iter().zip(vals) {
-                match v {
-                    Value::Bool(true) => kept.push(it.clone()),
-                    Value::Bool(false) => {}
-                    other => {
-                        return Err(self.err(
-                            f,
-                            ip,
-                            ErrorKind::TypeMismatch,
-                            format!(
-                                "`array.filter` needs a function returning bool, found {}",
-                                Self::value_type_name(&other)
-                            ),
-                        ));
+        // 融合快路径（ADR-088）：闭包体是"一串方法调用 / 字段读"时整批取数，
+        // 不开帧、不进解释器。`map` / `filter` / `for_each` 的差别只在**收集方式**
+        // （收结果 / 按真假收元素 / 全丢），取数共用 `fused_values`。
+        if who == "map" || who == "filter" || who == "for_each" {
+            let needs_value = who != "for_each";
+            if let Some(vals) = self.fused_values(unit, idx, &ups, &items, needs_value)? {
+                match who {
+                    "for_each" => return Ok(Value::None),
+                    "map" => return Ok(Value::Array(self.alloc_array(vals))),
+                    _ => {}
+                }
+                // `filter`：保留让闭包返回 `true` 的元素，其它真假值按逐元素路径同一套
+                // 规则处理 —— 包括"返回的不是 bool 就报错"，报的位置也一致。
+                let mut kept: Vec<Value> = Vec::with_capacity(vals.len());
+                for (it, v) in items.iter().zip(vals) {
+                    match v {
+                        Value::Bool(true) => kept.push(it.clone()),
+                        Value::Bool(false) => {}
+                        other => {
+                            return Err(self.err(
+                                f,
+                                ip,
+                                ErrorKind::TypeMismatch,
+                                format!(
+                                    "`array.filter` needs a function returning bool, found {}",
+                                    Self::value_type_name(&other)
+                                ),
+                            ));
+                        }
                     }
                 }
+                return Ok(Value::Array(self.alloc_array(kept)));
             }
-            return Ok(Value::Array(self.alloc_array(kept)));
         }
 
         let mut out: Vec<Value> = Vec::with_capacity(items.len());
@@ -4100,8 +4227,21 @@ impl Vm {
         let items: Vec<Value> =
             self.arrays.get(r).map(|v| v.to_vec()).unwrap_or_default();
         let mut out: Vec<Value> = Vec::with_capacity(items.len());
-        for it in items {
-            let got = self.run_nested(unit, idx, &ups, vec![it])?;
+        // 融合快路径（ADR-088）：只有"闭包返回的就是元素身上那个数组"（`flat_map(|t| t.items)`）
+        // 才判得出来 —— 闭包里写 `[a, b]` 是 `NewArray` + `ArrayPush` 一串指令，不在白名单。
+        // 拼平的那一段两种路径共用，所以就算闭包判不出来，`run_nested` 也只是回到原路。
+        let fused = self.fused_values(unit, idx, &ups, &items, true)?;
+        let produced: Vec<Value> = match fused {
+            Some(vals) => vals,
+            None => {
+                let mut vals = Vec::with_capacity(items.len());
+                for it in items {
+                    vals.push(self.run_nested(unit, idx, &ups, vec![it])?);
+                }
+                vals
+            }
+        };
+        for got in produced {
             match got {
                 Value::Array(g) => {
                     if let Some(part) = self.arrays.get(g) {
@@ -4187,10 +4327,23 @@ impl Vm {
             ));
         };
         let mut keyed: Vec<(SortKey, Value)> = Vec::with_capacity(items.len());
-        for it in items {
-            let kv = self.run_nested(unit, idx, &ups, vec![it.clone()])?;
-            let k = self.sort_key(&kv, f, ip, "the key function of `array.sort_by(key)`")?;
-            keyed.push((k, it));
+        // 融合快路径（ADR-088）：排序键就是"每个元素算一个值"，和 `map` 是同一件事。
+        // 批量取键之后再走同一条 `sort_key` / `check_one_class` / 稳定排序 —— 排序本身
+        // 一次都没被跳过，省的是每元素一次开帧进解释器。
+        match self.fused_values(unit, idx, &ups, &items, true)? {
+            Some(keys) => {
+                for (it, kv) in items.into_iter().zip(keys) {
+                    let k = self.sort_key(&kv, f, ip, "the key function of `array.sort_by(key)`")?;
+                    keyed.push((k, it));
+                }
+            }
+            None => {
+                for it in items {
+                    let kv = self.run_nested(unit, idx, &ups, vec![it.clone()])?;
+                    let k = self.sort_key(&kv, f, ip, "the key function of `array.sort_by(key)`")?;
+                    keyed.push((k, it));
+                }
+            }
         }
         let keys: Vec<SortKey> = keyed.iter().map(|(k, _)| k.clone()).collect();
         self.check_one_class(&keys, f, ip, "`array.sort_by(key)`")?;
@@ -4381,6 +4534,12 @@ impl Vm {
                 };
                 let items: Vec<Value> =
                     self.arrays.get(r).map(|v| v.to_vec()).unwrap_or_default();
+                // 融合快路径（ADR-088）：`|acc, e| -> int { acc + e.hp }` 这种
+                // "一条算子 + 元素上的一步"整批折完，不开帧。算子交给 `Vm::arith`，
+                // 和解释器执行 `Op::Add` 同一份代码 —— 溢出照报、位置照指。
+                if let Some(total) = self.fused_fold(unit, idx, &ups, &items, acc.clone())? {
+                    return Ok(total);
+                }
                 for it in items {
                     acc = self.run_nested(unit, idx, &ups, vec![acc, it])?;
                 }

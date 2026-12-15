@@ -211,8 +211,58 @@ fn main() -> int {
     ps.len()
 }
 "#,
+        // `sort_by` / `reduce`：键函数与折叠函数都是同一份取数
+        "sortby" => r#"
+struct P { hp: int }
+
+fn main() -> int {
+    let REP = 10;
+    let ps: array<P> = [];
+    let j = 0;
+    while j < 200000 {
+        ps.push(P { hp: (j * 7919) % 200000 });
+        j = j + 1;
+    }
+
+    ps.sort_by(|p: P| -> int { p.hp });
+    ps.sort_by(|p: P| -> int { p.hp + 0 });
+
+    let t = now_us();
+    let r = 0;
+    while r < REP { ps.sort_by(|p: P| -> int { p.hp }); r = r + 1; }
+    print((now_us() - t) / REP);
+
+    let t = now_us();
+    let r = 0;
+    while r < REP { ps.sort_by(|p: P| -> int { p.hp + 0 }); r = r + 1; }
+    print((now_us() - t) / REP);
+    ps.len()
+}
+"#,
+        "reduce" => r#"
+fn main() -> int {
+    let REP = 10;
+    let xs: array<int> = [];
+    let j = 0;
+    while j < 200000 { xs.push(j); j = j + 1; }
+
+    xs.reduce(0, |a: int, b: int| -> int { a + b });
+    xs.reduce(0, |a: int, b: int| -> int { a + b * 1 });
+
+    let t = now_us();
+    let r = 0;
+    while r < REP { xs.reduce(0, |a: int, b: int| -> int { a + b }); r = r + 1; }
+    print((now_us() - t) / REP);
+
+    let t = now_us();
+    let r = 0;
+    while r < REP { xs.reduce(0, |a: int, b: int| -> int { a + b * 1 }); r = r + 1; }
+    print((now_us() - t) / REP);
+    xs.len()
+}
+"#,
         other => {
-            eprintln!("usage: bench_fusion [handle|string|int|capture|field] (got {other})");
+            eprintln!("usage: bench_fusion [handle|string|int|capture|field|sortby|reduce] (got {other})");
             return;
         }
     };
