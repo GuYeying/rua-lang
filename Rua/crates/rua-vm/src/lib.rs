@@ -398,6 +398,27 @@ pub struct Vm {
     n_natives: usize,
 }
 
+/// 融合批次的公共目标：这一批元素共用的**方法表来源**（`ty`）和**字段表**（`desc`）。
+///
+/// 两个都是可选的，因为计划里可能只有调用（`|h| h.get()`，句柄也给得了 `ty`）
+/// 或只有字段读（`|e| e.hp`，只需要 `desc`，普通脚本 struct 也行）。
+struct FusedTarget {
+    /// `None` = 计划里没有方法调用，不需要查宿主方法表。
+    ty: Option<&'static str>,
+    /// `None` = 计划里没有字段读。
+    desc: Option<&'static crate::ClassDescriptor>,
+    /// 报错用的类型名（取第一个元素的 `obj.name`，含模块前缀）。逐元素路径用的就是这个。
+    owner_name: Option<&'static str>,
+}
+
+/// 批量内核里的一步，已经把"每批解析一次"的东西提前算好。
+enum Prepared {
+    /// 方法目标 + 实参（常量与捕获都已取值）。
+    Call { hf: HostFn, args: Vec<Value> },
+    /// 字段下标（在 `desc.fields` 里的位置）。
+    Field(usize),
+}
+
 impl Vm {
     pub fn new() -> Self {
         Self {
@@ -3788,24 +3809,42 @@ impl Vm {
         unit: &Unit,
         plan: &fuse::Fused,
         items: &[Value],
-    ) -> Option<&'static str> {
+    ) -> Option<FusedTarget> {
+        let needs_calls = plan.has_calls();
         let mut ty: Option<&'static str> = None;
         let mut desc: Option<&'static crate::ClassDescriptor> = None;
+        let mut owner_name: Option<&'static str> = None;
         for it in items {
+            // 元素是对象时记下 `desc`：字段读要用它取字段下标（**没有调用时不需要
+            // 宿主类型名，普通脚本 struct 也就有了资格** —— 这是这一层最要紧的放宽，
+            // 宿主导出类型的数量是有限的），有调用时它还要再挡一次脚本 `impl` 遮蔽。
+            if let Value::Object(r) = it {
+                let obj = self.objects.get(*r)?;
+                match desc {
+                    None => {
+                        desc = Some(obj.desc);
+                        owner_name = Some(obj.name);
+                    }
+                    Some(prev) if std::ptr::eq(prev, obj.desc) => {}
+                    Some(_) => return None,
+                }
+            } else if plan.has_fields() {
+                // 字段读只对**对象**成立（句柄没有字段表）。
+                return None;
+            }
+            if !needs_calls {
+                continue;
+            }
             let name = self.receiver_type_name(unit, it)?;
             match ty {
-                None => {
-                    ty = Some(name);
-                    if let Value::Object(r) = it {
-                        desc = self.objects.get(*r).map(|o| o.desc);
-                    }
-                }
+                None => ty = Some(name),
                 Some(t) if std::ptr::eq(t, name) => {}
                 Some(_) => return None,
             }
         }
-        if let Some(d) = desc {
-            for c in &plan.calls {
+        if needs_calls && let Some(d) = desc {
+            for step in &plan.steps {
+                let fuse::Step::Call(c) = step else { continue };
                 if d.methods
                     .iter()
                     .any(|m| m.name == SymbolId(c.sym) && m.has_self)
@@ -3814,60 +3853,93 @@ impl Vm {
                 }
             }
         }
-        ty
+        Some(FusedTarget {
+            ty,
+            desc,
+            owner_name,
+        })
     }
 
     /// 批量内核：按计划把每个元素过一遍，返回每个元素的结果。
     ///
     /// 和 `array_map_filter` 的区别只有两点：**不开帧、不进解释器**，
-    /// 以及方法解析从"每元素一次"提到"每批一次"。方法查找、参数个数校验、
-    /// 错误位置全部走 `resolve_method`，所以报错内容和逐元素路径逐字相同。
+    /// 以及方法解析 / 字段下标从"每元素一次"提到"每批一次"。方法查找、参数个数
+    /// 校验、错误位置全部走 `resolve_method`，所以报错内容和逐元素路径逐字相同。
     fn run_fused(
         &mut self,
         unit: &Unit,
         plan: &fuse::Fused,
-        ty: &'static str,
+        target: &FusedTarget,
         func: &Function,
         ups: &[Value],
         items: &[Value],
     ) -> Result<Vec<Value>, RuaError> {
-        // 常量实参整批转一次，捕获槽读一次 —— 之后每元素只是拷贝
-        // （`Value` 16 字节，不分配）。捕获在 `map` 期间不会变，所以读一次
-        // 和逐元素读是同一件事。
-        let mut argv: Vec<Vec<Value>> = Vec::with_capacity(plan.calls.len());
-        for c in &plan.calls {
-            let mut row = Vec::with_capacity(c.args.len());
-            for a in &c.args {
-                let v = match a {
-                    fuse::Arg::Const(ci) => self.const_value(func, *ci)?,
-                    fuse::Arg::Capture(k) => match ups.get(*k as usize) {
-                        Some(v) => v.clone(),
-                        None => {
-                            // 调用方已经用 `captures_needed` 挡过，走到这里是
-                            // 计划与闭包对不上（内部不一致），不能静默读错格。
-                            return Err(RuaError::new(
-                                ErrorKind::HostError,
-                                format!("fusion plan reads capture #{k}, but the closure has {}", ups.len()),
-                                Span::empty(),
-                            ));
-                        }
-                    },
-                };
-                row.push(v);
-            }
-            argv.push(row);
-        }
+        // `ip` 用**第一步**的位置：整批只可能因为闭包体本身写错而失败，
+        // 那第一处就是最该指的地方。
+        let first_ip = plan.steps.first().map(|s| s.ip() as usize).unwrap_or(0);
 
-        // 方法目标整批解析一次。`ip` 用**第一条调用**的位置：整批只可能因为
-        // 闭包体本身写错而失败，那第一处就是最该指的地方。
-        let first_ip = plan.calls.first().map(|c| c.ip as usize).unwrap_or(0);
-        let mut targets: Vec<HostFn> = Vec::with_capacity(plan.calls.len());
-        for (i, c) in plan.calls.iter().enumerate() {
-            let (_, hf) =
-                self.resolve_builtin_method(ty, SymbolId(c.sym), argv[i].len(), unit, func, first_ip)?;
-            targets.push(hf);
+        // 整批预处理一次：实参（常量 + 捕获）与字段下标。
+        let mut prepared: Vec<Prepared> = Vec::with_capacity(plan.steps.len());
+        let mut max_args = 0usize;
+        for step in &plan.steps {
+            match step {
+                fuse::Step::Field(fld) => {
+                    let Some(desc) = target.desc else {
+                        // 判定层已经保证带字段读的计划必有 desc（否则不会返回
+                        // `Some`）。走到这里是内部不一致，不静默取错字段。
+                        return Err(RuaError::new(
+                            ErrorKind::HostError,
+                            "fusion plan reads a field, but the batch has no descriptor".to_string(),
+                            Span::empty(),
+                        ));
+                    };
+                    let sym = SymbolId(fld.sym);
+                    let Some(idx) = desc.fields.iter().position(|x| x.name == sym) else {
+                        let owner = target
+                            .owner_name
+                            .unwrap_or_else(|| unit.symbol(desc.name));
+                        return Err(RuaError::new(
+                            ErrorKind::FieldNotFound,
+                            format!("`{owner}` has no field `{}`", unit.symbol(sym)),
+                            Span::empty(),
+                        ));
+                    };
+                    prepared.push(Prepared::Field(idx));
+                }
+                fuse::Step::Call(c) => {
+                    let mut row = Vec::with_capacity(c.args.len());
+                    for a in &c.args {
+                        let v = match a {
+                            fuse::Arg::Const(ci) => self.const_value(func, *ci)?,
+                            fuse::Arg::Capture(k) => match ups.get(*k as usize) {
+                                Some(v) => v.clone(),
+                                None => {
+                                    // 调用方已经用 `captures_needed` 挡过，走到这里是
+                                    // 计划与闭包对不上（内部不一致），不能静默读错格。
+                                    return Err(RuaError::new(
+                                        ErrorKind::HostError,
+                                        format!("fusion plan reads capture #{k}, but the closure has {}", ups.len()),
+                                        Span::empty(),
+                                    ));
+                                }
+                            },
+                        };
+                        row.push(v);
+                    }
+                    max_args = max_args.max(row.len());
+                    let ty = target.ty.unwrap_or("any");
+                    let (_, hf) = self.resolve_builtin_method(
+                        ty,
+                        SymbolId(c.sym),
+                        row.len(),
+                        unit,
+                        func,
+                        first_ip,
+                    )?;
+                    prepared.push(Prepared::Call { hf, args: row });
+                }
+            }
         }
-        let max_args = argv.iter().map(|r| r.len()).max().unwrap_or(0);
 
         self.fused_runs += 1;
 
@@ -3878,28 +3950,45 @@ impl Vm {
         // 一批只分配一次，不是一元素一次。
         let mut buf: Vec<Value> = vec![Value::None; max_args + 1];
         for it in items {
-            let mut val = Value::None;
-            for (i, hf) in targets.iter().enumerate() {
-                buf[0] = it.clone();
-                for (k, a) in argv[i].iter().enumerate() {
-                    buf[k + 1] = a.clone();
-                }
-                match hf(self, &buf[..argv[i].len() + 1]) {
-                    Ok(v) => {
-                        if plan.result == Some(i) {
-                            val = v;
+            let mut res = Value::None;
+            for (i, p) in prepared.iter().enumerate() {
+                let v = match p {
+                    Prepared::Field(idx) => {
+                        let Value::Object(r) = it else { unreachable!("判定层挡过非对象") };
+                        match self.objects.get(*r) {
+                            Some(o) => o.fields[*idx].clone(),
+                            None => {
+                                failure = Some(RuaError::new(
+                                    ErrorKind::HostError,
+                                    "the object reference is stale".to_string(),
+                                    Span::empty(),
+                                ));
+                                break;
+                            }
                         }
                     }
-                    Err(e) => {
-                        failure = Some(e);
-                        break;
+                    Prepared::Call { hf, args } => {
+                        buf[0] = it.clone();
+                        for (k, a) in args.iter().enumerate() {
+                            buf[k + 1] = a.clone();
+                        }
+                        match hf(self, &buf[..args.len() + 1]) {
+                            Ok(v) => v,
+                            Err(e) => {
+                                failure = Some(e);
+                                break;
+                            }
+                        }
                     }
+                };
+                if plan.result == Some(i) {
+                    res = v;
                 }
             }
             if failure.is_some() {
                 break;
             }
-            out.push(val);
+            out.push(res);
         }
         match failure {
             Some(e) => Err(e),
@@ -3924,25 +4013,29 @@ impl Vm {
         // 的不可变借用不能跨过它。`Value` 是 16 字节标签，拷贝很便宜。
         let items: Vec<Value> = self.arrays.get(r).map(|v| v.to_vec()).unwrap_or_default();
 
-        // 融合快路径（ADR-088）：闭包体是"一串句柄方法调用"时整批交给 `run_fused`，
-        // 不开帧、不进解释器。判不出来 / 元素不是句柄 / 闭包要返回空 —— 一律回退。
-        if who == "map"
+        // 融合快路径（ADR-088）：闭包体是"一串方法调用 / 字段读"时整批交给
+        // `run_fused`，不开帧、不进解释器。`map` / `filter` / `for_each` 共用内核，
+        // 只差收集方式（`map` 收结果、`filter` 按结果真假收元素、`for_each` 全丢）。
+        // 判不出来 / 元素不同型 —— 一律回退。
+        if (who == "map" || who == "filter" || who == "for_each")
             && let Some(plan) = self.fused_plan(unit, idx)
-            && plan.result.is_some()
+            && (who == "for_each" || plan.result.is_some())
             && plan.captures_needed() <= ups.len()
-            && let Some(ty) = self.fused_applicable(unit, &plan, &items)
+            && let Some(target) = self.fused_applicable(unit, &plan, &items)
             && let Some(func) = unit.functions.get(idx).map(Arc::clone)
         {
-            let out = self.run_fused(unit, &plan, ty, &func, &ups, &items)?;
-            return Ok(Value::Array(self.alloc_array(out)));
-        }
-
-        let mut out: Vec<Value> = Vec::with_capacity(items.len());
-        for it in items {
-            let got = self.run_nested(unit, idx, &ups, vec![it.clone()])?;
-            if who == "filter" {
-                match got {
-                    Value::Bool(true) => out.push(it),
+            let vals = self.run_fused(unit, &plan, &target, &func, &ups, &items)?;
+            match who {
+                "for_each" => return Ok(Value::None),
+                "map" => return Ok(Value::Array(self.alloc_array(vals))),
+                _ => {}
+            }
+            // `filter`：保留让闭包返回 `true` 的元素，其它真假值按逐元素路径同一套
+            // 规则处理 —— 包括"返回的不是 bool 就报错"，报的位置也一致。
+            let mut kept: Vec<Value> = Vec::with_capacity(vals.len());
+            for (it, v) in items.iter().zip(vals) {
+                match v {
+                    Value::Bool(true) => kept.push(it.clone()),
                     Value::Bool(false) => {}
                     other => {
                         return Err(self.err(
@@ -3956,9 +4049,36 @@ impl Vm {
                         ));
                     }
                 }
-            } else {
-                out.push(got);
             }
+            return Ok(Value::Array(self.alloc_array(kept)));
+        }
+
+        let mut out: Vec<Value> = Vec::with_capacity(items.len());
+        for it in items {
+            let got = self.run_nested(unit, idx, &ups, vec![it.clone()])?;
+            match who {
+                "filter" => match got {
+                    Value::Bool(true) => out.push(it),
+                    Value::Bool(false) => {}
+                    other => {
+                        return Err(self.err(
+                            f,
+                            ip,
+                            ErrorKind::TypeMismatch,
+                            format!(
+                                "`array.filter` needs a function returning bool, found {}",
+                                Self::value_type_name(&other)
+                            ),
+                        ));
+                    }
+                },
+                // 只要副作用，结果丢弃（`for_each` 没有返回值）。
+                "for_each" => {}
+                _ => out.push(got),
+            }
+        }
+        if who == "for_each" {
+            return Ok(Value::None);
         }
         Ok(Value::Array(self.alloc_array(out)))
     }
@@ -4171,7 +4291,7 @@ impl Vm {
             "sort" => (0, 1),
             // `sort_by(key)`：给每个元素算一个排序键，再按键自然序排（ADR-080）
             "sort_by" => (1, 1),
-            "push" | "contains" | "remove" | "map" | "filter" | "flat_map" => (1, 1),
+            "push" | "contains" | "remove" | "map" | "filter" | "for_each" | "flat_map" => (1, 1),
             // `reduce(init, f)`：`f(累积, 元素)`，空数组直接给 `init`
             "reduce" => (2, 2),
             "insert" => (2, 2),
@@ -4181,7 +4301,7 @@ impl Vm {
                     ip,
                     ErrorKind::FieldNotFound,
                     format!(
-                        "array has no method `{other}` (available: len / push / pop / contains / insert / remove / map / filter / flat_map / reduce / sort / sort_by)"
+                        "array has no method `{other}` (available: len / push / pop / contains / insert / remove / map / filter / for_each / flat_map / reduce / sort / sort_by)"
                     ),
                 ));
             }
@@ -4233,7 +4353,7 @@ impl Vm {
             // 不是宿主回调 —— 宿主函数那条路拿 `&mut Vm` 时没法再进解释器，
             // 要做得先把 `Vm` 包进 `Rc<RefCell<_>>`，等于给每次方法调用加一层
             // 运行期借用检查。
-            "map" | "filter" => return self.array_map_filter(r, base, who, unit, f, ip),
+            "map" | "filter" | "for_each" => return self.array_map_filter(r, base, who, unit, f, ip),
             // `flat_map(f)`：函数返回一个数组，结果拼成一条（ADR-086）。
             //
             // 和 `map(f).flatten()` 的区别只在中间那个嵌套数组不用真的造出来 ——

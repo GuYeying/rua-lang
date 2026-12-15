@@ -76,18 +76,7 @@ pub fn compile(unit: &Unit) -> Result<Compiled, String> {
     for idx in 0..total {
         let f = &unit.functions[idx];
         if !rua_codegen::can_compile(unit, idx) {
-            let mut why = why_not(unit, idx);
-            // "没编成机器码"和"跑得慢"不是一回事：闭包里一串方法调用的那种，
-            // 编不进 AOT（`CallMethodDyn` 不算内联指令），但会被 `map` 的批量内核
-            // 接管（ADR-088）。两条结论要一起给，否则读报告的人只看到"跳过"，
-            // 会以为这里是性能黑洞。
-            if let Ok(plan) = rua_bytecode::fuse::analyze(f) {
-                // 单独一行、缩进对齐：上面那句是"为什么没编"，这句是"那它靠什么跑"。
-                why.push_str(&format!(
-                    "\n        ↳ 融合可接管（ADR-088）：{}",
-                    plan.describe(unit)
-                ));
-            }
+            let why = why_not_detailed(unit, idx);
             skipped.push((f.name.clone(), why));
             continue;
         }
@@ -127,6 +116,23 @@ pub fn compile(unit: &Unit) -> Result<Compiled, String> {
 }
 
 /// 这个函数为什么没编 —— 报告里要说人话，不然"编了 7 个"是个无从下手的数字。
+///
+/// **外加**一行"那它靠什么跑"：闭包体是一串方法调用 / 字段读的那种，编不进 AOT
+/// （`CallMethodDyn` 不算内联指令），但会被 `map` / `filter` / `for_each` 的批量内核
+/// 接管（ADR-088）。两条结论要一起给，否则读报告的人只看到"跳过"，会以为这里是
+/// 性能黑洞。`build` 与 `stats` 都走这一条，报告口径只有一份。
+pub fn why_not_detailed(unit: &Unit, idx: usize) -> String {
+    let mut why = why_not(unit, idx);
+    if let Ok(plan) = rua_bytecode::fuse::analyze(&unit.functions[idx]) {
+        // 单独一行、缩进对齐：上面那句是"为什么没编"，这句是"那它靠什么跑"。
+        why.push_str(&format!(
+            "\n        ↳ 融合可接管（ADR-088）：{}",
+            plan.describe(unit)
+        ));
+    }
+    why
+}
+
 pub fn why_not(unit: &Unit, idx: usize) -> String {
     let f = &unit.functions[idx];
     if f.code.is_empty() {

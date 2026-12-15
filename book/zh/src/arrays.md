@@ -38,6 +38,7 @@ xs[0] = 30;           // 下标可写
 | `insert(i, v)` / `remove(i)` | 中间插删，`remove` 返回被删元素 |
 | `contains(v)` | 是否存在 |
 | `map(f)` / `filter(f)` / `flat_map(f)` / `reduce(init, f)` | 集合管道，返回新数组 |
+| `for_each(f)` | 只要副作用，不返回数组（`f` 的返回值丢掉） |
 | `sort()` / `sort(cmp)` | 原地排序 |
 
 ## 集合管道

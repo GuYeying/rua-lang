@@ -309,6 +309,8 @@ const BUILTIN_METHODS: &[&str] = &[
     "map",
     "filter",
     "sort",
+    // `xs.for_each(f)`：只要副作用，不要结果（ADR-088 覆盖扩展）
+    "for_each",
     // `xs.sort_by(key)`（ADR-080）
     "sort_by",
     // `"a\nb".split_lines()`（ADR-044）

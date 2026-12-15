@@ -2951,14 +2951,16 @@ impl FnScope<'_, '_> {
                     "sort" => (0, 1),
                     // `sort_by(key)`：按键排（ADR-080）
                     "sort_by" => (1, 1),
-                    "push" | "contains" | "remove" | "map" | "filter" | "flat_map" => (1, 1),
+                    "push" | "contains" | "remove" | "map" | "filter" | "flat_map" | "for_each" => {
+                        (1, 1)
+                    }
                     // `reduce(init, f)`：`f(累积, 元素)`（ADR-086）
                     "reduce" => (2, 2),
                     "insert" => (2, 2),
                     _ => {
                         self.owner.error(
                             format!(
-                                "array has no method `{name}` (available: len / push / pop / contains / insert / remove / map / filter / flat_map / reduce / sort / sort_by)"
+                                "array has no method `{name}` (available: len / push / pop / contains / insert / remove / map / filter / for_each / flat_map / reduce / sort / sort_by)"
                             ),
                             recv.span,
                         );
@@ -2992,7 +2994,7 @@ impl FnScope<'_, '_> {
                 let fpos = if name == "reduce" { 1 } else { 0 };
                 if matches!(
                     name,
-                    "map" | "filter" | "flat_map" | "sort" | "sort_by" | "reduce"
+                    "map" | "filter" | "flat_map" | "for_each" | "sort" | "sort_by" | "reduce"
                 ) && let Some(g) = got.get(fpos)
                     && !matches!(g.ty, Ty::Func(_))
                     && !g.ty.is_dynamic()
@@ -3013,6 +3015,8 @@ impl FnScope<'_, '_> {
                 match name {
                     "len" => TyRef::new(Ty::Int),
                     "push" | "insert" => TyRef::new(Ty::None),
+                    // `for_each(f)` 只要副作用，和 `push` 同一个约定（返回空）。
+                    "for_each" => TyRef::new(Ty::None),
                     "contains" => TyRef::new(Ty::Bool),
                     // `pop` 空数组给 `None`，`remove` 越界是运行期错误
                     "pop" => elem_ref(&elem),

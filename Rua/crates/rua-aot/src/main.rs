@@ -155,7 +155,7 @@ fn stats(args: &[String]) -> ExitCode {
             println!(
                 "  skipped {:<28} {}",
                 f.name,
-                rua_aot::why_not(&unit, idx)
+                rua_aot::why_not_detailed(&unit, idx)
             );
         }
         // `RUA_AOT_META=1`：把类型旁表打出来 —— 静态 tier 的一切优化都要先问

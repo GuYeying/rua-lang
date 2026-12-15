@@ -356,3 +356,27 @@ fn arithmetic_body_falls_back_but_stays_correct() {
     assert_eq!(out, "107");
     assert_eq!(fused, 0, "带算术的闭包不融合");
 }
+
+// ---------------------------------------------------------------- for_each
+
+/// `for_each` 只要副作用：融合路径照走，结果整批丢掉。
+#[test]
+fn for_each_fuses_and_drops_the_result() {
+    let (_, fused, shared) = run(&script(
+        "    hs.for_each(|h: Counter| -> int { h.add(1) });\n    0",
+    ));
+    // 100 个元素各 +1，宿主对象从 0 变成 100。
+    assert_eq!(shared.borrow().n, 100, "副作用必须逐个落到宿主对象上");
+    assert!(fused > 0, "`for_each` + 纯方法调用应当融合，fused_runs = {fused}");
+}
+
+/// `for_each` 的回退路径同样要跑满每个元素（不能因为"没有结果"就跳过）。
+#[test]
+fn for_each_falls_back_but_still_runs_every_element() {
+    let (_, fused, shared) = run(&script(
+        "    hs.for_each(|h: Counter| -> int { h.add(1 + 0) });\n    0",
+    ));
+    assert_eq!(shared.borrow().n, 100, "回退路径也必须逐个执行");
+    assert_eq!(fused, 0, "带算术的闭包不融合");
+}
+

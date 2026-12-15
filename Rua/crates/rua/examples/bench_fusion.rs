@@ -176,8 +176,43 @@ fn main() -> int {
     hs.len()
 }
 "#,
+        // 字段读：`p.hp` 是一步字段读，整批只解析一次字段下标；`p.hp + 0` 回退。
+        // 外加一条 `filter`（`p.alive`）—— 它和 `map` 共用同一个批量内核。
+        "field" => r#"
+struct P { hp: int, mp: int, alive: bool }
+
+fn main() -> int {
+    let REP = 10;
+    let ps: array<P> = [];
+    let j = 0;
+    while j < 200000 {
+        ps.push(P { hp: j, mp: 0, alive: true });
+        j = j + 1;
+    }
+
+    ps.map(|p: P| -> int { p.hp });
+    ps.map(|p: P| -> int { p.hp + 0 });
+    ps.filter(|p: P| -> bool { p.alive });
+
+    let t = now_us();
+    let r = 0;
+    while r < REP { ps.map(|p: P| -> int { p.hp }); r = r + 1; }
+    print((now_us() - t) / REP);
+
+    let t = now_us();
+    let r = 0;
+    while r < REP { ps.map(|p: P| -> int { p.hp + 0 }); r = r + 1; }
+    print((now_us() - t) / REP);
+
+    let t = now_us();
+    let r = 0;
+    while r < REP { ps.filter(|p: P| -> bool { p.alive }); r = r + 1; }
+    print((now_us() - t) / REP);
+    ps.len()
+}
+"#,
         other => {
-            eprintln!("usage: bench_fusion [handle|string|int|capture] (got {other})");
+            eprintln!("usage: bench_fusion [handle|string|int|capture|field] (got {other})");
             return;
         }
     };
