@@ -25,11 +25,44 @@ pub struct ConstantPool {
     pub strings: Vec<Box<str>>,
     pub consts: Vec<Const>,
     index: HashMap<StrKey, u32>,
+    /// 常量去重索引。`Const` 里有 `f64`，派生不了 `Eq`/`Hash`，所以这张表
+    /// 用 `ConstKey`（`Float` 落成 `to_bits()`）。
+    ///
+    /// **只跟 `push` 走**：`push_raw` 的占位槽、`set` 回填的槽都不进这张表 ——
+    /// 否则多个 lambda 会挤到同一个哨兵槽里（见 `push_raw` 注释）。
+    const_index: HashMap<ConstKey, u32>,
 }
 
 #[derive(PartialEq, Eq, Hash)]
 enum StrKey {
     Text(String),
+}
+
+/// 可哈希的常量身份。`Float` 用 `to_bits()` 存：`0.0` 与 `-0.0` 不同，
+/// NaN 的不同位模式也不同 —— 与原来 `same_const` 的口径一致。
+#[derive(PartialEq, Eq, Hash)]
+enum ConstKey {
+    None,
+    Bool(bool),
+    Int(i64),
+    Float(u64),
+    Str(u32),
+    Func(u32),
+    Type(u32),
+}
+
+impl ConstKey {
+    fn from(c: &Const) -> Self {
+        match c {
+            Const::None => ConstKey::None,
+            Const::Bool(b) => ConstKey::Bool(*b),
+            Const::Int(i) => ConstKey::Int(*i),
+            Const::Float(f) => ConstKey::Float(f.to_bits()),
+            Const::Str(i) => ConstKey::Str(*i),
+            Const::Func(i) => ConstKey::Func(*i),
+            Const::Type(i) => ConstKey::Type(*i),
+        }
+    }
 }
 
 impl ConstantPool {
@@ -48,10 +81,16 @@ impl ConstantPool {
                 .entry(StrKey::Text(s.to_string()))
                 .or_insert(i as u32);
         }
+        let mut const_index = HashMap::with_capacity(consts.len());
+        for (i, c) in consts.iter().enumerate() {
+            // 重复的常量保留第一次出现的位置，与 `push` 的语义一致。
+            const_index.entry(ConstKey::from(c)).or_insert(i as u32);
+        }
         Self {
             strings,
             consts,
             index,
+            const_index,
         }
     }
 
@@ -70,13 +109,16 @@ impl ConstantPool {
         &self.strings[idx as usize]
     }
 
-    /// 常量去重并返回索引。
+    /// 常量去重并返回索引。查表是 O(1)；原来这里是 `consts.iter().position`
+    /// 线性扫，池子涨到几千个常量时每个新插入都全表扫一遍（编译期 O(n²)）。
     pub fn push(&mut self, c: Const) -> u32 {
-        if let Some(pos) = self.consts.iter().position(|x| same_const(x, &c)) {
-            return pos as u32;
+        let key = ConstKey::from(&c);
+        if let Some(&pos) = self.const_index.get(&key) {
+            return pos;
         }
         let pos = self.consts.len() as u32;
         self.consts.push(c);
+        self.const_index.insert(key, pos);
         pos
     }
 
@@ -93,15 +135,14 @@ impl ConstantPool {
     }
 
     /// 回填：把占位常量换成真实值（lambda 的函数下标要等函数表排定才知道）。
+    ///
+    /// 索引跟着换：旧键移除，新键登记，回填之后这个槽仍参与后续去重 ——
+    /// 与原来线性扫描整表的行为一致。
     pub fn set(&mut self, idx: u32, c: Const) {
+        let old = &self.consts[idx as usize];
+        self.const_index.remove(&ConstKey::from(old));
         self.consts[idx as usize] = c;
-    }
-}
-
-fn same_const(a: &Const, b: &Const) -> bool {
-    match (a, b) {
-        (Const::Float(x), Const::Float(y)) => x.to_bits() == y.to_bits(),
-        _ => a == b,
+        self.const_index.insert(ConstKey::from(&c), idx as u32);
     }
 }
 
@@ -131,5 +172,33 @@ mod tests {
     fn ints_are_deduped() {
         let mut p = ConstantPool::new();
         assert_eq!(p.push(Const::Int(7)), p.push(Const::Int(7)));
+    }
+
+    #[test]
+    fn placeholder_backfill_still_dedupes() {
+        // `Func(u32::MAX)` 由 `push_raw` 占位，`set` 回填成真实下标；
+        // 回填后再推同一个函数下标，应当命中回填槽。
+        let mut p = ConstantPool::new();
+        let slot = p.push_raw(Const::Func(u32::MAX));
+        p.set(slot, Const::Func(42));
+        assert_eq!(p.push(Const::Func(42)), slot);
+    }
+
+    #[test]
+    fn raw_slots_are_not_deduped() {
+        // 哨兵必须各自占槽：走去重会把多个 lambda 挤到同一个槽里。
+        let mut p = ConstantPool::new();
+        let a = p.push_raw(Const::Func(u32::MAX));
+        let b = p.push_raw(Const::Func(u32::MAX));
+        assert_ne!(a, b);
+    }
+
+    #[test]
+    fn many_constants_are_deduped_by_index() {
+        let mut p = ConstantPool::new();
+        for i in 0..1000 {
+            p.push(Const::Int(i % 50));
+        }
+        assert_eq!(p.consts.len(), 50);
     }
 }

@@ -44,11 +44,13 @@ use rua_syntax::lexer::Lit;
 /// 为什么不把模块与函数编码进指令：调用点是热路径，一次查表就够，且这样
 /// `Unit` 仍然是扁平函数数组，VM 不需要认识模块。
 pub struct FnIndex {
-    visible: HashMap<String, usize>,
-    by_module: HashMap<(String, String), usize>,
+    visible: Arc<HashMap<String, usize>>,
+    /// 全程序函数表。`Arc` 共享：每个 job 只克隆引用计数，不复制整张表 ——
+    /// 原来这里是 `by_module.clone()`，N 个 job 各复制 N 条，编译期 O(N²)。
+    by_module: Arc<HashMap<(String, String), usize>>,
     /// 本模块的 `类型::方法 → 下标`。让 `Player::take(p, 30)` 这种写法可用 ——
     /// 方法就是普通函数，只是第一个参数恰好是接收者。
-    methods: HashMap<String, usize>,
+    methods: Arc<HashMap<String, usize>>,
     /// `use` 绑定的模块别名 → 逻辑名（`math` → `std.math`）。
     ///
     /// `by_module` 的键是**逻辑名**（`std.math`），而源码里写的是 `use std::math;`
@@ -69,9 +71,9 @@ impl FnIndex {
             visible.insert(name, i);
         }
         Self {
-            visible,
-            by_module: HashMap::new(),
-            methods: HashMap::new(),
+            visible: Arc::new(visible),
+            by_module: Arc::new(HashMap::new()),
+            methods: Arc::new(HashMap::new()),
             aliases: HashMap::new(),
             module: String::new(),
         }
@@ -94,7 +96,7 @@ impl FnIndex {
             // `mod a { fn f() {} }` 展平后注册成 `a::f`，mod 内裸调 `f()` 走这条：
             // 按末段唯一匹配。两个候选 = 歧义，返回 None 让调用方报错（该写全限定）。
             let mut hit: Option<usize> = None;
-            for (k, &v) in &self.visible {
+            for (k, &v) in self.visible.iter() {
                 if k.rsplit("::").next() != Some(name) {
                     continue;
                 }
@@ -180,7 +182,7 @@ pub fn compile_program_with(
     let mut index = index;
     for (i, (name, _, _)) in decls.iter().enumerate() {
         if name.contains("::") {
-            index.methods.insert(name.clone(), i);
+            Arc::make_mut(&mut index.methods).insert(name.clone(), i);
         }
     }
 
@@ -715,10 +717,34 @@ pub fn compile_graph_with_externals(
         }
     }
 
-    let mut by_module: HashMap<(String, String), usize> = HashMap::new();
+    let mut by_module_map: HashMap<(String, String), usize> = HashMap::new();
     for (idx, job) in jobs.iter().enumerate() {
-        by_module.insert((job.module.logical.clone(), job.local.clone()), idx);
+        by_module_map.insert((job.module.logical.clone(), job.local.clone()), idx);
     }
+    // Arc 共享给每个 job 的 FnIndex：只增计数，不复制表。
+    let by_module = Arc::new(by_module_map);
+    // 按模块分组：原来在每个 job 的编译循环里全表扫 `by_module` 取本模块条目，
+    // N 个 job × N 条 = O(N²)。这里分组一次，循环内按模块名直取。
+    // 表本身用 `Arc` 共享：多数 job 不往可见集里插外部名，直接读基底即可；
+    // 只有祖先链 / import 引入名字时才 `make_mut` 写时复制。
+    let mut local_map: HashMap<String, HashMap<String, usize>> = HashMap::new();
+    let mut methods_map: HashMap<String, HashMap<String, usize>> = HashMap::new();
+    for (idx, job) in jobs.iter().enumerate() {
+        local_map
+            .entry(job.module.logical.clone())
+            .or_default()
+            .insert(job.local.clone(), idx);
+        if job.local.contains("::") {
+            methods_map
+                .entry(job.module.logical.clone())
+                .or_default()
+                .insert(job.local.clone(), idx);
+        }
+    }
+    let local_by_module: HashMap<String, Arc<HashMap<String, usize>>> =
+        local_map.into_iter().map(|(k, v)| (k, Arc::new(v))).collect();
+    let methods_by_module: HashMap<String, Arc<HashMap<String, usize>>> =
+        methods_map.into_iter().map(|(k, v)| (k, Arc::new(v))).collect();
 
     // 2. 类型描述表：方法表要函数下标，所以必须排在函数表之后
     let mods: Vec<(&str, &rua_analysis::Symbols)> = graph
@@ -750,12 +776,10 @@ pub fn compile_graph_with_externals(
     // 匿名函数要排在所有具名函数之后（函数下标即数组下标），所以先攒着
     let mut lambda_buffer: Vec<Function> = Vec::new();
     for job in &jobs {
-        let mut visible: HashMap<String, usize> = HashMap::new();
-        for (name, _) in &job.module.symbols.functions {
-            if let Some(&idx) = by_module.get(&(job.module.logical.clone(), name.clone())) {
-                visible.insert(name.clone(), idx);
-            }
-        }
+        let mut visible: Arc<HashMap<String, usize>> = local_by_module
+            .get(&job.module.logical)
+            .cloned()
+            .unwrap_or_default();
         // 祖先链：子模块裸名就能调父模块（及祖先）的函数，私有也算 ——
         // "无 `pub` = 当前模块 + 后代可见"（ADR-078）。本模块自己的名字优先。
         let mut up = job.module.parent;
@@ -763,7 +787,7 @@ pub fn compile_graph_with_externals(
             let ancestor = &graph.modules[pi];
             for name in ancestor.symbols.functions.keys() {
                 if let Some(&idx) = by_module.get(&(ancestor.logical.clone(), name.clone())) {
-                    visible.entry(name.clone()).or_insert(idx);
+                    Arc::make_mut(&mut visible).entry(name.clone()).or_insert(idx);
                 }
             }
             up = ancestor.parent;
@@ -778,9 +802,9 @@ pub fn compile_graph_with_externals(
                 if let Some(&idx) = by_module.get(&(from.clone(), orig.clone())) {
                     if imp.glob {
                         // `use super::*;` 只填空：本模块自己的名字与祖先链优先
-                        visible.entry(local.clone()).or_insert(idx);
+                        Arc::make_mut(&mut visible).entry(local.clone()).or_insert(idx);
                     } else {
-                        visible.insert(local.clone(), idx);
+                        Arc::make_mut(&mut visible).insert(local.clone(), idx);
                     }
                 }
             }
@@ -803,18 +827,14 @@ pub fn compile_graph_with_externals(
             }
         }
 
-        let mut methods: HashMap<String, usize> = HashMap::new();
-        for ((from, local), &idx) in &by_module {
-            if from == &job.module.logical {
-                if local.contains("::") {
-                    methods.insert(local.clone(), idx);
-                }
-            }
-        }
+        let methods: Arc<HashMap<String, usize>> = methods_by_module
+            .get(&job.module.logical)
+            .cloned()
+            .unwrap_or_default();
 
         let index = FnIndex {
             visible,
-            by_module: by_module.clone(),
+            by_module: Arc::clone(&by_module),
             methods,
             aliases,
             module: job.module.logical.clone(),
@@ -3202,7 +3222,7 @@ impl<'a> FnCompiler<'a> {
         let short = n.rsplit("::").next().unwrap_or(n.as_str());
         let mut exact: Option<usize> = None;
         let mut loose: Option<(&str, usize)> = None;
-        for ((from, local), &idx) in &self.index.by_module {
+        for ((from, local), &idx) in self.index.by_module.iter() {
             let Some((target, mname)) = local.rsplit_once("::") else {
                 continue;
             };
