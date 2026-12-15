@@ -261,8 +261,73 @@ fn main() -> int {
     xs.len()
 }
 "#,
+        // 内建方法分派本身值多少：同一形状的循环，一次只有算术、一次多一次 `xs.len()`。
+        // 两个数之差就是"查方法 + 调用"那一层的成本（不含循环本身）。
+        "dispatch" => r#"
+fn main() -> int {
+    let REP = 10;
+    let xs: array<int> = [1, 2, 3];
+    let d: dict<int, int> = #{1: 2};
+
+    let t = now_us();
+    let r = 0;
+    let sink = 0;
+    while r < REP {
+        let i = 0;
+        let acc = 0;
+        while i < 200000 { acc = acc + 1; i = i + 1; }
+        sink = sink + acc;
+        r = r + 1;
+    }
+    print((now_us() - t) / REP);
+
+    let t = now_us();
+    let r = 0;
+    while r < REP {
+        let i = 0;
+        let acc = 0;
+        while i < 200000 { acc = acc + xs.len(); i = i + 1; }
+        sink = sink + acc;
+        r = r + 1;
+    }
+    print((now_us() - t) / REP);
+
+    let t = now_us();
+    let r = 0;
+    while r < REP {
+        let i = 0;
+        let acc = 0;
+        while i < 200000 { acc = acc + d.len(); i = i + 1; }
+        sink = sink + acc;
+        r = r + 1;
+    }
+    print((now_us() - t) / REP);
+    sink
+}
+"#,
+        // 宿主函数调用本身：`now_us()` 是宿主注册的，一进一出就是一次 `call_host`。
+        // 这一条不涉及融合，量的是"脚本调宿主"的固定开销（参数 Vec、按名字查表）。
+        "hostcall" => r#"
+fn main() -> int {
+    let REP = 10;
+    let d = now_us();
+    let d = 0;
+
+    let t = now_us();
+    let r = 0;
+    while r < REP {
+        let i = 0;
+        let acc = 0;
+        while i < 200000 { acc = acc + now_us(); i = i + 1; }
+        d = d + acc;
+        r = r + 1;
+    }
+    print((now_us() - t) / REP);
+    d
+}
+"#,
         other => {
-            eprintln!("usage: bench_fusion [handle|string|int|capture|field|sortby|reduce] (got {other})");
+            eprintln!("usage: bench_fusion [handle|string|int|capture|field|sortby|reduce|dispatch|hostcall] (got {other})");
             return;
         }
     };

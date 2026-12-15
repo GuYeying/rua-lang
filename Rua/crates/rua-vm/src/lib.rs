@@ -1741,12 +1741,16 @@ impl Vm {
     ///
     /// `ups` 是闭包的捕获环境（ADR-082）：铺在被调帧参数之后的槽里。直接传
     /// 函数下标的地方（`fmt`、内建方法回调）一律给空切片。
+    ///
+    /// `args` 是**切片**而不是 `Vec`：内建方法（`map` / `filter` / `reduce` …）
+    /// 每元素调一次这个入口，`vec![it]` 就是每元素一次堆分配 —— 一批 20 万元素
+    /// 就是 20 万次。切片让调用方在自己栈上摆参数，一次分配没有。
     fn run_nested(
         &mut self,
         unit: &Unit,
         func: usize,
         ups: &[Value],
-        args: Vec<Value>,
+        args: &[Value],
     ) -> Result<Value, RuaError> {
         let Some(entry) = unit.functions.get(func) else {
             return Err(RuaError::new(
@@ -1774,8 +1778,8 @@ impl Vm {
         for slot in base..(base + entry.frame_slots as usize) {
             self.stack[slot] = Value::None;
         }
-        for (i, v) in args.into_iter().enumerate() {
-            self.stack[base + i] = v;
+        for (i, v) in args.iter().enumerate() {
+            self.stack[base + i] = v.clone();
         }
         // 捕获环境紧跟在参数后面，和 `op_call_dyn` 的铺法完全一致 ——
         // 两处对不上就是"闭包在 `map` 里能跑、在自己调的时候读错格"。
@@ -1825,7 +1829,7 @@ impl Vm {
         func: usize,
         args: Vec<Value>,
     ) -> Result<Value, RuaError> {
-        self.run_nested(unit, func, &[], args)
+        self.run_nested(unit, func, &[], &args)
     }
 
     /// 值的对象描述符；不是对象给 `None`。绑定宏按它查方法表
@@ -2094,7 +2098,7 @@ impl Vm {
                 match idx {
                     Some(idx)
                         if let Ok(Value::Str(s)) =
-                            self.run_nested(unit, idx, &[], vec![v.clone()]) =>
+                            self.run_nested(unit, idx, &[], std::slice::from_ref(v)) =>
                     {
                         match self.strings.get(s) {
                             Some(text) => text.to_string(),
@@ -4182,7 +4186,7 @@ impl Vm {
 
         let mut out: Vec<Value> = Vec::with_capacity(items.len());
         for it in items {
-            let got = self.run_nested(unit, idx, &ups, vec![it.clone()])?;
+            let got = self.run_nested(unit, idx, &ups, std::slice::from_ref(&it))?;
             match who {
                 "filter" => match got {
                     Value::Bool(true) => out.push(it),
@@ -4236,7 +4240,7 @@ impl Vm {
             None => {
                 let mut vals = Vec::with_capacity(items.len());
                 for it in items {
-                    vals.push(self.run_nested(unit, idx, &ups, vec![it])?);
+                    vals.push(self.run_nested(unit, idx, &ups, std::slice::from_ref(&it))?);
                 }
                 vals
             }
@@ -4339,7 +4343,7 @@ impl Vm {
             }
             None => {
                 for it in items {
-                    let kv = self.run_nested(unit, idx, &ups, vec![it.clone()])?;
+                    let kv = self.run_nested(unit, idx, &ups, std::slice::from_ref(&it))?;
                     let k = self.sort_key(&kv, f, ip, "the key function of `array.sort_by(key)`")?;
                     keyed.push((k, it));
                 }
@@ -4541,7 +4545,7 @@ impl Vm {
                     return Ok(total);
                 }
                 for it in items {
-                    acc = self.run_nested(unit, idx, &ups, vec![acc, it])?;
+                    acc = self.run_nested(unit, idx, &ups, &[acc, it])?;
                 }
                 Ok(acc)
             }
@@ -4680,7 +4684,7 @@ impl Vm {
         f: &Function,
         ip: usize,
     ) -> Result<i64, RuaError> {
-        let got = self.run_nested(unit, idx, ups, vec![a.clone(), b.clone()])?;
+        let got = self.run_nested(unit, idx, ups, &[a.clone(), b.clone()])?;
         match got {
             Value::Int(i) => Ok(i.signum()),
             other => Err(self.err(
@@ -5853,3 +5857,4 @@ enum SortKey {
     F(f64),
     S(String),
 }
+
