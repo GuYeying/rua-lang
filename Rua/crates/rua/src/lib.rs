@@ -30,6 +30,11 @@ pub use rua_vm::{HostFn, JobState, Vm};
 pub use rua_macros::{func, handle, impls, interface, module, ty};
 /// 脚本对象 → Rust trait 的桥。
 pub use rua_vm::bridge;
+/// 闭包体融合：判定单源（ADR-088）。
+///
+/// 暴露出来是为了让 `rua disasm` 之类的工具**用同一份判定**去报告"融了没有"，
+/// 而不是在别处再写一遍白名单。判定逻辑只在 `rua-vm/src/fuse.rs` 里有一份。
+pub use rua_vm::fuse;
 
 mod std_lib;
 pub use std_lib::StdLoader;

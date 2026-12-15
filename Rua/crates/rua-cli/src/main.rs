@@ -665,8 +665,33 @@ fn disasm(args: &[String]) -> ExitCode {
     let Some(unit) = build(&inv) else {
         return ExitCode::FAILURE;
     };
+    // 融合报告（ADR-088）。**判据来自 `rua::fuse`**，和 VM 里跑的是同一份代码；
+    // 这里只负责把结论印出来，不重新判断一遍。
+    //
+    // 只对闭包（`__lambda_N`）报：别的函数不会作为 `map` 的闭包被融合，
+    // 给每个函数都打一行会把反汇编淹掉。
+    let (mut fused, mut skipped) = (0usize, 0usize);
     for f in &unit.functions {
         print!("{}", rua::disasm::disassemble(f));
+        if !f.name.contains("__lambda_") {
+            continue;
+        }
+        let note = match rua::fuse::analyze(f) {
+            Ok(plan) => {
+                fused += 1;
+                // "形状命中"不是"一定会融"：实参那批元素还得都是**同一种**句柄。
+                // 这里只说形状 —— 静态层没有元素的运行期类型，说满了就是撒谎。
+                format!("可融合 {} （元素为同一种句柄时才走批量）", plan.describe(&unit))
+            }
+            Err(why) => {
+                skipped += 1;
+                format!("不融合：{why}")
+            }
+        };
+        println!("; {}: {note}", f.name);
+    }
+    if fused + skipped > 0 {
+        println!("; ---- 闭包融合：{fused} 个形状命中，{skipped} 个回退（逐元素调用）");
     }
     ExitCode::SUCCESS
 }

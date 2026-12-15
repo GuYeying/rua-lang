@@ -20,6 +20,7 @@ mod coroutine;
 mod handle;
 mod wire;
 pub mod bridge;
+pub mod fuse;
 /// 线程池任务完成后往这里投递结果的那条道（ADR-067 C 阶段的地基）。
 ///
 /// `(handle, 结果)`：`GcRef` 可以直接跨线程传（就是个 `u64` 下标），
@@ -360,6 +361,20 @@ pub struct Vm {
     /// 所以"先查没有、后来挂上"的情况不会卡住。
     method_cache: HashMap<(usize, usize), Option<(usize, HostFn)>>,
 
+    /// 闭包体融合计划的缓存（ADR-088），键是函数下标。
+    ///
+    /// 判定是纯函数（`fuse::analyze`），但每个 `map` / `for_each` 都判一次太浪费，
+    /// 所以在这里缓存一份。`Option` 是**双向缓存**："判出来不可融合"也要记住，
+    /// 否则回退的闭包每帧都要重新判一遍。
+    ///
+    /// 不放进 `Unit`：那是可序列化的编译产物，加字段就要动 `.ruab` 镜像格式；
+    /// 而融合计划完全能从字节码重新推出来，放进镜像只是把可重算的东西固化。
+    fuse_cache: HashMap<usize, Option<fuse::Fused>>,
+
+    /// 融合快路径被走过的次数。给测试和宿主诊断用：**"融了没有"必须可观测**，
+    /// 否则 `map` 变慢时没人分得清是判不出来还是判出来了没生效。
+    pub fused_runs: usize,
+
     /// baseline JIT 的状态（ADR-046）。None = 关着（默认）、或者这台机器
     /// 起不来 ISA —— 两种情况对上层都是"没有 JIT"，不用区分。
     #[cfg(feature = "jit")]
@@ -425,6 +440,8 @@ impl Vm {
             hosts: HashMap::new(),
             type_methods: HashMap::new(),
             method_cache: HashMap::new(),
+            fuse_cache: HashMap::new(),
+            fused_runs: 0,
             #[cfg(feature = "jit-hooks")]
             profiles: Vec::new(),
             #[cfg(feature = "jit-hooks")]
@@ -3675,6 +3692,40 @@ impl Vm {
         ip: usize,
     ) -> Result<Value, RuaError> {
         let base = frame_base + a + 1;
+        let (_, func) = self.resolve_builtin_method(ty, name, argc, unit, f, ip)?;
+        // 参数一般 0–2 个，为这点东西每次分配一个 `Vec` 不值。
+        // 6 个以内走栈上数组，超了才回落到堆。
+        let n = argc + 1;
+        if n <= 6 {
+            let mut buf: [Value; 6] = std::array::from_fn(|_| Value::None);
+            buf[0] = self.stack[base].clone();
+            for i in 0..argc {
+                buf[i + 1] = self.stack[base + 1 + i].clone();
+            }
+            func(self, &buf[..n])
+        } else {
+            let mut args: Vec<Value> = Vec::with_capacity(n);
+            args.push(self.stack[base].clone());
+            for i in 0..argc {
+                args.push(self.stack[base + 1 + i].clone());
+            }
+            func(self, &args)
+        }
+    }
+
+    /// 查一个内建类型方法并校验参数个数。**错误语义只有这一份**：逐元素路径
+    /// 与融合批量路径都调它，所以"没有这个方法"/"参数个数不对"报的字一样。
+    ///
+    /// 融合路径要在循环外解析一次，靠的就是把它单独拿出来。
+    fn resolve_builtin_method(
+        &mut self,
+        ty: &'static str,
+        name: SymbolId,
+        argc: usize,
+        unit: &Unit,
+        f: &Function,
+        ip: usize,
+    ) -> Result<(usize, HostFn), RuaError> {
         let who = unit.symbol(name);
         let Some((want, func)) = self.method_entry(ty, who) else {
             // 只说"这个类型没有这个方法"。以前这里还挂一句"宿主没挂这个实现，
@@ -3696,24 +3747,7 @@ impl Vm {
                 format!("`{ty}.{who}` takes {want} argument(s), got {argc}"),
             ));
         }
-        // 参数一般 0–2 个，为这点东西每次分配一个 `Vec` 不值。
-        // 6 个以内走栈上数组，超了才回落到堆。
-        let n = argc + 1;
-        if n <= 6 {
-            let mut buf: [Value; 6] = std::array::from_fn(|_| Value::None);
-            buf[0] = self.stack[base].clone();
-            for i in 0..argc {
-                buf[i + 1] = self.stack[base + 1 + i].clone();
-            }
-            func(self, &buf[..n])
-        } else {
-            let mut args: Vec<Value> = Vec::with_capacity(n);
-            args.push(self.stack[base].clone());
-            for i in 0..argc {
-                args.push(self.stack[base + 1 + i].clone());
-            }
-            func(self, &args)
-        }
+        Ok((want, func))
     }
 
     /// 数组方法。`base` 是接收者所在的槽（`a+1`），参数从 `base+1` 起。
@@ -3723,6 +3757,119 @@ impl Vm {
     /// 的一部分，和 `print` 同级。
     #[allow(clippy::too_many_arguments)]
     /// `array.map_filter` —— 见 `array_method` 的分派表。
+    // ------------------------------------------------------------ 闭包体融合
+    //
+    // 见 `fuse.rs` 与 ADR-088。这里只放"怎么执行计划"，判定与报告在 `fuse` 里 ——
+    // 判定只有一个来源，`rua disasm` 和 VM 看到的是同一个结论。
+
+    /// 取（并缓存）某个函数的融合计划。`None` = 不可融合，调用方走原路径。
+    fn fused_plan(&mut self, unit: &Unit, idx: usize) -> Option<fuse::Fused> {
+        if let Some(hit) = self.fuse_cache.get(&idx) {
+            return hit.clone();
+        }
+        let plan = unit
+            .functions
+            .get(idx)
+            .and_then(|f| fuse::analyze(f).ok());
+        self.fuse_cache.insert(idx, plan.clone());
+        plan
+    }
+
+    /// 这份计划能不能用在**这批元素**上：全部是句柄、`host_slots` 找得到、
+    /// 且**同一个类型**。
+    ///
+    /// 同一类型是硬条件，不是优化：方法解析要在循环外做一次，只有类型一致才成立。
+    /// 混批（`Counter` 和 `Bullet` 在一个数组里）整体回退 —— 也不做"前半段融合、
+    /// 后半段解释"，那种"融了哪几条"没法推理。
+    fn fused_applicable(&self, items: &[Value]) -> Option<&'static str> {
+        let mut ty: Option<&'static str> = None;
+        for it in items {
+            let Value::Host(r) = it else { return None };
+            let name = self.host_slots.get(*r)?.name;
+            match ty {
+                None => ty = Some(name),
+                Some(t) if std::ptr::eq(t, name) => {}
+                Some(_) => return None,
+            }
+        }
+        ty
+    }
+
+    /// 批量内核：按计划把每个元素过一遍，返回每个元素的结果。
+    ///
+    /// 和 `array_map_filter` 的区别只有两点：**不开帧、不进解释器**，
+    /// 以及方法解析从"每元素一次"提到"每批一次"。方法查找、参数个数校验、
+    /// 错误位置全部走 `resolve_method`，所以报错内容和逐元素路径逐字相同。
+    fn run_fused(
+        &mut self,
+        unit: &Unit,
+        plan: &fuse::Fused,
+        ty: &'static str,
+        func: &Function,
+        items: &[Value],
+    ) -> Result<Vec<Value>, RuaError> {
+        // 常量实参整批转一次，之后每元素只是拷贝（`Value` 16 字节，不分配）。
+        let mut argv: Vec<Vec<Value>> = Vec::with_capacity(plan.calls.len());
+        for c in &plan.calls {
+            let mut row = Vec::with_capacity(c.arg_consts.len());
+            for &ci in &c.arg_consts {
+                match self.const_value(func, ci) {
+                    Ok(v) => row.push(v),
+                    Err(e) => return Err(e),
+                }
+            }
+            argv.push(row);
+        }
+
+        // 方法目标整批解析一次。`ip` 用**第一条调用**的位置：整批只可能因为
+        // 闭包体本身写错而失败，那第一处就是最该指的地方。
+        let first_ip = plan.calls.first().map(|c| c.ip as usize).unwrap_or(0);
+        let mut targets: Vec<HostFn> = Vec::with_capacity(plan.calls.len());
+        for (i, c) in plan.calls.iter().enumerate() {
+            let (_, hf) =
+                self.resolve_builtin_method(ty, SymbolId(c.sym), argv[i].len(), unit, func, first_ip)?;
+            targets.push(hf);
+        }
+        let max_args = argv.iter().map(|r| r.len()).max().unwrap_or(0);
+
+        self.fused_runs += 1;
+
+        let mut out = Vec::with_capacity(items.len());
+        let mut failure: Option<RuaError> = None;
+        // 接收者与实参放在**栈外的本地缓冲**里，不碰 `self.stack` —— 后者要
+        // `ensure` 扩容、还要按帧基址算偏移，批量路径不需要这些。
+        let mut buf: [Value; 6] = std::array::from_fn(|_| Value::None);
+        debug_assert!(max_args + 1 <= 6, "fusion plan with more than 5 args");
+        for it in items {
+            let mut val = Value::None;
+            for (i, hf) in targets.iter().enumerate() {
+                buf[0] = it.clone();
+                for (k, a) in argv[i].iter().enumerate() {
+                    buf[k + 1] = a.clone();
+                }
+                match hf(self, &buf[..argv[i].len() + 1]) {
+                    Ok(v) => {
+                        if plan.result == Some(i) {
+                            val = v;
+                        }
+                    }
+                    Err(e) => {
+                        failure = Some(e);
+                        break;
+                    }
+                }
+            }
+            if failure.is_some() {
+                break;
+            }
+            out.push(val);
+        }
+        match failure {
+            Some(e) => Err(e),
+            None => Ok(out),
+        }
+    }
+
     fn array_map_filter(&mut self, r: GcRef, base: usize, who: &str, unit: &Unit, f: &Function, ip: usize) -> Result<Value, RuaError> {
         let fv = self.stack[base + 1].clone();
         let Some((idx, ups)) = self.callable_of(&fv) else {
@@ -3739,6 +3886,19 @@ impl Vm {
         // 元素先整体拷出来：`run_nested` 要 `&mut self`，而 `arrays`
         // 的不可变借用不能跨过它。`Value` 是 16 字节标签，拷贝很便宜。
         let items: Vec<Value> = self.arrays.get(r).map(|v| v.to_vec()).unwrap_or_default();
+
+        // 融合快路径（ADR-088）：闭包体是"一串句柄方法调用"时整批交给 `run_fused`，
+        // 不开帧、不进解释器。判不出来 / 元素不是句柄 / 闭包要返回空 —— 一律回退。
+        if who == "map"
+            && let Some(plan) = self.fused_plan(unit, idx)
+            && plan.result.is_some()
+            && let Some(ty) = self.fused_applicable(&items)
+            && let Some(func) = unit.functions.get(idx).map(Arc::clone)
+        {
+            let out = self.run_fused(unit, &plan, ty, &func, &items)?;
+            return Ok(Value::Array(self.alloc_array(out)));
+        }
+
         let mut out: Vec<Value> = Vec::with_capacity(items.len());
         for it in items {
             let got = self.run_nested(unit, idx, &ups, vec![it.clone()])?;
