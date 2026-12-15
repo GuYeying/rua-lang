@@ -3367,6 +3367,12 @@ impl FnScope<'_, '_> {
             (ExprKind::Array(items), Ty::ArrayOf(t)) if items.is_empty() => {
                 TyRef::new(Ty::ArrayOf(t.clone()))
             }
+            // `let c: column<P> = []`：空列没有行，运行期推不出列的形状，
+            // 标注就是唯一的形状来源（ADR-090 §6）。这里只放行**空**字面量；
+            // 非空的 `[p1, p2]` 有真实类型 `array<P>`，翻列请显式 `.to_column()`。
+            (ExprKind::Array(items), Ty::ColumnOf(t)) if items.is_empty() => {
+                TyRef::new(Ty::ColumnOf(t.clone()))
+            }
             (ExprKind::Dict(pairs), Ty::DictOf(k, v)) if pairs.is_empty() => {
                 TyRef::new(Ty::DictOf(k.clone(), v.clone()))
             }

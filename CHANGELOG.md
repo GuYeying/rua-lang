@@ -115,6 +115,10 @@ let hps = c.map(|p: P| -> int { p.hp });
 实现上**编译器一条指令都没改**：`ArrayGet` / `ArraySet` / `ArrayLen` 本来就在 VM 里按值的
 种类分派，加一个 `Value::Column` 分支就够了，JIT / AOT 调的是同一个 `op_array_get`。
 
+**空列**：`let c: column<P> = [];`。空列没有行，形状取自标注而不是值 —— 编译期编成一条
+`NewColumn(desc)`，之后 `push` 照常按列组自己的类型校验。`[].to_column()` 仍然报错：
+"按现有行翻"和"按类型新建"是两件事。
+
 ### `string::count`：数出现次数，不分配
 
 `split("x").len()` 会为每一段造一个 `String` —— 18 MB / 30 万行的文本就是 30 万次

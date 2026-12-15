@@ -55,6 +55,7 @@ pub fn access(i: &Instr) -> (Vec<u16>, Vec<u16>) {
         | Op::LoadBool
         | Op::NewObject
         | Op::NewArray
+        | Op::NewColumn
         | Op::NewDict
         | Op::LoadModule
         | Op::LoadGlobal => (Vec::new(), vec![a]),

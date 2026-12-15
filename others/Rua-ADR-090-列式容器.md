@@ -59,8 +59,10 @@ let hp = c.map(|p: P| -> int { p.hp });   // 只读一整列，一个对象都�
    `Vm::columns`；GC 把每个格子当出边扫，回收规则与其它 arena 一致。
    代码集中在 `crates/rua-vm/src/column.rs`。
 2. **索引与 `len` 复用现有指令**：`ArrayGet` / `ArraySet` / `ArrayLen` 在 VM 里按
-   **值的种类**分派，加一个 `Value::Column` 分支即可。因此**编译器一条指令没改**，
-   JIT / AOT 也不用改 —— 它们调的是同一个 `op_array_get`（`jit::h_array_get`）。
+   **值的种类**分派，加一个 `Value::Column` 分支即可。JIT / AOT 也不用跟着改 ——
+   它们调的是同一个 `op_array_get`（`jit::h_array_get`）。
+3. **只有"建一个空列"是新指令**（`NewColumn = 0x7C`，见 §3.3）。除此之外编译器
+   没动过一条指令。
 3. **静态面**：`Ty::ColumnOf(Box<Ty>)`，`column<P>` 一个类型参数（裸 `column` 报错）。
    除了 `to_array()`，列的方法**直接复用 array 的检查规则**（`container_method`
    递归一次）—— 因为运行期就是先 `to_array()` 再走 `array_method`，静态面照抄
@@ -78,6 +80,34 @@ let hp = c.map(|p: P| -> int { p.hp });   // 只读一整列，一个对象都�
 "列"的定义前提是"每行有同一组列"。混类型的数组翻成列只有两种下场：悄悄丢字段，
 或者悄悄退化成数组。两个都不该默认发生，所以报错 —— 报错文案说清是哪一行、
 它是什么类型。
+
+### 3.3 空列：`let c: column<P> = []`
+
+逐帧往同一批列里灌数据（每帧 `push` 或写行）是列式的主要用法，所以"先备一个
+空列"必须能写。但空列里没有行，运行期**推不出**一行有几个字段、字段叫什么 ——
+形状只能来自**编译期的标注**。
+
+于是这条写成"空数组字面量 + `column<P>` 标注"，编译期把它编成一条
+`NewColumn(desc_idx)`：
+
+```rua
+let c: column<P> = [];     // NewColumn，形状 = P 的 descriptor
+c.push(P { hp: 7, mp: 1 }); // 之后照常，校验依据是列组自己的 desc
+```
+
+三个决定：
+
+- **不新造语法**。`[]` 已经是"元素类型留待上下文给定"的字面量（ADR-024 的补充
+  规则），空列只是把这条规则从 `array<int>` 扩到 `column<P>`。
+- **不复用 `NewArray` 加个标记位**。那会让一条指令的语义取决于 `aux` 是不是 0，
+  读反汇编的人要多想一步；新指令在 disasm 里就是 `NewColumn r0 desc#3`。
+- **非空字面量不自动翻**。`let c: column<P> = [p1, p2]` 报错（`array<P>` 给了
+  `column<P>`），因为那是"翻列"，得写 `[p1, p2].to_column()`。让同一个标注有时
+  翻、有时不翻，属于自找的第二套规则。
+
+新指令的整条链都要跟：`op.rs`（编号 + 助记符 + 反查）、`liveness`（只写 `a`）、
+`disasm`（打印 `desc#`）、`Vm::op_new_column`、JIT/AOT 的 `rua_h_new_column`。
+这是本 ADR 唯一新增的指令，代价就是这六处 —— 都有现成的 `NewObject` 可抄。
 
 ## 4. 影响（20 万元素，release，同进程，min-of-5）
 
@@ -114,6 +144,7 @@ let hp = c.map(|p: P| -> int { p.hp });   // 只读一整列，一个对象都�
 - **不相等的两种写法**：`c == c` 按引用比；`c.to_array() == c` 不是一件事，
   不给它们编"内容相同"的假相等。
 - **空数组翻不了列**：`[].to_column()` 没有行可以告诉它类型 —— 报错要求先有元素。
-  （`let c: column<P> = [].to_column()` 也报，因为运行期仍然看不出类型。）
+  空列要写成 **`let c: column<P> = [];`**：形状来自标注而不是值（§3.3）。
+  两者不是一回事，`to_column()` 是"按现有行翻"，标注空字面量是"按类型新建"。
 - **列的字段类型不做深验**：`c[i] = p` 只比行的类型，不比每个字段的静态类型 ——
   字段类型是 P 的一部分，行的类型对了字段就对了。

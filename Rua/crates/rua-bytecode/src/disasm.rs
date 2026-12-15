@@ -128,7 +128,7 @@ pub fn instr_text(ip: u32, i: &Instr) -> String {
             let _ = write!(s, "r{a}  r{b}  desc#{aux}+{c}");
         }
 
-        Op::NewObject => {
+        Op::NewObject | Op::NewColumn => {
             let _ = write!(s, "r{a}  desc#{aux}");
         }
         Op::NewArray | Op::NewDict => {

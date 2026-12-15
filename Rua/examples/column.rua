@@ -1,0 +1,52 @@
+// `column<P>`：同一批数据，按列存（ADR-090）。
+//
+// 和 `array<P>` 只差"怎么摆"，但成本差一个数量级：整批读一个字段时，
+// 列式顺着一条连续内存走（3.7 ns/元素），行式要按整个对象的字节数跳
+// （36.8 ns/元素）。代价是 `c[i]` 读出来是**拷贝** —— 列里没有"一行"这个实体。
+//
+// 选择规则：整批过一遍、只碰字段 → `column`；随机取一行、改一个字段 → `array`。
+struct Unit { hp: int, mp: int, alive: bool }
+
+fn sum(xs: array<int>) -> int {
+    let i = 0;
+    let total = 0;
+    while i < xs.len() {
+        total = total + xs[i];
+        i = i + 1;
+    }
+    total
+}
+
+fn main() {
+    // 空列：形状取自标注。`[]` 里没有行，运行期推不出有哪几列。
+    let c: column<Unit> = [];
+    c.push(Unit { hp: 30, mp: 5, alive: true });
+    c.push(Unit { hp: 10, mp: 2, alive: false });
+    c.push(Unit { hp: 20, mp: 3, alive: true });
+    print(c.len());                       // 3
+
+    // 读一行 = 按行拼一个新对象出来。改它不回写。
+    let u = c[0];
+    print(u.hp);                          // 30
+    u.hp = 99;                            // 只改了这份拷贝
+    print(c[0].hp);                       // 30 —— 列里那一行没动
+
+    // 要写就整行写回。
+    let fixed = c[0];
+    fixed.hp = 99;
+    c[0] = fixed;
+    print(c[0].hp);                       // 99
+
+    // 整批读一个字段：列式快路径，一个对象都不造。
+    let hps = c.map(|p: Unit| -> int { p.hp });
+    print(hps);                           // [99, 10, 20]
+    print(sum(hps));                      // 129
+
+    // 其余方法先 `to_array()` 再走原路，结果和行式数组逐位相同。
+    print(c.reduce(0, |a: int, p: Unit| -> int { a + p.hp }));  // 129
+
+    // 行式 ⇄ 列式互转。
+    let xs = c.to_array();
+    print(xs.len());                      // 3
+    print(xs[2].hp);                      // 20
+}

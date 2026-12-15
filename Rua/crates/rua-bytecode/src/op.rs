@@ -124,6 +124,12 @@ pub enum Op {
     ///
     /// 一条指令吃掉 `GetField + JumpIfNot + GetField`（ADR-007 §5）。
     TryPropagate = 0x7A,
+    /// `let c: column<P> = []`：按类型标注建一组**空**列（ADR-090 §6）。
+    ///
+    /// `a`=目标槽，`aux`=类型表下标。空数组翻不了列 —— 没有行能告诉它形状 ——
+    /// 所以这是唯一一条"运行期形状取自标注、而非取自值"的构造路径。少了它，
+    /// 想先备一个空列再逐帧 `push` 就写不出来。
+    NewColumn = 0x7C,
 
     // ── 0x80–0x8F 模块与全局 ──
     LoadModule = 0x80,
@@ -200,6 +206,7 @@ impl Op {
             Op::DictLen => "DictLen",
             Op::DictEntry => "DictEntry",
             Op::ConcatN => "ConcatN",
+            Op::NewColumn => "NewColumn",
             Op::TryPropagate => "TryPropagate",
             Op::LoadModule => "LoadModule",
             Op::LoadGlobal => "LoadGlobal",
@@ -305,6 +312,7 @@ pub fn from_u8(b: u8) -> Option<Op> {
         0x7B => Some(Op::DictEntry),
         0x79 => Some(Op::ConcatN),
         0x7A => Some(Op::TryPropagate),
+        0x7C => Some(Op::NewColumn),
         0x80 => Some(Op::LoadModule),
         0x81 => Some(Op::LoadGlobal),
         0x82 => Some(Op::StoreGlobal),
@@ -340,6 +348,6 @@ mod tests {
                 assert_eq!(op as u8, b as u8, "the number must round-trip");
             }
         }
-        assert_eq!(seen, 67, "update this count whenever the opcode set changes");
+        assert_eq!(seen, 68, "update this count whenever the opcode set changes");
     }
 }

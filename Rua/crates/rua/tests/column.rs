@@ -306,3 +306,118 @@ fn main() -> int {
         "该报未知方法：{ds:?}"
     );
 }
+
+// ---------------------------------------------------------------- 空列 (§6)
+
+/// 空列的形状只能来自标注：`[]` 里没有行，运行期推不出来。
+///
+/// 这是"逐帧往同一个列里灌数据"的起点 —— 没有它，`push` 之前必须先生造
+/// 一个元素、翻成列、再清空，纯属绕路。
+#[test]
+fn an_empty_column_is_built_from_its_annotation() {
+    let (out, _) = run(
+        r#"
+struct P { hp: int, mp: int }
+
+fn main() -> int {
+    let c: column<P> = [];
+    if c.len() != 0 { return -1; }
+    c.push(P { hp: 7, mp: 1 });
+    c.push(P { hp: 8, mp: 2 });
+    let last = c[1];
+    c.len() * 100 + last.hp * 10 + last.mp
+}
+"#,
+    );
+    assert_eq!(out, "282", "2 行 + 第二行 hp=8 mp=2");
+}
+
+/// 空列建成之后，类型校验照常 —— 依据是列组自己的 descriptor。
+#[test]
+fn an_empty_column_still_checks_the_row_type() {
+    let inner = MemoryLoader::new(vec![(
+        "main".to_string(),
+        r#"
+struct P { hp: int }
+struct Q { hp: int }
+
+fn main() -> int {
+    let c: column<P> = [];
+    c.push(Q { hp: 1 });
+    0
+}
+"#
+        .to_string(),
+    )]);
+    let loader = rua::StdLoader::new(Box::new(inner));
+    let mut ext = ExternalSymbols::default();
+    rua::std::declare(&mut ext);
+    let graph = rua::load_module_graph_with("main", &loader, &ext);
+    let mut cc = Compiler::new(Box::new(loader));
+    for h in rua::std::hosts() {
+        cc = cc.with_host(h.name, h.params.len());
+    }
+    let unit = cc
+        .compile_graph(&graph)
+        .unwrap_or_else(|e| panic!("编译失败：{}", e.message));
+    let mut vm = Vm::new();
+    rua::std::install(&mut vm);
+    vm.attach_unit(Arc::clone(&unit));
+    let err = vm
+        .call(&unit, "main::main")
+        .expect_err("空列也只能收自己的行类型");
+    assert!(
+        err.message.contains("not `Q`") || err.message.contains("this column holds"),
+        "报错要说清是哪一种类型对不上：{}",
+        err.message
+    );
+}
+
+/// 空列上 `map` 返回空数组：没有行，就没有可拷的列。
+#[test]
+fn mapping_an_empty_column_gives_an_empty_array() {
+    let (out, _) = run(
+        r#"
+struct P { hp: int }
+
+fn main() -> int {
+    let c: column<P> = [];
+    let xs = c.map(|p: P| -> int { p.hp });
+    xs.len()
+}
+"#,
+    );
+    assert_eq!(out, "0");
+}
+
+/// 列的形状是"一行有哪些字段"，`int` 没有字段可拆 —— 编译期就该拦。
+#[test]
+fn a_column_of_a_non_struct_is_rejected() {
+    let inner = MemoryLoader::new(vec![(
+        "main".to_string(),
+        r#"
+fn main() -> int {
+    let c: column<int> = [];
+    0
+}
+"#
+        .to_string(),
+    )]);
+    let loader = rua::StdLoader::new(Box::new(inner));
+    let mut ext = ExternalSymbols::default();
+    rua::std::declare(&mut ext);
+    let graph = rua::load_module_graph_with("main", &loader, &ext);
+    let mut cc = Compiler::new(Box::new(loader));
+    for h in rua::std::hosts() {
+        cc = cc.with_host(h.name, h.params.len());
+    }
+    let err = match cc.compile_graph(&graph) {
+        Ok(_) => panic!("`column<int>` 建不出列，编译该失败"),
+        Err(e) => e,
+    };
+    assert!(
+        err.message.contains("struct row type") || err.message.contains("columns to store"),
+        "报错要说清「列需要 struct」：{}",
+        err.message
+    );
+}

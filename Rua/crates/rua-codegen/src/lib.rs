@@ -100,6 +100,7 @@ pub const HELPERS: &[&str] = &[
     "rua_h_dict_set",
     "rua_h_dict_entry",
     "rua_h_new_object",
+    "rua_h_new_column",
     "rua_h_init_field",
     "rua_h_get_field",
     "rua_h_load_field",
@@ -185,6 +186,7 @@ pub fn supported(op: Op) -> bool {
             | Op::DictSet
             | Op::DictLen
             | Op::DictEntry
+            | Op::NewColumn
             | Op::ConcatN
             | Op::Panic
     )

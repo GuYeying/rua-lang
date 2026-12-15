@@ -798,6 +798,26 @@ extern "C" fn h_new_object(
     }
 }
 
+#[unsafe(export_name = "rua_h_new_column")]
+extern "C" fn h_new_column(
+    p: u64,
+    base: u64,
+    ip: u64,
+    func: u64,
+    a: u64,
+    _: u64,
+    _: u64,
+    aux: u64,
+) -> u64 {
+    let vm = unsafe { vm_of(p) };
+    let unit = unsafe { unit_of(vm) };
+    let f = &unit.functions[func as usize];
+    match vm.op_new_column(unit, (base + a) as usize, aux as u32, f, ip as usize) {
+        Ok(()) => OK,
+        Err(e) => thrown!(vm, e),
+    }
+}
+
 #[unsafe(export_name = "rua_h_init_field")]
 extern "C" fn h_init_field(
     p: u64,
@@ -1173,6 +1193,7 @@ const HELPERS: &[(&str, Helper)] = &[
     ("rua_h_dict_set", h_dict_set),
     ("rua_h_dict_entry", h_dict_entry),
     ("rua_h_new_object", h_new_object),
+    ("rua_h_new_column", h_new_column),
     ("rua_h_init_field", h_init_field),
     ("rua_h_get_field", h_get_field),
     ("rua_h_load_field", h_load_field),

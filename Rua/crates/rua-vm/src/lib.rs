@@ -2611,6 +2611,7 @@ impl Vm {
                 Op::DictEntry => self.op_dict_entry(r!(a), r!(b), r!(c), aux, &func, ip)?,
                 Op::ConcatN => self.op_concat_n(unit, r!(a), r!(b), c as usize),
                 Op::NewObject => self.op_new_object(unit, r!(a), aux, &func, ip)?,
+                Op::NewColumn => self.op_new_column(unit, r!(a), aux, &func, ip)?,
                 Op::InitField => self.op_init_field(unit, r!(a), r!(b), aux, &func, ip)?,
                 Op::GetFieldDyn => self.op_get_field(unit, r!(a), r!(b), aux, &func, ip)?,
                 Op::LoadField => {
@@ -5496,6 +5497,36 @@ impl Vm {
         };
         let r = self.alloc_object(obj);
         self.stack[a] = Value::Object(r);
+        Ok(())
+    }
+
+    /// `let c: column<P> = []`：按标注给定的 descriptor 建一组空列。
+    ///
+    /// 空列没有行，所以形状不可能从值里看出来 —— 这一条的形状来自编译期。
+    /// 之后 `push` 的类型校验照常：它的依据是列组自己的 `desc`，与这里无关。
+    fn op_new_column(
+        &mut self,
+        unit: &Unit,
+        a: usize,
+        type_idx: u32,
+        f: &Function,
+        ip: usize,
+    ) -> Result<(), RuaError> {
+        let Some(desc) = unit.type_at(type_idx) else {
+            return Err(self.err(
+                f,
+                ip,
+                ErrorKind::HostError,
+                "the type index is not in the type table (unit and bytecode disagree)",
+            ));
+        };
+        let cols = vec![Vec::new(); desc.fields.len()];
+        let col = column::Column {
+            desc,
+            name: unit.symbol(desc.name),
+            cols,
+        };
+        self.stack[a] = Value::Column(self.alloc_column(col));
         Ok(())
     }
 

@@ -940,6 +940,10 @@ pub fn emit<M: Module>(
                     let st = hcall!("rua_h_new_object", ip_after, a, 0, 0, aux);
                     check!(st, next);
                 }
+                Op::NewColumn => {
+                    let st = hcall!("rua_h_new_column", ip_after, a, 0, 0, aux);
+                    check!(st, next);
+                }
                 Op::InitField => {
                     let st = hcall!("rua_h_init_field", ip_after, a, bb, 0, aux);
                     check!(st, next);

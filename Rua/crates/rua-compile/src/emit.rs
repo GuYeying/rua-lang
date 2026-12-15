@@ -1930,6 +1930,23 @@ impl<'a> FnCompiler<'a> {
                     // 当成临时值一起回收掉
                     let slot = self.alloc()?;
                     let want = self.resolve_opt(&l.ty);
+                    // `let c: column<P> = []`：空列没有行，运行期定不出形状，
+                    // 形状只能由标注给出（ADR-090 §6）。这里必须走 `NewColumn`
+                    // 而不是"先建空数组"——后者会让 `c.push(p)` 报"这不是列"。
+                    if matches!(&want.ty, rua_analysis::Ty::ColumnOf(_))
+                        && matches!(&l.value.kind, ExprKind::Array(items) if items.is_empty())
+                    {
+                        let rua_analysis::Ty::ColumnOf(inner) = &want.ty else {
+                            unreachable!()
+                        };
+                        let ti = self.column_type_index(inner)?;
+                        self.emit(Instr::unary(Op::NewColumn, slot, ti as u32), l.span);
+                        self.expr_tys.insert(slot, want.ty.clone());
+                        self.bind(l.name.clone(), slot);
+                        self.slot_types.push((slot, l.name.clone(), want));
+                        self.free_to(slot + 1);
+                        continue;
+                    }
                     // 静态类型必须在**求值前**看（ADR-009 的教训：求值后槽里
                     // 已经是结果，原始字面量的类型就丢了）
                     let from = self.static_ty_of(&l.value);
@@ -3506,6 +3523,32 @@ impl<'a> FnCompiler<'a> {
             }
         }
         name.to_string()
+    }
+
+    /// `column<P>` 里的 `P` 在类型表里的下标。
+    ///
+    /// 只认具名 struct：列的形状是"每行有同一组字段、按同一顺序"，只有 struct
+    /// 的 descriptor 能给出这组字段。句柄（对象在宿主那边）、enum（字段集合随
+    /// 变体而变）都建不出列，写进标注就当场报错，别留到运行期。
+    fn column_type_index(&self, inner: &rua_analysis::Ty) -> Result<usize, CompileError> {
+        let rua_analysis::Ty::Named(n) = inner else {
+            return Err(CompileError::new(format!(
+                "`column<{}>`: a column needs a struct row type",
+                inner.display()
+            )));
+        };
+        let full = self.qualify_type_name(n);
+        let Some(ti) = self.types.by_name(&full) else {
+            return Err(CompileError::new(format!(
+                "`column<{n}>`: unknown struct `{n}`"
+            )));
+        };
+        if self.types.descs[ti].kind != rua_core::descriptor::TypeKind::Struct {
+            return Err(CompileError::new(format!(
+                "`column<{n}>`: only a struct has columns to store"
+            )));
+        }
+        Ok(ti)
     }
 
     /// `Counter { n: 5 }`：句柄字面量 = 一次宿主工厂调用。
