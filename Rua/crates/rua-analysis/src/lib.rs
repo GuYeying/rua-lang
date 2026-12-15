@@ -2587,7 +2587,22 @@ pub(crate) fn check_type_ref(k: &KnownTypes, r: &TypeRef, out: &mut Vec<Diagnost
         return;
     }
     // 容器的名字是关键字，不是符号：只检查实参
-    if r.name == "array" || r.name == "dict" {
+    if r.name == "array" || r.name == "dict" || r.name == "column" {
+        // `column<P>`（ADR-090）：必须**恰好一个**实参。裸 `column` 没有意义 ——
+        // 列的形状（有哪几列）只能由 P 说出来，没有 `column` 这种"什么都能装"。
+        if r.name == "column" && r.args.len() != 1 {
+            out.push(
+                Diagnostic::error(
+                    format!(
+                        "`column` takes exactly one type parameter, {} given here",
+                        r.args.len()
+                    ),
+                    r.span,
+                )
+                .with_note("write `column<P>`: P is the row type, and its fields become the columns"),
+            );
+            return;
+        }
         for a in &r.args {
             check_type_ref(k, a, out);
         }

@@ -211,6 +211,50 @@ fn main() -> int {
     ps.len()
 }
 "#,
+        // 列式数组（ADR-090）：同一份数据，行式 vs 列式，只差容器。
+        // ① `to_column()` 之后再 `map`：整列连续读，一个对象都不用造。
+        // ② 为了对照，同一句在行式数组上再跑一遍。
+        "column" => r#"
+struct P { hp: int, mp: int, alive: bool }
+
+fn main() -> int {
+    let REP = 10;
+    let ps: array<P> = [];
+    let j = 0;
+    while j < 200000 {
+        ps.push(P { hp: j, mp: 0, alive: true });
+        j = j + 1;
+    }
+    let c: column<P> = ps.to_column();
+
+    // 预热（也把融合计划算出来）
+    ps.map(|p: P| -> int { p.hp });
+    c.map(|p: P| -> int { p.hp });
+
+    let t = now_us();
+    let r = 0;
+    while r < REP { c.map(|p: P| -> int { p.hp }); r = r + 1; }
+    print((now_us() - t) / REP);
+
+    let t = now_us();
+    let r = 0;
+    while r < REP { ps.map(|p: P| -> int { p.hp }); r = r + 1; }
+    print((now_us() - t) / REP);
+
+    // 读一行再读一个字段：列式在这一档更贵（要跨三列各取一格再拼对象）
+    let t = now_us();
+    let acc = 0;
+    let r = 0;
+    while r < REP {
+        let i = 0;
+        while i < 200000 { let p = c[i]; acc = acc + p.hp; i = i + 1; }
+        r = r + 1;
+    }
+    print((now_us() - t) / REP);
+
+    acc + c.len()
+}
+"#,
         // `sort_by` / `reduce`：键函数与折叠函数都是同一份取数
         "sortby" => r#"
 struct P { hp: int }

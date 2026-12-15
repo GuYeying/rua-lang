@@ -99,6 +99,14 @@ pub enum Kind {
     /// 编号 14 是 `Host` 之后的下一个空位。前面每个 tag 都进了 AOT 机器码，
     /// 只能往后加，不能插队。
     Bytes = 14,
+    /// 列式容器 `column<P>`（ADR-090）：同一个 struct 的每个字段各存一列。
+    ///
+    /// 和 `Array` 的区别只有**存储顺序**：`array<P>` 是"一行挨着一行"，
+    /// 这个是"一列挨着一列"。读一整列是连续内存，读一整行要跨 N 段。
+    ///
+    /// 它不是 `array` 的别名，语义也不同：**下标读出来是一份拷贝**，
+    /// 改它不会回写（那是行式对象才有的身份语义）。
+    Column = 15,
 }
 
 impl Kind {
@@ -120,6 +128,7 @@ impl Kind {
             12 => Kind::Closure,
             13 => Kind::Host,
             14 => Kind::Bytes,
+            15 => Kind::Column,
             _ => return None,
         })
     }
@@ -136,6 +145,7 @@ impl Kind {
                 | Kind::Closure
                 | Kind::Host
                 | Kind::Bytes
+                | Kind::Column
         )
     }
 }
@@ -179,6 +189,11 @@ pub enum Value {
     /// 连续 64 缓冲。载荷指向 Vm::host_slots 里一个
     /// Rc<RefCell<Vec<f64>>>。
     Bytes(GcRef),
+    /// 列式容器 `column<P>`（ADR-090）。载荷指向 `Vm::columns` 里的一个列组 ——
+    /// 每个字段一列，行数由列长给出。
+    ///
+    /// 加在末尾，理由同 `Host` / `Bytes`：前面的 tag 都写进了 AOT 机器码。
+    Column(GcRef),
 }
 
 impl Value {
@@ -207,6 +222,7 @@ impl Value {
             Value::Closure(_) => Kind::Closure,
             Value::Host(_) => Kind::Host,
             Value::Bytes(_) => Kind::Bytes,
+            Value::Column(_) => Kind::Column,
         }
     }
 
@@ -225,6 +241,7 @@ impl Value {
             | Value::Closure(r) => Some(*r),
             Value::Host(r) => Some(*r),
             Value::Bytes(r) => Some(*r),
+            Value::Column(r) => Some(*r),
             _ => None,
         }
     }
@@ -335,3 +352,4 @@ mod tests {
         assert_eq!(r.generation(), 3);
     }
 }
+

@@ -85,6 +85,14 @@ impl Vm {
                     "it stands for one entity and cannot be copied to another thread (pass it yourself on the host side)",
                 ));
             }
+            // 列组本身没有跨线程表示（`Wire` 没有列这一档），但它的**行**是
+            // 普通值 —— 要跨线程就在脚本里 `to_array()` 再发。
+            Value::Column(_) => {
+                return Err(cannot(
+                    "column",
+                    "a column has no cross-thread representation yet; call `to_array()` first",
+                ));
+            }
         })
     }
 

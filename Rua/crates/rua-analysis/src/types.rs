@@ -55,6 +55,15 @@ pub enum Ty {
     ArrayOf(Box<Ty>),
     /// `dict<K, V>`。**运行期就是 `dict`**，键类型仅为静态信息。
     DictOf(Box<Ty>, Box<Ty>),
+    /// `column<P>`（ADR-090）：**按列存**的同一个 struct 的多行。
+    ///
+    /// 与 `ArrayOf` 的区别不是"装了什么"，而是**怎么排**：`array<P>` 一行挨着
+    /// 一行，`column<P>` 一列挨着一列。所以整批读一个字段在列上是连续的，
+    /// 读一行要跨 N 列各取一格。
+    ///
+    /// 它有自己的运行期表示（`Value::Column`），不是 `array` 的别名 ——
+    /// 这一点和 `ArrayOf` / `DictOf` 那两条"只是静态注解"不同。
+    ColumnOf(Box<Ty>),
     /// `Result<T, E>`：`Ok` 与 `Err` 各自的载荷类型。
     ///
     /// 与 `ArrayOf` / `DictOf` 同一条口径：运行期就是普通的 enum 对象
@@ -188,6 +197,7 @@ impl Ty {
             Ty::Array => "array".into(),
             Ty::Dict => "dict".into(),
             Ty::ArrayOf(t) => format!("array<{}>", t.display()),
+            Ty::ColumnOf(t) => format!("column<{}>", t.display()),
             Ty::ResultOf(t, e) if t.is_dynamic() && e.is_dynamic() => "Result".into(),
             // 两侧都打出来，而且把"不约束"打成 `any` —— 用户**必须**写两个参数，
             // 诊断里的写法要能原样抄回去（`动态` 不是能写的东西）。
@@ -246,6 +256,8 @@ impl Ty {
             // （= `0x10c`）永远不相等。ADR-071 顺手改对：内建编号的公式只有一条，
             // `0x101 + Kind`。
             Ty::Future(_) => BUILTIN + 12,
+            // 列组（ADR-090）：`0x101 + Kind::Column`，`Kind::Column` 是 15。
+            Ty::ColumnOf(_) => BUILTIN + 16,
             // `never` 没有运行期值，不存在"它是什么类型"的问题。
             Ty::Never => 0,
             _ => 0,
@@ -392,6 +404,9 @@ impl TyRef {
             Ty::Named(r.name.clone())
         } else if r.name == "array" && r.args.len() == 1 {
             Ty::ArrayOf(Box::new(TyRef::from_ref(&r.args[0]).ty))
+        } else if r.name == "column" && r.args.len() == 1 {
+            // `column<P>`（ADR-090）：和 `array<P>` 同一种写法，不同的容器。
+            Ty::ColumnOf(Box::new(TyRef::from_ref(&r.args[0]).ty))
         } else if r.name == "dict" && r.args.len() == 2 {
             Ty::DictOf(
                 Box::new(TyRef::from_ref(&r.args[0]).ty),
@@ -464,6 +479,10 @@ impl TyRef {
             Ty::Named(r.name.clone())
         } else if r.name == "array" && r.args.len() == 1 {
             Ty::ArrayOf(Box::new(
+                Self::resolve_depth(&r.args[0], aliases, depth + 1).ty,
+            ))
+        } else if r.name == "column" && r.args.len() == 1 {
+            Ty::ColumnOf(Box::new(
                 Self::resolve_depth(&r.args[0], aliases, depth + 1).ty,
             ))
         } else if short_name(&r.name) == "Result" && (1..=2).contains(&r.args.len()) {
@@ -1080,6 +1099,9 @@ fn builtin_ty_name(ty: &Ty) -> Option<&'static str> {
     match ty {
         Ty::Str => Some("string"),
         Ty::Array | Ty::ArrayOf(_) => Some("array"),
+        // 列组（ADR-090）：方法全在 VM 里，`builtin_methods` 没有它的条目 ——
+        // 给个名字只为让"没有这个方法"能说出是哪个类型。
+        Ty::ColumnOf(_) => Some("column"),
         // `int` 的方法（ADR-043）。`float` 只用来**说清楚"没有这个方法"** ——
         // 它还没有任何方法，但 `1.5.abs()` 该在编译期被点名，而不是留到
         // 运行期说"宿主没挂实现"。`number` 不给：int 与 float 不是同一批方法。
@@ -1793,7 +1815,7 @@ impl FnScope<'_, '_> {
         // 类型复述一份 —— `a.push("x")` 到 `array<int>` 要当场报。
         if matches!(
             r.ty,
-            Ty::Array | Ty::ArrayOf(_) | Ty::Dict | Ty::DictOf(_, _)
+            Ty::Array | Ty::ArrayOf(_) | Ty::Dict | Ty::DictOf(_, _) | Ty::ColumnOf(_)
         ) {
             return self.container_method(name, &arg_tys, args, recv, &r.ty);
         }
@@ -2324,7 +2346,7 @@ impl FnScope<'_, '_> {
                         // 有键类型就按它查：`dict<string, int>` 收 `1` 是错
                         !k.compatible(&i.ty) && !i.ty.is_dynamic()
                     }
-                    Ty::Array | Ty::Str | Ty::ArrayOf(_) => {
+                    Ty::Array | Ty::Str | Ty::ArrayOf(_) | Ty::ColumnOf(_) => {
                         !matches!(i.ty, Ty::Int) && !i.ty.is_dynamic()
                     }
                     _ => {
@@ -2347,6 +2369,9 @@ impl FnScope<'_, '_> {
                 // `a[i]` 静态是 `int`，后面的 `s += a[i]` 能用整数路径。
                 match o.ty {
                     Ty::ArrayOf(t) => TyRef::new(*t),
+                    // `c[i]` 静态是 `P`：读一行拿到的是这个 struct 的一份拷贝
+                    // （ADR-090 §语义），静态面上和 `array<P>[i]` 一模一样。
+                    Ty::ColumnOf(t) => TyRef::new(*t),
                     Ty::DictOf(_, v) => TyRef::new(*v),
                     Ty::Str => TyRef::new(Ty::Str),
                     // 没实参的 `array` / `dict`：元素类型依然未知
@@ -2939,6 +2964,40 @@ impl FnScope<'_, '_> {
         ty: &Ty,
     ) -> TyRef {
         let at = |i: usize| args.get(i).map(|a| a.span).unwrap_or(recv.span);
+        // 列式容器（ADR-090）：只有 `to_array()` 是列独有的，其余方法按
+        // **行式数组的同一套规则**查 —— 这不是偷懒：VM 里那些方法就是先
+        // `to_array()` 再交给 `array_method`，静态面照抄运行期才不会有第二套说法。
+        if let Ty::ColumnOf(elem) = ty {
+            // 列**没有** `contains` / `insert` / `remove` / `pop`：那些是"按位置
+            // 改行式数组"的动作，列里没有行这个实体（ADR-090 §边界）。
+            // 名字先在这里拦，报错才说得出是 `column` —— 直接递归到 array 的话
+            // 用户会看到"array has no method"，而手上根本没有数组。
+            const COLUMN_METHODS: &[&str] = &[
+                "len", "push", "to_array", "map", "filter", "for_each", "sort", "sort_by",
+                "flat_map", "reduce",
+            ];
+            if !COLUMN_METHODS.contains(&name) {
+                self.owner.error(
+                    format!(
+                        "column has no method `{name}` (available: {})",
+                        COLUMN_METHODS.join(" / ")
+                    ),
+                    recv.span,
+                );
+                return TyRef::new(Ty::Dynamic);
+            }
+            if name == "to_array" {
+                if !got.is_empty() {
+                    self.owner.error(
+                        format!("`column.to_array` takes 0 argument(s), got {}", got.len()),
+                        recv.span,
+                    );
+                    return TyRef::new(Ty::Dynamic);
+                }
+                return TyRef::new(Ty::ArrayOf(elem.clone()));
+            }
+            return self.container_method(name, got, args, recv, &Ty::ArrayOf(elem.clone()));
+        }
         match ty {
             Ty::Array | Ty::ArrayOf(_) => {
                 let elem = match ty {
@@ -2946,7 +3005,7 @@ impl FnScope<'_, '_> {
                     _ => None,
                 };
                 let arity = match name {
-                    "len" | "pop" => (0, 0),
+                    "len" | "pop" | "to_column" => (0, 0),
                     // `sort()` 自然序，`sort(cmp)` 自定义比较器（ADR-044）
                     "sort" => (0, 1),
                     // `sort_by(key)`：按键排（ADR-080）
@@ -2960,7 +3019,7 @@ impl FnScope<'_, '_> {
                     _ => {
                         self.owner.error(
                             format!(
-                                "array has no method `{name}` (available: len / push / pop / contains / insert / remove / map / filter / for_each / flat_map / reduce / sort / sort_by)"
+                                "array has no method `{name}` (available: len / push / pop / contains / insert / remove / map / filter / for_each / flat_map / reduce / sort / sort_by / to_column)"
                             ),
                             recv.span,
                         );
@@ -3015,6 +3074,12 @@ impl FnScope<'_, '_> {
                 match name {
                     "len" => TyRef::new(Ty::Int),
                     "push" | "insert" => TyRef::new(Ty::None),
+                    // `to_column()`：行式翻列式（ADR-090）。换的是排法，不是
+                    // 装的东西 —— 元素类型照抄。
+                    "to_column" => match &elem {
+                        Some(e) => TyRef::new(Ty::ColumnOf(Box::new(e.clone()))),
+                        None => TyRef::new(Ty::ColumnOf(Box::new(Ty::Dynamic))),
+                    },
                     // `for_each(f)` 只要副作用，和 `push` 同一个约定（返回空）。
                     "for_each" => TyRef::new(Ty::None),
                     "contains" => TyRef::new(Ty::Bool),

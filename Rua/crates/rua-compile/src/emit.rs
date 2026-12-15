@@ -323,6 +323,9 @@ const BUILTIN_METHODS: &[&str] = &[
     // `d.entries()` / `d.merge(other)`（ADR-086）
     "entries",
     "merge",
+    // `ps.to_column()` / `c.to_array()`：行式与列式互转（ADR-090）
+    "to_column",
+    "to_array",
 ];
 
 /// `for` 每轮怎么调 `next`。
@@ -365,6 +368,8 @@ fn ty_of_kind(k: rua_core::Kind) -> Option<rua_analysis::Ty> {
         Kind::Host => return None,
         // `Bytes` 同理：脚本侧的静态类型是宿主给的 `buffer`，这里只知道"是块缓冲"。
         Kind::Bytes => return None,
+        // `Column` 也一样：只知道"是个列组"，元素类型要由列组自己的 descriptor 说。
+        Kind::Column => return None,
     })
 }
 

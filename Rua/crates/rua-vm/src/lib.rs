@@ -16,6 +16,7 @@ use std::sync::Arc;
 // 两者共用同一份 helper 与同一个 `jit_lookup`（ADR-046 / ADR-047）。
 #[cfg(any(feature = "jit", feature = "aot"))]
 mod jit;
+mod column;
 mod coroutine;
 mod fields;
 mod handle;
@@ -195,6 +196,11 @@ pub struct Vm {
     /// 两个函数的 `#3` 是两段不同的文本。
     interned: HashMap<String, GcRef>,
     arrays: Arena<Vec<Value>>,
+    /// 列式容器（ADR-090）。`Value::Column` 指向这里。
+    ///
+    /// 单独一个 arena 而不是塞进 `arrays`：列组不是"一串 `Value`"，它是
+    /// "若干条等长的 `Value` 序列"，`arrays` 的那种形状表达不了。
+    columns: Arena<column::Column>,
     objects: Arena<Object>,
     /// 字典。`Dict` 自己不复制字符串，比较键时通过 [`Strings`] 回查
     /// `strings` 里的原文 —— 所以这两个字段的借用是分开的。
@@ -430,6 +436,7 @@ impl Vm {
             interned: HashMap::new(),
             arrays: Arena::new(),
             objects: Arena::new(),
+            columns: Arena::new(),
             dicts: Arena::new(),
             handles: Arena::new(),
             host_slots: Arena::new(),
@@ -852,6 +859,7 @@ impl Vm {
         let mut m_hnd = vec![false; self.handles.slots()];
         let mut m_host = vec![false; self.host_slots.slots()];
         let mut m_clo = vec![false; self.closures.slots()];
+        let mut m_col = vec![false; self.columns.slots()];
 
         // 根：整个寄存器栈（含已死帧留下的槽，保守但安全 —— 只会少收，
         // 不会误收），加上字面量去重表（那些字符串永远活着，否则下次加载
@@ -950,6 +958,20 @@ impl Vm {
                         }
                     }
                 }
+                // 列组（ADR-090）：标记自己，把**每个格子**摊进工作队列。
+                // 格子里可能是数组 / 字符串 / 对象，只从这里能被看见。
+                Value::Column(r) => {
+                    if let Some(b) = m_col.get_mut(r.index() as usize) {
+                        if !*b {
+                            *b = true;
+                            if let Some(c) = self.columns.get(r) {
+                                for col in &c.cols {
+                                    work.extend(col.iter().cloned());
+                                }
+                            }
+                        }
+                    }
+                }
                 _ => {}
             }
         }
@@ -986,6 +1008,15 @@ impl Vm {
             .collect();
         for r in dead {
             self.dicts.remove(r);
+        }
+
+        let dead: Vec<GcRef> = self
+            .columns
+            .iter_ids()
+            .filter(|r| !m_col[r.index() as usize])
+            .collect();
+        for r in dead {
+            self.columns.remove(r);
         }
 
         let dead: Vec<GcRef> = self
@@ -1082,6 +1113,12 @@ impl Vm {
 
     fn alloc_object(&mut self, obj: Object) -> GcRef {
         let r = self.objects.insert(obj);
+        self.tick();
+        r
+    }
+
+    fn alloc_column(&mut self, c: column::Column) -> GcRef {
+        let r = self.columns.insert(c);
         self.tick();
         r
     }
@@ -3068,6 +3105,9 @@ impl Vm {
             0x10c => "future",
             // 闭包（ADR-082）：类型面上就是 `function`，只在错误文案里出现。
             0x10d => "function",
+            // 列式容器（ADR-090）：脚本里叫 `column`，元素类型不参与这条判断。
+            // 编号跟着 `Kind::Column`（15）走：`0x101 + 15`。
+            0x110 => "column",
             _ => return None,
         })
     }
@@ -4445,7 +4485,7 @@ impl Vm {
         // 只加在下面会被这里的 `other` 挡成"没有这个方法"，只加在这里则会撞到
         // 下面那个 `_ => unreachable!`。
         let want: (usize, usize) = match who {
-            "len" | "pop" => (0, 0),
+            "len" | "pop" | "to_column" => (0, 0),
             // `sort()` 自然序，`sort(cmp)` 自定义比较器（ADR-044）
             "sort" => (0, 1),
             // `sort_by(key)`：给每个元素算一个排序键，再按键自然序排（ADR-080）
@@ -4460,7 +4500,7 @@ impl Vm {
                     ip,
                     ErrorKind::FieldNotFound,
                     format!(
-                        "array has no method `{other}` (available: len / push / pop / contains / insert / remove / map / filter / for_each / flat_map / reduce / sort / sort_by)"
+                        "array has no method `{other}` (available: len / push / pop / contains / insert / remove / map / filter / for_each / flat_map / reduce / sort / sort_by / to_column)"
                     ),
                 ));
             }
@@ -4497,6 +4537,9 @@ impl Vm {
                 Some(vec) => Ok(vec.pop().unwrap_or(Value::None)),
                 None => Err(self.err(f, ip, ErrorKind::HostError, "the array reference is stale")),
             },
+            // `array<P>.to_column()`：翻成列式（ADR-090）。这一步是真的搬数据 ——
+            // 之后整批读字段才便宜。元素必须同类型，理由在 `array_to_column` 里。
+            "to_column" => self.array_to_column(r, f, ip),
             "contains" => {
                 let want = self.stack[base + 1].clone();
                 match self.arrays.get(r) {
@@ -4884,6 +4927,9 @@ impl Vm {
             (Value::Float(x), Value::Float(y)) => x == y,
             (Value::Str(x), Value::Str(y)) => self.strings.get(*x) == self.strings.get(*y),
             (Value::Array(x), Value::Array(y)) => x == y,
+            // 列组也只比引用：`c == c` 为真，`c.to_array() == c` 不是一件事
+            // （一个是列、一个是行式数组），不给它们编"内容相同"的假相等。
+            (Value::Column(x), Value::Column(y)) => x == y,
             (Value::Dict(x), Value::Dict(y)) => x == y,
             (Value::Object(x), Value::Object(y)) => x == y,
             // 句柄按"是不是同一个对象"比，不按槽 —— 同一个 `Rc` 交出两次现在只占
@@ -4993,6 +5039,15 @@ impl Vm {
             Value::Closure(r) => match self.closures.get(*r) {
                 Some(c) => format!("<fn#{}>", c.func),
                 None => "<fn?>".into(),
+            },
+            // 列组：`<column P #3, 200000 行>`。行数比内容有用 —— 20 万行铺开
+            // 打印出来没人看，而"这个列组多长"是排查时第一个要问的。
+            Value::Column(r) => match self.columns.get(*r) {
+                Some(c) => {
+                    let short = c.name.rsplit("::").next().unwrap_or(c.name);
+                    format!("<column {short} #{}: {} 行>", r.index(), c.rows())
+                }
+                None => "<column?>".into(),
             },
         }
     }
@@ -5113,6 +5168,8 @@ impl Vm {
     ) -> Result<(), RuaError> {
         let n = match self.stack[b] {
             Value::Array(r) => self.arrays.get(r).map(|v| v.len()).unwrap_or(0),
+            // 列组：行数就是列长。`c.len()` 与 `c.to_array().len()` 必须一致。
+            Value::Column(r) => self.columns.get(r).map(|c| c.rows()).unwrap_or(0),
             _ => {
                 return Err(self.err(f, ip, ErrorKind::TypeMismatch, "`len` needs an array"));
             }
@@ -5181,6 +5238,14 @@ impl Vm {
                     }
                 };
                 self.stack[a] = got.unwrap_or(Value::None);
+            }
+            // 列组（ADR-090）：按下标取一行，**拼一个新对象**出来 —— 列里没有
+            // "某一行的对象"可以给引用，所以这里明确是拷贝。
+            Value::Column(r) => {
+                let Value::Int(i) = idx else {
+                    return Err(self.err(f, ip, ErrorKind::TypeMismatch, "the column index must be int"));
+                };
+                self.stack[a] = self.column_row(r, i, f, ip)?;
             }
             _ => {
                 return Err(self.err(f, ip, ErrorKind::TypeMismatch, "indexing needs an array or a dict"));
@@ -5270,6 +5335,14 @@ impl Vm {
                         ));
                     }
                 }
+            }
+            // 列组（ADR-090）：写一行 = 把这份对象的字段拆进各列。类型必须一致，
+            // 否则就是往列里塞它装不下的东西。
+            Value::Column(r) => {
+                let Value::Int(i) = idx else {
+                    return Err(self.err(f, ip, ErrorKind::TypeMismatch, "the column index must be int"));
+                };
+                self.column_set_row(r, i, v, f, ip)?;
             }
             _ => {
                 return Err(self.err(f, ip, ErrorKind::TypeMismatch, "index assignment needs an array or a dict"));
@@ -5694,6 +5767,11 @@ impl Vm {
         }
         if matches!(self.stack[recv], Value::Dict(_)) {
             return Some(self.dict_method(frame_base, rel, argc - 1, name, unit, f, ip));
+        }
+        // 列组（ADR-090）：方法在 VM 里（`column_method`），不进宿主方法表 ——
+        // 和 `array` 同一个位置、同一个理由。
+        if matches!(self.stack[recv], Value::Column(_)) {
+            return Some(self.column_method(frame_base, rel, argc - 1, name, unit, f, ip));
         }
         if matches!(self.stack[recv], Value::Str(_)) {
             return Some(self.builtin_type_method(
