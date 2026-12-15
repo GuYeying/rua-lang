@@ -17,6 +17,7 @@ use std::sync::Arc;
 #[cfg(any(feature = "jit", feature = "aot"))]
 mod jit;
 mod coroutine;
+mod fields;
 mod handle;
 mod wire;
 pub mod bridge;
@@ -138,7 +139,8 @@ struct Object {
     desc: &'static ClassDescriptor,
     /// 类型名（含模块前缀）。存一份是为了 `print` 不必回头找 `Unit`。
     name: &'static str,
-    fields: Vec<Value>,
+    /// 字段少时内联在对象里，字段多在堆上 —— 见 [`fields`]。
+    fields: fields::Fields,
 }
 
 /// 一个宿主对象槽（`#[rua::handle]`）。
@@ -1952,7 +1954,7 @@ impl Vm {
             slots[idx] = v.clone();
         }
         let name = unit.symbol(desc.name);
-        let r = self.alloc_object(Object { desc, name, fields: slots });
+        let r = self.alloc_object(Object { desc, name, fields: slots.into() });
         Ok(Value::Object(r))
     }
 
@@ -2003,7 +2005,7 @@ impl Vm {
         let r = self.alloc_object(Object {
             desc,
             name: label,
-            fields: slots,
+            fields: slots.into(),
         });
         Ok(Value::Object(r))
     }
@@ -5417,7 +5419,7 @@ impl Vm {
         let obj = Object {
             desc,
             name: unit.symbol(desc.name),
-            fields: vec![Value::None; desc.fields.len()],
+            fields: vec![Value::None; desc.fields.len()].into(),
         };
         let r = self.alloc_object(obj);
         self.stack[a] = Value::Object(r);
@@ -5857,4 +5859,6 @@ enum SortKey {
     F(f64),
     S(String),
 }
+
+
 
