@@ -13,18 +13,23 @@
 //!
 //! ```text
 //! Move  rN+1, r0            ; 接收者 = 闭包第一个参数
-//! LoadConst rN+2, #k        ; 0..n 个字面常量实参
+//! LoadConst rN+2, #k        ; 实参一：字面常量
+//! Move  rN+3, r1            ; 实参二：捕获槽（`|h| h.damage(dmg)` 的 `dmg`）
 //! CallMethodDyn rN, argc    ; 方法调用，结果落在 rN
-//! ...                       ; 可以重复上面三行（一个闭包体里多次调用）
+//! ...                       ; 可以重复上面几行（一个闭包体里多次调用）
 //! Move  r1, rLast           ; 结果搬给返回槽
 //! CheckType r1, #t
 //! Return r1 / ReturnNone
 //! ```
 //!
-//! 除此之外的一切 —— 算术、分支、局部变量、捕获（读 `r0` 以外的槽）、
-//! 非常量实参、嵌套闭包 —— 都不认，回退。
+//! 实参只认两种来源：**字面常量**和**捕获槽**。后者在整批里恒定（闭包环境在
+//! `map` 期间不会变），所以批量内核把它读一次、每元素复用 —— 语义和逐元素读
+//! 一样，只是省掉了每元素那次槽拷贝。
+//!
+//! 除此之外的一切 —— 算术、分支、局部变量、嵌套闭包 —— 都不认，回退。
 
-use rua_bytecode::{Function, Op, Unit};
+use crate::unit::{Function, Unit};
+use crate::op::Op;
 
 /// 一次融合后的批量调用计划。**没有代码**，只有"调哪些方法、传什么常量"。
 ///
@@ -38,18 +43,44 @@ pub struct Fused {
     pub result: Option<usize>,
 }
 
+/// 一个实参从哪来。
+///
+/// 只有两种：编译期就定下来的常量，和闭包环境里那一格（捕获）。**没有"运行期
+/// 表达式"** —— 计划是数据，数据里不能有待求值的表达式。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Arg {
+    /// 闭包常量池里的下标。
+    Const(u32),
+    /// 第几个捕获槽（从 0 数，对应 `ups[i]`）。整批恒定。
+    Capture(u8),
+}
+
 /// 计划里的一条调用。
 #[derive(Clone, Debug)]
 pub struct FusedCall {
     /// 方法名在 `Unit::symbols` 里的下标（就是 `CallMethodDyn` 的 `aux`）。
     pub sym: u32,
-    /// 实参在闭包常量池里的下标。**只能是常量** —— 变量实参会让计划依赖运行期状态。
-    pub arg_consts: Vec<u32>,
+    /// 实参，按位置排。
+    pub args: Vec<Arg>,
     /// 这条调用在闭包里的指令位置。出错时按它报位置，和走解释器时报的是同一行。
     pub ip: u32,
 }
 
 impl Fused {
+    /// 用到了几个捕获槽（最大的那个 + 1）。调用方拿它和自己的 `ups` 长度比 ——
+    /// 不够就**不能**走批量内核，否则会读到别的槽。
+    pub fn captures_needed(&self) -> usize {
+        self.calls
+            .iter()
+            .flat_map(|c| c.args.iter())
+            .filter_map(|a| match a {
+                Arg::Capture(k) => Some(*k as usize + 1),
+                Arg::Const(_) => None,
+            })
+            .max()
+            .unwrap_or(0)
+    }
+
     /// 一句话描述，给报告用。方法名优先于符号下标 —— 报告是给人看的。
     pub fn describe(&self, unit: &Unit) -> String {
         let mut s = String::new();
@@ -58,10 +89,18 @@ impl Fused {
                 s.push_str(" · ");
             }
             let name = unit.symbol(rua_core::SymbolId(c.sym));
-            if c.arg_consts.is_empty() {
+            if c.args.is_empty() {
                 s.push_str(&format!("{name}()"));
             } else {
-                s.push_str(&format!("{name}({} 个常量实参)", c.arg_consts.len()));
+                let a: Vec<String> = c
+                    .args
+                    .iter()
+                    .map(|a| match a {
+                        Arg::Const(_) => "常量".to_string(),
+                        Arg::Capture(k) => format!("捕获#{k}"),
+                    })
+                    .collect();
+                s.push_str(&format!("{name}({})", a.join(", ")));
             }
         }
         match self.result {
@@ -86,42 +125,64 @@ pub fn analyze(func: &Function) -> Result<Fused, &'static str> {
     let mut calls: Vec<FusedCall> = Vec::new();
     // 上一条调用的结果槽 —— 收尾那一句 `Move r1, rLast` 靠它认。
     let mut last: Option<u8> = None;
+    // 已经被写过的槽：前面几条调用的结果槽、以及接收者槽。
+    //
+    // 为什么需要它：`Move rX, rY` 里 `Y >= params` 既可能是捕获槽，也可能是
+    // 前一条调用的结果。后者不是常量，绝不能当捕获读 —— 否则第二个元素起就
+    // 读到上一轮的值，比回退更糟。
+    let mut written: Vec<u8> = Vec::new();
     let mut result = None;
     let mut i = 0usize;
 
     while i < code.len() {
         let ins = &code[i];
 
-        // 形态一：接收者搬运 + 常量实参 + 调用。三行一起消费。
+        // 形态一：接收者搬运 + 实参（常量 / 捕获）+ 调用。整段一起消费。
         if ins.op == Op::Move && ins.b == 0 {
             let recv = ins.a as usize;
             let mut j = i + 1;
-            let mut args: Vec<u32> = Vec::new();
-            while j < code.len()
-                && code[j].op == Op::LoadConst
-                && code[j].a as usize == recv + 1 + args.len()
-            {
-                args.push(code[j].aux);
-                j += 1;
+            let mut args: Vec<Arg> = Vec::new();
+            while let Some(x) = code.get(j) {
+                let want = recv + 1 + args.len();
+                if x.op == Op::LoadConst && x.a as usize == want {
+                    args.push(Arg::Const(x.aux));
+                    j += 1;
+                    continue;
+                }
+                // 捕获：槽号 `>= params`（不是形参）、不是接收者、也没被前面的
+                // 指令写过。三个条件缺一不可。
+                if x.op == Op::Move
+                    && x.a as usize == want
+                    && x.b >= func.params
+                    && x.b as usize != recv
+                    && !written.contains(&x.b)
+                {
+                    args.push(Arg::Capture(x.b - func.params));
+                    j += 1;
+                    continue;
+                }
+                break;
             }
             let Some(call) = code.get(j) else {
                 return Err("接收者后面没有方法调用");
             };
             if call.op != Op::CallMethodDyn {
-                return Err("接收者后面不是方法调用");
+                return Err("接收者后面不是方法调用（实参既不是常量也不是捕获）");
             }
             // `CallMethodDyn` 的约定：结果在 `a`，接收者在 `a + 1`。
             if call.a as usize + 1 != recv {
                 return Err("方法调用的接收者槽对不上");
             }
             if call.b as usize != 1 + args.len() {
-                return Err("实参不是字面常量");
+                return Err("实参既不是常量也不是捕获");
             }
             calls.push(FusedCall {
                 sym: call.aux,
-                arg_consts: args,
+                args,
                 ip: j as u32,
             });
+            written.push(call.a);
+            written.push(recv as u8);
             last = Some(call.a);
             i = j + 1;
             continue;

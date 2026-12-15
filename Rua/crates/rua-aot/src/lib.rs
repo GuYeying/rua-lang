@@ -76,7 +76,19 @@ pub fn compile(unit: &Unit) -> Result<Compiled, String> {
     for idx in 0..total {
         let f = &unit.functions[idx];
         if !rua_codegen::can_compile(unit, idx) {
-            skipped.push((f.name.clone(), why_not(unit, idx)));
+            let mut why = why_not(unit, idx);
+            // "没编成机器码"和"跑得慢"不是一回事：闭包里一串方法调用的那种，
+            // 编不进 AOT（`CallMethodDyn` 不算内联指令），但会被 `map` 的批量内核
+            // 接管（ADR-088）。两条结论要一起给，否则读报告的人只看到"跳过"，
+            // 会以为这里是性能黑洞。
+            if let Ok(plan) = rua_bytecode::fuse::analyze(f) {
+                // 单独一行、缩进对齐：上面那句是"为什么没编"，这句是"那它靠什么跑"。
+                why.push_str(&format!(
+                    "\n        ↳ 融合可接管（ADR-088）：{}",
+                    plan.describe(unit)
+                ));
+            }
+            skipped.push((f.name.clone(), why));
             continue;
         }
         let name = format!("rua_aot_fn_{idx}");

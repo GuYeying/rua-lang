@@ -158,8 +158,26 @@ fn main() -> int {
     xs.len()
 }
 "#,
+        // 捕获实参：`d` 在整批里不变，批量内核读一次
+        "capture" => r#"
+fn main() -> int {
+    let REP = 10;
+    let hs: array<Counter> = [];
+    let j = 0;
+    while j < 200000 { hs.push(new_counter()); j = j + 1; }
+
+    let d = 1;
+    hs.map(|h: Counter| -> int { h.take(d); h.get() });
+
+    let t = now_us();
+    let r = 0;
+    while r < REP { hs.map(|h: Counter| -> int { h.take(d); h.get() }); r = r + 1; }
+    print((now_us() - t) / REP);
+    hs.len()
+}
+"#,
         other => {
-            eprintln!("usage: bench_fusion [handle|string|int] (got {other})");
+            eprintln!("usage: bench_fusion [handle|string|int|capture] (got {other})");
             return;
         }
     };

@@ -173,6 +173,48 @@ fn main() -> int {
     assert!(fused > 0, "int 的 abs 也是宿主方法，应当融合");
 }
 
+/// 实参是**捕获**（不是字面常量）也要融合 —— `|h| h.add(d)` 是最常见的写法。
+///
+/// 捕获在整批里恒定，所以批量内核读一次、每元素复用；语义与逐元素读同一格。
+#[test]
+fn a_captured_argument_still_fuses() {
+    let (out, fused, shared) = run(&script(
+        "    let d = 3;\n    let r = hs.map(|h: Counter| -> int { h.add(d) });\n    r[0] + r.len()",
+    ));
+    // 每个元素 +3，最后一个是 300；r[0] 是 3。
+    assert_eq!(out, "103");
+    assert_eq!(shared.borrow().n, 300, "捕获实参必须传对，副作用才落得对");
+    assert!(fused > 0, "捕获实参不该把它踢出批量路径");
+}
+
+/// 两个调用混着来：第一个实参是常量、第二个是捕获。
+#[test]
+fn mixed_constant_and_captured_arguments() {
+    let (out, fused, _) = run(&script(
+        "    let d = 4;\n    let r = hs.map(|h: Counter| -> int { h.add(1); h.add(d) });\n    r[0] + r.len()",
+    ));
+    // 每个元素 +1 再 +4，最后一个是 500；r[0] 是 5。
+    assert_eq!(out, "105");
+    assert!(fused > 0, "常量 + 捕获的混合实参应当融合");
+}
+
+/// 字符串的宿主方法带捕获实参：`s.count(sep)`。
+#[test]
+fn captured_argument_on_string_methods_too() {
+    let (out, fused, _) = run(
+        r#"
+fn main() -> int {
+    let ss: array<string> = ["a,b", "c,d,e"];
+    let sep = ",";
+    let r = ss.map(|s: string| -> int { s.count(sep) });
+    r[0] + r[1]
+}
+"#,
+    );
+    assert_eq!(out, "3");
+    assert!(fused > 0, "带捕获实参的字符串方法也应当融合");
+}
+
 /// 字符串的方法（`len` / `split` …）也是宿主方法，走的是同一张表 —— 所以也融合。
 #[test]
 fn string_elements_fuse_too() {

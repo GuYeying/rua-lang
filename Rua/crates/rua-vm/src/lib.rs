@@ -20,7 +20,7 @@ mod coroutine;
 mod handle;
 mod wire;
 pub mod bridge;
-pub mod fuse;
+pub use rua_bytecode::fuse;
 /// 线程池任务完成后往这里投递结果的那条道（ADR-067 C 阶段的地基）。
 ///
 /// `(handle, 结果)`：`GcRef` 可以直接跨线程传（就是个 `u64` 下标），
@@ -3828,17 +3828,32 @@ impl Vm {
         plan: &fuse::Fused,
         ty: &'static str,
         func: &Function,
+        ups: &[Value],
         items: &[Value],
     ) -> Result<Vec<Value>, RuaError> {
-        // 常量实参整批转一次，之后每元素只是拷贝（`Value` 16 字节，不分配）。
+        // 常量实参整批转一次，捕获槽读一次 —— 之后每元素只是拷贝
+        // （`Value` 16 字节，不分配）。捕获在 `map` 期间不会变，所以读一次
+        // 和逐元素读是同一件事。
         let mut argv: Vec<Vec<Value>> = Vec::with_capacity(plan.calls.len());
         for c in &plan.calls {
-            let mut row = Vec::with_capacity(c.arg_consts.len());
-            for &ci in &c.arg_consts {
-                match self.const_value(func, ci) {
-                    Ok(v) => row.push(v),
-                    Err(e) => return Err(e),
-                }
+            let mut row = Vec::with_capacity(c.args.len());
+            for a in &c.args {
+                let v = match a {
+                    fuse::Arg::Const(ci) => self.const_value(func, *ci)?,
+                    fuse::Arg::Capture(k) => match ups.get(*k as usize) {
+                        Some(v) => v.clone(),
+                        None => {
+                            // 调用方已经用 `captures_needed` 挡过，走到这里是
+                            // 计划与闭包对不上（内部不一致），不能静默读错格。
+                            return Err(RuaError::new(
+                                ErrorKind::HostError,
+                                format!("fusion plan reads capture #{k}, but the closure has {}", ups.len()),
+                                Span::empty(),
+                            ));
+                        }
+                    },
+                };
+                row.push(v);
             }
             argv.push(row);
         }
@@ -3914,10 +3929,11 @@ impl Vm {
         if who == "map"
             && let Some(plan) = self.fused_plan(unit, idx)
             && plan.result.is_some()
+            && plan.captures_needed() <= ups.len()
             && let Some(ty) = self.fused_applicable(unit, &plan, &items)
             && let Some(func) = unit.functions.get(idx).map(Arc::clone)
         {
-            let out = self.run_fused(unit, &plan, ty, &func, &items)?;
+            let out = self.run_fused(unit, &plan, ty, &func, &ups, &items)?;
             return Ok(Value::Array(self.alloc_array(out)));
         }
 

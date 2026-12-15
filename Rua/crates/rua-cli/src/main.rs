@@ -681,7 +681,7 @@ fn disasm(args: &[String]) -> ExitCode {
                 fused += 1;
                 // "形状命中"不是"一定会融"：实参那批元素还得都是**同一种**句柄。
                 // 这里只说形状 —— 静态层没有元素的运行期类型，说满了就是撒谎。
-                format!("可融合 {} （元素为同一种句柄时才走批量）", plan.describe(&unit))
+                format!("可融合 {}（整批同一种类型时才走批量）", plan.describe(&unit))
             }
             Err(why) => {
                 skipped += 1;
