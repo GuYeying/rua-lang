@@ -27,7 +27,7 @@
 //! 行式数组贵（要跨 N 列各取一个），所以它适合**整列批处理**，不适合
 //! "随机取一行改一个字段"。
 
-use rua_bytecode::fuse::{Arg, CondSide, UpdateCond, UpdateStep, UpdateValue};
+use rua_bytecode::fuse::{Arg, CondValue, UpdateCond, UpdateStep, UpdateValue};
 use rua_core::descriptor::ClassDescriptor;
 use rua_core::{ErrorKind, GcRef, RuaError, Span, Value};
 
@@ -519,6 +519,13 @@ impl Vm {
         let nv = match act.value {
             UpdateValue::Assign(_) => act.arg.clone(),
             UpdateValue::Arith { op, .. } => {
+                // 整数快路：不克隆当前格、不查 `Value` 枚举两遍。
+                if let (Value::Int(x), Value::Int(y)) = (&cols[act.ci][row], &act.arg) {
+                    if let Some(v) = int_arith(op, *x, *y) {
+                        cols[act.ci][row] = Value::Int(v);
+                        return Ok(());
+                    }
+                }
                 let cur = cols[act.ci][row].clone();
                 self.column_update_arith(op, &cur, &act.arg, f, ip)?
             }
@@ -528,7 +535,8 @@ impl Vm {
     }
 
     /// 判一行的分支条件。语义交回 `Vm::compare`（整数一条快路）；
-    /// 非 bool 的 `if p.alive` 报错文案与解释器 `JumpIfNot` 一致。
+    /// 非 bool 的 `if p.alive` 报错文案与解释器 `JumpIfNot` 一致；
+    /// `&&` / `||` 保持短路（左边定胜负时不求值右边，右边的除零等错误不触发）。
     fn eval_cond(
         &mut self,
         cols: &[Vec<Value>],
@@ -538,21 +546,26 @@ impl Vm {
         ip: usize,
     ) -> Result<bool, RuaError> {
         match cond {
-            PrepCond::Cmp { lhs, op, rhs, .. } => {
-                let lv = prep_side_value(cols, row, lhs);
-                let rv = prep_side_value(cols, row, rhs);
-                let (Value::Int(x), Value::Int(y)) = (lv, rv) else {
-                    return self.compare(*op, lv, rv, f, ip);
-                };
-                Ok(match op {
-                    rua_bytecode::Op::Eq => x == y,
-                    rua_bytecode::Op::Ne => x != y,
-                    rua_bytecode::Op::Lt => x < y,
-                    rua_bytecode::Op::Le => x <= y,
-                    rua_bytecode::Op::Gt => x > y,
-                    rua_bytecode::Op::Ge => x >= y,
-                    _ => unreachable!("only the six comparison ops reach here"),
-                })
+            PrepCond::Cmp { lhs, op, rhs } => {
+                // 两侧都是"直接取值"（字段/常量/捕获）时不克隆，直接借出来比；
+                // 带算术的一侧先算出 Value 再比。
+                match (lhs, rhs) {
+                    (PrepValue::Col(a), PrepValue::Col(b)) => {
+                        self.cmp_values(*op, &cols[*a][row], &cols[*b][row], f, ip)
+                    }
+                    (PrepValue::Col(a), PrepValue::Val(y)) => {
+                        self.cmp_values(*op, &cols[*a][row], y, f, ip)
+                    }
+                    (PrepValue::Val(x), PrepValue::Col(b)) => {
+                        self.cmp_values(*op, x, &cols[*b][row], f, ip)
+                    }
+                    (PrepValue::Val(x), PrepValue::Val(y)) => self.cmp_values(*op, x, y, f, ip),
+                    _ => {
+                        let lv = self.eval_prep_value(cols, row, lhs, f, ip)?;
+                        let rv = self.eval_prep_value(cols, row, rhs, f, ip)?;
+                        self.cmp_values(*op, &lv, &rv, f, ip)
+                    }
+                }
             }
             PrepCond::BoolCol(ci) => match &cols[*ci][row] {
                 Value::Bool(b) => Ok(*b),
@@ -564,7 +577,75 @@ impl Vm {
                 )),
             },
             PrepCond::Not(inner) => Ok(!self.eval_cond(cols, row, inner, f, ip)?),
+            PrepCond::And(l, r) => {
+                if !self.eval_cond(cols, row, l, f, ip)? {
+                    return Ok(false);
+                }
+                self.eval_cond(cols, row, r, f, ip)
+            }
+            PrepCond::Or(l, r) => {
+                if self.eval_cond(cols, row, l, f, ip)? {
+                    return Ok(true);
+                }
+                self.eval_cond(cols, row, r, f, ip)
+            }
         }
+    }
+
+    /// 两值比较：整数走六种快路，其它类型（浮点/字符串/bool 等）交回
+    /// `Vm::compare`，与解释器的比较语义同一份代码。
+    fn cmp_values(
+        &self,
+        op: rua_bytecode::Op,
+        lv: &Value,
+        rv: &Value,
+        f: &rua_bytecode::Function,
+        ip: usize,
+    ) -> Result<bool, RuaError> {
+        if let (Value::Int(x), Value::Int(y)) = (lv, rv) {
+            return Ok(match op {
+                rua_bytecode::Op::Eq => x == y,
+                rua_bytecode::Op::Ne => x != y,
+                rua_bytecode::Op::Lt => x < y,
+                rua_bytecode::Op::Le => x <= y,
+                rua_bytecode::Op::Gt => x > y,
+                rua_bytecode::Op::Ge => x >= y,
+                _ => unreachable!("only the six comparison ops reach here"),
+            });
+        }
+        self.compare(op, lv, rv, f, ip)
+    }
+
+    /// 求条件里一侧表达式的值（字段读列、标量取预解析值、算术逐节点算）。
+    /// 算术复用 `column_update_arith`：整数 checked 快路，溢出/除零/浮点/
+    /// 字符串交回 `Vm::arith`，与解释器同一份语义。
+    fn eval_prep_value(
+        &mut self,
+        cols: &[Vec<Value>],
+        row: usize,
+        v: &PrepValue,
+        f: &rua_bytecode::Function,
+        ip: usize,
+    ) -> Result<Value, RuaError> {
+        Ok(match v {
+            PrepValue::Col(ci) => cols[*ci][row].clone(),
+            PrepValue::Val(x) => x.clone(),
+            PrepValue::Arith { op, lhs, rhs } => {
+                // 常见快路：两侧都是直接取值的整数 —— 不克隆、直接 checked 算；
+                // 溢出 / 除零 / 非整数落到下面走完整语义（报错文案与解释器一致）。
+                if let (Some(l), Some(r)) = (
+                    prep_int_value(cols, row, lhs),
+                    prep_int_value(cols, row, rhs),
+                ) {
+                    if let Some(n) = int_arith(*op, l, r) {
+                        return Ok(Value::Int(n));
+                    }
+                }
+                let l = self.eval_prep_value(cols, row, lhs, f, ip)?;
+                let r = self.eval_prep_value(cols, row, rhs, f, ip)?;
+                self.column_update_arith(*op, &l, &r, f, ip)?
+            }
+        })
     }
 
     /// 字段名 → 这一列里的列号（`desc.fields` 的下标）。
@@ -637,15 +718,7 @@ impl Vm {
         ip: usize,
     ) -> Result<Value, RuaError> {
         if let (Value::Int(x), Value::Int(y)) = (cur, arg) {
-            let out = match op {
-                rua_bytecode::Op::Add => x.checked_add(*y),
-                rua_bytecode::Op::Sub => x.checked_sub(*y),
-                rua_bytecode::Op::Mul => x.checked_mul(*y),
-                rua_bytecode::Op::Div if *y != 0 => x.checked_div(*y),
-                rua_bytecode::Op::Rem if *y != 0 => x.checked_rem(*y),
-                _ => None,
-            };
-            if let Some(v) = out {
+            if let Some(v) = int_arith(op, *x, *y) {
                 return Ok(Value::Int(v));
             }
         }
@@ -841,30 +914,69 @@ fn prep_actions(
         .collect()
 }
 
-/// 行循环里的条件形态：字段 → 列号，标量 → 已解析的 `Value`。
+/// 行循环里的条件形态：字段 → 列号，标量 → 已解析的 `Value`，
+/// 算术保留成节点树（求值见 `eval_prep_value`）；`&&`/`||` 保留短路结构。
 enum PrepCond {
     Cmp {
-        lhs: PrepSide,
+        lhs: PrepValue,
         op: rua_bytecode::Op,
-        rhs: PrepSide,
+        rhs: PrepValue,
     },
     BoolCol(usize),
     Not(Box<PrepCond>),
+    And(Box<PrepCond>, Box<PrepCond>),
+    Or(Box<PrepCond>, Box<PrepCond>),
 }
 
-enum PrepSide {
+/// 条件里一侧的预解析形态。
+enum PrepValue {
     Col(usize),
     Val(Value),
+    Arith {
+        op: rua_bytecode::Op,
+        lhs: Box<PrepValue>,
+        rhs: Box<PrepValue>,
+    },
 }
 
-fn prep_side(
-    side: CondSide,
+/// 整数算术的 checked 快路；溢出的上界、除零、以及非整数返回 `None`，
+/// 由调用方落到 `Vm::arith`（报错与解释器是同一份代码）。
+fn int_arith(op: rua_bytecode::Op, x: i64, y: i64) -> Option<i64> {
+    match op {
+        rua_bytecode::Op::Add => x.checked_add(y),
+        rua_bytecode::Op::Sub => x.checked_sub(y),
+        rua_bytecode::Op::Mul => x.checked_mul(y),
+        rua_bytecode::Op::Div if y != 0 => x.checked_div(y),
+        rua_bytecode::Op::Rem if y != 0 => x.checked_rem(y),
+        _ => None,
+    }
+}
+
+/// `PrepValue` 是"直接取值的整数"时的快路取数（字段格 / 已解析标量）。
+fn prep_int_value(cols: &[Vec<Value>], row: usize, v: &PrepValue) -> Option<i64> {
+    match v {
+        PrepValue::Col(ci) => match &cols[*ci][row] {
+            Value::Int(x) => Some(*x),
+            _ => None,
+        },
+        PrepValue::Val(Value::Int(x)) => Some(*x),
+        _ => None,
+    }
+}
+
+fn prep_value(
+    v: &CondValue,
     desc: &ClassDescriptor,
     args: &[(Arg, Value)],
-) -> Result<PrepSide, RuaError> {
-    Ok(match side {
-        CondSide::Field(sym) => PrepSide::Col(field_ci(desc, sym)?),
-        CondSide::Scalar(a) => PrepSide::Val(arg_of(args, a)),
+) -> Result<PrepValue, RuaError> {
+    Ok(match v {
+        CondValue::Field(sym) => PrepValue::Col(field_ci(desc, *sym)?),
+        CondValue::Scalar(a) => PrepValue::Val(arg_of(args, *a)),
+        CondValue::Arith { op, lhs, rhs } => PrepValue::Arith {
+            op: *op,
+            lhs: Box::new(prep_value(lhs, desc, args)?),
+            rhs: Box::new(prep_value(rhs, desc, args)?),
+        },
     })
 }
 
@@ -875,18 +987,19 @@ fn prep_cond(
 ) -> Result<PrepCond, RuaError> {
     Ok(match cond {
         UpdateCond::Cmp { lhs, op, rhs, .. } => PrepCond::Cmp {
-            lhs: prep_side(*lhs, desc, args)?,
+            lhs: prep_value(lhs, desc, args)?,
             op: *op,
-            rhs: prep_side(*rhs, desc, args)?,
+            rhs: prep_value(rhs, desc, args)?,
         },
         UpdateCond::BoolField(sym) => PrepCond::BoolCol(field_ci(desc, *sym)?),
         UpdateCond::Not(inner) => PrepCond::Not(Box::new(prep_cond(inner, desc, args)?)),
+        UpdateCond::And(l, r) => PrepCond::And(
+            Box::new(prep_cond(l, desc, args)?),
+            Box::new(prep_cond(r, desc, args)?),
+        ),
+        UpdateCond::Or(l, r) => PrepCond::Or(
+            Box::new(prep_cond(l, desc, args)?),
+            Box::new(prep_cond(r, desc, args)?),
+        ),
     })
-}
-
-fn prep_side_value<'a>(cols: &'a [Vec<Value>], row: usize, side: &'a PrepSide) -> &'a Value {
-    match side {
-        PrepSide::Col(ci) => &cols[*ci][row],
-        PrepSide::Val(v) => v,
-    }
 }

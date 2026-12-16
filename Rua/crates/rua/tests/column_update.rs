@@ -472,6 +472,226 @@ fn main() -> int {
     assert!(fused >= 1, "bool 字段 + `!` 该走列内核，fused_runs = {fused}");
 }
 
+// ---------------------------------------------------------------- 短路条件（&& / ||）
+
+/// `&&`：两侧都成立才改。
+#[test]
+fn update_and_condition_fuses() {
+    let (out, fused) = run(
+        r#"
+struct P { hp: int, mp: int }
+
+fn main() -> int {
+    let c: column<P> = [
+        P { hp: 10, mp: 0 },
+        P { hp: 0, mp: 10 },
+        P { hp: 20, mp: 5 },
+        P { hp: 0, mp: 0 },
+    ].to_column();
+    c.update(|p: P| { if p.hp > 0 && p.mp > 0 { p.hp = p.hp - 100; } });
+    let ps = c.to_array();
+    let ok = 0;
+    if ps[0].hp == 10 { ok = ok + 1; }
+    if ps[1].hp == 0 { ok = ok + 2; }
+    if ps[2].hp == -80 { ok = ok + 4; }
+    if ps[3].hp == 0 { ok = ok + 8; }
+    ok
+}
+"#,
+    );
+    assert_eq!(out, "15", "只有第三行同时满足两个条件，应变成 [10, 0, -80, 0]");
+    assert!(fused >= 1, "`&&` 该走列内核，fused_runs = {fused}");
+}
+
+/// `||`：一侧成立就改。
+#[test]
+fn update_or_condition_fuses() {
+    let (out, fused) = run(
+        r#"
+struct P { hp: int, mp: int }
+
+fn main() -> int {
+    let c: column<P> = [
+        P { hp: 10, mp: 0 },
+        P { hp: 0, mp: 10 },
+        P { hp: 0, mp: 0 },
+    ].to_column();
+    c.update(|p: P| { if p.hp > 0 || p.mp > 0 { p.hp = 7; } });
+    let ps = c.to_array();
+    ps[0].hp + ps[1].hp + ps[2].hp
+}
+"#,
+    );
+    assert_eq!(out, "14", "前两行该被置 7，第三行保持 0");
+    assert!(fused >= 1, "`||` 该走列内核，fused_runs = {fused}");
+}
+
+/// 优先级：`&&` 比 `||` 紧（`a && b || c` = `(a && b) || c`）。
+#[test]
+fn update_mixed_and_or_precedence_fuses() {
+    let (out, fused) = run(
+        r#"
+struct P { hp: int, mp: int, alive: bool }
+
+fn main() -> int {
+    let c: column<P> = [
+        P { hp: 10, mp: 5, alive: false },
+        P { hp: 10, mp: 0, alive: false },
+        P { hp: 0, mp: 0, alive: true },
+        P { hp: 0, mp: 0, alive: false },
+    ].to_column();
+    c.update(|p: P| {
+        if p.hp > 0 && p.mp > 0 || p.alive { p.hp = 1; }
+    });
+    let ps = c.to_array();
+    let ok = 0;
+    if ps[0].hp == 1 { ok = ok + 1; }
+    if ps[1].hp == 10 { ok = ok + 2; }
+    if ps[2].hp == 1 { ok = ok + 4; }
+    if ps[3].hp == 0 { ok = ok + 8; }
+    ok
+}
+"#,
+    );
+    assert_eq!(out, "15", "第 0、2 行该命中，第 1、3 行不动");
+    assert!(fused >= 1, "`&&`/`||` 混用该走列内核，fused_runs = {fused}");
+}
+
+/// `!(a || b)`：取反作用在短路条件整体上。
+#[test]
+fn update_not_over_or_condition_fuses() {
+    let (out, fused) = run(
+        r#"
+struct P { hp: int, mp: int }
+
+fn main() -> int {
+    let c: column<P> = [
+        P { hp: 10, mp: 0 },
+        P { hp: 0, mp: 10 },
+        P { hp: 0, mp: 0 },
+    ].to_column();
+    c.update(|p: P| { if !(p.hp > 0 || p.mp > 0) { p.hp = 99; } });
+    let ps = c.to_array();
+    ps[0].hp + ps[1].hp + ps[2].hp
+}
+"#,
+    );
+    assert_eq!(out, "109", "只有第三行两侧都不成立，应变成 [10, 0, 99]");
+    assert!(fused >= 1, "`!(a || b)` 该走列内核，fused_runs = {fused}");
+}
+
+/// bool 字段直接参与 `&&`，以及右侧带 `!`。
+#[test]
+fn update_and_with_bool_field_and_not() {
+    let (out, fused) = run(
+        r#"
+struct P { alive: bool, hp: int }
+
+fn main() -> int {
+    let c: column<P> = [
+        P { alive: true, hp: 5 },
+        P { alive: false, hp: 5 },
+        P { alive: true, hp: 0 },
+    ].to_column();
+    c.update(|p: P| { if p.alive && p.hp > 0 { p.hp = 9; } });
+    let ps = c.to_array();
+    ps[0].hp + ps[1].hp + ps[2].hp
+}
+"#,
+    );
+    assert_eq!(out, "14", "只有第一行 alive 且 hp>0，应变成 [9, 5, 0]");
+    assert!(fused >= 1, "bool 字段参与 `&&` 该走列内核，fused_runs = {fused}");
+}
+
+/// 短路语义：`&&` 左边为假、`||` 左边为真时，右边不求值（除零不报错）。
+#[test]
+fn update_short_circuit_skips_rhs_errors() {
+    let (out, fused) = run(
+        r#"
+struct P { hp: int }
+
+fn main() -> int {
+    let d = 0;
+    let c: column<P> = [P { hp: 5 }, P { hp: 7 }].to_column();
+    c.update(|p: P| { if d != 0 && p.hp / d > 0 { p.hp = 0; } });
+    c.update(|p: P| { if d == 0 || p.hp / d > 0 { p.hp = p.hp + 1; } });
+    let ps = c.to_array();
+    ps[0].hp + ps[1].hp
+}
+"#,
+    );
+    assert_eq!(out, "14", "第一条不该触发除零（保持 [5,7]），第二条直接命中（+1 → [6,8]）");
+    assert!(fused >= 2, "两条短路条件都该走列内核，fused_runs = {fused}");
+}
+
+// ---------------------------------------------------------------- 条件里的算术
+
+/// 条件左侧是简单算术：`p.hp - d > 0`。
+#[test]
+fn update_condition_with_arithmetic_on_left() {
+    let (out, fused) = run(
+        r#"
+struct P { hp: int }
+
+fn main() -> int {
+    let d = 3;
+    let c: column<P> = [P { hp: 10 }, P { hp: 3 }, P { hp: 1 }].to_column();
+    c.update(|p: P| { if p.hp - d > 0 { p.hp = p.hp - d; } });
+    let ps = c.to_array();
+    ps[0].hp + ps[1].hp + ps[2].hp
+}
+"#,
+    );
+    assert_eq!(out, "11", "只有第一行 hp-d>0，应变成 [7, 3, 1]");
+    assert!(fused >= 1, "条件里的简单算术该走列内核，fused_runs = {fused}");
+}
+
+/// 条件两侧都有算术：`p.hp - d > p.mp + 1`（右侧还带常量）。
+#[test]
+fn update_condition_arithmetic_on_both_sides() {
+    let (out, fused) = run(
+        r#"
+struct P { hp: int, mp: int }
+
+fn main() -> int {
+    let d = 3;
+    let c: column<P> = [
+        P { hp: 10, mp: 5 },
+        P { hp: 10, mp: 6 },
+    ].to_column();
+    c.update(|p: P| { if p.hp - d > p.mp + 1 { p.hp = 0; } });
+    let ps = c.to_array();
+    ps[0].hp + ps[1].hp
+}
+"#,
+    );
+    assert_eq!(out, "10", "第一行 7>6 命中清 0；第二行 7>7 不成立保持 10");
+    assert!(fused >= 1, "两侧算术比较该走列内核，fused_runs = {fused}");
+}
+
+/// 算术可以嵌套（含标量之间的子式），标量也可以在比较左侧。
+#[test]
+fn update_condition_nested_arithmetic_and_scalar_left() {
+    let (out, fused) = run(
+        r#"
+struct P { hp: int }
+
+fn main() -> int {
+    let d = 3;
+    let c: column<P> = [P { hp: 10 }, P { hp: 6 }, P { hp: 5 }].to_column();
+    // d * 2 = 6：10-6=4>0 命中；6-6=0、5-6=-1 不命中
+    c.update(|p: P| { if p.hp - d * 2 > 0 { p.hp = 0; } });
+    // 0 < hp - d：hp=5 → 2>0 命中 → 5+1 = 6；hp=6 → 3>0 命中 → 7
+    c.update(|p: P| { if 0 < p.hp - d { p.hp = p.hp + 1; } });
+    let ps = c.to_array();
+    ps[0].hp + ps[1].hp + ps[2].hp
+}
+"#,
+    );
+    assert_eq!(out, "13", "应变成 [0, 7, 6]");
+    assert!(fused >= 2, "嵌套算术与标量在左都该走列内核，fused_runs = {fused}");
+}
+
 // ---------------------------------------------------------------- 回退路径
 
 /// 嵌套 if（分支里再嵌分支）认不出 → 回退逐行解释，**但必须写回列**。
@@ -499,27 +719,29 @@ fn main() -> int {
     assert_eq!(fused, 0, "嵌套 if 暂不支持，应回退逐行解释");
 }
 
-/// `&&` 组合条件不在白名单 → 回退且写回。
+/// 条件里调用函数认不出 → 回退且写回。
 #[test]
-fn update_falls_back_on_short_circuit_condition() {
+fn update_falls_back_on_condition_with_call() {
     let (out, fused) = run(
         r#"
-struct P { hp: int, mp: int }
+struct P { hp: int }
+
+fn zero() -> int { 0 }
 
 fn main() -> int {
-    let c: column<P> = [P { hp: 10, mp: 5 }, P { hp: 20, mp: 0 }].to_column();
+    let c: column<P> = [P { hp: 10 }, P { hp: 0 }].to_column();
     c.update(|p: P| {
-        if p.hp > 15 && p.mp > 0 {
-            p.hp = 1;
+        if p.hp > zero() {
+            p.hp = 0;
         }
     });
     let ps = c.to_array();
-    ps[0].hp * 10 + ps[1].hp
+    ps[0].hp + ps[1].hp
 }
 "#,
     );
-    assert_eq!(out, "120", "两行都不满足条件，应保持 [10, 20]");
-    assert_eq!(fused, 0, "`&&` 条件不该算命中内核");
+    assert_eq!(out, "0", "应变成 [0, 0]");
+    assert_eq!(fused, 0, "条件里有函数调用不该算命中内核");
 }
 
 /// 跨字段赋值（`p.hp = p.mp`）也不在白名单 → 回退且写回。

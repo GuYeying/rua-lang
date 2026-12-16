@@ -256,12 +256,13 @@ fn main() -> int {
 }
 "#,
         // 列式就地更新（ADR-094）：`column.update(...)`。
-        // 打印五个数（每趟 20 万行的微秒）：
+        // 打印六个数（每趟 20 万行的微秒）：
         //   ① 列内核：无条件（`p.hp = p.hp - d`）
         //   ② 列内核：条件分支（`if p.hp > 0 { p.hp = p.hp - d }`，逐行判）
-        //   ③ 列回退：嵌套 if → 逐行拼对象 + 解释 + 写回
-        //   ④ 行式数组无条件（`for_each` 改共享对象，逐元素解释）
-        //   ⑤ 行式数组带同一条 if
+        //   ③ 列内核：短路 + 算术条件（`if p.hp > 0 && p.hp - d > 0`）
+        //   ④ 列回退：嵌套 if → 逐行拼对象 + 解释 + 写回
+        //   ⑤ 行式数组无条件（`for_each` 改共享对象，逐元素解释）
+        //   ⑥ 行式数组带同一条 if
         "column_update" => r#"
 struct P { hp: int, mp: int }
 
@@ -279,6 +280,7 @@ fn main() -> int {
     // 预热（把融合计划算出来）
     c.update(|p: P| { p.hp = p.hp - d });
     c.update(|p: P| { if p.hp > 0 { p.hp = p.hp - d; } });
+    c.update(|p: P| { if p.hp > 0 && p.hp - d > 0 { p.hp = p.hp - d; } });
     c.update(|p: P| { if p.hp > 0 { if p.hp > 1 { p.hp = p.hp - d; } } });
 
     let t = now_us();
@@ -289,6 +291,11 @@ fn main() -> int {
     let t = now_us();
     let r = 0;
     while r < REP { c.update(|p: P| { if p.hp > 0 { p.hp = p.hp - d; } }); r = r + 1; }
+    print((now_us() - t) / REP);
+
+    let t = now_us();
+    let r = 0;
+    while r < REP { c.update(|p: P| { if p.hp > 0 && p.hp - d > 0 { p.hp = p.hp - d; } }); r = r + 1; }
     print((now_us() - t) / REP);
 
     let t = now_us();

@@ -509,24 +509,34 @@ impl UpdateValue {
 /// 分支条件。
 #[derive(Clone, Debug)]
 pub enum UpdateCond {
-    /// `左 <op> 右`，至少一侧是行里的字段。
+    /// `左 <op> 右`，至少一侧含字段。
     Cmp {
-        lhs: CondSide,
+        lhs: CondValue,
         op: Op,
-        rhs: CondSide,
+        rhs: CondValue,
         ip: u32,
     },
     /// 直接读一个 bool 字段（`if p.alive { ... }`）。
     BoolField(u32),
     /// `!` 取反（`if !p.alive { ... }`）。
     Not(Box<UpdateCond>),
+    /// 短路与 `&&`：左边为假时不求值右边（右边的除零等错误不触发）。
+    And(Box<UpdateCond>, Box<UpdateCond>),
+    /// 短路或 `||`：左边为真时不求值右边。
+    Or(Box<UpdateCond>, Box<UpdateCond>),
 }
 
-/// 条件的一侧：字段，或常量/捕获。
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum CondSide {
+/// 条件里的一侧（也是条件内算术的子式）：字段、常量/捕获，或一条二元算术。
+#[derive(Clone, Debug)]
+pub enum CondValue {
     Field(u32),
     Scalar(Arg),
+    /// `左 op 右`（如 `p.hp - d`、`d * 2`）；两侧可以继续是算术，嵌套有深度上限。
+    Arith {
+        op: Op,
+        lhs: Box<CondValue>,
+        rhs: Box<CondValue>,
+    },
 }
 
 impl UpdatePlan {
@@ -626,15 +636,26 @@ impl UpdatePlan {
 fn cond_args(c: &UpdateCond, out: &mut Vec<Arg>) {
     match c {
         UpdateCond::Cmp { lhs, rhs, .. } => {
-            if let CondSide::Scalar(a) = lhs {
-                out.push(*a);
-            }
-            if let CondSide::Scalar(a) = rhs {
-                out.push(*a);
-            }
+            cond_value_args(lhs, out);
+            cond_value_args(rhs, out);
         }
         UpdateCond::BoolField(_) => {}
         UpdateCond::Not(inner) => cond_args(inner, out),
+        UpdateCond::And(l, r) | UpdateCond::Or(l, r) => {
+            cond_args(l, out);
+            cond_args(r, out);
+        }
+    }
+}
+
+fn cond_value_args(v: &CondValue, out: &mut Vec<Arg>) {
+    match v {
+        CondValue::Field(_) => {}
+        CondValue::Scalar(a) => out.push(*a),
+        CondValue::Arith { lhs, rhs, .. } => {
+            cond_value_args(lhs, out);
+            cond_value_args(rhs, out);
+        }
     }
 }
 
@@ -647,15 +668,26 @@ fn push_field(out: &mut Vec<u32>, f: u32) {
 fn cond_fields(c: &UpdateCond, out: &mut Vec<u32>) {
     match c {
         UpdateCond::Cmp { lhs, rhs, .. } => {
-            if let CondSide::Field(f) = lhs {
-                push_field(out, *f);
-            }
-            if let CondSide::Field(f) = rhs {
-                push_field(out, *f);
-            }
+            cond_value_fields(lhs, out);
+            cond_value_fields(rhs, out);
         }
         UpdateCond::BoolField(f) => push_field(out, *f),
         UpdateCond::Not(inner) => cond_fields(inner, out),
+        UpdateCond::And(l, r) | UpdateCond::Or(l, r) => {
+            cond_fields(l, out);
+            cond_fields(r, out);
+        }
+    }
+}
+
+fn cond_value_fields(v: &CondValue, out: &mut Vec<u32>) {
+    match v {
+        CondValue::Field(f) => push_field(out, *f),
+        CondValue::Scalar(_) => {}
+        CondValue::Arith { lhs, rhs, .. } => {
+            cond_value_fields(lhs, out);
+            cond_value_fields(rhs, out);
+        }
     }
 }
 
@@ -705,23 +737,65 @@ fn actions_text(unit: &Unit, actions: &[UpdateAction]) -> String {
         .join("; ")
 }
 
-fn cond_side_text(unit: &Unit, s: CondSide) -> String {
-    match s {
-        CondSide::Field(f) => unit.symbol(rua_core::SymbolId(f)).to_string(),
-        CondSide::Scalar(a) => arg_text(a),
+fn cond_value_text(unit: &Unit, v: &CondValue, nested: bool) -> String {
+    match v {
+        CondValue::Field(f) => unit.symbol(rua_core::SymbolId(*f)).to_string(),
+        CondValue::Scalar(a) => arg_text(*a),
+        CondValue::Arith { op, lhs, rhs } => {
+            let s = format!(
+                "{} {} {}",
+                cond_value_text(unit, lhs, true),
+                op_text(*op),
+                cond_value_text(unit, rhs, true)
+            );
+            if nested {
+                format!("({s})")
+            } else {
+                s
+            }
+        }
+    }
+}
+
+fn cond_prec(c: &UpdateCond) -> u8 {
+    match c {
+        UpdateCond::Or(..) => 1,
+        UpdateCond::And(..) => 2,
+        _ => 3,
     }
 }
 
 fn cond_text(unit: &Unit, c: &UpdateCond) -> String {
-    match c {
+    cond_text_prec(unit, c, 0)
+}
+
+/// 条件文本，按 `||` < `&&` < 原子 的优先级补括号（只影响可读性，不改树）。
+fn cond_text_prec(unit: &Unit, c: &UpdateCond, parent: u8) -> String {
+    let prec = cond_prec(c);
+    let s = match c {
         UpdateCond::Cmp { lhs, op, rhs, .. } => format!(
             "{} {} {}",
-            cond_side_text(unit, *lhs),
+            cond_value_text(unit, lhs, false),
             op_text(*op),
-            cond_side_text(unit, *rhs)
+            cond_value_text(unit, rhs, false)
         ),
         UpdateCond::BoolField(f) => unit.symbol(rua_core::SymbolId(*f)).to_string(),
         UpdateCond::Not(inner) => format!("!({})", cond_text(unit, inner)),
+        UpdateCond::And(l, r) => format!(
+            "{} && {}",
+            cond_text_prec(unit, l, prec),
+            cond_text_prec(unit, r, prec)
+        ),
+        UpdateCond::Or(l, r) => format!(
+            "{} || {}",
+            cond_text_prec(unit, l, prec),
+            cond_text_prec(unit, r, prec)
+        ),
+    };
+    if prec < parent {
+        format!("({s})")
+    } else {
+        s
     }
 }
 
@@ -746,6 +820,10 @@ enum Sym {
     },
     /// `!` 的结果。
     Not(Box<Sym>),
+    /// 短路与的合并结果（`&&`）。
+    And(Box<Sym>, Box<Sym>),
+    /// 短路或的合并结果（`||`）。
+    Or(Box<Sym>, Box<Sym>),
     /// `LoadNone` 写出来的空值（收尾会遇到）。
     NoneVal,
     /// 没见过/没法认的值（只在收尾搬运里出现，参与运算一律判否）。
@@ -788,6 +866,16 @@ struct ParsedBlock {
     terminated: bool,
 }
 
+/// 一条等合并点的短路跳转：`&&` 的 `JumpIfNot` 或 `||` 的 `JumpIf`。
+/// 跳过去的路径留着左值，顺序落下来的路径把右值算进了同一个槽。
+struct PendingMerge {
+    target: usize,
+    slot: u8,
+    lhs: Sym,
+    /// true = `&&`（JumpIfNot），false = `||`（JumpIf）。
+    and: bool,
+}
+
 fn jump_target(pc: usize, ins: &Instr) -> usize {
     (pc as isize + 1 + ins.rel() as isize) as usize
 }
@@ -813,8 +901,30 @@ impl UpdateParser<'_> {
         end: usize,
     ) -> Result<ParsedBlock, &'static str> {
         let mut steps: Vec<UpdateStep> = Vec::new();
+        let mut pending: Vec<PendingMerge> = Vec::new();
         let mut pc = start;
         while pc < end {
+            // 到达短路跳转的合并点：跳过去的左值和顺序落下来的右值合成一个条件。
+            // LIFO：共享同一个合并点的多条 `&&`（`a && b && c`）从里往外合。
+            while let Some(top) = pending.last().map(|p| p.target) {
+                if top == pc {
+                    let p = pending.pop().expect("pending is non-empty");
+                    let rhs = self.read(slots, p.slot);
+                    let merged = if p.and {
+                        Sym::And(Box::new(p.lhs), Box::new(rhs))
+                    } else {
+                        Sym::Or(Box::new(p.lhs), Box::new(rhs))
+                    };
+                    slots[p.slot as usize] = Some(merged);
+                } else if top < pc {
+                    return Err("短路条件跳转越过了合并点");
+                } else {
+                    break;
+                }
+            }
+            if pc >= end {
+                break;
+            }
             let ins = &self.code[pc];
             match ins.op {
                 Op::Move => {
@@ -873,11 +983,26 @@ impl UpdateParser<'_> {
                     pc += 1;
                 }
                 Op::JumpIfNot => {
-                    let cond = cond_from(self.read(slots, ins.a))?;
-                    let l_else = jump_target(pc, ins);
-                    if l_else <= pc + 1 || l_else > end {
+                    let target = jump_target(pc, ins);
+                    if target <= pc + 1 || target > end {
                         return Err("条件跳转的目标不在这一段里");
                     }
+                    // `&&` 的左半段：`JumpIfNot` 跳过的只是右半段的求值，不是分支
+                    // 的终点。分支终点的 target 前一条必是 then 段收尾的 Jump。
+                    let is_branch = target >= 1 && self.code[target - 1].op == Op::Jump;
+                    if !is_branch {
+                        let lhs = self.read(slots, ins.a);
+                        pending.push(PendingMerge {
+                            target,
+                            slot: ins.a,
+                            lhs,
+                            and: true,
+                        });
+                        pc += 1;
+                        continue;
+                    }
+                    let cond = cond_from(self.read(slots, ins.a))?;
+                    let l_else = target;
                     let jpos = l_else - 1;
                     let Some(jump) = self.code.get(jpos) else {
                         return Err("条件分支缺收尾跳转");
@@ -910,6 +1035,21 @@ impl UpdateParser<'_> {
                     }));
                     pc = l_end;
                 }
+                Op::JumpIf => {
+                    // `||` 的左半段：为真就直接跳到右半段之后（跳过右半段求值）。
+                    let target = jump_target(pc, ins);
+                    if target <= pc + 1 || target > end {
+                        return Err("条件跳转的目标不在这一段里");
+                    }
+                    let lhs = self.read(slots, ins.a);
+                    pending.push(PendingMerge {
+                        target,
+                        slot: ins.a,
+                        lhs,
+                        and: false,
+                    });
+                    pc += 1;
+                }
                 Op::Jump => {
                     // 合并点的收尾跳转：`match` 的 `_` 臂 / 值位置的分支终点就是
                     // 这一段的末尾，指向 `end` 的 Jump 当作"段到此为止"跳过。
@@ -920,6 +1060,9 @@ impl UpdateParser<'_> {
                     }
                 }
                 Op::Return | Op::ReturnNone => {
+                    if !pending.is_empty() {
+                        return Err("短路条件没有落到合并点");
+                    }
                     return Ok(ParsedBlock {
                         steps,
                         terminated: true,
@@ -931,6 +1074,9 @@ impl UpdateParser<'_> {
                     );
                 }
             }
+        }
+        if !pending.is_empty() {
+            return Err("短路条件没有落到合并点");
         }
         Ok(ParsedBlock {
             steps,
@@ -997,23 +1143,49 @@ fn branch_tail(
 fn cond_from(sym: Sym) -> Result<UpdateCond, &'static str> {
     match sym {
         Sym::Cmp { lhs, op, rhs, ip } => {
-            let side = |s: Sym| -> Result<CondSide, &'static str> {
-                match s {
-                    Sym::Field(f) => Ok(CondSide::Field(f)),
-                    Sym::Scalar(a) => Ok(CondSide::Scalar(a)),
-                    _ => Err("条件只认 字段 与 常量/捕获 的比较"),
-                }
-            };
-            let l = side(*lhs)?;
-            let r = side(*rhs)?;
-            if !matches!(l, CondSide::Field(_)) && !matches!(r, CondSide::Field(_)) {
-                return Err("条件两边都不是字段（列内核没法批量判）");
-            }
+            // 两侧都允许是常量/捕获（如 `d != 0` 这种短路守卫）：逐行判一个
+            // 每趟恒定的比较，语义与解释器一致。
+            let l = cond_value_from(*lhs)?;
+            let r = cond_value_from(*rhs)?;
             Ok(UpdateCond::Cmp { lhs: l, op, rhs: r, ip })
         }
         Sym::Field(f) => Ok(UpdateCond::BoolField(f)),
         Sym::Not(inner) => Ok(UpdateCond::Not(Box::new(cond_from(*inner)?))),
-        _ => Err("条件不是一次字段比较（支持 `p.f <op> 常量/捕获`、`p.f <op> p.g`、bool 字段）"),
+        Sym::And(l, r) => Ok(UpdateCond::And(
+            Box::new(cond_from(*l)?),
+            Box::new(cond_from(*r)?),
+        )),
+        Sym::Or(l, r) => Ok(UpdateCond::Or(
+            Box::new(cond_from(*l)?),
+            Box::new(cond_from(*r)?),
+        )),
+        _ => Err(
+            "条件不是一次字段比较（支持 `p.f <op> 常量/捕获`、`p.f <op> p.g`、bool 字段、`&&`/`||`、简单算术）",
+        ),
+    }
+}
+
+/// 条件里的算术深度上限：超过就回退，避免病态嵌套把求值递归拖深。
+const COND_ARITH_MAX_DEPTH: usize = 16;
+
+/// 把抽象值转成条件一侧的表达式：字段、常量/捕获，或一条（可嵌套的）二元算术。
+fn cond_value_from(sym: Sym) -> Result<CondValue, &'static str> {
+    cond_value_from_depth(sym, 0)
+}
+
+fn cond_value_from_depth(sym: Sym, depth: usize) -> Result<CondValue, &'static str> {
+    if depth > COND_ARITH_MAX_DEPTH {
+        return Err("条件里的算术嵌套太深");
+    }
+    match sym {
+        Sym::Field(f) => Ok(CondValue::Field(f)),
+        Sym::Scalar(a) => Ok(CondValue::Scalar(a)),
+        Sym::Arith(op, l, r) => Ok(CondValue::Arith {
+            op,
+            lhs: Box::new(cond_value_from_depth(*l, depth + 1)?),
+            rhs: Box::new(cond_value_from_depth(*r, depth + 1)?),
+        }),
+        _ => Err("条件只认 字段 / 常量 / 算术 的比较"),
     }
 }
 
