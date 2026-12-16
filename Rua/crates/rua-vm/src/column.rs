@@ -13,7 +13,9 @@
 //!
 //! `c[i]` 返回的是一个新造的对象，改它不回写。这不是偷懒，是列式存储的必然：
 //! 列里没有"对象"这个东西，给不出一个指向某一行的引用。真要与"改一行"，
-//! 写法是 `c[i] = 改好的那份`。
+//! 写法是 `c[i] = 改好的那份`。整批改一个字段用
+//! `c.update(|p| { p.hp = p.hp - d })`（ADR-094）—— 那条路径明确写回列；
+//! 判定在 `rua_bytecode::fuse::analyze_update`，执行在本文件的 `column_update`。
 //!
 //! 这条和 `array<P>` 的差别必须在文档里说清楚（`book/zh/src/arrays.md`），
 //! 否则 `let p = arr[0]; p.hp = 1` 与 `let p = c[0]; p.hp = 1` 看着一样、
@@ -307,10 +309,157 @@ impl Vm {
         Some(field.to_vec())
     }
 
+    /// 列式就地字段更新（`c.update(|p| { p.hp = p.hp - d })`）。
+    ///
+    /// 闭包形状能进 `fuse::analyze_update` 时走**列内核**：直接改这一条
+    /// `Vec<Value>`，不造对象、不进解释器。算术交回 `Vm::arith`（整数只加一条
+    /// 快路），溢出 / 除零 / 字符串拼接的语义与逐行解释是同一份代码。
+    ///
+    /// 认不出的形状回退 `column_update_rows`（逐行拼对象 → 跑闭包 → 写回列），
+    /// 语义等价。快路径失败的**唯一**动静是 `fused_runs` 不加一。
+    fn column_update(
+        &mut self,
+        r: GcRef,
+        base: usize,
+        unit: &rua_bytecode::Unit,
+        f: &rua_bytecode::Function,
+        ip: usize,
+    ) -> Result<Value, RuaError> {
+        let fv = self.stack[base + 1].clone();
+        let Some((idx, ups)) = self.callable_of(&fv) else {
+            return Err(self.err(
+                f,
+                ip,
+                ErrorKind::TypeMismatch,
+                format!(
+                    "`column.update(f)` needs a function, found {}",
+                    Self::value_type_name(&fv)
+                ),
+            ));
+        };
+        if let Some(plan) = self.update_plan(unit, idx) {
+            if plan.captures_needed() <= ups.len() {
+                if let Some(ci) = self.column_field_index(r, plan.sym) {
+                    let arg = match plan.value.arg() {
+                        rua_bytecode::fuse::Arg::Const(k) => {
+                            let Some(func) = unit.functions.get(idx) else {
+                                return Err(stale("function"));
+                            };
+                            Some(self.const_value(func, k)?)
+                        }
+                        rua_bytecode::fuse::Arg::Capture(k) => {
+                            ups.get(k as usize).cloned()
+                        }
+                    };
+                    if let Some(arg) = arg {
+                        self.column_update_field(r, ci, plan.value, &arg, f, ip)?;
+                        self.fused_runs += 1;
+                        return Ok(Value::None);
+                    }
+                }
+            }
+        }
+        // 回退：逐行解释 + 写回。`update` 的语义就是"改列"，兜底也必须改列，
+        // 不能像 `for_each` 那样落在行拷贝上。
+        let rows = self.columns.get(r).map(|c| c.rows()).unwrap_or(0);
+        for row in 0..rows {
+            let obj = self.column_row(r, row as i64, f, ip)?;
+            self.run_nested(unit, idx, &ups, std::slice::from_ref(&obj))?;
+            self.column_set_row(r, row as i64, obj, f, ip)?;
+        }
+        Ok(Value::None)
+    }
+
+    /// 字段名 → 这一列里的列号（`desc.fields` 的下标）。
+    fn column_field_index(&self, r: GcRef, sym: u32) -> Option<usize> {
+        let desc = self.columns.get(r)?.desc;
+        desc.fields
+            .iter()
+            .position(|x| x.name == rua_core::span::SymbolId(sym))
+    }
+
+    /// 列内核：把第 `ci` 列按计划整条改掉。
+    fn column_update_field(
+        &mut self,
+        r: GcRef,
+        ci: usize,
+        value: rua_bytecode::fuse::UpdateValue,
+        arg: &Value,
+        f: &rua_bytecode::Function,
+        ip: usize,
+    ) -> Result<(), RuaError> {
+        let Some(col) = self
+            .columns
+            .get_mut(r)
+            .and_then(|c| c.cols.get_mut(ci))
+        else {
+            return Err(stale("column"));
+        };
+        // 整条列先搬出来：`arith` 要 `&mut self`，不能一边借 `columns` 一边调它。
+        // 出错也要放回原位 —— 列不能被留空。
+        let mut vals = std::mem::take(col);
+        let out = match value {
+            rua_bytecode::fuse::UpdateValue::Assign(_) => {
+                for v in vals.iter_mut() {
+                    *v = arg.clone();
+                }
+                Ok(())
+            }
+            rua_bytecode::fuse::UpdateValue::Arith { op, .. } => {
+                let mut out = Ok(());
+                for v in vals.iter_mut() {
+                    match self.column_update_arith(op, v, arg, f, ip) {
+                        Ok(nv) => *v = nv,
+                        Err(e) => {
+                            out = Err(e);
+                            break;
+                        }
+                    }
+                }
+                out
+            }
+        };
+        if let Some(col) = self
+            .columns
+            .get_mut(r)
+            .and_then(|c| c.cols.get_mut(ci))
+        {
+            *col = vals;
+        }
+        out
+    }
+
+    /// 一格算术更新：整数走无分配的 checked 快路；溢出 / 除零 / 浮点 / 字符串
+    /// 交回 `Vm::arith`，报错文案与逐行解释逐字一致。
+    fn column_update_arith(
+        &mut self,
+        op: rua_bytecode::Op,
+        cur: &Value,
+        arg: &Value,
+        f: &rua_bytecode::Function,
+        ip: usize,
+    ) -> Result<Value, RuaError> {
+        if let (Value::Int(x), Value::Int(y)) = (cur, arg) {
+            let out = match op {
+                rua_bytecode::Op::Add => x.checked_add(*y),
+                rua_bytecode::Op::Sub => x.checked_sub(*y),
+                rua_bytecode::Op::Mul => x.checked_mul(*y),
+                rua_bytecode::Op::Div if *y != 0 => x.checked_div(*y),
+                rua_bytecode::Op::Rem if *y != 0 => x.checked_rem(*y),
+                _ => None,
+            };
+            if let Some(v) = out {
+                return Ok(Value::Int(v));
+            }
+        }
+        self.arith(op, cur, arg, f, ip)
+    }
+
     /// `column` 的方法。和 `array_method` 同一个位置（VM 里，不进宿主方法表）。
     ///
-    /// 只有四个方法在列上直接实现：`len` / `push` / `to_array` / `map`（且**仅当**
-    /// 闭包是"只读一个字段"）。其它一律先 `to_array()` 再交给 `array_method` ——
+    /// 只有五个方法在列上直接实现：`len` / `push` / `to_array` / `map`（且**仅当**
+    /// 闭包是"只读一个字段"）/ `update`（单字段就地更新，认不出形状时逐行写回）。
+    /// 其它一律先 `to_array()` 再交给 `array_method` ——
     /// 语义与行式数组逐位相同，代价是先把行拼出来。这条兜底必须存在：
     /// "能写什么"不该取决于容器是行还是列。
     pub(crate) fn column_method(
@@ -331,7 +480,7 @@ impl Vm {
 
         let want: (usize, usize) = match who {
             "len" | "to_array" => (0, 0),
-            "push" | "map" | "filter" | "for_each" | "sort_by" => (1, 1),
+            "push" | "map" | "filter" | "for_each" | "sort_by" | "update" => (1, 1),
             "reduce" => (2, 2),
             "sort" => (0, 1),
             "flat_map" => (1, 1),
@@ -341,7 +490,7 @@ impl Vm {
                     ip,
                     ErrorKind::FieldNotFound,
                     format!(
-                        "column has no method `{other}` (available: len / push / to_array / map / filter / for_each / sort / sort_by / flat_map / reduce)"
+                        "column has no method `{other}` (available: len / push / to_array / map / filter / for_each / update / sort / sort_by / flat_map / reduce)"
                     ),
                 ));
             }
@@ -386,6 +535,7 @@ impl Vm {
                 }
                 self.column_to_array_then(r, frame_base, a, argc, name, unit, f, ip)
             }
+            "update" => self.column_update(r, base, unit, f, ip),
             // 其余全部落到"先拼成数组再走原路"。
             _ => self.column_to_array_then(r, frame_base, a, argc, name, unit, f, ip),
         }

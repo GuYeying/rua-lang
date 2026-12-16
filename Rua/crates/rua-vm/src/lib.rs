@@ -379,7 +379,15 @@ pub struct Vm {
     /// 而融合计划完全能从字节码重新推出来，放进镜像只是把可重算的东西固化。
     fuse_cache: HashMap<usize, Option<fuse::Fused>>,
 
-    /// 融合快路径被走过的次数。给测试和宿主诊断用：**"融了没有"必须可观测**，
+    /// `column.update(...)` 就地更新计划的缓存，键是函数下标。
+    ///
+    /// 和 `fuse_cache` 一样是双向缓存（"判出来不可融合"也记住），判定是纯函数
+    /// `fuse::analyze_update`。两份计划分开存：`Fused` 是"每元素求值"，这里是
+    /// "整批写回一个字段"，互相不能顶替。
+    update_cache: HashMap<usize, Option<fuse::UpdatePlan>>,
+
+    /// 融合快路径（批量内核 / 列式快路径 `column.map` / 列就地内核
+    /// `column.update`）被走过的次数。给测试和宿主诊断用：**"融了没有"必须可观测**，
     /// 否则 `map` 变慢时没人分得清是判不出来还是判出来了没生效。
     pub fused_runs: usize,
 
@@ -471,6 +479,7 @@ impl Vm {
             type_methods: HashMap::new(),
             method_cache: HashMap::new(),
             fuse_cache: HashMap::new(),
+            update_cache: HashMap::new(),
             fused_runs: 0,
             #[cfg(feature = "jit-hooks")]
             profiles: Vec::new(),
@@ -3840,6 +3849,19 @@ impl Vm {
             .get(idx)
             .and_then(|f| fuse::analyze(f).ok());
         self.fuse_cache.insert(idx, plan.clone());
+        plan
+    }
+
+    /// 取（并缓存）某个函数的就地更新计划（`column.update`）。`None` = 不可融合。
+    fn update_plan(&mut self, unit: &Unit, idx: usize) -> Option<fuse::UpdatePlan> {
+        if let Some(hit) = self.update_cache.get(&idx) {
+            return hit.clone();
+        }
+        let plan = unit
+            .functions
+            .get(idx)
+            .and_then(|f| fuse::analyze_update(f).ok());
+        self.update_cache.insert(idx, plan.clone());
         plan
     }
 

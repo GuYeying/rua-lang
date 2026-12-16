@@ -670,7 +670,7 @@ fn disasm(args: &[String]) -> ExitCode {
     //
     // 只对闭包（`__lambda_N`）报：别的函数不会作为 `map` 的闭包被融合，
     // 给每个函数都打一行会把反汇编淹掉。
-    let (mut fused, mut skipped) = (0usize, 0usize);
+    let (mut fused, mut updates, mut skipped) = (0usize, 0usize, 0usize);
     for f in &unit.functions {
         print!("{}", rua::disasm::disassemble(f));
         if !f.name.contains("__lambda_") {
@@ -683,15 +683,29 @@ fn disasm(args: &[String]) -> ExitCode {
                 // 这里只说形状 —— 静态层没有元素的运行期类型，说满了就是撒谎。
                 format!("可融合 {}（整批同一种类型时才走批量）", plan.describe(&unit))
             }
-            Err(why) => {
-                skipped += 1;
-                format!("不融合：{why}")
-            }
+            // 写字段的闭包不归 `map` 那一套管，是 `column.update` 的就地更新计划。
+            // 单独报一行，别混进"闭包融合"的命中数里 —— 它只服务列，不是所有内建。
+            Err(why) => match rua::fuse::analyze_update(f) {
+                Ok(plan) => {
+                    updates += 1;
+                    format!(
+                        "可融合（仅 column.update 就地更新）：{}（认不出的形状逐行回退）",
+                        plan.describe(&unit)
+                    )
+                }
+                Err(_) => {
+                    skipped += 1;
+                    format!("不融合：{why}")
+                }
+            },
         };
         println!("; {}: {note}", f.name);
     }
-    if fused + skipped > 0 {
+    if fused + updates + skipped > 0 {
         println!("; ---- 闭包融合：{fused} 个形状命中，{skipped} 个回退（逐元素调用）");
+        if updates > 0 {
+            println!("; ---- 列就地更新：{updates} 个形状命中（仅 column.update 用）");
+        }
     }
     ExitCode::SUCCESS
 }

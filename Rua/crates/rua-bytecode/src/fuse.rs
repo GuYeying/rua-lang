@@ -400,3 +400,202 @@ pub fn analyze(func: &Function) -> Result<Fused, &'static str> {
     }
     Ok(Fused { steps, result })
 }
+
+// ---------------------------------------------------------------------------
+// 就地字段更新计划（`column.update`）
+// ---------------------------------------------------------------------------
+
+/// `column.update(|p| { p.f = p.f op 常量/捕获 })` 的就地更新计划。
+///
+/// 和 `Fused` **分开**是有意的：`Fused` 管的是"每个元素算出一个值、按收集方式
+/// 拼成结果"，这里的闭包不返回值、只写元素的一个字段。把写字段塞进 `Fused`
+/// 会让 `map` / `for_each` 的既有判定跟着变形（`disasm` 的报告也会把
+/// "写字段的闭包"说成"可融合 map"），而它其实只服务列的整批写回。
+///
+/// 认的形状（对 `__lambda_N` 的字节码）：
+///
+/// ```text
+/// Move        a, r0              ; 接收者别名（可选）
+/// GetFieldDyn cur, (r0 | a)      ; 仅算术更新：读字段本身
+/// LoadConst   t, #k              ; 操作数：常量
+/// Move        t, rCapture        ; 或者捕获槽
+/// Add/Sub/Mul/Div/Rem d, cur, t  ; 一条二元算术（`p.f -= x` 脱糖后同形）
+/// SetFieldDyn a, (t | d)         ; 写回同一字段
+/// LoadNone / Move / CheckType / Return   ; 收尾
+/// ```
+///
+/// 认不出的形状（多字段、分支、局部变量、方法调用、链式访问、字段作右操作数
+/// 的算术、`p.f = p.mp` 这类跨字段赋值）一律回退到逐行解释，语义等价。
+#[derive(Clone, Debug)]
+pub struct UpdatePlan {
+    /// 要写的字段名在 `Unit::symbols` 里的下标（`SetFieldDyn` 的 `aux`）。
+    pub sym: u32,
+    /// 新值怎么算。
+    pub value: UpdateValue,
+    /// 写字段那条指令的位置（报告与错误定位用）。
+    pub ip: u32,
+}
+
+/// 就地更新里"写进字段的值"从哪来。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum UpdateValue {
+    /// `p.f = 源`（重置 / 批量赋值）。
+    Assign(Arg),
+    /// `p.f = p.f <op> 源`（`p.f += 源` 脱糖后同形）。
+    Arith { op: Op, arg: Arg },
+}
+
+impl UpdateValue {
+    /// 闭包里那个常量/捕获实参。
+    pub fn arg(&self) -> Arg {
+        match self {
+            UpdateValue::Assign(a) => *a,
+            UpdateValue::Arith { arg, .. } => *arg,
+        }
+    }
+}
+
+impl UpdatePlan {
+    /// 用到了几个捕获槽（最大下标 + 1），调用方拿它和自己的 `ups` 长度比。
+    pub fn captures_needed(&self) -> usize {
+        match self.value.arg() {
+            Arg::Capture(k) => k as usize + 1,
+            Arg::Const(_) => 0,
+        }
+    }
+
+    /// 一句话描述，给 `rua disasm` 的报告用。
+    pub fn describe(&self, unit: &Unit) -> String {
+        let name = unit.symbol(rua_core::SymbolId(self.sym));
+        let arg = |a: Arg| match a {
+            Arg::Const(_) => "常量".to_string(),
+            Arg::Capture(k) => format!("捕获#{k}"),
+        };
+        match self.value {
+            UpdateValue::Assign(a) => format!("{name} = {}", arg(a)),
+            UpdateValue::Arith { op, arg: a } => {
+                let sym = match op {
+                    Op::Add => "+",
+                    Op::Sub => "-",
+                    Op::Mul => "*",
+                    Op::Div => "/",
+                    Op::Rem => "%",
+                    _ => "?",
+                };
+                format!("{name} = {name} {sym} {}", arg(a))
+            }
+        }
+    }
+}
+
+/// 抽象解释时一个槽里装的东西。只够认"元素 / 常量 / 捕获 / 字段读 / 一条算术"。
+#[derive(Clone, Debug)]
+enum Sym {
+    /// 元素本身（`r0` 或它的别名）。
+    Elem,
+    /// 常量或捕获。
+    Scalar(Arg),
+    /// 从元素上读出来的字段（`sym`）。
+    Field(u32),
+    /// 一条二元算术的结果。
+    Arith(Op, Box<Sym>, Box<Sym>),
+    /// `LoadNone` 写出来的空值（收尾会遇到）。
+    NoneVal,
+}
+
+/// 判定一个函数体能不能作为 `column.update` 的就地更新计划。
+/// `Err` 里是给开发者看的理由（和 `analyze` 一样，是纯函数）。
+pub fn analyze_update(func: &Function) -> Result<UpdatePlan, &'static str> {
+    if func.params != 1 {
+        return Err("update 的闭包只接收一个参数（行元素）");
+    }
+    let code = &func.code;
+    if code.is_empty() {
+        return Err("函数体是空的");
+    }
+    // 槽 0 是唯一的参数（元素）；捕获槽从 `params`（=1）起铺。
+    let mut slots: Vec<Option<Sym>> = vec![None; 256];
+    slots[0] = Some(Sym::Elem);
+    // 读一个操作数槽：写过的按抽象值取；没写过且落在捕获区就是捕获
+    // （编译器的操作数快路径会让算术/赋值**直接**引用捕获槽，不经 Move）。
+    let read = |slots: &Vec<Option<Sym>>, s: u8| -> Result<Sym, &'static str> {
+        if let Some(v) = &slots[s as usize] {
+            Ok(v.clone())
+        } else if s >= func.params {
+            Ok(Sym::Scalar(Arg::Capture(s - func.params)))
+        } else {
+            Err("读了未赋值的槽")
+        }
+    };
+    let mut write: Option<(u32, Sym, u32)> = None;
+    let mut terminated = false;
+
+    for (i, ins) in code.iter().enumerate() {
+        match ins.op {
+            Op::Move => {
+                let v = read(&slots, ins.b)?;
+                slots[ins.a as usize] = Some(v);
+            }
+            Op::LoadConst => {
+                slots[ins.a as usize] = Some(Sym::Scalar(Arg::Const(ins.aux)));
+            }
+            Op::LoadNone => {
+                slots[ins.a as usize] = Some(Sym::NoneVal);
+            }
+            Op::GetFieldDyn => {
+                if !matches!(read(&slots, ins.b)?, Sym::Elem) {
+                    return Err("字段读的接收者不是元素本身");
+                }
+                slots[ins.a as usize] = Some(Sym::Field(ins.aux));
+            }
+            Op::Add | Op::Sub | Op::Mul | Op::Div | Op::Rem => {
+                let l = read(&slots, ins.b)?;
+                let r = read(&slots, ins.c)?;
+                slots[ins.a as usize] = Some(Sym::Arith(ins.op, Box::new(l), Box::new(r)));
+            }
+            Op::SetFieldDyn => {
+                if !matches!(read(&slots, ins.a)?, Sym::Elem) {
+                    return Err("写字段的接收者不是元素本身");
+                }
+                let v = read(&slots, ins.b)?;
+                if write.is_some() {
+                    return Err("一次更新只能写一个字段");
+                }
+                write = Some((ins.aux, v, i as u32));
+            }
+            // 与 `analyze` 同一口径：返回类型断言是收尾的一部分，跳过。
+            Op::CheckType => {}
+            Op::Return | Op::ReturnNone => {
+                terminated = true;
+                break;
+            }
+            _ => {
+                return Err(
+                    "闭包体里还有更新之外的指令（分支 / 局部变量 / 调用 / 链式访问）",
+                );
+            }
+        }
+    }
+
+    if !terminated {
+        return Err("函数体没有返回");
+    }
+    let Some((sym, val, ip)) = write else {
+        return Err("闭包体里没有字段赋值");
+    };
+    let value = match val {
+        Sym::Scalar(arg) => UpdateValue::Assign(arg),
+        Sym::Arith(op, l, r) => match (*l, *r) {
+            (Sym::Field(s), Sym::Scalar(arg)) if s == sym => {
+                UpdateValue::Arith { op, arg }
+            }
+            _ => {
+                return Err(
+                    "更新的算术只认 `字段 op 常量/捕获`（字段在左，另一边是常量或捕获）",
+                );
+            }
+        },
+        _ => return Err("写字段的值不是常量、捕获或一条算术"),
+    };
+    Ok(UpdatePlan { sym, value, ip })
+}

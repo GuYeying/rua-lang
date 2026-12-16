@@ -255,6 +255,47 @@ fn main() -> int {
     acc + c.len()
 }
 "#,
+        // 列式就地更新（ADR-093）：`column.update(|p| { p.hp = p.hp - d })`。
+        // 打印三个数（每趟 20 万行的微秒）：
+        //   ① 列内核（融合命中）
+        //   ② 列回退（闭包带分支 → 逐行拼对象 + 解释 + 写回）
+        //   ③ 行式数组上同一句（`for_each` 改共享对象，逐元素解释）
+        "column_update" => r#"
+struct P { hp: int, mp: int }
+
+fn main() -> int {
+    let REP = 10;
+    let ps: array<P> = [];
+    let j = 0;
+    while j < 200000 {
+        ps.push(P { hp: j, mp: 0 });
+        j = j + 1;
+    }
+    let c: column<P> = ps.to_column();
+    let d = 1;
+
+    // 预热（把融合计划算出来）
+    c.update(|p: P| { p.hp = p.hp - d });
+    c.update(|p: P| { if p.hp > 0 { p.hp = p.hp - d; } });
+
+    let t = now_us();
+    let r = 0;
+    while r < REP { c.update(|p: P| { p.hp = p.hp - d }); r = r + 1; }
+    print((now_us() - t) / REP);
+
+    let t = now_us();
+    let r = 0;
+    while r < REP { c.update(|p: P| { if p.hp > 0 { p.hp = p.hp - d; } }); r = r + 1; }
+    print((now_us() - t) / REP);
+
+    let t = now_us();
+    let r = 0;
+    while r < REP { ps.for_each(|p: P| { p.hp = p.hp - d; }); r = r + 1; }
+    print((now_us() - t) / REP);
+
+    c.len()
+}
+"#,
         // `sort_by` / `reduce`：键函数与折叠函数都是同一份取数
         "sortby" => r#"
 struct P { hp: int }
@@ -371,7 +412,7 @@ fn main() -> int {
 }
 "#,
         other => {
-            eprintln!("usage: bench_fusion [handle|string|int|capture|field|sortby|reduce|dispatch|hostcall] (got {other})");
+            eprintln!("usage: bench_fusion [handle|string|int|capture|field|column|column_update|sortby|reduce|dispatch|hostcall] (got {other})");
             return;
         }
     };

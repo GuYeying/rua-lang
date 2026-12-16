@@ -2973,8 +2973,8 @@ impl FnScope<'_, '_> {
             // 名字先在这里拦，报错才说得出是 `column` —— 直接递归到 array 的话
             // 用户会看到"array has no method"，而手上根本没有数组。
             const COLUMN_METHODS: &[&str] = &[
-                "len", "push", "to_array", "map", "filter", "for_each", "sort", "sort_by",
-                "flat_map", "reduce",
+                "len", "push", "to_array", "map", "filter", "for_each", "update", "sort",
+                "sort_by", "flat_map", "reduce",
             ];
             if !COLUMN_METHODS.contains(&name) {
                 self.owner.error(
@@ -2995,6 +2995,28 @@ impl FnScope<'_, '_> {
                     return TyRef::new(Ty::Dynamic);
                 }
                 return TyRef::new(Ty::ArrayOf(elem.clone()));
+            }
+            // `update(f)`：列独有的就地写回（列里没有"改一行"的引用，只能整批写）。
+            // 静态面只查"一个实参 + 是函数"，闭包形状由运行期判定（认不出逐行回退）。
+            if name == "update" {
+                if got.len() != 1 {
+                    self.owner.error(
+                        format!("`column.update` takes 1 argument(s), got {}", got.len()),
+                        recv.span,
+                    );
+                    return TyRef::new(Ty::Dynamic);
+                }
+                if let Some(g) = got.first()
+                    && !matches!(g.ty, Ty::Func(_))
+                    && !g.ty.is_dynamic()
+                {
+                    self.owner.error(
+                        format!("`update` takes a function, found {}", g.ty.display()),
+                        at(0),
+                    );
+                    return TyRef::new(Ty::Dynamic);
+                }
+                return TyRef::new(Ty::None);
             }
             return self.container_method(name, got, args, recv, &Ty::ArrayOf(elem.clone()));
         }

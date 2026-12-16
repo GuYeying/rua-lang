@@ -119,6 +119,40 @@ let hps = c.map(|p: P| -> int { p.hp });
 `NewColumn(desc)`，之后 `push` 照常按列组自己的类型校验。`[].to_column()` 仍然报错：
 "按现有行翻"和"按类型新建"是两件事。
 
+### `column.update`：列的就地字段更新，6.8–7.5 ns/行（ADR-094）
+
+`column<P>` 之前只有"整批读字段"的快路径（`c.map(|p| p.hp)`）；整批**写**
+一个字段没有对应写法：`c.for_each(|p| { p.hp = ... })` 改的是行拷贝、写回
+静默无效，`c.map(|p| p.hp - 10)` 要自己写回 `c[i]`。现在补上显式的写回原语：
+
+```rua
+c.update(|p: P| { p.hp = 100 });        // 重置
+c.update(|p: P| { p.hp = p.hp - d });    // 减血（d 是捕获）
+c.update(|p: P| { p.hp -= d });          // 复合赋值脱糖后同形
+c.update(|p: P| { p.hp = p.hp * 2 });    // 乘系数
+```
+
+判定是新的一份纯函数 `fuse::analyze_update`：对闭包字节码做一次很小的抽象
+解释，只认"单字段 + 一条算术（字段在左，另一边常量/捕获）+ 写回"或"单字段
+直接赋常量/捕获"。识别出来直接改那条 `Vec<Value>`，**不造对象、不开帧**；
+整数算术走 checked 快路，溢出 / 除零 / 浮点 / 字符串拼接交回 `Vm::arith`
+（报错文案与逐行解释一致）。认不出的形状（分支、局部变量、方法调用、
+跨字段赋值等）回退逐行拼对象 → 跑闭包 → 写回整行，**语义等价**。
+
+基准（release，20 万行，`bench_fusion column_update`，同轮交替跑）：
+
+| 路径 | 每行 |
+| :-- | --: |
+| `c.update(\|p\| { p.hp = p.hp - d })`（列内核） | **6.8–7.5 ns** |
+| 行式数组 `ps.for_each(\|p\| { p.hp = p.hp - d })`（共享对象、逐元素解释） | 112–127 ns |
+| 同上闭包带 `if`（列回退：逐行拼对象 + 写回） | 340–350 ns |
+
+命中信号：`vm.fused_runs` 加一；`rua disasm` 在 `analyze` 判否后会再试
+`analyze_update`，命中就报 `可融合（仅 column.update 就地更新）：hp = hp - 捕获#0`，
+末尾多一行"列就地更新：N 个形状命中"（不混进"闭包融合"命中数）。
+新增 `crates/rua/tests/column_update.rs` 15 条，记录见
+`others/Rua-ADR-094-列就地更新.md`。
+
 ### 修：编译期去平方（常量池去重 + 函数表共享，ADR-092）
 
 复盘时发现 `emit` 阶段随函数数呈平方增长，定位到三处：

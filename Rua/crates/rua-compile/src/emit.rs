@@ -328,6 +328,8 @@ const BUILTIN_METHODS: &[&str] = &[
     // `ps.to_column()` / `c.to_array()`：行式与列式互转（ADR-090）
     "to_column",
     "to_array",
+    // `c.update(|p| { p.hp = p.hp - d })`：列的就地字段更新（ADR-093）
+    "update",
 ];
 
 /// `for` 每轮怎么调 `next`。
