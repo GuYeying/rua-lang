@@ -692,6 +692,94 @@ fn main() -> int {
     assert!(fused >= 2, "嵌套算术与标量在左都该走列内核，fused_runs = {fused}");
 }
 
+/// 非整数条件（字符串比较）走的是"原子快路径 → 慢路径"回退，但整个
+/// `update` 仍是列内核，结果与逐行解释一致。
+#[test]
+fn update_condition_with_string_comparison_falls_back_per_row() {
+    let (out, fused) = run(
+        r#"
+struct P { name: string, hp: int }
+
+fn main() -> int {
+    let c: column<P> = [
+        P { name: "hero", hp: 10 },
+        P { name: "npc", hp: 20 },
+    ].to_column();
+    c.update(|p: P| { if p.name == "hero" { p.hp = 0; } });
+    let ps = c.to_array();
+    ps[0].hp + ps[1].hp
+}
+"#,
+    );
+    assert_eq!(out, "20", "hero 清 0，npc 保持 20");
+    assert!(fused >= 1, "字符串条件仍应是可融合的 update，fused_runs = {fused}");
+}
+
+/// 两层以上、无法折成一层算术的条件（`(hp - mp) * 2`）逐行回退慢路径，
+/// 但结果必须对。
+#[test]
+fn update_condition_deep_nested_arithmetic_falls_back_per_row() {
+    let (out, fused) = run(
+        r#"
+struct P { hp: int, mp: int }
+
+fn main() -> int {
+    let c: column<P> = [
+        P { hp: 10, mp: 3 },
+        P { hp: 5, mp: 8 },
+    ].to_column();
+    c.update(|p: P| { if (p.hp - p.mp) * 2 > 0 { p.hp = 0; } });
+    let ps = c.to_array();
+    ps[0].hp * 10 + ps[1].hp
+}
+"#,
+    );
+    assert_eq!(out, "5", "第一行 (10-3)*2>0 命中清 0；第二行不成立保持 5");
+    assert!(fused >= 1, "深层算术条件仍应是可融合的 update，fused_runs = {fused}");
+}
+
+/// 条件里的整数溢出照样报错（快路径 checked 失败 → 慢路径同一份 `Vm::arith`）。
+#[test]
+fn update_condition_overflow_is_an_error() {
+    let msg = run_err(
+        r#"
+struct P { hp: int }
+
+fn main() -> int {
+    let max = 9223372036854775807;
+    let c: column<P> = [P { hp: 1 }].to_column();
+    c.update(|p: P| { if p.hp + max > 0 { p.hp = 0; } });
+    0
+}
+"#,
+    );
+    assert!(
+        msg.contains("outside the 64-bit integer range"),
+        "条件里的溢出该报错：{msg}"
+    );
+}
+
+/// 常量折叠时溢出的条件（`max + 1`）不能被折成一个静默的值，要回退慢路径报错。
+#[test]
+fn update_condition_constant_fold_overflow_is_an_error() {
+    let msg = run_err(
+        r#"
+struct P { hp: int }
+
+fn main() -> int {
+    let max = 9223372036854775807;
+    let c: column<P> = [P { hp: 1 }].to_column();
+    c.update(|p: P| { if p.hp > max + 1 { p.hp = 0; } });
+    0
+}
+"#,
+    );
+    assert!(
+        msg.contains("outside the 64-bit integer range"),
+        "折叠溢出该回退慢路径报错：{msg}"
+    );
+}
+
 // ---------------------------------------------------------------- 回退路径
 
 /// 嵌套 if（分支里再嵌分支）认不出 → 回退逐行解释，**但必须写回列**。

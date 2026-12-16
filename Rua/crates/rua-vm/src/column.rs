@@ -450,26 +450,66 @@ impl Vm {
                 UpdateStep::Branch(b) => {
                     // 进每行循环之前先把这一支解析好：字段名换成列号、Arg 换成
                     // 这一趟已经取好的 Value。行循环里不再查表、不再按 Arg 找值。
-                    let otherwise = prep_actions(&b.otherwise, desc, args)?;
-                    let mut arms: Vec<(PrepCond, Vec<PrepAction>)> =
+                    let otherwise = compile_actions(&b.otherwise, desc, args)?;
+                    // 每条臂同时留两套形态：扁平程序（整数/bool 快路径）和原
+                    // 递归树（非整数 / 溢出 / 除零时按行回退，语义与报错一字不差）。
+                    let mut arms: Vec<(PrepCond, CondProgram, Vec<FastAction>)> =
                         Vec::with_capacity(b.arms.len());
                     for arm in &b.arms {
-                        arms.push((
-                            prep_cond(&arm.cond, desc, args)?,
-                            prep_actions(&arm.actions, desc, args)?,
-                        ));
+                        let cond = prep_cond(&arm.cond, desc, args)?;
+                        let prog = compile_cond_prog(&cond);
+                        arms.push((cond, prog, compile_actions(&arm.actions, desc, args)?));
                     }
                     for row in 0..rows {
                         // 顺序试探臂：第一条成立的执行它的动作；都不成立走 otherwise。
-                        let mut chosen: &[PrepAction] = otherwise.as_slice();
-                        for (cond, acts) in &arms {
-                            if self.eval_cond(cols, row, cond, f, ip)? {
-                                chosen = acts.as_slice();
+                        let mut chosen: &[FastAction] = &otherwise;
+                        for (cond, prog, acts) in &arms {
+                            let ok = match eval_cond_prog(cols, row, prog) {
+                                CondFast::True => true,
+                                CondFast::False => false,
+                                CondFast::Slow => self.eval_cond(cols, row, cond, f, ip)?,
+                            };
+                            if ok {
+                                chosen = acts;
                                 break;
                             }
                         }
                         for act in chosen {
-                            self.apply_action_row(cols, row, act, f, ip)?;
+                            match act {
+                                FastAction::Assign { ci, value } => {
+                                    cols[*ci][row] = value.clone();
+                                }
+                                FastAction::ArithInt { ci, op, rhs } => {
+                                    let done = {
+                                        let cell = &mut cols[*ci][row];
+                                        if let Value::Int(x) = cell {
+                                            if let Some(v) = op.checked(*x, *rhs) {
+                                                *cell = Value::Int(v);
+                                                true
+                                            } else {
+                                                false
+                                            }
+                                        } else {
+                                            false
+                                        }
+                                    };
+                                    if !done {
+                                        // 溢出 / 除零 / 非整数：交回完整语义。
+                                        let cur = cols[*ci][row].clone();
+                                        let nv = self.column_update_arith(
+                                            op.to_op(),
+                                            &cur,
+                                            &Value::Int(*rhs),
+                                            f,
+                                            ip,
+                                        )?;
+                                        cols[*ci][row] = nv;
+                                    }
+                                }
+                                FastAction::Slow(prep) => {
+                                    self.apply_action_row(cols, row, prep, f, ip)?;
+                                }
+                            }
                         }
                     }
                 }
@@ -896,19 +936,42 @@ struct PrepAction {
     arg: Value,
 }
 
-/// 把计划里的一组动作解析成 `PrepAction`。
-fn prep_actions(
+/// 行循环里直接执行的动作形态。
+///
+/// `Assign` / `ArithInt` 是热路径：字段号和整数右值已经解析好，行循环里
+/// 只做一次 `Value::Int` 检查 + checked 算术 + 写回。`Slow` 是形态不认识的
+/// 动作（非整数实参、非五则算术），落回 `apply_action_row` 走完整语义。
+enum FastAction {
+    Assign { ci: usize, value: Value },
+    ArithInt { ci: usize, op: ArithKind, rhs: i64 },
+    Slow(PrepAction),
+}
+
+/// 把计划里的一组动作解析成 `FastAction`。
+fn compile_actions(
     actions: &[rua_bytecode::fuse::UpdateAction],
     desc: &ClassDescriptor,
     args: &[(Arg, Value)],
-) -> Result<Vec<PrepAction>, RuaError> {
+) -> Result<Vec<FastAction>, RuaError> {
     actions
         .iter()
         .map(|a| {
-            Ok(PrepAction {
-                ci: field_ci(desc, a.sym)?,
-                value: a.value,
-                arg: arg_of(args, a.value.arg()),
+            let ci = field_ci(desc, a.sym)?;
+            let arg = arg_of(args, a.value.arg());
+            Ok(match a.value {
+                UpdateValue::Assign(_) => FastAction::Assign { ci, value: arg },
+                UpdateValue::Arith { op, .. } => match (ArithKind::from_op(op), &arg) {
+                    (Some(kind), Value::Int(y)) => FastAction::ArithInt {
+                        ci,
+                        op: kind,
+                        rhs: *y,
+                    },
+                    _ => FastAction::Slow(PrepAction {
+                        ci,
+                        value: a.value,
+                        arg,
+                    }),
+                },
             })
         })
         .collect()
@@ -939,17 +1002,432 @@ enum PrepValue {
     },
 }
 
+/// 比较符的紧凑形态：编译程序时把 `Op` 收窄成 6 选 1，热路径 match 更小。
+#[derive(Clone, Copy)]
+enum CmpKind {
+    Eq,
+    Ne,
+    Lt,
+    Le,
+    Gt,
+    Ge,
+}
+
+impl CmpKind {
+    #[inline]
+    fn from_op(op: rua_bytecode::Op) -> Option<Self> {
+        Some(match op {
+            rua_bytecode::Op::Eq => CmpKind::Eq,
+            rua_bytecode::Op::Ne => CmpKind::Ne,
+            rua_bytecode::Op::Lt => CmpKind::Lt,
+            rua_bytecode::Op::Le => CmpKind::Le,
+            rua_bytecode::Op::Gt => CmpKind::Gt,
+            rua_bytecode::Op::Ge => CmpKind::Ge,
+            _ => return None,
+        })
+    }
+
+    #[inline(always)]
+    fn test(self, a: i64, b: i64) -> bool {
+        match self {
+            CmpKind::Eq => a == b,
+            CmpKind::Ne => a != b,
+            CmpKind::Lt => a < b,
+            CmpKind::Le => a <= b,
+            CmpKind::Gt => a > b,
+            CmpKind::Ge => a >= b,
+        }
+    }
+}
+
+/// 五则算术的紧凑形态（条件里和动作里共用）。
+#[derive(Clone, Copy)]
+enum ArithKind {
+    Add,
+    Sub,
+    Mul,
+    Div,
+    Rem,
+}
+
+impl ArithKind {
+    #[inline]
+    fn from_op(op: rua_bytecode::Op) -> Option<Self> {
+        Some(match op {
+            rua_bytecode::Op::Add => ArithKind::Add,
+            rua_bytecode::Op::Sub => ArithKind::Sub,
+            rua_bytecode::Op::Mul => ArithKind::Mul,
+            rua_bytecode::Op::Div => ArithKind::Div,
+            rua_bytecode::Op::Rem => ArithKind::Rem,
+            _ => return None,
+        })
+    }
+
+    #[inline]
+    fn to_op(self) -> rua_bytecode::Op {
+        match self {
+            ArithKind::Add => rua_bytecode::Op::Add,
+            ArithKind::Sub => rua_bytecode::Op::Sub,
+            ArithKind::Mul => rua_bytecode::Op::Mul,
+            ArithKind::Div => rua_bytecode::Op::Div,
+            ArithKind::Rem => rua_bytecode::Op::Rem,
+        }
+    }
+
+    #[inline(always)]
+    fn checked(self, x: i64, y: i64) -> Option<i64> {
+        match self {
+            ArithKind::Add => x.checked_add(y),
+            ArithKind::Sub => x.checked_sub(y),
+            ArithKind::Mul => x.checked_mul(y),
+            ArithKind::Div if y != 0 => x.checked_div(y),
+            ArithKind::Rem if y != 0 => x.checked_rem(y),
+            _ => None,
+        }
+    }
+}
+
+/// 条件快路径程序的终止目标（真实指令下标之外的哨兵）。
+const TGT_TRUE: u32 = u32::MAX;
+const TGT_FALSE: u32 = u32::MAX - 1;
+/// 编译期占位：发射完左子式后回填成"下一条指令"的下标。
+const TGT_NEXT: u32 = u32::MAX - 2;
+
+/// 条件里"直接可算"的一侧：一个整数列或一个已解析的整数常量。
+#[derive(Clone, Copy)]
+enum FlatVal {
+    Col(usize),
+    Int(i64),
+}
+
+/// 条件里一侧表达式的扁平形态。
+///
+/// 只收一层算术（`字段 op 字段/常量`，其中常量表达式已在编译期折叠）；
+/// 再深的嵌套（如 `(p.hp - p.mp) * 2`）返回 `None`，这一行回退慢路径。
+#[derive(Clone, Copy)]
+enum FlatExpr {
+    Val(FlatVal),
+    Arith {
+        op: ArithKind,
+        lhs: FlatVal,
+        rhs: FlatVal,
+    },
+}
+
+/// 一次原子判定（一条比较或一个 bool 字段）。
+#[derive(Clone, Copy)]
+enum FlatAtom {
+    Cmp {
+        lhs: FlatExpr,
+        cmp: CmpKind,
+        rhs: FlatExpr,
+    },
+    BoolCol(usize),
+    /// 非整数 / 不支持的形态：这一行交回递归慢路径。
+    Slow,
+}
+
+/// 扁平条件程序里的一条"测试 + 跳转"。
+///
+/// 和字节码式解释器不同，这里每个元素就是一次完整原子判定（不是栈指令），
+/// 没有每步 switch 指令种类的代价；`t` / `f` 是直接跳转目标。
+struct TestAtom {
+    atom: FlatAtom,
+    t: u32,
+    f: u32,
+}
+
+/// 一条臂编译好的条件程序。
+///
+/// - `Single`：单原子（可带一层 `!`）直接判，无列表循环 / 跳转；
+/// - `And2` / `Or2`：最热门的 `A && B` / `A || B`，两个原子内联短路；
+/// - `Multi`：更深的组合，走原子测试 + 跳转列表。
+enum CondProgram {
+    Single { atom: FlatAtom, negate: bool },
+    And2 {
+        l: FlatAtom,
+        lneg: bool,
+        r: FlatAtom,
+        rneg: bool,
+    },
+    Or2 {
+        l: FlatAtom,
+        lneg: bool,
+        r: FlatAtom,
+        rneg: bool,
+    },
+    Multi(Vec<TestAtom>),
+}
+
+/// 条件快路径的三态结果：真 / 假 / 需要慢路径。
+/// `Slow` 一律回到原 `eval_cond` 重新判这一行，报错与语义由它兜底。
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum CondFast {
+    True,
+    False,
+    Slow,
+}
+
+/// 回填左侧子式里尚未解析的 `TGT_NEXT` 目标（范围只到当前程序尾）。
+fn patch_next(tests: &mut [TestAtom], from: usize, to: u32) {
+    for test in &mut tests[from..] {
+        if test.t == TGT_NEXT {
+            test.t = to;
+        }
+        if test.f == TGT_NEXT {
+            test.f = to;
+        }
+    }
+}
+
+/// 把条件一侧的表达式收成 `FlatExpr`；无法收窄则 `None`（走慢路径）。
+fn flat_val(v: &PrepValue) -> Option<FlatVal> {
+    match v {
+        PrepValue::Col(ci) => Some(FlatVal::Col(*ci)),
+        PrepValue::Val(Value::Int(x)) => Some(FlatVal::Int(*x)),
+        _ => None,
+    }
+}
+
+fn flat_expr(v: &PrepValue) -> Option<FlatExpr> {
+    match v {
+        PrepValue::Col(ci) => Some(FlatExpr::Val(FlatVal::Col(*ci))),
+        PrepValue::Val(Value::Int(x)) => Some(FlatExpr::Val(FlatVal::Int(*x))),
+        PrepValue::Val(_) => None,
+        PrepValue::Arith { op, lhs, rhs } => {
+            let kind = ArithKind::from_op(*op)?;
+            let l = flat_val(lhs)?;
+            let r = flat_val(rhs)?;
+            match (l, r) {
+                (FlatVal::Int(a), FlatVal::Int(b)) => {
+                    // 常量折叠；溢出的交给慢路径去报错。
+                    kind.checked(a, b).map(|x| FlatExpr::Val(FlatVal::Int(x)))
+                }
+                (l, r) => Some(FlatExpr::Arith { op: kind, lhs: l, rhs: r }),
+            }
+        }
+    }
+}
+
+#[inline(always)]
+fn flat_val_int(v: FlatVal, cols: &[Vec<Value>], row: usize) -> Option<i64> {
+    match v {
+        FlatVal::Int(x) => Some(x),
+        FlatVal::Col(ci) => match &cols[ci][row] {
+            Value::Int(x) => Some(*x),
+            _ => None,
+        },
+    }
+}
+
+#[inline(always)]
+fn eval_flat_expr(e: &FlatExpr, cols: &[Vec<Value>], row: usize) -> Option<i64> {
+    match *e {
+        FlatExpr::Val(v) => flat_val_int(v, cols, row),
+        FlatExpr::Arith { op, lhs, rhs } => {
+            let l = flat_val_int(lhs, cols, row)?;
+            let r = flat_val_int(rhs, cols, row)?;
+            op.checked(l, r)
+        }
+    }
+}
+
+#[inline(always)]
+fn eval_flat_atom(atom: &FlatAtom, cols: &[Vec<Value>], row: usize) -> Option<bool> {
+    match atom {
+        FlatAtom::Cmp { lhs, cmp, rhs } => {
+            let l = eval_flat_expr(lhs, cols, row)?;
+            let r = eval_flat_expr(rhs, cols, row)?;
+            Some(cmp.test(l, r))
+        }
+        FlatAtom::BoolCol(ci) => match &cols[*ci][row] {
+            Value::Bool(b) => Some(*b),
+            _ => None,
+        },
+        FlatAtom::Slow => None,
+    }
+}
+
+/// 把一个原子条件（Cmp / BoolCol）编译成 `FlatAtom`。
+fn compile_atom(cond: &PrepCond) -> FlatAtom {
+    match cond {
+        PrepCond::Cmp { lhs, op, rhs } => {
+            let Some(cmp) = CmpKind::from_op(*op) else {
+                return FlatAtom::Slow;
+            };
+            let (Some(lhs), Some(rhs)) = (flat_expr(lhs), flat_expr(rhs)) else {
+                return FlatAtom::Slow;
+            };
+            FlatAtom::Cmp { lhs, cmp, rhs }
+        }
+        PrepCond::BoolCol(ci) => FlatAtom::BoolCol(*ci),
+        // Not / And / Or 由 emit_cond 展开成多条 TestAtom，不会走到这里。
+        _ => FlatAtom::Slow,
+    }
+}
+
+/// 把条件树编译成扁平"原子测试 + 跳转"程序。
+/// `And` / `Or` 通过跳转线程保持短路：右侧未求值时不会执行它的 Slow。
+fn emit_cond(cond: &PrepCond, t: u32, f: u32, tests: &mut Vec<TestAtom>) {
+    match cond {
+        PrepCond::Cmp { .. } | PrepCond::BoolCol(_) => {
+            tests.push(TestAtom {
+                atom: compile_atom(cond),
+                t,
+                f,
+            });
+        }
+        PrepCond::Not(inner) => emit_cond(inner, f, t, tests),
+        PrepCond::And(l, r) => {
+            let start_l = tests.len();
+            emit_cond(l, TGT_NEXT, f, tests);
+            let mid = tests.len() as u32;
+            patch_next(tests, start_l, mid);
+            emit_cond(r, t, f, tests);
+        }
+        PrepCond::Or(l, r) => {
+            let start_l = tests.len();
+            emit_cond(l, t, TGT_NEXT, tests);
+            let mid = tests.len() as u32;
+            patch_next(tests, start_l, mid);
+            emit_cond(r, t, f, tests);
+        }
+    }
+}
+
+#[inline(always)]
+fn eval_cond_prog(cols: &[Vec<Value>], row: usize, prog: &CondProgram) -> CondFast {
+    match prog {
+        CondProgram::Single { atom, negate } => match eval_flat_atom(atom, cols, row) {
+            Some(b) => {
+                if b != *negate {
+                    CondFast::True
+                } else {
+                    CondFast::False
+                }
+            }
+            None => CondFast::Slow,
+        },
+        CondProgram::And2 { l, lneg, r, rneg } => match eval_flat_atom(l, cols, row) {
+            None => CondFast::Slow,
+            Some(b) => {
+                if b == *lneg {
+                    return CondFast::False; // 左假短路，不求值右边
+                }
+                match eval_flat_atom(r, cols, row) {
+                    None => CondFast::Slow,
+                    Some(rb) => {
+                        if rb != *rneg {
+                            CondFast::True
+                        } else {
+                            CondFast::False
+                        }
+                    }
+                }
+            }
+        },
+        CondProgram::Or2 { l, lneg, r, rneg } => match eval_flat_atom(l, cols, row) {
+            None => CondFast::Slow,
+            Some(b) => {
+                if b != *lneg {
+                    return CondFast::True; // 左真短路，不求值右边
+                }
+                match eval_flat_atom(r, cols, row) {
+                    None => CondFast::Slow,
+                    Some(rb) => {
+                        if rb != *rneg {
+                            CondFast::True
+                        } else {
+                            CondFast::False
+                        }
+                    }
+                }
+            }
+        },
+        CondProgram::Multi(tests) => eval_cond_atoms(cols, row, tests),
+    }
+}
+
+/// 把单原子的条件（`Cmp` / `BoolCol`，可包一层 `!`）识别出来。
+fn single_atom(cond: &PrepCond) -> Option<(FlatAtom, bool)> {
+    match cond {
+        PrepCond::Cmp { .. } | PrepCond::BoolCol(_) => Some((compile_atom(cond), false)),
+        PrepCond::Not(inner)
+            if matches!(
+                inner.as_ref(),
+                PrepCond::Cmp { .. } | PrepCond::BoolCol(_)
+            ) =>
+        {
+            Some((compile_atom(inner), true))
+        }
+        _ => None,
+    }
+}
+
+/// 把一条臂的条件树收成 `CondProgram`。
+fn compile_cond_prog(cond: &PrepCond) -> CondProgram {
+    match cond {
+        PrepCond::And(l, r) => {
+            if let (Some((la, ln)), Some((ra, rn))) = (single_atom(l), single_atom(r)) {
+                return CondProgram::And2 {
+                    l: la,
+                    lneg: ln,
+                    r: ra,
+                    rneg: rn,
+                };
+            }
+        }
+        PrepCond::Or(l, r) => {
+            if let (Some((la, ln)), Some((ra, rn))) = (single_atom(l), single_atom(r)) {
+                return CondProgram::Or2 {
+                    l: la,
+                    lneg: ln,
+                    r: ra,
+                    rneg: rn,
+                };
+            }
+        }
+        _ => {}
+    }
+    let mut tests = Vec::new();
+    emit_cond(cond, TGT_TRUE, TGT_FALSE, &mut tests);
+    // 单原子条件（绝大多数 `if p.hp > 0`）直接收成一条，
+    // 行循环里不跑测试列表、不查跳转目标。
+    if tests.len() == 1 && (tests[0].t == TGT_TRUE || tests[0].t == TGT_FALSE) {
+        CondProgram::Single {
+            atom: tests[0].atom,
+            negate: tests[0].t == TGT_FALSE,
+        }
+    } else {
+        CondProgram::Multi(tests)
+    }
+}
+
+/// 非递归地跑一个条件程序：每个元素是一次原子判定，直接跳到 `t` / `f`。
+/// 热路径不调用递归函数、不返回大 `Result`；原子形态（字段/常量/列号）
+/// 整个计划内固定，分支预测器每一行都走同一条路径。
+#[inline(always)]
+fn eval_cond_atoms(cols: &[Vec<Value>], row: usize, tests: &[TestAtom]) -> CondFast {
+    let mut pc: usize = 0;
+    loop {
+        let test = &tests[pc];
+        let Some(ok) = eval_flat_atom(&test.atom, cols, row) else {
+            return CondFast::Slow;
+        };
+        pc = if ok { test.t } else { test.f } as usize;
+        if pc == TGT_TRUE as usize {
+            return CondFast::True;
+        }
+        if pc == TGT_FALSE as usize {
+            return CondFast::False;
+        }
+    }
+}
+
 /// 整数算术的 checked 快路；溢出的上界、除零、以及非整数返回 `None`，
 /// 由调用方落到 `Vm::arith`（报错与解释器是同一份代码）。
 fn int_arith(op: rua_bytecode::Op, x: i64, y: i64) -> Option<i64> {
-    match op {
-        rua_bytecode::Op::Add => x.checked_add(y),
-        rua_bytecode::Op::Sub => x.checked_sub(y),
-        rua_bytecode::Op::Mul => x.checked_mul(y),
-        rua_bytecode::Op::Div if y != 0 => x.checked_div(y),
-        rua_bytecode::Op::Rem if y != 0 => x.checked_rem(y),
-        _ => None,
-    }
+    ArithKind::from_op(op)?.checked(x, y)
 }
 
 /// `PrepValue` 是"直接取值的整数"时的快路取数（字段格 / 已解析标量）。

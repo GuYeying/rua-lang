@@ -163,22 +163,37 @@ c.update(|p: P| { if p.hp - d > 0 || !p.alive { p.hp = 0; } });
 函数调用 / 链式访问、闭包里有 `return`、跨字段赋值 `p.hp = p.mp`、字段在右的
 算术等）回退逐行拼对象 → 跑闭包 → 写回整行，**语义等价**。
 
+**条件执行快路径**：分支进行循环前把条件再编成扁平的"原子测试 + 跳转"程序
+（`CondProgram::Single / And2 / Or2 / Multi`），动作预分派成
+`FastAction::Assign / ArithInt / Slow`；逐行 `eval_cond_prog` 只返回三态小枚举
+`CondFast::{True, False, Slow}`，热路径不再每行递归调用 `eval_cond`、不返回
+含 `String`/`Vec<Frame>` 的大 `Result<bool, RuaError>`、不构造临时 `Value`；
+`&&` / `||` 在 `And2`/`Or2` 里内联短路、`Multi` 里用跳转线程，仍保持右边除零
+不触发。整数常量子式（如 `d * 2`）编译期折叠（溢出/除零不折，留给慢路径报错）；
+非整数比较 / 深层算术 / 条件算术溢出除零按行回退到原 `eval_cond` 递归树，
+报错与语义一字不差。`Single`/`And2`/`Or2` 形态让分支预测器每行都走同一路径。
+
 基准（release，20 万行，`bench_fusion column_update`，同轮跑三次）：
 
 | 路径 | 每行 |
 | :-- | --: |
-| `c.update(\|p\| { p.hp = p.hp - d })`（列内核，无条件） | **~7 ns** |
-| `c.update(\|p\| { if p.hp > 0 { p.hp = p.hp - d } })`（列内核，单条件分支） | **~9–13 ns** |
-| `c.update(\|p\| { if p.hp > 0 && p.hp - d > 0 { p.hp = p.hp - d } })`（列内核，短路+算术） | **~36–39 ns** |
-| 行式数组 `ps.for_each(\|p\| { p.hp = p.hp - d })`（共享对象、逐元素解释） | 96–104 ns |
-| 行式数组 `ps.for_each(\|p\| { if p.hp > 0 { p.hp = p.hp - d } })` | 149–151 ns |
-| `c.update` 嵌套 `if`（回退：逐行拼对象 + 解释 + 写回） | 357–361 ns |
+| `c.update(\|p\| { p.hp = p.hp - d })`（列内核，无条件） | **~7.5 ns** |
+| `c.update(\|p\| { if p.hp > 0 { p.hp = p.hp - d } })`（列内核，单条件分支） | **~10–12 ns** |
+| `c.update(\|p\| { if p.hp > 0 && p.hp - d > 0 { p.hp = p.hp - d } })`（列内核，短路+算术） | **~15–17 ns** |
+| 行式数组 `ps.for_each(\|p\| { p.hp = p.hp - d })`（共享对象、逐元素解释） | 100–125 ns |
+| 行式数组 `ps.for_each(\|p\| { if p.hp > 0 { p.hp = p.hp - d } })` | 145–195 ns |
+| `c.update` 嵌套 `if`（回退：逐行拼对象 + 解释 + 写回） | 357–440 ns |
+
+同轮条件拆分基准（切换版本对照，ns/行）：单比较恒假 10.9→6.5，短路 `&&`
+左假 16.0→6.6，字段-字段 12.9→9.0，单侧算术条件 27.9→10.7，两侧算术条件
+39.5→14.3，`&&`+算术动作 15.8→7.5；条件分支整体降到与无条件更新同量级附近。
 
 命中信号：`vm.fused_runs` 加一；`rua disasm` 在 `analyze` 判否后会再试
 `analyze_update`，命中就报
 `可融合（仅 column.update 就地更新）：if hp <= 常量 { hp = 常量; alive = false }`，
 末尾多一行"列就地更新：N 个形状命中"（不混进"闭包融合"命中数）。
-新增 `crates/rua/tests/column_update.rs` 35 条，记录见
+新增 `crates/rua/tests/column_update.rs` 39 条（含字符串条件慢路径、深层算术
+慢路径、条件运行期溢出 / 常量折叠溢出报错 4 条），记录见
 `others/Rua-ADR-094-列就地更新.md`。
 
 ### 修：编译期去平方（常量池去重 + 函数表共享，ADR-092）
