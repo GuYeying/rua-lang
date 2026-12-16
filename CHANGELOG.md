@@ -119,7 +119,7 @@ let hps = c.map(|p: P| -> int { p.hp });
 `NewColumn(desc)`，之后 `push` 照常按列组自己的类型校验。`[].to_column()` 仍然报错：
 "按现有行翻"和"按类型新建"是两件事。
 
-### `column.update`：列的就地字段更新，6.8–7.5 ns/行（ADR-094）
+### `column.update`：列的就地字段更新与批量条件分支（ADR-094）
 
 `column<P>` 之前只有"整批读字段"的快路径（`c.map(|p| p.hp)`）；整批**写**
 一个字段没有对应写法：`c.for_each(|p| { p.hp = ... })` 改的是行拷贝、写回
@@ -130,27 +130,46 @@ c.update(|p: P| { p.hp = 100 });        // 重置
 c.update(|p: P| { p.hp = p.hp - d });    // 减血（d 是捕获）
 c.update(|p: P| { p.hp -= d });          // 复合赋值脱糖后同形
 c.update(|p: P| { p.hp = p.hp * 2 });    // 乘系数
+// 批量条件分支：同一趟逐行判、只改命中的行
+c.update(|p: P| { if p.hp > 100 { p.hp = 100 } else if p.hp < 0 { p.hp = 0 } });
+c.update(|p: P| {
+    match p.kind {
+        1 => { p.hp = p.hp - d },
+        2 => { p.hp = 100 },
+        _ => { p.hp = 0 },
+    }
+});
+c.update(|p: P| { if p.hp <= 0 { p.hp = 0; p.alive = false; } });
 ```
 
-判定是新的一份纯函数 `fuse::analyze_update`：对闭包字节码做一次很小的抽象
-解释，只认"单字段 + 一条算术（字段在左，另一边常量/捕获）+ 写回"或"单字段
-直接赋常量/捕获"。识别出来直接改那条 `Vec<Value>`，**不造对象、不开帧**；
-整数算术走 checked 快路，溢出 / 除零 / 浮点 / 字符串拼接交回 `Vm::arith`
-（报错文案与逐行解释一致）。认不出的形状（分支、局部变量、方法调用、
-跨字段赋值等）回退逐行拼对象 → 跑闭包 → 写回整行，**语义等价**。
+判定是纯函数 `fuse::analyze_update`：对闭包字节码做一次很小的抽象解释，产出
+顺序步骤表 `UpdatePlan { steps }`：`Action`（无条件单字段更新，可多步依次写
+多个字段）与 `Branch { arms, otherwise }`（`if / if-else / else-if / 连续 if`
+与 `match` 字面量臂 lowering 后都摊平成"顺序试探臂 + 兜底"）。条件支持字段
+`Eq/Ne/Lt/Le/Gt/Ge` 常量/捕获/字段、bool 字段、`!` 取反；`Arg` 新增 `Bool(bool)`
+接住 `LoadBool`（`p.alive = false`）。识别出来直接改 `Vec<Value>`，**不造对象、
+不开帧**；单步无条件仍是整列紧循环，分支先预解析（字段→列号、`Arg`→`Value`
+每趟一次）再逐行判。整数算术走 checked 快路、比较走整数快路，溢出 / 除零 /
+浮点 / 字符串 / 其它类型交回 `Vm::arith` / `Vm::compare`（报错文案与逐行
+解释一致）。认不出的形状（嵌套 if、`&&`/`||`、局部变量、方法调用、跨字段
+赋值 `p.hp = p.mp`、字段在右的算术等）回退逐行拼对象 → 跑闭包 → 写回整行，
+**语义等价**。
 
-基准（release，20 万行，`bench_fusion column_update`，同轮交替跑）：
+基准（release，20 万行，`bench_fusion column_update`，同轮跑三次）：
 
 | 路径 | 每行 |
 | :-- | --: |
-| `c.update(\|p\| { p.hp = p.hp - d })`（列内核） | **6.8–7.5 ns** |
-| 行式数组 `ps.for_each(\|p\| { p.hp = p.hp - d })`（共享对象、逐元素解释） | 112–127 ns |
-| 同上闭包带 `if`（列回退：逐行拼对象 + 写回） | 340–350 ns |
+| `c.update(\|p\| { p.hp = p.hp - d })`（列内核，无条件） | **~7 ns** |
+| `c.update(\|p\| { if p.hp > 0 { p.hp = p.hp - d } })`（列内核，条件分支） | **~12–13 ns** |
+| 行式数组 `ps.for_each(\|p\| { p.hp = p.hp - d })`（共享对象、逐元素解释） | 110–114 ns |
+| 行式数组 `ps.for_each(\|p\| { if p.hp > 0 { p.hp = p.hp - d } })` | 155–175 ns |
+| `c.update` 嵌套 `if`（回退：逐行拼对象 + 解释 + 写回） | 360–420 ns |
 
 命中信号：`vm.fused_runs` 加一；`rua disasm` 在 `analyze` 判否后会再试
-`analyze_update`，命中就报 `可融合（仅 column.update 就地更新）：hp = hp - 捕获#0`，
+`analyze_update`，命中就报
+`可融合（仅 column.update 就地更新）：if hp <= 常量 { hp = 常量; alive = false }`，
 末尾多一行"列就地更新：N 个形状命中"（不混进"闭包融合"命中数）。
-新增 `crates/rua/tests/column_update.rs` 15 条，记录见
+新增 `crates/rua/tests/column_update.rs` 26 条，记录见
 `others/Rua-ADR-094-列就地更新.md`。
 
 ### 修：编译期去平方（常量池去重 + 函数表共享，ADR-092）

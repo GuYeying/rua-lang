@@ -1,14 +1,16 @@
-//! `column.update(...)`：列的就地字段更新（ADR-093）。
+//! `column.update(...)`：列的就地字段更新（ADR-094）。
 //!
-//! 这一组测试盯五件事：
+//! 这一组测试盯六件事：
 //!
 //! 1. **就地内核算得对**：常量重置、捕获减血、复合赋值（`p.hp -= d`）、乘法。
 //! 2. **写回的是列**：`update` 之后 `to_array()` / `map(|p| p.hp)` 能看到新值，
 //!    别的字段不受影响。
-//! 3. **快路径真的走了**（`fused_runs` 加一），而闭包形状认不出时
+//! 3. **批量条件分支**：`if / else / else-if`、连续 `if`、`match` 字面量臂、
+//!    字段-字段比较、bool 字段与 `!` 都在列内核里按行判、只改命中的行。
+//! 4. **快路径真的走了**（`fused_runs` 加一），而闭包形状认不出时
 //!    **回退照样写回**（`fused_runs == 0`、结果对）—— 这是"能写什么不取决于形状"。
-//! 4. **算术语义与逐行解释同一份**：溢出 / 除零照样报错，不是静默回绕。
-//! 5. 静态面：`update` 要一个函数实参，非函数在分析期就拦。
+//! 5. **算术语义与逐行解释同一份**：溢出 / 除零照样报错，不是静默回绕。
+//! 6. 静态面：`update` 要一个函数实参，非函数在分析期就拦。
 
 #![allow(dead_code)]
 
@@ -198,11 +200,33 @@ fn main() -> int {
     assert!(fused >= 3, "三次更新都该命中内核，fused_runs = {fused}");
 }
 
-// ---------------------------------------------------------------- 回退路径
-
-/// 带分支的闭包认不出 → 回退逐行解释，**但必须写回列**。
+/// 一次 `update` 里写多个字段（无条件多步）：两步都整列执行。
 #[test]
-fn update_falls_back_on_a_branch_but_still_writes_back() {
+fn update_assigns_multiple_fields_in_one_call() {
+    let (out, fused) = run(
+        r#"
+struct P { hp: int, mp: int }
+
+fn main() -> int {
+    let c: column<P> = [P { hp: 1, mp: 2 }, P { hp: 3, mp: 4 }].to_column();
+    c.update(|p: P| {
+        p.hp = 100;
+        p.mp = 50;
+    });
+    let ps = c.to_array();
+    ps[0].hp + ps[0].mp + ps[1].hp + ps[1].mp
+}
+"#,
+    );
+    assert_eq!(out, "300", "两行都应变成 hp=100, mp=50");
+    assert!(fused >= 1, "一次 update 里多步写多个字段该走列内核，fused_runs = {fused}");
+}
+
+// ---------------------------------------------------------------- 条件分支（列内核）
+
+/// 单 if：只有命中的行被减血，不命中的行原样保留。
+#[test]
+fn update_branch_subtracts_only_matching_rows() {
     let (out, fused) = run(
         r#"
 struct P { hp: int }
@@ -216,7 +240,286 @@ fn main() -> int {
 "#,
     );
     assert_eq!(out, "40", "应变成 [10, 10, 20]");
-    assert_eq!(fused, 0, "带分支的闭包不该算命中内核");
+    assert!(fused >= 1, "单 if 该走列内核按行判分支，fused_runs = {fused}");
+}
+
+/// if 条件里用捕获做阈值、分支里做捕获减血：两种捕获都从预解析表取。
+#[test]
+fn update_branch_sees_captures_through_fusion() {
+    let (out, fused) = run(
+        r#"
+struct P { hp: int }
+
+fn main() -> int {
+    let t = 15;
+    let d = 5;
+    let c: column<P> = [P { hp: 10 }, P { hp: 20 }, P { hp: 30 }].to_column();
+    c.update(|p: P| { if p.hp > t { p.hp = p.hp - d; } });
+    let ps = c.to_array();
+    ps[0].hp + ps[1].hp + ps[2].hp
+}
+"#,
+    );
+    assert_eq!(out, "50", "应变成 [10, 15, 25]");
+    assert!(fused >= 1, "带捕获条件的 if 该走列内核，fused_runs = {fused}");
+}
+
+/// if-else：命中与不命中各走一条动作，两条都要落列。
+#[test]
+fn update_if_else_handles_both_sides() {
+    let (out, fused) = run(
+        r#"
+struct P { hp: int }
+
+fn main() -> int {
+    let c: column<P> = [P { hp: 10 }, P { hp: 20 }, P { hp: 30 }].to_column();
+    c.update(|p: P| {
+        if p.hp > 15 {
+            p.hp = p.hp - 10;
+        } else {
+            p.hp = p.hp + 1;
+        }
+    });
+    let ps = c.to_array();
+    ps[0].hp * 100 + ps[1].hp * 10 + ps[2].hp
+}
+"#,
+    );
+    assert_eq!(out, "1220", "应变成 [11, 10, 20]");
+    assert!(fused >= 1, "if-else 该走列内核，fused_runs = {fused}");
+}
+
+/// else-if 链（夹紧血量）：`> 100 → 100`、`< 0 → 0`、其余不动。
+#[test]
+fn update_else_if_chain_clamps() {
+    let (out, fused) = run(
+        r#"
+struct P { hp: int }
+
+fn main() -> int {
+    let c: column<P> = [P { hp: 150 }, P { hp: -5 }, P { hp: 40 }].to_column();
+    c.update(|p: P| {
+        if p.hp > 100 {
+            p.hp = 100;
+        } else if p.hp < 0 {
+            p.hp = 0;
+        }
+    });
+    let ps = c.to_array();
+    ps[0].hp + ps[1].hp + ps[2].hp
+}
+"#,
+    );
+    assert_eq!(out, "140", "应变成 [100, 0, 40]");
+    assert!(fused >= 1, "else-if 链该走列内核，fused_runs = {fused}");
+}
+
+/// else-if 链带 else 兜底。
+#[test]
+fn update_else_if_chain_with_final_else() {
+    let (out, fused) = run(
+        r#"
+struct P { hp: int }
+
+fn main() -> int {
+    let c: column<P> = [P { hp: 150 }, P { hp: -5 }, P { hp: 40 }].to_column();
+    c.update(|p: P| {
+        if p.hp > 100 {
+            p.hp = 100;
+        } else if p.hp > 0 {
+            p.hp = p.hp + 1;
+        } else {
+            p.hp = 0;
+        }
+    });
+    let ps = c.to_array();
+    ps[0].hp + ps[1].hp + ps[2].hp
+}
+"#,
+    );
+    assert_eq!(out, "141", "应变成 [100, 0, 41]");
+    assert!(fused >= 1, "带兜底 else 的 else-if 链该走列内核，fused_runs = {fused}");
+}
+
+/// match 的字面量臂 + `_` 兜底：lowering 成 Eq 比较链，同一套 Branch 结构。
+#[test]
+fn update_match_on_literal_arms() {
+    let (out, fused) = run(
+        r#"
+struct Unit { kind: int, hp: int }
+
+fn main() -> int {
+    let c: column<Unit> = [
+        Unit { kind: 1, hp: 20 },
+        Unit { kind: 2, hp: 20 },
+        Unit { kind: 9, hp: 20 },
+    ].to_column();
+    c.update(|p: Unit| {
+        match p.kind {
+            1 => { p.hp = p.hp - 5 },
+            2 => { p.hp = 50 },
+            _ => { p.hp = 0 },
+        }
+    });
+    let ps = c.to_array();
+    ps[0].hp * 100 + ps[1].hp * 10 + ps[2].hp
+}
+"#,
+    );
+    assert_eq!(out, "2000", "应变成 [15, 50, 0]");
+    assert!(fused >= 1, "match 字面量臂该走列内核，fused_runs = {fused}");
+}
+
+/// 条件两边都是字段：`if p.hp > p.mp`。
+#[test]
+fn update_compares_two_fields() {
+    let (out, fused) = run(
+        r#"
+struct P { hp: int, mp: int }
+
+fn main() -> int {
+    let c: column<P> = [
+        P { hp: 5, mp: 10 },
+        P { hp: 20, mp: 10 },
+        P { hp: 10, mp: 10 },
+    ].to_column();
+    c.update(|p: P| { if p.hp > p.mp { p.hp = p.hp - 10; } });
+    let ps = c.to_array();
+    ps[0].hp * 100 + ps[1].hp * 10 + ps[2].hp
+}
+"#,
+    );
+    assert_eq!(out, "610", "应变成 [5, 10, 10]（等于不算命中）");
+    assert!(fused >= 1, "字段-字段比较该走列内核，fused_runs = {fused}");
+}
+
+/// 连续两个 if（discard 位置，值不落槽）：先夹 hp、再补 mp。
+#[test]
+fn update_handles_consecutive_ifs() {
+    let (out, fused) = run(
+        r#"
+struct P { hp: int, mp: int }
+
+fn main() -> int {
+    let c: column<P> = [
+        P { hp: 5, mp: 0 },
+        P { hp: 50, mp: 30 },
+    ].to_column();
+    c.update(|p: P| {
+        if p.hp < 10 { p.hp = 10; }
+        if p.mp < 10 { p.mp = 10; }
+    });
+    let ps = c.to_array();
+    ps[0].hp + ps[0].mp * 10 + ps[1].hp * 100 + ps[1].mp * 1000
+}
+"#,
+    );
+    assert_eq!(out, "35110", "第一行 [10,10]，第二行 [50,30] 不变");
+    assert!(fused >= 1, "连续两个 if 该走列内核，fused_runs = {fused}");
+}
+
+/// 一个分支里多条动作、写不同字段：按顺序都落在这一行上。
+#[test]
+fn update_branch_with_multiple_actions() {
+    let (out, fused) = run(
+        r#"
+struct P { hp: int, mp: int, alive: bool }
+
+fn main() -> int {
+    let c: column<P> = [
+        P { hp: 5, mp: 20, alive: true },
+        P { hp: 0, mp: 20, alive: false },
+        P { hp: 10, mp: 20, alive: true },
+    ].to_column();
+    c.update(|p: P| {
+        if p.hp <= 5 {
+            p.hp = 0;
+            p.alive = false;
+        }
+    });
+    let ps = c.to_array();
+    let n = 0;
+    if !ps[0].alive { n = n + 1; }
+    if !ps[1].alive { n = n + 10; }
+    if ps[2].alive { n = n + 100; }
+    n
+}
+"#,
+    );
+    assert_eq!(out, "111", "第 0、1 行都应清 hp 并置 alive=false，第 2 行不动");
+    assert!(fused >= 1, "分支内多条动作该走列内核，fused_runs = {fused}");
+}
+
+/// bool 字段直接作条件，以及 `!` 取反。
+#[test]
+fn update_bool_field_condition_and_not() {
+    let (out, fused) = run(
+        r#"
+struct P { alive: bool, hp: int }
+
+fn main() -> int {
+    let c: column<P> = [
+        P { alive: true, hp: 7 },
+        P { alive: false, hp: 7 },
+    ].to_column();
+    c.update(|p: P| { if !p.alive { p.hp = 0; } });
+    let ps = c.to_array();
+    ps[0].hp * 10 + ps[1].hp
+}
+"#,
+    );
+    assert_eq!(out, "70", "alive=false 的那行该被清零");
+    assert!(fused >= 1, "bool 字段 + `!` 该走列内核，fused_runs = {fused}");
+}
+
+// ---------------------------------------------------------------- 回退路径
+
+/// 嵌套 if（分支里再嵌分支）认不出 → 回退逐行解释，**但必须写回列**。
+#[test]
+fn update_falls_back_on_nested_branches_but_still_writes_back() {
+    let (out, fused) = run(
+        r#"
+struct P { hp: int }
+
+fn main() -> int {
+    let c: column<P> = [P { hp: 10 }, P { hp: 25 }, P { hp: 40 }].to_column();
+    c.update(|p: P| {
+        if p.hp > 15 {
+            if p.hp > 30 {
+                p.hp = 1;
+            }
+        }
+    });
+    let ps = c.to_array();
+    ps[0].hp * 100 + ps[1].hp * 10 + ps[2].hp
+}
+"#,
+    );
+    assert_eq!(out, "1251", "应变成 [10, 25, 1]");
+    assert_eq!(fused, 0, "嵌套 if 暂不支持，应回退逐行解释");
+}
+
+/// `&&` 组合条件不在白名单 → 回退且写回。
+#[test]
+fn update_falls_back_on_short_circuit_condition() {
+    let (out, fused) = run(
+        r#"
+struct P { hp: int, mp: int }
+
+fn main() -> int {
+    let c: column<P> = [P { hp: 10, mp: 5 }, P { hp: 20, mp: 0 }].to_column();
+    c.update(|p: P| {
+        if p.hp > 15 && p.mp > 0 {
+            p.hp = 1;
+        }
+    });
+    let ps = c.to_array();
+    ps[0].hp * 10 + ps[1].hp
+}
+"#,
+    );
+    assert_eq!(out, "120", "两行都不满足条件，应保持 [10, 20]");
+    assert_eq!(fused, 0, "`&&` 条件不该算命中内核");
 }
 
 /// 跨字段赋值（`p.hp = p.mp`）也不在白名单 → 回退且写回。
@@ -236,27 +539,6 @@ fn main() -> int {
     );
     assert_eq!(out, "89", "hp 应变成 [8, 9]");
     assert_eq!(fused, 0, "跨字段赋值不该算命中内核");
-}
-
-/// 回退路径里捕获值照常铺进闭包帧（`t`、`d` 两个捕获）。
-#[test]
-fn update_fallback_still_sees_captures() {
-    let (out, fused) = run(
-        r#"
-struct P { hp: int }
-
-fn main() -> int {
-    let t = 15;
-    let d = 5;
-    let c: column<P> = [P { hp: 10 }, P { hp: 20 }, P { hp: 30 }].to_column();
-    c.update(|p: P| { if p.hp > t { p.hp = p.hp - d; } });
-    let ps = c.to_array();
-    ps[0].hp + ps[1].hp + ps[2].hp
-}
-"#,
-    );
-    assert_eq!(out, "50", "应变成 [10, 15, 25]");
-    assert_eq!(fused, 0, "带分支的闭包不该算命中内核");
 }
 
 /// 空列上 `update` 是空操作，不崩、不造行。

@@ -4130,6 +4130,7 @@ impl Vm {
                     for a in &c.args {
                         let v = match a {
                             fuse::Arg::Const(ci) => self.const_value(func, *ci)?,
+                            fuse::Arg::Bool(b) => Value::Bool(*b),
                             fuse::Arg::Capture(k) => match ups.get(*k as usize) {
                                 Some(v) => v.clone(),
                                 None => {

@@ -32,6 +32,7 @@
 //! 一条算子在末尾的形状被单独认出来（`Step::Fold`）。它不复制算术语义 —— 算子交给
 //! 调用方的 `Vm::arith`，和解释器执行 `Op::Add` 是同一份代码。
 
+use crate::instr::Instr;
 use crate::unit::{Function, Unit};
 use crate::op::Op;
 
@@ -110,6 +111,8 @@ pub enum Arg {
     Const(u32),
     /// 第几个捕获槽（从 0 数，对应 `ups[i]`）。整批恒定。
     Capture(u8),
+    /// 布尔字面量（`LoadBool` 直接带着值，不进常量池）。
+    Bool(bool),
 }
 
 /// 计划里的一条调用。
@@ -162,7 +165,7 @@ impl Fused {
             .flat_map(|args| args.iter())
             .filter_map(|a| match a {
                 Arg::Capture(k) => Some(*k as usize + 1),
-                Arg::Const(_) => None,
+                Arg::Const(_) | Arg::Bool(_) => None,
             })
             .max()
             .unwrap_or(0)
@@ -190,6 +193,7 @@ impl Fused {
                             .map(|a| match a {
                                 Arg::Const(_) => "常量".to_string(),
                                 Arg::Capture(k) => format!("捕获#{k}"),
+                                Arg::Bool(b) => b.to_string(),
                             })
                             .collect();
                         s.push_str(&format!("{name}({})", a.join(", ")));
@@ -405,34 +409,81 @@ pub fn analyze(func: &Function) -> Result<Fused, &'static str> {
 // 就地字段更新计划（`column.update`）
 // ---------------------------------------------------------------------------
 
-/// `column.update(|p| { p.f = p.f op 常量/捕获 })` 的就地更新计划。
+/// `column.update(...)` 的就地更新计划：一组**按顺序执行**的步骤。
 ///
 /// 和 `Fused` **分开**是有意的：`Fused` 管的是"每个元素算出一个值、按收集方式
-/// 拼成结果"，这里的闭包不返回值、只写元素的一个字段。把写字段塞进 `Fused`
+/// 拼成结果"，这里的闭包不返回值、只写元素的字段。把写字段塞进 `Fused`
 /// 会让 `map` / `for_each` 的既有判定跟着变形（`disasm` 的报告也会把
 /// "写字段的闭包"说成"可融合 map"），而它其实只服务列的整批写回。
 ///
 /// 认的形状（对 `__lambda_N` 的字节码）：
 ///
 /// ```text
-/// Move        a, r0              ; 接收者别名（可选）
-/// GetFieldDyn cur, (r0 | a)      ; 仅算术更新：读字段本身
-/// LoadConst   t, #k              ; 操作数：常量
-/// Move        t, rCapture        ; 或者捕获槽
-/// Add/Sub/Mul/Div/Rem d, cur, t  ; 一条二元算术（`p.f -= x` 脱糖后同形）
-/// SetFieldDyn a, (t | d)         ; 写回同一字段
-/// LoadNone / Move / CheckType / Return   ; 收尾
+/// ; 无条件更新
+/// Move  a, r0                      ; 接收者别名（可选）
+/// GetFieldDyn cur, (r0 | a)        ; 仅算术更新：读字段本身
+/// LoadConst t, #k | Move t, cap    ; 操作数：常量或捕获（也可直接引用捕获槽）
+/// Add/Sub/Mul/Div/Rem d, cur, t    ; 一条二元算术（`p.f -= x` 脱糖后同形）
+/// SetFieldDyn a, (t | d)           ; 写回同一字段
+///
+/// ; 条件分支（if / if-else / if-else-if / match 字面量臂 都走同一套结构）
+/// [Move a, r0;] GetFieldDyn cur, (r0 | a)
+/// [LoadConst t, #k | Move t, cap | GetFieldDyn rhs, r0]
+/// Eq/Ne/Lt/Le/Gt/Ge c, cur, t
+/// JumpIfNot c -> else
+///   <then 步骤...>
+///   Jump -> end
+/// else:
+///   <else 步骤；空、或另一个 if、或一个/多个更新>
+/// end:
 /// ```
 ///
-/// 认不出的形状（多字段、分支、局部变量、方法调用、链式访问、字段作右操作数
-/// 的算术、`p.f = p.mp` 这类跨字段赋值）一律回退到逐行解释，语义等价。
+/// 条件侧还认 `!`（`Not`）与直接读 bool 字段（`if p.alive`）；分支每一侧可以
+/// **多条**更新依次执行，也可以写不同的字段。认不出的形状（嵌套 if、`&&`/`||`、
+/// 局部变量参与算术、方法调用、链式访问、字段作算术右操作数的
+/// `p.f = k - p.f`、`p.f = p.g` 这类无算式的跨字段赋值）一律整体回退到逐行
+/// 解释，语义等价。
 #[derive(Clone, Debug)]
 pub struct UpdatePlan {
+    pub steps: Vec<UpdateStep>,
+}
+
+/// 一步：无条件更新，或一条条件分支。
+#[derive(Clone, Debug)]
+pub enum UpdateStep {
+    Action(UpdateAction),
+    Branch(UpdateBranch),
+}
+
+/// 一条条件分支：按顺序判 `arms`，第一条成立的执行它的动作；都不成立做 `otherwise`。
+///
+/// `if / else if / else` 链和 `match` 的字面量臂都摊平成这一个结构 ——
+/// 它们本来就是同一条"顺序试探"。
+#[derive(Clone, Debug)]
+pub struct UpdateBranch {
+    pub arms: Vec<UpdateArm>,
+    /// 所有条件都不成立时的动作；没有 else（或 else 为空）= 空。
+    pub otherwise: Vec<UpdateAction>,
+    /// `JumpIfNot` 那条指令的位置。
+    pub ip: u32,
+}
+
+/// 分支的一条臂。
+#[derive(Clone, Debug)]
+pub struct UpdateArm {
+    pub cond: UpdateCond,
+    /// 条件成立时按顺序执行的动作；空 = 空分支（`if c {}`）。
+    pub actions: Vec<UpdateAction>,
+}
+
+/// 一条字段更新：`p.sym = ...`。
+#[derive(Clone, Copy, Debug)]
+pub struct UpdateAction {
     /// 要写的字段名在 `Unit::symbols` 里的下标（`SetFieldDyn` 的 `aux`）。
     pub sym: u32,
     /// 新值怎么算。
     pub value: UpdateValue,
-    /// 写字段那条指令的位置（报告与错误定位用）。
+    /// 写字段那条指令的位置。
     pub ip: u32,
 }
 
@@ -455,40 +506,227 @@ impl UpdateValue {
     }
 }
 
+/// 分支条件。
+#[derive(Clone, Debug)]
+pub enum UpdateCond {
+    /// `左 <op> 右`，至少一侧是行里的字段。
+    Cmp {
+        lhs: CondSide,
+        op: Op,
+        rhs: CondSide,
+        ip: u32,
+    },
+    /// 直接读一个 bool 字段（`if p.alive { ... }`）。
+    BoolField(u32),
+    /// `!` 取反（`if !p.alive { ... }`）。
+    Not(Box<UpdateCond>),
+}
+
+/// 条件的一侧：字段，或常量/捕获。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CondSide {
+    Field(u32),
+    Scalar(Arg),
+}
+
 impl UpdatePlan {
     /// 用到了几个捕获槽（最大下标 + 1），调用方拿它和自己的 `ups` 长度比。
     pub fn captures_needed(&self) -> usize {
-        match self.value.arg() {
-            Arg::Capture(k) => k as usize + 1,
-            Arg::Const(_) => 0,
+        let mut args = Vec::new();
+        self.args_into(&mut args);
+        args.iter()
+            .filter_map(|a| match a {
+                Arg::Capture(k) => Some(*k as usize + 1),
+                Arg::Const(_) | Arg::Bool(_) => None,
+            })
+            .max()
+            .unwrap_or(0)
+    }
+
+    /// 计划引用到的全部 `Arg`（顺序稳定、未去重）。调用方拿它一次性解析常量/捕获。
+    pub fn args(&self) -> Vec<Arg> {
+        let mut out = Vec::new();
+        self.args_into(&mut out);
+        out
+    }
+
+    fn args_into(&self, out: &mut Vec<Arg>) {
+        for step in &self.steps {
+            match step {
+                UpdateStep::Action(a) => out.push(a.value.arg()),
+                UpdateStep::Branch(b) => {
+                    for arm in &b.arms {
+                        cond_args(&arm.cond, out);
+                        for a in &arm.actions {
+                            out.push(a.value.arg());
+                        }
+                    }
+                    for a in &b.otherwise {
+                        out.push(a.value.arg());
+                    }
+                }
+            }
         }
+    }
+
+    /// 计划要读/写的全部字段名下标（去重）。
+    pub fn fields(&self) -> Vec<u32> {
+        let mut out = Vec::new();
+        for step in &self.steps {
+            match step {
+                UpdateStep::Action(a) => push_field(&mut out, a.sym),
+                UpdateStep::Branch(b) => {
+                    for arm in &b.arms {
+                        cond_fields(&arm.cond, &mut out);
+                        for a in &arm.actions {
+                            push_field(&mut out, a.sym);
+                        }
+                    }
+                    for a in &b.otherwise {
+                        push_field(&mut out, a.sym);
+                    }
+                }
+            }
+        }
+        out
     }
 
     /// 一句话描述，给 `rua disasm` 的报告用。
     pub fn describe(&self, unit: &Unit) -> String {
-        let name = unit.symbol(rua_core::SymbolId(self.sym));
-        let arg = |a: Arg| match a {
-            Arg::Const(_) => "常量".to_string(),
-            Arg::Capture(k) => format!("捕获#{k}"),
-        };
-        match self.value {
-            UpdateValue::Assign(a) => format!("{name} = {}", arg(a)),
-            UpdateValue::Arith { op, arg: a } => {
-                let sym = match op {
-                    Op::Add => "+",
-                    Op::Sub => "-",
-                    Op::Mul => "*",
-                    Op::Div => "/",
-                    Op::Rem => "%",
-                    _ => "?",
-                };
-                format!("{name} = {name} {sym} {}", arg(a))
+        self.steps
+            .iter()
+            .map(|step| match step {
+                UpdateStep::Action(a) => action_text(unit, a),
+                UpdateStep::Branch(b) => {
+                    let mut s = String::new();
+                    for (i, arm) in b.arms.iter().enumerate() {
+                        if i > 0 {
+                            s.push_str(" else ");
+                        }
+                        s.push_str(&format!(
+                            "if {} {{ {} }}",
+                            cond_text(unit, &arm.cond),
+                            actions_text(unit, &arm.actions)
+                        ));
+                    }
+                    if !b.otherwise.is_empty() {
+                        if !s.is_empty() {
+                            s.push_str(" else ");
+                        }
+                        s.push_str(&format!("{{ {} }}", actions_text(unit, &b.otherwise)));
+                    }
+                    s
+                }
+            })
+            .collect::<Vec<_>>()
+            .join("; ")
+    }
+}
+
+fn cond_args(c: &UpdateCond, out: &mut Vec<Arg>) {
+    match c {
+        UpdateCond::Cmp { lhs, rhs, .. } => {
+            if let CondSide::Scalar(a) = lhs {
+                out.push(*a);
             }
+            if let CondSide::Scalar(a) = rhs {
+                out.push(*a);
+            }
+        }
+        UpdateCond::BoolField(_) => {}
+        UpdateCond::Not(inner) => cond_args(inner, out),
+    }
+}
+
+fn push_field(out: &mut Vec<u32>, f: u32) {
+    if !out.contains(&f) {
+        out.push(f);
+    }
+}
+
+fn cond_fields(c: &UpdateCond, out: &mut Vec<u32>) {
+    match c {
+        UpdateCond::Cmp { lhs, rhs, .. } => {
+            if let CondSide::Field(f) = lhs {
+                push_field(out, *f);
+            }
+            if let CondSide::Field(f) = rhs {
+                push_field(out, *f);
+            }
+        }
+        UpdateCond::BoolField(f) => push_field(out, *f),
+        UpdateCond::Not(inner) => cond_fields(inner, out),
+    }
+}
+
+fn arg_text(a: Arg) -> String {
+    match a {
+        Arg::Const(_) => "常量".to_string(),
+        Arg::Capture(k) => format!("捕获#{k}"),
+        Arg::Bool(b) => b.to_string(),
+    }
+}
+
+fn op_text(op: Op) -> &'static str {
+    match op {
+        Op::Add => "+",
+        Op::Sub => "-",
+        Op::Mul => "*",
+        Op::Div => "/",
+        Op::Rem => "%",
+        Op::Eq => "==",
+        Op::Ne => "!=",
+        Op::Lt => "<",
+        Op::Le => "<=",
+        Op::Gt => ">",
+        Op::Ge => ">=",
+        _ => "?",
+    }
+}
+
+fn action_text(unit: &Unit, a: &UpdateAction) -> String {
+    let name = unit.symbol(rua_core::SymbolId(a.sym));
+    match a.value {
+        UpdateValue::Assign(x) => format!("{name} = {}", arg_text(x)),
+        UpdateValue::Arith { op, arg } => {
+            format!("{name} = {name} {} {}", op_text(op), arg_text(arg))
         }
     }
 }
 
-/// 抽象解释时一个槽里装的东西。只够认"元素 / 常量 / 捕获 / 字段读 / 一条算术"。
+fn actions_text(unit: &Unit, actions: &[UpdateAction]) -> String {
+    if actions.is_empty() {
+        return "{}".to_string();
+    }
+    actions
+        .iter()
+        .map(|a| action_text(unit, a))
+        .collect::<Vec<_>>()
+        .join("; ")
+}
+
+fn cond_side_text(unit: &Unit, s: CondSide) -> String {
+    match s {
+        CondSide::Field(f) => unit.symbol(rua_core::SymbolId(f)).to_string(),
+        CondSide::Scalar(a) => arg_text(a),
+    }
+}
+
+fn cond_text(unit: &Unit, c: &UpdateCond) -> String {
+    match c {
+        UpdateCond::Cmp { lhs, op, rhs, .. } => format!(
+            "{} {} {}",
+            cond_side_text(unit, *lhs),
+            op_text(*op),
+            cond_side_text(unit, *rhs)
+        ),
+        UpdateCond::BoolField(f) => unit.symbol(rua_core::SymbolId(*f)).to_string(),
+        UpdateCond::Not(inner) => format!("!({})", cond_text(unit, inner)),
+    }
+}
+
+/// 抽象解释时一个槽里装的东西。只够认"元素 / 常量 / 捕获 / 字段读 / 一条算术 /
+/// 一次比较 / 一个取反"。
 #[derive(Clone, Debug)]
 enum Sym {
     /// 元素本身（`r0` 或它的别名）。
@@ -499,8 +737,19 @@ enum Sym {
     Field(u32),
     /// 一条二元算术的结果。
     Arith(Op, Box<Sym>, Box<Sym>),
+    /// 一次比较的结果。
+    Cmp {
+        lhs: Box<Sym>,
+        op: Op,
+        rhs: Box<Sym>,
+        ip: u32,
+    },
+    /// `!` 的结果。
+    Not(Box<Sym>),
     /// `LoadNone` 写出来的空值（收尾会遇到）。
     NoneVal,
+    /// 没见过/没法认的值（只在收尾搬运里出现，参与运算一律判否）。
+    Unknown,
 }
 
 /// 判定一个函数体能不能作为 `column.update` 的就地更新计划。
@@ -513,76 +762,262 @@ pub fn analyze_update(func: &Function) -> Result<UpdatePlan, &'static str> {
     if code.is_empty() {
         return Err("函数体是空的");
     }
-    // 槽 0 是唯一的参数（元素）；捕获槽从 `params`（=1）起铺。
+    let parser = UpdateParser { func, code };
+    // 槽 0 是唯一的参数（元素）；捕获槽从 `params`（=1）起铺（读时惰性识别）。
     let mut slots: Vec<Option<Sym>> = vec![None; 256];
     slots[0] = Some(Sym::Elem);
-    // 读一个操作数槽：写过的按抽象值取；没写过且落在捕获区就是捕获
-    // （编译器的操作数快路径会让算术/赋值**直接**引用捕获槽，不经 Move）。
-    let read = |slots: &Vec<Option<Sym>>, s: u8| -> Result<Sym, &'static str> {
-        if let Some(v) = &slots[s as usize] {
-            Ok(v.clone())
-        } else if s >= func.params {
-            Ok(Sym::Scalar(Arg::Capture(s - func.params)))
-        } else {
-            Err("读了未赋值的槽")
-        }
-    };
-    let mut write: Option<(u32, Sym, u32)> = None;
-    let mut terminated = false;
-
-    for (i, ins) in code.iter().enumerate() {
-        match ins.op {
-            Op::Move => {
-                let v = read(&slots, ins.b)?;
-                slots[ins.a as usize] = Some(v);
-            }
-            Op::LoadConst => {
-                slots[ins.a as usize] = Some(Sym::Scalar(Arg::Const(ins.aux)));
-            }
-            Op::LoadNone => {
-                slots[ins.a as usize] = Some(Sym::NoneVal);
-            }
-            Op::GetFieldDyn => {
-                if !matches!(read(&slots, ins.b)?, Sym::Elem) {
-                    return Err("字段读的接收者不是元素本身");
-                }
-                slots[ins.a as usize] = Some(Sym::Field(ins.aux));
-            }
-            Op::Add | Op::Sub | Op::Mul | Op::Div | Op::Rem => {
-                let l = read(&slots, ins.b)?;
-                let r = read(&slots, ins.c)?;
-                slots[ins.a as usize] = Some(Sym::Arith(ins.op, Box::new(l), Box::new(r)));
-            }
-            Op::SetFieldDyn => {
-                if !matches!(read(&slots, ins.a)?, Sym::Elem) {
-                    return Err("写字段的接收者不是元素本身");
-                }
-                let v = read(&slots, ins.b)?;
-                if write.is_some() {
-                    return Err("一次更新只能写一个字段");
-                }
-                write = Some((ins.aux, v, i as u32));
-            }
-            // 与 `analyze` 同一口径：返回类型断言是收尾的一部分，跳过。
-            Op::CheckType => {}
-            Op::Return | Op::ReturnNone => {
-                terminated = true;
-                break;
-            }
-            _ => {
-                return Err(
-                    "闭包体里还有更新之外的指令（分支 / 局部变量 / 调用 / 链式访问）",
-                );
-            }
-        }
-    }
-
-    if !terminated {
+    let block = parser.parse_block(&mut slots, 0, code.len())?;
+    if !block.terminated {
         return Err("函数体没有返回");
     }
-    let Some((sym, val, ip)) = write else {
+    if block.steps.is_empty() {
         return Err("闭包体里没有字段赋值");
-    };
+    }
+    Ok(UpdatePlan {
+        steps: block.steps,
+    })
+}
+
+struct UpdateParser<'a> {
+    func: &'a Function,
+    code: &'a [Instr],
+}
+
+struct ParsedBlock {
+    steps: Vec<UpdateStep>,
+    terminated: bool,
+}
+
+fn jump_target(pc: usize, ins: &Instr) -> usize {
+    (pc as isize + 1 + ins.rel() as isize) as usize
+}
+
+impl UpdateParser<'_> {
+    /// 读一个操作数槽：写过的按抽象值取；没写过且落在捕获区就是捕获
+    /// （编译器的操作数快路径会让算术/比较/赋值**直接**引用捕获槽，不经 Move）。
+    fn read(&self, slots: &[Option<Sym>], s: u8) -> Sym {
+        if let Some(v) = &slots[s as usize] {
+            v.clone()
+        } else if s >= self.func.params {
+            Sym::Scalar(Arg::Capture(s - self.func.params))
+        } else {
+            Sym::Unknown
+        }
+    }
+
+    /// 解析 `[start, end)` 内的指令序列。遇到 `Return` 就停（`terminated = true`）。
+    fn parse_block(
+        &self,
+        slots: &mut Vec<Option<Sym>>,
+        start: usize,
+        end: usize,
+    ) -> Result<ParsedBlock, &'static str> {
+        let mut steps: Vec<UpdateStep> = Vec::new();
+        let mut pc = start;
+        while pc < end {
+            let ins = &self.code[pc];
+            match ins.op {
+                Op::Move => {
+                    let v = self.read(slots, ins.b);
+                    slots[ins.a as usize] = Some(v);
+                    pc += 1;
+                }
+                Op::LoadConst => {
+                    slots[ins.a as usize] = Some(Sym::Scalar(Arg::Const(ins.aux)));
+                    pc += 1;
+                }
+                Op::LoadBool => {
+                    slots[ins.a as usize] = Some(Sym::Scalar(Arg::Bool(ins.b != 0)));
+                    pc += 1;
+                }
+                Op::LoadNone => {
+                    slots[ins.a as usize] = Some(Sym::NoneVal);
+                    pc += 1;
+                }
+                Op::CheckType => pc += 1,
+                Op::GetFieldDyn => {
+                    if !matches!(self.read(slots, ins.b), Sym::Elem) {
+                        return Err("字段读的接收者不是元素本身");
+                    }
+                    slots[ins.a as usize] = Some(Sym::Field(ins.aux));
+                    pc += 1;
+                }
+                Op::Add | Op::Sub | Op::Mul | Op::Div | Op::Rem => {
+                    let l = self.read(slots, ins.b);
+                    let r = self.read(slots, ins.c);
+                    slots[ins.a as usize] = Some(Sym::Arith(ins.op, Box::new(l), Box::new(r)));
+                    pc += 1;
+                }
+                Op::Eq | Op::Ne | Op::Lt | Op::Le | Op::Gt | Op::Ge => {
+                    let l = self.read(slots, ins.b);
+                    let r = self.read(slots, ins.c);
+                    slots[ins.a as usize] = Some(Sym::Cmp {
+                        lhs: Box::new(l),
+                        op: ins.op,
+                        rhs: Box::new(r),
+                        ip: pc as u32,
+                    });
+                    pc += 1;
+                }
+                Op::Not => {
+                    let v = self.read(slots, ins.b);
+                    slots[ins.a as usize] = Some(Sym::Not(Box::new(v)));
+                    pc += 1;
+                }
+                Op::SetFieldDyn => {
+                    if !matches!(self.read(slots, ins.a), Sym::Elem) {
+                        return Err("写字段的接收者不是元素本身");
+                    }
+                    let v = self.read(slots, ins.b);
+                    steps.push(UpdateStep::Action(action_from(ins.aux, v, pc as u32)?));
+                    pc += 1;
+                }
+                Op::JumpIfNot => {
+                    let cond = cond_from(self.read(slots, ins.a))?;
+                    let l_else = jump_target(pc, ins);
+                    if l_else <= pc + 1 || l_else > end {
+                        return Err("条件跳转的目标不在这一段里");
+                    }
+                    let jpos = l_else - 1;
+                    let Some(jump) = self.code.get(jpos) else {
+                        return Err("条件分支缺收尾跳转");
+                    };
+                    if jump.op != Op::Jump {
+                        return Err("条件分支的 then 段没有以 Jump 收尾");
+                    }
+                    let l_end = jump_target(jpos, jump);
+                    if l_end < l_else || l_end > end {
+                        return Err("条件分支的结束跳转越界");
+                    }
+                    // then 段 [pc+1, l_else-1)（不含收尾那条 Jump）
+                    let mut then_slots = slots.clone();
+                    let then_blk = self.parse_block(&mut then_slots, pc + 1, l_else - 1)?;
+                    if then_blk.terminated {
+                        return Err("分支里有 return");
+                    }
+                    let then_actions = all_actions(then_blk.steps)?;
+                    // else 段 [l_else, l_end)
+                    let mut else_slots = slots.clone();
+                    let else_blk = self.parse_block(&mut else_slots, l_else, l_end)?;
+                    if else_blk.terminated {
+                        return Err("分支里有 return");
+                    }
+                    let (arms, otherwise) = branch_tail(cond, then_actions, else_blk.steps)?;
+                    steps.push(UpdateStep::Branch(UpdateBranch {
+                        arms,
+                        otherwise,
+                        ip: pc as u32,
+                    }));
+                    pc = l_end;
+                }
+                Op::Jump => {
+                    // 合并点的收尾跳转：`match` 的 `_` 臂 / 值位置的分支终点就是
+                    // 这一段的末尾，指向 `end` 的 Jump 当作"段到此为止"跳过。
+                    if jump_target(pc, ins) == end {
+                        pc += 1;
+                    } else {
+                        return Err("出现了找不到归属的 Jump");
+                    }
+                }
+                Op::Return | Op::ReturnNone => {
+                    return Ok(ParsedBlock {
+                        steps,
+                        terminated: true,
+                    });
+                }
+                _ => {
+                    return Err(
+                        "闭包体里还有更新之外的指令（分支 / 局部变量 / 调用 / 链式访问）",
+                    );
+                }
+            }
+        }
+        Ok(ParsedBlock {
+            steps,
+            terminated: false,
+        })
+    }
+}
+
+fn all_actions(steps: Vec<UpdateStep>) -> Result<Vec<UpdateAction>, &'static str> {
+    let mut out = Vec::with_capacity(steps.len());
+    for s in steps {
+        match s {
+            UpdateStep::Action(a) => out.push(a),
+            UpdateStep::Branch(_) => return Err("分支里还嵌了分支（嵌套 if 暂不支持）"),
+        }
+    }
+    Ok(out)
+}
+
+/// 把 else 段并进当前分支：空 / 一组动作 = `otherwise`；只含一个分支 = `else if`
+/// 链（把它摊平成后续的臂）。
+fn branch_tail(
+    cond: UpdateCond,
+    then_actions: Vec<UpdateAction>,
+    else_steps: Vec<UpdateStep>,
+) -> Result<(Vec<UpdateArm>, Vec<UpdateAction>), &'static str> {
+    if else_steps.is_empty() {
+        return Ok((
+            vec![UpdateArm {
+                cond,
+                actions: then_actions,
+            }],
+            Vec::new(),
+        ));
+    }
+    let has_branch = else_steps
+        .iter()
+        .any(|s| matches!(s, UpdateStep::Branch(_)));
+    if has_branch {
+        if else_steps.len() == 1 {
+            let mut it = else_steps.into_iter();
+            if let Some(UpdateStep::Branch(inner)) = it.next() {
+                let mut arms = Vec::with_capacity(inner.arms.len() + 1);
+                arms.push(UpdateArm {
+                    cond,
+                    actions: then_actions,
+                });
+                arms.extend(inner.arms);
+                return Ok((arms, inner.otherwise));
+            }
+        }
+        return Err("else 段里有分支和别的步骤混在一起");
+    }
+    let otherwise = all_actions(else_steps)?;
+    Ok((
+        vec![UpdateArm {
+            cond,
+            actions: then_actions,
+        }],
+        otherwise,
+    ))
+}
+
+fn cond_from(sym: Sym) -> Result<UpdateCond, &'static str> {
+    match sym {
+        Sym::Cmp { lhs, op, rhs, ip } => {
+            let side = |s: Sym| -> Result<CondSide, &'static str> {
+                match s {
+                    Sym::Field(f) => Ok(CondSide::Field(f)),
+                    Sym::Scalar(a) => Ok(CondSide::Scalar(a)),
+                    _ => Err("条件只认 字段 与 常量/捕获 的比较"),
+                }
+            };
+            let l = side(*lhs)?;
+            let r = side(*rhs)?;
+            if !matches!(l, CondSide::Field(_)) && !matches!(r, CondSide::Field(_)) {
+                return Err("条件两边都不是字段（列内核没法批量判）");
+            }
+            Ok(UpdateCond::Cmp { lhs: l, op, rhs: r, ip })
+        }
+        Sym::Field(f) => Ok(UpdateCond::BoolField(f)),
+        Sym::Not(inner) => Ok(UpdateCond::Not(Box::new(cond_from(*inner)?))),
+        _ => Err("条件不是一次字段比较（支持 `p.f <op> 常量/捕获`、`p.f <op> p.g`、bool 字段）"),
+    }
+}
+
+fn action_from(sym: u32, val: Sym, ip: u32) -> Result<UpdateAction, &'static str> {
     let value = match val {
         Sym::Scalar(arg) => UpdateValue::Assign(arg),
         Sym::Arith(op, l, r) => match (*l, *r) {
@@ -597,5 +1032,5 @@ pub fn analyze_update(func: &Function) -> Result<UpdatePlan, &'static str> {
         },
         _ => return Err("写字段的值不是常量、捕获或一条算术"),
     };
-    Ok(UpdatePlan { sym, value, ip })
+    Ok(UpdateAction { sym, value, ip })
 }

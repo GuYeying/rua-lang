@@ -27,6 +27,7 @@
 //! 行式数组贵（要跨 N 列各取一个），所以它适合**整列批处理**，不适合
 //! "随机取一行改一个字段"。
 
+use rua_bytecode::fuse::{Arg, CondSide, UpdateCond, UpdateStep, UpdateValue};
 use rua_core::descriptor::ClassDescriptor;
 use rua_core::{ErrorKind, GcRef, RuaError, Span, Value};
 
@@ -309,14 +310,16 @@ impl Vm {
         Some(field.to_vec())
     }
 
-    /// 列式就地字段更新（`c.update(|p| { p.hp = p.hp - d })`）。
+    /// 列式就地字段更新（`c.update(|p| { ... })`）。
     ///
-    /// 闭包形状能进 `fuse::analyze_update` 时走**列内核**：直接改这一条
-    /// `Vec<Value>`，不造对象、不进解释器。算术交回 `Vm::arith`（整数只加一条
-    /// 快路），溢出 / 除零 / 字符串拼接的语义与逐行解释是同一份代码。
+    /// 闭包形状能进 `fuse::analyze_update` 时走**列内核**：直接改 `Vec<Value>`，
+    /// 不造对象、不进解释器。支持无条件单字段更新（整列一条紧循环）和
+    /// if / else / else-if / match 字面量臂的**批量条件分支**（逐行判条件、
+    /// 只对命中的行动手）；算术交回 `Vm::arith`、比较交回 `Vm::compare`
+    /// （整数各有一条快路），溢出 / 除零 / 类型不匹配的语义与逐行解释同一份代码。
     ///
-    /// 认不出的形状回退 `column_update_rows`（逐行拼对象 → 跑闭包 → 写回列），
-    /// 语义等价。快路径失败的**唯一**动静是 `fused_runs` 不加一。
+    /// 认不出的形状回退逐行解释 + 写回列，语义等价。快路径失败的**唯一**动静是
+    /// `fused_runs` 不加一。
     fn column_update(
         &mut self,
         r: GcRef,
@@ -338,25 +341,14 @@ impl Vm {
             ));
         };
         if let Some(plan) = self.update_plan(unit, idx) {
-            if plan.captures_needed() <= ups.len() {
-                if let Some(ci) = self.column_field_index(r, plan.sym) {
-                    let arg = match plan.value.arg() {
-                        rua_bytecode::fuse::Arg::Const(k) => {
-                            let Some(func) = unit.functions.get(idx) else {
-                                return Err(stale("function"));
-                            };
-                            Some(self.const_value(func, k)?)
-                        }
-                        rua_bytecode::fuse::Arg::Capture(k) => {
-                            ups.get(k as usize).cloned()
-                        }
-                    };
-                    if let Some(arg) = arg {
-                        self.column_update_field(r, ci, plan.value, &arg, f, ip)?;
-                        self.fused_runs += 1;
-                        return Ok(Value::None);
-                    }
-                }
+            if plan.captures_needed() <= ups.len() && self.column_has_fields(r, &plan) {
+                let Some(func) = unit.functions.get(idx) else {
+                    return Err(stale("function"));
+                };
+                let args = self.resolve_update_args(&plan, func, &ups)?;
+                self.run_update_plan(r, &plan, &args, f, ip)?;
+                self.fused_runs += 1;
+                return Ok(Value::None);
             }
         }
         // 回退：逐行解释 + 写回。`update` 的语义就是"改列"，兜底也必须改列，
@@ -370,6 +362,211 @@ impl Vm {
         Ok(Value::None)
     }
 
+    /// 计划里要读/写的字段名是不是都在这一列的 descriptor 里。
+    /// 缺字段就回退 —— 让解释器照常报出 `field not found`，而不是在内核里猜。
+    fn column_has_fields(&self, r: GcRef, plan: &rua_bytecode::fuse::UpdatePlan) -> bool {
+        let Some(desc) = self.columns.get(r).map(|c| c.desc) else {
+            return false;
+        };
+        plan.fields().iter().all(|sym| {
+            let sym = rua_core::span::SymbolId(*sym);
+            desc.fields.iter().any(|x| x.name == sym)
+        })
+    }
+
+    /// 把计划里的 `Arg`（常量 / 捕获）一次性解析成 `Value`：每趟 `update` 一次，
+    /// 不是每行一次。常量里的字符串也只 intern 一次。
+    fn resolve_update_args(
+        &mut self,
+        plan: &rua_bytecode::fuse::UpdatePlan,
+        func: &rua_bytecode::Function,
+        ups: &[Value],
+    ) -> Result<Vec<(Arg, Value)>, RuaError> {
+        let mut out: Vec<(Arg, Value)> = Vec::new();
+        for a in plan.args() {
+            if out.iter().any(|(k, _)| *k == a) {
+                continue;
+            }
+            let v = match a {
+                Arg::Const(k) => self.const_value(func, k)?,
+                Arg::Capture(k) => ups.get(k as usize).cloned().unwrap_or(Value::None),
+                Arg::Bool(b) => Value::Bool(b),
+            };
+            out.push((a, v));
+        }
+        Ok(out)
+    }
+
+    /// 按计划驱动列。单步无条件更新保持"整列一条紧循环"的快路径；
+    /// 其余（条件分支 / 多步）逐行按步骤执行。
+    fn run_update_plan(
+        &mut self,
+        r: GcRef,
+        plan: &rua_bytecode::fuse::UpdatePlan,
+        args: &[(Arg, Value)],
+        f: &rua_bytecode::Function,
+        ip: usize,
+    ) -> Result<(), RuaError> {
+        if plan.steps.len() == 1 {
+            if let UpdateStep::Action(a) = &plan.steps[0] {
+                let Some(ci) = self.column_field_index(r, a.sym) else {
+                    return Err(stale("column"));
+                };
+                let arg = arg_of(args, a.value.arg());
+                return self.column_update_field(r, ci, a.value, &arg, f, ip);
+            }
+        }
+        // 分支 / 多步：整组列先搬出来，行循环里才能自由 `&mut self` 调
+        // `arith` / `compare`。出错也要放回 —— 列不能被留空。
+        let Some(col) = self.columns.get_mut(r) else {
+            return Err(stale("column"));
+        };
+        let desc = col.desc;
+        let rows = col.rows();
+        let mut cols = std::mem::take(&mut col.cols);
+        let out = self.exec_update_steps(&mut cols, desc, rows, &plan.steps, args, f, ip);
+        if let Some(c) = self.columns.get_mut(r) {
+            c.cols = cols;
+        }
+        out
+    }
+
+    fn exec_update_steps(
+        &mut self,
+        cols: &mut [Vec<Value>],
+        desc: &ClassDescriptor,
+        rows: usize,
+        steps: &[UpdateStep],
+        args: &[(Arg, Value)],
+        f: &rua_bytecode::Function,
+        ip: usize,
+    ) -> Result<(), RuaError> {
+        for step in steps {
+            match step {
+                UpdateStep::Action(a) => {
+                    let ci = field_ci(desc, a.sym)?;
+                    self.apply_action_col(cols, ci, a.value, args, f, ip)?;
+                }
+                UpdateStep::Branch(b) => {
+                    // 进每行循环之前先把这一支解析好：字段名换成列号、Arg 换成
+                    // 这一趟已经取好的 Value。行循环里不再查表、不再按 Arg 找值。
+                    let otherwise = prep_actions(&b.otherwise, desc, args)?;
+                    let mut arms: Vec<(PrepCond, Vec<PrepAction>)> =
+                        Vec::with_capacity(b.arms.len());
+                    for arm in &b.arms {
+                        arms.push((
+                            prep_cond(&arm.cond, desc, args)?,
+                            prep_actions(&arm.actions, desc, args)?,
+                        ));
+                    }
+                    for row in 0..rows {
+                        // 顺序试探臂：第一条成立的执行它的动作；都不成立走 otherwise。
+                        let mut chosen: &[PrepAction] = otherwise.as_slice();
+                        for (cond, acts) in &arms {
+                            if self.eval_cond(cols, row, cond, f, ip)? {
+                                chosen = acts.as_slice();
+                                break;
+                            }
+                        }
+                        for act in chosen {
+                            self.apply_action_row(cols, row, act, f, ip)?;
+                        }
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// 整列执行一条动作（多步无条件更新里的每一步）。
+    fn apply_action_col(
+        &mut self,
+        cols: &mut [Vec<Value>],
+        ci: usize,
+        value: UpdateValue,
+        args: &[(Arg, Value)],
+        f: &rua_bytecode::Function,
+        ip: usize,
+    ) -> Result<(), RuaError> {
+        match value {
+            UpdateValue::Assign(arg) => {
+                let v = arg_of(args, arg);
+                for slot in cols[ci].iter_mut() {
+                    *slot = v.clone();
+                }
+                Ok(())
+            }
+            UpdateValue::Arith { op, arg } => {
+                let a = arg_of(args, arg);
+                for v in cols[ci].iter_mut() {
+                    let cur = v.clone();
+                    *v = self.column_update_arith(op, &cur, &a, f, ip)?;
+                }
+                Ok(())
+            }
+        }
+    }
+
+    /// 对这一行的某一列执行一条预解析好的动作（条件分支里用）。
+    fn apply_action_row(
+        &mut self,
+        cols: &mut [Vec<Value>],
+        row: usize,
+        act: &PrepAction,
+        f: &rua_bytecode::Function,
+        ip: usize,
+    ) -> Result<(), RuaError> {
+        let nv = match act.value {
+            UpdateValue::Assign(_) => act.arg.clone(),
+            UpdateValue::Arith { op, .. } => {
+                let cur = cols[act.ci][row].clone();
+                self.column_update_arith(op, &cur, &act.arg, f, ip)?
+            }
+        };
+        cols[act.ci][row] = nv;
+        Ok(())
+    }
+
+    /// 判一行的分支条件。语义交回 `Vm::compare`（整数一条快路）；
+    /// 非 bool 的 `if p.alive` 报错文案与解释器 `JumpIfNot` 一致。
+    fn eval_cond(
+        &mut self,
+        cols: &[Vec<Value>],
+        row: usize,
+        cond: &PrepCond,
+        f: &rua_bytecode::Function,
+        ip: usize,
+    ) -> Result<bool, RuaError> {
+        match cond {
+            PrepCond::Cmp { lhs, op, rhs, .. } => {
+                let lv = prep_side_value(cols, row, lhs);
+                let rv = prep_side_value(cols, row, rhs);
+                let (Value::Int(x), Value::Int(y)) = (lv, rv) else {
+                    return self.compare(*op, lv, rv, f, ip);
+                };
+                Ok(match op {
+                    rua_bytecode::Op::Eq => x == y,
+                    rua_bytecode::Op::Ne => x != y,
+                    rua_bytecode::Op::Lt => x < y,
+                    rua_bytecode::Op::Le => x <= y,
+                    rua_bytecode::Op::Gt => x > y,
+                    rua_bytecode::Op::Ge => x >= y,
+                    _ => unreachable!("only the six comparison ops reach here"),
+                })
+            }
+            PrepCond::BoolCol(ci) => match &cols[*ci][row] {
+                Value::Bool(b) => Ok(*b),
+                _ => Err(self.err(
+                    f,
+                    ip,
+                    ErrorKind::TypeMismatch,
+                    "a branch condition must be bool (Rua has no truthiness)",
+                )),
+            },
+            PrepCond::Not(inner) => Ok(!self.eval_cond(cols, row, inner, f, ip)?),
+        }
+    }
+
     /// 字段名 → 这一列里的列号（`desc.fields` 的下标）。
     fn column_field_index(&self, r: GcRef, sym: u32) -> Option<usize> {
         let desc = self.columns.get(r)?.desc;
@@ -378,12 +575,12 @@ impl Vm {
             .position(|x| x.name == rua_core::span::SymbolId(sym))
     }
 
-    /// 列内核：把第 `ci` 列按计划整条改掉。
+    /// 列内核快路径：把第 `ci` 列按一条无条件动作整条改掉。
     fn column_update_field(
         &mut self,
         r: GcRef,
         ci: usize,
-        value: rua_bytecode::fuse::UpdateValue,
+        value: UpdateValue,
         arg: &Value,
         f: &rua_bytecode::Function,
         ip: usize,
@@ -399,13 +596,13 @@ impl Vm {
         // 出错也要放回原位 —— 列不能被留空。
         let mut vals = std::mem::take(col);
         let out = match value {
-            rua_bytecode::fuse::UpdateValue::Assign(_) => {
+            UpdateValue::Assign(_) => {
                 for v in vals.iter_mut() {
                     *v = arg.clone();
                 }
                 Ok(())
             }
-            rua_bytecode::fuse::UpdateValue::Arith { op, .. } => {
+            UpdateValue::Arith { op, .. } => {
                 let mut out = Ok(());
                 for v in vals.iter_mut() {
                     match self.column_update_arith(op, v, arg, f, ip) {
@@ -594,4 +791,102 @@ fn stale(what: &str) -> RuaError {
         format!("the {what} reference is stale"),
         Span::empty(),
     )
+}
+
+/// 计划里的 `Arg` → 这一趟 `update` 预先解析好的值。
+fn arg_of(args: &[(Arg, Value)], a: Arg) -> Value {
+    args.iter()
+        .find(|(k, _)| *k == a)
+        .map(|(_, v)| v.clone())
+        .unwrap_or(Value::None)
+}
+
+/// 字段名下标 → 这一列里的列号（`desc.fields` 的下标）。
+fn field_ci(desc: &ClassDescriptor, sym: u32) -> Result<usize, RuaError> {
+    let sym = rua_core::span::SymbolId(sym);
+    desc.fields
+        .iter()
+        .position(|x| x.name == sym)
+        .ok_or_else(|| {
+            RuaError::new(
+                ErrorKind::FieldNotFound,
+                "field not found on this column".to_string(),
+                Span::empty(),
+            )
+        })
+}
+
+/// 准备在行循环里执行的一条动作：列号与实参都已解析好。
+struct PrepAction {
+    ci: usize,
+    value: UpdateValue,
+    arg: Value,
+}
+
+/// 把计划里的一组动作解析成 `PrepAction`。
+fn prep_actions(
+    actions: &[rua_bytecode::fuse::UpdateAction],
+    desc: &ClassDescriptor,
+    args: &[(Arg, Value)],
+) -> Result<Vec<PrepAction>, RuaError> {
+    actions
+        .iter()
+        .map(|a| {
+            Ok(PrepAction {
+                ci: field_ci(desc, a.sym)?,
+                value: a.value,
+                arg: arg_of(args, a.value.arg()),
+            })
+        })
+        .collect()
+}
+
+/// 行循环里的条件形态：字段 → 列号，标量 → 已解析的 `Value`。
+enum PrepCond {
+    Cmp {
+        lhs: PrepSide,
+        op: rua_bytecode::Op,
+        rhs: PrepSide,
+    },
+    BoolCol(usize),
+    Not(Box<PrepCond>),
+}
+
+enum PrepSide {
+    Col(usize),
+    Val(Value),
+}
+
+fn prep_side(
+    side: CondSide,
+    desc: &ClassDescriptor,
+    args: &[(Arg, Value)],
+) -> Result<PrepSide, RuaError> {
+    Ok(match side {
+        CondSide::Field(sym) => PrepSide::Col(field_ci(desc, sym)?),
+        CondSide::Scalar(a) => PrepSide::Val(arg_of(args, a)),
+    })
+}
+
+fn prep_cond(
+    cond: &UpdateCond,
+    desc: &ClassDescriptor,
+    args: &[(Arg, Value)],
+) -> Result<PrepCond, RuaError> {
+    Ok(match cond {
+        UpdateCond::Cmp { lhs, op, rhs, .. } => PrepCond::Cmp {
+            lhs: prep_side(*lhs, desc, args)?,
+            op: *op,
+            rhs: prep_side(*rhs, desc, args)?,
+        },
+        UpdateCond::BoolField(sym) => PrepCond::BoolCol(field_ci(desc, *sym)?),
+        UpdateCond::Not(inner) => PrepCond::Not(Box::new(prep_cond(inner, desc, args)?)),
+    })
+}
+
+fn prep_side_value<'a>(cols: &'a [Vec<Value>], row: usize, side: &'a PrepSide) -> &'a Value {
+    match side {
+        PrepSide::Col(ci) => &cols[*ci][row],
+        PrepSide::Val(v) => v,
+    }
 }

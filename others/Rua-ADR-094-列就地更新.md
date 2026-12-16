@@ -1,9 +1,9 @@
-# ADR-094 `column.update`：列的就地字段更新
+# ADR-094 `column.update`：列的就地字段更新（含批量条件分支）
 
 ## 1. 背景
 
 ADR-090 给 `column<P>` 定了语义：**读一行是拷贝，改它不回写**。这让整批
-*读*一个字段降到了个位数 ns/元素（`c.map(|p| p.hp)` 3.7–5 ns），
+*读* 一个字段降到了个位数 ns/元素（`c.map(|p| p.hp)` 3.7–5 ns），
 但整批 *写* 一个字段没有对应的高效写法：
 
 - `c.for_each(|p| { p.hp = p.hp - 10 })` 走 `to_array()` 兜底，改的是临时
@@ -13,13 +13,24 @@ ADR-090 给 `column<P>` 定了语义：**读一行是拷贝，改它不回写**�
 - 脚本侧 `impl` 方法（`p.hit(d)`）进不了融合计划（`fused_applicable` 对
   脚本同名 `impl` 直接拒绝，防止宿主方法表顶替脚本实现）。
 
-用户的对象池场景（整批重置 / 减血 / 恢复 / 乘系数）需要的正是这个形状：
+用户的对象池场景（整批重置 / 减血 / 恢复 / 乘系数 / 夹紧 / 按类型分派）需要的
+正是这个形状：
 
 ```rua
 c.update(|p: P| { p.hp = 100 });          // 重置
 c.update(|p: P| { p.hp = p.hp - d });      // 减血（d 是捕获）
 c.update(|p: P| { p.hp -= d });            // 复合赋值脱糖后同形
 c.update(|p: P| { p.hp = p.hp * 2 });      // 乘系数
+// 批量条件分支（同一趟逐行判、只改命中的行）
+c.update(|p: P| { if p.hp > 100 { p.hp = 100 } else if p.hp < 0 { p.hp = 0 } });
+c.update(|p: P| {
+    match p.kind {
+        1 => { p.hp = p.hp - d },
+        2 => { p.hp = 100 },
+        _ => { p.hp = 0 },
+    }
+});
+c.update(|p: P| { if p.hp <= 0 { p.hp = 0; p.alive = false; } });
 ```
 
 ## 2. 决策
@@ -30,25 +41,50 @@ c.update(|p: P| { p.hp = p.hp * 2 });      // 乘系数
 
 ### 2.1 识别的形状（运行期判定，纯函数 `fuse::analyze_update`）
 
-对 `__lambda_N` 的字节码做一次很小的抽象解释，只认：
+对 `__lambda_N` 的字节码做一次很小的抽象解释（`UpdateParser`，槽的抽象值
+`Sym::{Elem, Scalar(Arg), Field(sym), Arith, Cmp, Not, NoneVal, Unknown}`），认：
 
 ```text
-Move        a, r0              ; 接收者别名（可选）
-GetFieldDyn cur, (r0 | a)      ; 仅算术更新：读字段本身
-LoadConst   t, #k              ; 操作数：常量
-Move        t, rCapture        ; 或者捕获槽（操作数快路径也允许直接引用捕获槽）
-Add/Sub/Mul/Div/Rem d, cur, t  ; 一条二元算术（字段必须在左）
-SetFieldDyn a, (t | d)         ; 写回同一字段
-LoadNone / Move / CheckType / Return
+无条件更新（Action）
+  Move        a, r0                  ; 接收者别名（可选）
+  GetFieldDyn cur, (r0 | a)          ; 仅算术更新：读字段本身
+  LoadConst   t, #k                  ; 操作数：常量
+  LoadBool    t, true/false          ; 操作数：布尔字面量（不进常量池）
+  Move        t, rCapture            ; 或者捕获槽（操作数快路径允许直接引用捕获槽）
+  Add/Sub/Mul/Div/Rem d, cur, t      ; 一条二元算术（字段必须在左）
+  SetFieldDyn a, (t | d)             ; 写回同一字段
+
+条件分支（Branch；if / else / else-if / 连续 if / match 字面量臂 同一套结构）
+  [Move a, r0;] GetFieldDyn cur, (r0 | a)
+  [LoadConst t, #k | LoadBool | Move t, cap | GetFieldDyn rhs, r0]
+  Eq/Ne/Lt/Le/Gt/Ge c, cur, t        ; 至少一侧是字段（另一侧为常量/捕获/字段）
+  Not c, cur                         ; `!` 取反
+  JumpIfNot c -> else
+    <then 段：零到多条 Action>
+    Jump -> end
+  else:                              ; 空 / 一组 Action / 另一个 if（摊成 else-if 臂）
+    ...
+  end:
+  段末 Move / LoadNone / CheckType / Return 收尾（值合并跳转指向 end 的 Jump 跳过）
 ```
 
-计划数据结构（`rua_bytecode::fuse::UpdatePlan`）：
+计划数据结构（`rua_bytecode::fuse`）：
 
-- `sym`：写回的字段名符号（`SetFieldDyn` 的 `aux`）；
-- `UpdateValue::Assign(Arg)`：`p.f = 常量/捕获`；
-- `UpdateValue::Arith { op, arg }`：`p.f = p.f op 常量/捕获`。
+- `UpdatePlan { steps: Vec<UpdateStep> }`：按顺序执行的步骤列表；
+- `UpdateStep::Action(UpdateAction)`；
+- `UpdateStep::Branch(UpdateBranch { arms: Vec<UpdateArm>, otherwise: Vec<UpdateAction>, ip })`
+  —— `if / else if / else` 链和 `match` 字面量臂（lowering 成 Eq 比较链 + `_` 兜底）
+  都摊平成这同一个"顺序试探臂 + otherwise"结构；
+- `UpdateArm { cond: UpdateCond, actions: Vec<UpdateAction> }`（空 = 空分支）；
+- `UpdateAction { sym: u32, value: UpdateValue, ip: u32 }`；
+- `UpdateCond::{Cmp { lhs, op, rhs, ip }, BoolField(sym), Not(Box<UpdateCond>)}`，
+  条件两侧 `CondSide::{Field(u32), Scalar(Arg)}`；
+- `UpdateValue::Assign(Arg)` / `UpdateValue::Arith { op, arg }`。
 
-`Arg` 复用 ADR-088 的 `Const(u32) / Capture(u8)`。
+`Arg`（ADR-088 的 `Const(u32) / Capture(u8)`）新增 `Bool(bool)`：`LoadBool` 直接
+带布尔值、不进常量池；`Fused` 侧也同步认它（否则某个调用实参是 bool 字面量会漏）。
+`UpdatePlan` 提供 `captures_needed()` / `args()` / `fields()` / `describe()`，
+判定与执行是两份纯数据，无代码生成。
 
 **和白名单无关**：判定只看字节码形状，不查宿主方法表，也不要求元素是句柄。
 
@@ -56,11 +92,11 @@ LoadNone / Move / CheckType / Return
 
 `Fused` 的语义是"每元素算出一个值，按收集方式拼结果"（`map` / `filter` /
 `for_each` / `sort_by` / `flat_map` / `reduce`）。`update` 的闭包不返回值、
-只写一个字段；塞进去会让既有判定变形（`disasm` 会把写字段闭包报成"可融合
+只写字段；塞进去会让既有判定变形（`disasm` 会把写字段闭包报成"可融合
 map"，`for_each` 也可能误入写字段路径）。所以 `fuse.rs` 里并存两份判定：
 
 - `analyze(&Function) -> Result<Fused, &'static str>`（原样不动）；
-- `analyze_update(&Function) -> Result<UpdatePlan, &'static str>`（新增）。
+- `analyze_update(&Function) -> Result<UpdatePlan, &'static str>`。
 
 `Vm` 侧也分两张缓存：`fuse_cache` / `update_cache`（都是双向缓存，
 "判否"也记住，判定不会每帧重算）。
@@ -69,12 +105,27 @@ map"，`for_each` 也可能误入写字段路径）。所以 `fuse.rs` 里并存
 
 `crates/rua-vm/src/column.rs`：
 
-- **命中**（`column_update` 快路径）：按 `sym` 在 `desc.fields` 找列号，
-  直接改那条 `Vec<Value>`，**不造对象、不开帧**。`Assign` 整列填同一个值；
-  `Arith` 逐格算：整数走无分配 checked 快路，溢出 / 除零 / 浮点 / 字符串拼接
-  交回 `Vm::arith`（和解释器执行 `Op::Add` 等是同一份代码，报错文案一致）。
-  整条列用 `std::mem::take` 搬出来算完放回，出错也放回 —— 列不会被留空。
-  命中后 `fused_runs += 1`。
+- **命中**（`column_update`）：
+  1. 前置检查：`plan.captures_needed() <= ups.len()`，且 `plan.fields()` 引用的
+     全部字段都在列的 `desc` 里（缺字段就回退，让解释器报原生错误）。
+  2. `resolve_update_args`：把计划用到的 `Const / Capture / Bool` **每趟 update
+     解析一次**成 `Value`（字符串常量只 intern 一次）。
+  3. `run_update_plan`：
+     - **单步 Action**：保留原来的整列紧循环 `column_update_field`（`Assign`
+       整列填值；`Arith` 逐格走 `column_update_arith`），性能不变。
+     - **多步 / Branch**：`std::mem::take` 把整组列搬出来（出错也放回，列不会
+       留空），交给 `exec_update_steps`：
+       - `Action` → `apply_action_col`（该列整列执行）；
+       - `Branch` → 先把这一支**预解析**成 `PrepCond`（字段→列号、`Arg`→已取好的
+         `Value`）与 `Vec<PrepAction>`，然后逐行循环 `0..rows`：按顺序试
+         `arms`，第一条成立的执行它的 actions，否则执行 `otherwise`；动作逐条
+         走 `apply_action_row`（`Arith` 仍走 `column_update_arith`）。
+  4. 命中后 `fused_runs += 1`。
+
+  语义复用：整数算术走 checked 快路、溢出/除零/浮点/字符串交回 `Vm::arith`；
+  整数比较走六种快路、其它交回 `Vm::compare`；bool 字段条件不是 `bool` 时报
+  `"a branch condition must be bool (Rua has no truthiness)"`——与解释器
+  `JumpIfNot` 逐字一致。
 - **回退**（认不出的形状）：逐行 `column_row` 拼对象 → `run_nested` 跑闭包
   （捕获环境照常铺帧）→ `column_set_row` 写回整行。语义和快路径一致，只是慢；
   这是"能写什么不该取决于闭包形状"的兜底。
@@ -90,27 +141,46 @@ map"，`for_each` 也可能误入写字段路径）。所以 `fuse.rs` 里并存
 
 - `vm.fused_runs`：命中列内核时加一（测试与宿主诊断信号）。
 - `rua disasm`：`analyze` 判否时再试 `analyze_update`，命中就单独报
-  `可融合（仅 column.update 就地更新）：hp = hp - 捕获#0`，并在末尾多一行
-  `列就地更新：N 个形状命中`；不归入"闭包融合"命中数。
+  `可融合（仅 column.update 就地更新）：<describe>`，例如
+  `if hp <= 常量 { hp = 常量; alive = false }`、
+  `if kind == 常量 { hp = hp - 常量 } else if kind == 常量 { hp = 常量 } else { hp = 常量 }`，
+  并在末尾多一行 `列就地更新：N 个形状命中`；不归入"闭包融合"命中数。
+  认不出的闭包在 `disasm` 里仍会给出不融合的理由（含"分支里还嵌了分支"这类）。
 
 ## 3. 基准（release，20 万行，`bench_fusion column_update`）
 
-| 路径 | 每行 | 相对 |
+| 路径 | 每行 | 相对无条件内核 |
 | :-- | --: | --: |
-| `c.update(\|p\| { p.hp = p.hp - d })`（列内核） | **~6.8–7.5 ns** | 1× |
-| 同句所在行式数组 `ps.for_each(\|p\| { p.hp = p.hp - d })`（共享对象、逐元素解释） | ~112–127 ns | ~16× |
-| `c.update(\|p\| { if p.hp > 0 { p.hp = p.hp - d; } })`（回退：逐行拼对象 + 写回） | ~340–350 ns | ~48× |
+| `c.update(\|p\| { p.hp = p.hp - d })`（列内核，无条件） | **~7 ns** | 1× |
+| `c.update(\|p\| { if p.hp > 0 { p.hp = p.hp - d } })`（列内核，逐行条件分支） | **~12–13 ns** | ~1.7× |
+| 行式数组 `ps.for_each(\|p\| { p.hp = p.hp - d })`（共享对象、逐元素解释） | ~110–114 ns | ~16× |
+| 行式数组 `ps.for_each(\|p\| { if p.hp > 0 { p.hp = p.hp - d } })` | ~155–175 ns | ~23× |
+| `c.update(\|p\| { if p.hp > 0 { if p.hp > 1 { p.hp = p.hp - d } } })`（回退：嵌套 if，逐行拼对象 + 解释 + 写回） | ~360–420 ns | ~54× |
 
-同一轮里 `c.map(|p| p.hp)` 的基线是 3.8–5.3 ns/行，可见 `update` 的算术内核
-比纯读列只多一层 checked 算术和逐格回写，量级合理。机器负载漂移明显，
-只看量级与组内相对差。
+同轮实测（三次运行）：无条件 `1407 / 1480 / 1417 µs`，条件分支 `2319 / 2540 /
+2675 µs`，行式无条件 `22115–22822 µs`，行式带 if `30737–34915 µs`，回退嵌套 if
+`72614–84698 µs`。`c.map(|p| p.hp)` 的基线是 3.8–5.3 ns/行，可见 `update` 的
+算术内核比纯读列只多一层 checked 算术和逐格回写，量级合理；条件分支多出的
+~5 ns/行主要是每行一次值读取、比较与分支预测。机器负载漂移明显，只看量级与
+组内相对差。
 
 ## 4. 边界 / 未做
 
-- 认不出 → 回退逐行（分支、局部变量、方法调用、链式访问、跨字段赋值
-  `p.hp = p.mp`、右侧是字段的算术、多字段写入都回退）。回退是 O(行) 次对象
-  分配 + 解释，慢但语义等价。
-- 一次 `update` 只写一个字段；多字段需要多次 `update`（或自己写循环）。
+- **能进内核**：
+  - 无条件单字段赋值 / 算术（常量、捕获、bool 字面量；字段在左）；
+  - 一次 `update` 里的多条无条件动作（多字段依次写）；
+  - `if` / `if-else` / `if-else-if-else` 链、连续多个 `if`、空分支；
+  - `match` 的整数字面量臂 + `_` 兜底（lowering 后是一条 Eq 比较链）；
+  - 条件：字段 `cmp` 常量/捕获/字段（六种比较）、bool 字段、`!` 取反；
+  - 分支每一侧 0..N 条动作，可写不同字段、可分号连写。
+- **回退逐行（语义等价，只是慢）**：
+  - 分支里再嵌分支（"分支里还嵌了分支（嵌套 if 暂不支持）"）；
+  - `&&` / `||` 短路组合条件；
+  - 条件右侧是算术 / 方法调用 / 链式访问（如 `p.hp - d > 0`、`p.sub.hp`）；
+  - 闭包里有局部变量、方法调用、`return` 提前退出；
+  - 跨字段赋值 `p.hp = p.mp`、字段在右的算术 `p.hp = k - p.hp`、
+    字段作算术右操作数 `p.hp = p.hp - p.mp`；
+  - 同一分支里嵌套两层以上的 `match` / 非字面量模式 / 带 guard。
 - `for_each` 仍然给行拷贝、写不回列（与 `c[i]` 一致）；要写列用 `update`
   或 `c[i] = p`。
 - 快路径报错位置指向 `c.update(...)` 调用行，回退报错指向闭包内指令行；
@@ -119,7 +189,14 @@ map"，`for_each` 也可能误入写字段路径）。所以 `fuse.rs` 里并存
 
 ## 5. 测试
 
-`crates/rua/tests/column_update.rs`（15 条）：常量/捕获赋值、捕获减血、
-复合赋值 `-=`、乘法且不动其他字段、连续多次更新叠加、分支回退写回、
-跨字段赋值回退、回退仍拿到捕获、空列无操作、溢出报错、除零报错、
-字符串拼接（走 `arith`）、非函数实参分析期报错、参数个数报错。
+`crates/rua/tests/column_update.rs`（26 条）：
+
+- 无条件内核：常量/捕获赋值、捕获减血、复合赋值 `-=`、乘法且不动其他字段、
+  连续多次 update 叠加、一次 update 多字段多步、字符串拼接（走 `arith`）、
+  空列无操作、溢出报错、除零报错。
+- 条件分支内核：单 `if` 只改命中行、条件/分支都带捕获、`if-else`、`else-if`
+  链夹紧、带最终 `else` 的 `else-if` 链、`match` 字面量臂 + `_`、字段-字段
+  比较、连续两个 `if`、分支内多动作写不同字段、bool 字段 + `!`。
+- 回退：嵌套 `if`、`&&` 短路条件、跨字段赋值 `p.hp = p.mp`——都断言
+  `fused_runs == 0` 且结果已写回列。
+- 静态面：非函数实参、参数个数不对在分析期报错。
