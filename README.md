@@ -267,6 +267,7 @@ codegen 才判得动；没标注的部分退回解释器，同一进程里两条
 │   ├── crates/              12 个 crate
 │   ├── examples/            示例脚本
 │   └── bench/               基准（rp/ 只比解释器，aot/ 三档同图）
+├── rua-vscode/              VS Code 插件（语法高亮 + 可配置检查器诊断）
 ├── others/                  设计与决策文档
 │   ├── README.md             索引：先读哪篇、ADR 全表
 │   ├── Rua-完整设计文档.md    唯一权威规格
@@ -288,6 +289,7 @@ codegen 才判得动；没标注的部分退回解释器，同一进程里两条
 | [doc/06-构建与交付.md](doc/06-构建与交付.md) | 两种产物怎么打、JIT 为什么不是打包参数、四平台实测到哪 |
 | [doc/07-执行模型.md](doc/07-执行模型.md) | 要接到游戏引擎里：东西在哪跑、动态数据怎么放、怎么吃多核 |
 | [doc/08-和现成引擎比.md](doc/08-和现成引擎比.md) | 跟 Godot 4.4 的实测差距，以及这个差距该怎么读 |
+| [rua-vscode/README.md](rua-vscode/README.md) | VS Code 插件：语法高亮、检查器配置与宿主检查器接入 |
 
 设计层面的文档（规格、架构、ADR）在 `others/` 目录，从 [others/README.md](others/README.md) 进。
 

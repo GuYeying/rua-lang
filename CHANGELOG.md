@@ -4,6 +4,41 @@
 
 三批：补标准库（写一个真工具会先碰到的东西，不是凑数）、wasm 落地、字段读的第一层。
 
+### VS Code 插件 `rua-vscode` v0.1 与 JSON 诊断协议
+
+- 新增独立扩展目录 `rua-vscode/`：注册 `.rua` 语言、TextMate 语法高亮、注释 /
+  括号 / 自动缩进配置；纯 JavaScript、无运行时依赖、无构建步骤。
+- 诊断后端可配置：默认运行 `rua check <file> --message-format=json`；宿主项目
+  可在 `.vscode/settings.json` 中把 `rua.tooling.command` 指向自己的检查器 exe，
+  由宿主注册自定义 `ExternalSymbols` 后复用 Rua 的分析 / 编译能力。
+- 新增协议 v1（`rua-vscode/PROTOCOL.md`）：stdout 只输出单个 JSON 诊断对象
+  （含绝对路径、1 起行列与结束位置、severity、message、notes、phase），stderr
+  放日志；退出码 0 / 1 / 2 分别表示通过 / 有 error / 调用失败。
+- `rua check --message-format=json` 实现该协议：统一收集模块图与 emit 阶段诊断
+  （JSON 分支不重复加载模块图），支持跨文件诊断与 UTF-8 字符列宽。
+- 插件侧：工作区信任保护（未信任不执行检查器）、超时终止、stdout 4 MB 限制、
+  AbortSignal 取消、跨文件 Problems 诊断、状态栏摘要、输出面板与手动重查命令。
+- 验证：`cargo test -p rua-cli`（含 JSON 转义与多行 / 中文位置测试）与
+  `npm test`（11 条 Node 测试：模板展开、协议校验、进程超时 / 取消 / 限额）通过。
+
+### 编译期常量 `const`（ADR-096）
+
+- 语法：`const NAME: T = 表达式;`，支持 `pub const`；必须写显式类型。
+- 语义：只做编译期只读常量。初始化表达式在分析阶段求值并按使用点内联成
+  字面量，不占 VM 槽位、不进根表、不产生运行期初始化代码；支持标量
+  （`int` / `float` / `bool` / `string` / `None`）、对其他常量的前向引用、
+  纯运算（算术、比较、逻辑、位运算、字符串拼接）及 `match` 常量模式。
+- 检查：溢出、除零、循环依赖、类型不匹配、非常量表达式（函数调用、闭包、
+  容器 / 对象构造、控制流、字符串插值）都在分析阶段报错；`int → float`
+  作为唯一隐式常量转换。局部函数内 `const` 暂不支持。
+- 模块：复用现有可见性规则，支持 `mod::CONST`、`use` 别名和跨模块依赖；
+  模块图先用不动点预求值跨模块常量，再进入正式分析，覆盖依赖 / 内联子模块 /
+  祖先链三个方向。
+- 编译器通过分析层记录在 `TypeTable` 的 span → 常量值表内联，不重复做
+  名字解析；闭包与字符串插值内的常量同样生效。
+- 兼容性：`const` 成为保留关键字（不再能当标识符）；没有可变全局 `static`，
+  `Drop` / GC finalizer 仍按计划暂缓。
+
 ### 闭包支持 `return` 与 `void` 返回标注
 
 - 闭包体里的 `return` 现在按闭包自己的返回类型检查，不再误用外层函数的返回

@@ -1,0 +1,125 @@
+{
+  "name": "rua-vscode",
+  "displayName": "Rua",
+  "description": "Rua 语言支持：语法高亮、语言配置，以及可配置后端（rua check 或宿主自定义检查器）的语法/语义诊断。",
+  "version": "0.1.0",
+  "publisher": "rua-lang",
+  "license": "MIT OR Apache-2.0",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/GuYeying/rua-lang.git"
+  },
+  "engines": {
+    "vscode": "^1.85.0"
+  },
+  "categories": [
+    "Programming Languages",
+    "Linters"
+  ],
+  "keywords": [
+    "rua",
+    "language",
+    "linter"
+  ],
+  "main": "./extension.js",
+  "activationEvents": [
+    "onLanguage:rua",
+    "onCommand:rua.recheck",
+    "onCommand:rua.showOutput"
+  ],
+  "capabilities": {
+    "untrustedWorkspaces": {
+      "supported": "limited",
+      "description": "语法高亮可用；为避免执行工作区配置的程序，检查器只在受信任的工作区运行。"
+    },
+    "virtualWorkspaces": {
+      "supported": "limited",
+      "description": "v0.1 暂只支持本地 file:// 工作区。"
+    }
+  },
+  "contributes": {
+    "languages": [
+      {
+        "id": "rua",
+        "aliases": [
+          "Rua",
+          "rua"
+        ],
+        "extensions": [
+          ".rua"
+        ],
+        "configuration": "./language-configuration.json"
+      }
+    ],
+    "grammars": [
+      {
+        "language": "rua",
+        "scopeName": "source.rua",
+        "path": "./syntaxes/rua.tmLanguage.json"
+      }
+    ],
+    "commands": [
+      {
+        "command": "rua.recheck",
+        "title": "Rua: 重新检查当前文件"
+      },
+      {
+        "command": "rua.showOutput",
+        "title": "Rua: 显示检查日志"
+      }
+    ],
+    "configuration": {
+      "title": "Rua",
+      "properties": {
+        "rua.tooling.enabled": {
+          "type": "boolean",
+          "default": true,
+          "scope": "resource",
+          "description": "启用 Rua 诊断检查器。关闭后只保留语法高亮。"
+        },
+        "rua.tooling.command": {
+          "type": "string",
+          "default": "",
+          "scope": "resource",
+          "markdownDescription": "检查器可执行文件（或命令）。留空时在 `PATH` 中查找 `rua`。支持 `${workspaceFolder}` 占位符；宿主项目可以指向自己的检查器 exe，例如 `${workspaceFolder}/tools/mygame-rua-check.exe`。"
+        },
+        "rua.tooling.args": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "default": [
+            "check",
+            "{file}",
+            "--message-format=json"
+          ],
+          "scope": "resource",
+          "markdownDescription": "传给检查器的参数列表。支持 `{file}`（当前文件的绝对路径）、`${file}` 和 `${workspaceFolder}`。检查器必须按协议 v1 在 stdout 输出 JSON 诊断。"
+        },
+        "rua.tooling.cwd": {
+          "type": "string",
+          "default": "${workspaceFolder}",
+          "scope": "resource",
+          "markdownDescription": "检查器的工作目录。支持 `${workspaceFolder}` 和 `${file}`；相对路径按工作区根目录解析。单文件没有工作区时 `${workspaceFolder}` 回退到文件所在目录。"
+        },
+        "rua.tooling.timeoutMs": {
+          "type": "number",
+          "default": 15000,
+          "minimum": 1000,
+          "maximum": 120000,
+          "scope": "resource",
+          "description": "单次检查超时时间（毫秒）。超时会终止检查器进程。"
+        },
+        "rua.tooling.runOnChange": {
+          "type": "boolean",
+          "default": true,
+          "scope": "resource",
+          "description": "编辑文件时自动检查（500ms 防抖）。关闭后只在打开、保存和切换回来时检查。"
+        }
+      }
+    }
+  },
+  "scripts": {
+    "test": "node --test test/tooling.test.js test/extension.test.js"
+  }
+}

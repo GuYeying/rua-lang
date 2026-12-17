@@ -1,0 +1,344 @@
+{
+  "$schema": "https://raw.githubusercontent.com/martinring/tmlanguage/master/tmlanguage.json",
+  "name": "Rua",
+  "scopeName": "source.rua",
+  "fileTypes": [
+    "rua"
+  ],
+  "patterns": [
+    {
+      "include": "#comments"
+    },
+    {
+      "include": "#strings"
+    },
+    {
+      "include": "#declarations"
+    },
+    {
+      "include": "#keywords"
+    },
+    {
+      "include": "#constants"
+    },
+    {
+      "include": "#types"
+    },
+    {
+      "include": "#numbers"
+    },
+    {
+      "include": "#dictionary-literal"
+    },
+    {
+      "include": "#members"
+    },
+    {
+      "include": "#paths"
+    },
+    {
+      "include": "#functions"
+    },
+    {
+      "include": "#operators"
+    },
+    {
+      "include": "#punctuation"
+    }
+  ],
+  "repository": {
+    "comments": {
+      "patterns": [
+        {
+          "name": "comment.line.double-slash.rua",
+          "match": "//.*$"
+        },
+        {
+          "include": "#block-comment"
+        }
+      ]
+    },
+    "block-comment": {
+      "name": "comment.block.rua",
+      "begin": "/\\*",
+      "end": "\\*/",
+      "patterns": [
+        {
+          "include": "#block-comment"
+        }
+      ]
+    },
+    "strings": {
+      "patterns": [
+        {
+          "name": "string.quoted.double.rua",
+          "begin": "\"",
+          "end": "\"",
+          "patterns": [
+            {
+              "include": "#string-interpolation"
+            },
+            {
+              "name": "constant.character.escape.rua",
+              "match": "\\\\."
+            }
+          ]
+        }
+      ]
+    },
+    "string-interpolation": {
+      "name": "meta.interpolation.rua",
+      "begin": "\\{",
+      "end": "\\}",
+      "beginCaptures": {
+        "0": {
+          "name": "punctuation.section.interpolation.begin.rua"
+        }
+      },
+      "endCaptures": {
+        "0": {
+          "name": "punctuation.section.interpolation.end.rua"
+        }
+      },
+      "patterns": [
+        {
+          "include": "#string-interpolation"
+        },
+        {
+          "include": "#comments"
+        },
+        {
+          "include": "#strings"
+        },
+        {
+          "include": "#keywords"
+        },
+        {
+          "include": "#constants"
+        },
+        {
+          "include": "#types"
+        },
+        {
+          "include": "#numbers"
+        },
+        {
+          "include": "#dictionary-literal"
+        },
+        {
+          "include": "#members"
+        },
+        {
+          "include": "#paths"
+        },
+        {
+          "include": "#functions"
+        },
+        {
+          "include": "#operators"
+        }
+      ]
+    },
+    "declarations": {
+      "patterns": [
+        {
+          "match": "\\b(fn)\\s+([A-Za-z_][A-Za-z0-9_]*)",
+          "captures": {
+            "1": {
+              "name": "keyword.declaration.function.rua"
+            },
+            "2": {
+              "name": "entity.name.function.rua"
+            }
+          }
+        },
+        {
+          "match": "\\b(struct|enum|trait)\\s+([A-Za-z_][A-Za-z0-9_]*)",
+          "captures": {
+            "1": {
+              "name": "keyword.declaration.type.rua"
+            },
+            "2": {
+              "name": "entity.name.type.rua"
+            }
+          }
+        },
+        {
+          "match": "\\b(const)\\s+([A-Za-z_][A-Za-z0-9_]*)",
+          "captures": {
+            "1": {
+              "name": "keyword.declaration.constant.rua"
+            },
+            "2": {
+              "name": "constant.other.rua"
+            }
+          }
+        },
+        {
+          "match": "\\b(mod)\\s+([A-Za-z_][A-Za-z0-9_]*)",
+          "captures": {
+            "1": {
+              "name": "keyword.declaration.module.rua"
+            },
+            "2": {
+              "name": "entity.name.namespace.rua"
+            }
+          }
+        },
+        {
+          "match": "\\b(type)\\s+([A-Za-z_][A-Za-z0-9_]*)",
+          "captures": {
+            "1": {
+              "name": "keyword.declaration.type.rua"
+            },
+            "2": {
+              "name": "entity.name.type.alias.rua"
+            }
+          }
+        }
+      ]
+    },
+    "keywords": {
+      "patterns": [
+        {
+          "name": "storage.modifier.rua",
+          "match": "\\bpub\\b"
+        },
+        {
+          "name": "variable.language.rua",
+          "match": "\\bself\\b"
+        },
+        {
+          "name": "keyword.control.rua",
+          "match": "\\b(?:fn|let|if|else|while|loop|for|in|break|continue|return|struct|enum|match|trait|impl|use|mod|as|type|dyn|const|async|await|macro)\\b"
+        }
+      ]
+    },
+    "constants": {
+      "patterns": [
+        {
+          "name": "constant.language.rua",
+          "match": "\\b(?:true|false|None)\\b"
+        }
+      ]
+    },
+    "types": {
+      "patterns": [
+        {
+          "name": "support.type.primitive.rua",
+          "match": "\\b(?:int|float|bool|string|array|dict|any|void|Result|Self)\\b"
+        },
+        {
+          "name": "entity.name.type.rua",
+          "match": "\\b[A-Z][A-Za-z0-9_]*\\b"
+        }
+      ]
+    },
+    "numbers": {
+      "patterns": [
+        {
+          "name": "constant.numeric.hex.rua",
+          "match": "\\b0[xX][0-9a-fA-F_]+\\b"
+        },
+        {
+          "name": "constant.numeric.binary.rua",
+          "match": "\\b0[bB][01_]+\\b"
+        },
+        {
+          "name": "constant.numeric.octal.rua",
+          "match": "\\b0[oO][0-7_]+\\b"
+        },
+        {
+          "name": "constant.numeric.float.rua",
+          "match": "\\b\\d[\\d_]*\\.\\d[\\d_]*(?:[eE][+-]?\\d+)?\\b"
+        },
+        {
+          "name": "constant.numeric.float.rua",
+          "match": "\\b\\d[\\d_]*[eE][+-]?\\d+\\b"
+        },
+        {
+          "name": "constant.numeric.integer.rua",
+          "match": "\\b\\d[\\d_]*\\b"
+        }
+      ]
+    },
+    "dictionary-literal": {
+      "patterns": [
+        {
+          "name": "punctuation.definition.dict.rua",
+          "match": "#(?=\\s*\\{)"
+        }
+      ]
+    },
+    "members": {
+      "patterns": [
+        {
+          "match": "(\\.)\\s*([A-Za-z_][A-Za-z0-9_]*)(?=\\s*\\()",
+          "captures": {
+            "1": {
+              "name": "punctuation.accessor.dot.rua"
+            },
+            "2": {
+              "name": "entity.name.function.method.rua"
+            }
+          }
+        },
+        {
+          "match": "(\\.)\\s*([A-Za-z_][A-Za-z0-9_]*)",
+          "captures": {
+            "1": {
+              "name": "punctuation.accessor.dot.rua"
+            },
+            "2": {
+              "name": "variable.other.property.rua"
+            }
+          }
+        }
+      ]
+    },
+    "paths": {
+      "patterns": [
+        {
+          "name": "punctuation.accessor.path.rua",
+          "match": "::"
+        }
+      ]
+    },
+    "functions": {
+      "patterns": [
+        {
+          "name": "entity.name.function.rua",
+          "match": "\\b[A-Za-z_][A-Za-z0-9_]*(?=\\s*\\()"
+        }
+      ]
+    },
+    "operators": {
+      "patterns": [
+        {
+          "name": "keyword.operator.rua",
+          "match": "(?:==|!=|<=|>=|<<=|>>=|<<|>>|&&|\\|\\||=>|->|\\.\\.=|\\.\\.|\\+=|-=|\\*=|/=|%=|&=|\\|=|\\^=|[+\\-*/%<>=!&|^~?])"
+        }
+      ]
+    },
+    "punctuation": {
+      "patterns": [
+        {
+          "name": "punctuation.separator.rua",
+          "match": "[,;:]"
+        },
+        {
+          "name": "punctuation.section.braces.rua",
+          "match": "[{}]"
+        },
+        {
+          "name": "punctuation.section.brackets.rua",
+          "match": "[\\[\\]]"
+        },
+        {
+          "name": "punctuation.section.parens.rua",
+          "match": "[()]"
+        }
+      ]
+    }
+  }
+}

@@ -46,7 +46,7 @@ fn main() -> ExitCode {
         Some("--help") | Some("-h") | None => {
             println!("rua {} — front end + module graph + bytecode", rua::VERSION);
             println!("usage:");
-            println!("  rua check <file.rua> [--cache]");
+            println!("  rua check <file.rua> [--cache] [--message-format=json]");
             println!("  rua bindings");
             println!(
                 "  rua run <file.rua|file.ruab> [--cache] [--no-check] [--time] [--profile] [-- <script args>...]"
@@ -59,6 +59,9 @@ fn main() -> ExitCode {
             println!("`ruac/` is the cache directory (`--cache`)");
             println!(
                 "`--no-check` keeps static errors from blocking execution (inference still runs, code is unchanged); `--time` prints per-stage timings"
+            );
+            println!(
+                "`check --message-format=json` prints machine-readable diagnostics on stdout (protocol v1; logs stay on stderr)"
             );
             println!("`.ruab` is a compiled artifact image: running it needs neither sources nor a compiler");
             println!(
@@ -80,12 +83,21 @@ fn main() -> ExitCode {
 
 // ---------------------------------------------------------------- 参数与包根
 
+/// 诊断输出格式。默认是给人看的文本；`json` 给编辑器插件 / 宿主工具消费。
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum MessageFormat {
+    Text,
+    Json,
+}
+
 /// 三个子命令共用的参数。
 struct Invocation {
     path: String,
     cache: bool,
     /// `--no-check`：静态错误不阻断执行（推导照跑，代码生成不变）。
     no_check: bool,
+    /// 诊断输出格式（`check --message-format=json`）。
+    message_format: MessageFormat,
     /// `--time`：把解析 / 图 / 编译 / 执行各阶段耗时打到 stderr。
     time: bool,
     /// `--profile`：执行完打印类型反馈旁表（需要 `--features jit-hooks`）。
@@ -106,6 +118,7 @@ fn parse_args(cmd: &str, args: &[String]) -> Option<Invocation> {
     let mut path: Option<String> = None;
     let mut cache = false;
     let mut no_check = false;
+    let mut message_format = MessageFormat::Text;
     let mut time = false;
     let mut profile = false;
     let mut jit = false;
@@ -121,6 +134,30 @@ fn parse_args(cmd: &str, args: &[String]) -> Option<Invocation> {
             }
             "--cache" => cache = true,
             "--no-check" => no_check = true,
+            "--message-format" => {
+                i += 1;
+                let Some(value) = args.get(i) else {
+                    eprintln!("rua {cmd}: --message-format needs a value (json)");
+                    return None;
+                };
+                match parse_message_format(value) {
+                    Some(f) => message_format = f,
+                    None => {
+                        eprintln!("rua {cmd}: unknown message format `{value}` (supported: json)");
+                        return None;
+                    }
+                }
+            }
+            other if other.starts_with("--message-format=") => {
+                let value = &other["--message-format=".len()..];
+                match parse_message_format(value) {
+                    Some(f) => message_format = f,
+                    None => {
+                        eprintln!("rua {cmd}: unknown message format `{value}` (supported: json)");
+                        return None;
+                    }
+                }
+            }
             "--time" => time = true,
             "--profile" => profile = true,
             "--jit" => jit = true,
@@ -153,16 +190,29 @@ fn parse_args(cmd: &str, args: &[String]) -> Option<Invocation> {
         eprintln!("rua: cannot find file `{path}`");
         return None;
     }
+    if message_format == MessageFormat::Json && cmd != "check" {
+        eprintln!("rua {cmd}: --message-format=json is only supported by `check`");
+        return None;
+    }
     Some(Invocation {
         path,
         cache,
         no_check,
+        message_format,
         time,
         profile,
         jit,
         out,
         script_args,
     })
+}
+
+fn parse_message_format(value: &str) -> Option<MessageFormat> {
+    match value {
+        "json" => Some(MessageFormat::Json),
+        "text" => Some(MessageFormat::Text),
+        _ => None,
+    }
 }
 
 /// 这个路径是不是编译产物镜像。
@@ -215,6 +265,9 @@ fn check(args: &[String]) -> ExitCode {
     if inv.no_check {
         eprintln!("rua check: `--no-check` means nothing here (use `rua run --no-check` to run a program)");
         return ExitCode::from(2);
+    }
+    if inv.message_format == MessageFormat::Json {
+        return check_json(&inv);
     }
     let (root, entry) = package_root(&inv.path);
 
@@ -275,6 +328,230 @@ fn report(graph: &rua::ModuleGraph, entry: &str, path: &str) -> Option<(usize, u
     } else {
         Some((warnings, modules, cycles))
     }
+}
+
+// ---------------------------------------------------------------- check: JSON 协议
+
+/// `rua check --message-format=json`（协议 v1）。
+///
+/// 约定：**stdout 只写一个 JSON 文档，诊断全部进 `diagnostics`，日志只走 stderr**。
+/// 这样编辑器插件和嵌入 Rua 的宿主检查器可以共用同一套消费端，不需要解析人类可读文本。
+/// 退出码：0 = 通过，1 = 有 error 诊断，2 = 参数 / 调用失败。
+fn check_json(inv: &Invocation) -> ExitCode {
+    let (root, entry) = package_root(&inv.path);
+
+    let mut external = ExternalSymbols::default();
+    rua::std::declare(&mut external);
+    let loader = rua::StdLoader::new(Box::new(rua::core::FsLoader::new(root)));
+    let graph = rua::load_module_graph_with(&entry, &loader, &external);
+
+    let mut items: Vec<JsonDiagnostic> = Vec::new();
+    let mut errors = 0usize;
+    let mut warnings = 0usize;
+    for &idx in &graph.order {
+        let m = &graph.modules[idx];
+        let label = if m.logical == entry {
+            inv.path.clone()
+        } else {
+            m.display_path()
+        };
+        for d in &m.diagnostics {
+            match d.severity {
+                Severity::Error => errors += 1,
+                Severity::Warning => warnings += 1,
+                Severity::Note => {}
+            }
+            items.push(JsonDiagnostic::from_graph(d, &label, &m.src, "check"));
+        }
+    }
+
+    let modules = graph.modules.len();
+    let cycles = graph.cycles.len();
+    if errors > 0 {
+        print_json(&items, false, errors, warnings, modules, cycles);
+        return ExitCode::FAILURE;
+    }
+
+    match compile_checked_graph(inv, &graph) {
+        Ok(()) => {
+            print_json(&items, true, 0, warnings, modules, cycles);
+            ExitCode::SUCCESS
+        }
+        Err(message) => {
+            items.push(JsonDiagnostic::compile_error(&inv.path, &message));
+            print_json(&items, false, errors + 1, warnings, modules, cycles);
+            ExitCode::FAILURE
+        }
+    }
+}
+
+/// 在已经加载好的模块图上跑一次 emit，确认 `as` 目标、匿名函数嵌套这类只在
+/// 代码生成阶段暴露的错误也能被 `check` 抓到（不再重复加载模块图 / 重复打印诊断）。
+fn compile_checked_graph(
+    inv: &Invocation,
+    graph: &rua::ModuleGraph,
+) -> Result<(), String> {
+    let (root, _) = package_root(&inv.path);
+    let mut compiler = rua::Compiler::new(Box::new(rua::StdLoader::new(Box::new(
+        rua::core::FsLoader::new(root.clone()),
+    ))));
+    for h in rua::std::hosts() {
+        compiler = compiler.with_host(h.name, h.params.len());
+    }
+    if inv.cache {
+        let dir = root.join(RUAC_DIR);
+        if let Err(e) = std::fs::create_dir_all(&dir) {
+            eprintln!(
+                "warning: cannot create the cache directory `{}`: {e}",
+                dir.display()
+            );
+        }
+        compiler = compiler.with_cache(rua::CompileCache::new());
+    }
+
+    let t0 = std::time::Instant::now();
+    let out = compiler.compile_graph(graph);
+    if inv.time {
+        let ms = t0.elapsed().as_secs_f64() * 1000.0;
+        eprintln!("time: emit {ms:.2}ms  modules {}", graph.modules.len());
+    }
+    out.map(|_| ()).map_err(|e| e.message)
+}
+
+struct JsonDiagnostic {
+    path: String,
+    line: u32,
+    col: u32,
+    end_line: u32,
+    end_col: u32,
+    severity: &'static str,
+    message: String,
+    notes: Vec<String>,
+    phase: &'static str,
+}
+
+impl JsonDiagnostic {
+    fn from_graph(d: &rua::Diagnostic, path: &str, src: &str, phase: &'static str) -> Self {
+        let line = if d.span.line == 0 { 1 } else { d.span.line };
+        let col = if d.span.col == 0 { 1 } else { d.span.col };
+        let (end_line, end_col) = end_position(src, &d.span, line, col);
+        Self {
+            path: absolute_display(path),
+            line,
+            col,
+            end_line,
+            end_col,
+            severity: d.severity.as_str(),
+            message: d.message.clone(),
+            notes: d.notes.clone(),
+            phase,
+        }
+    }
+
+    fn compile_error(path: &str, message: &str) -> Self {
+        Self {
+            path: absolute_display(path),
+            line: 1,
+            col: 1,
+            end_line: 1,
+            end_col: 2,
+            severity: "error",
+            message: message.to_string(),
+            notes: Vec::new(),
+            phase: "compile",
+        }
+    }
+}
+
+fn absolute_display(path: &str) -> String {
+    std::path::absolute(Path::new(path))
+        .map(|p| p.to_string_lossy().into_owned())
+        .unwrap_or_else(|_| path.to_string())
+}
+
+/// 1 起的 `line` / `col` → 1 起的结束行列（end 排他）。
+/// `span.start/end` 是 UTF-8 字节偏移；列按字符数计算，避免把中文算成三列。
+fn end_position(src: &str, span: &rua::Span, line: u32, col: u32) -> (u32, u32) {
+    if span.end <= span.start {
+        return (line, col.saturating_add(1));
+    }
+    let Some(slice) = src.get(span.start as usize..span.end as usize) else {
+        return (line, col.saturating_add(1));
+    };
+    let mut parts = slice.split('\n');
+    let first = parts.next().unwrap_or("");
+    let mut extra_lines = 0u32;
+    let mut last_chars = first.chars().count() as u32;
+    for part in parts {
+        extra_lines += 1;
+        last_chars = part.chars().count() as u32;
+    }
+    if extra_lines == 0 {
+        (line, col.saturating_add(last_chars.max(1)))
+    } else {
+        (line.saturating_add(extra_lines), last_chars + 1)
+    }
+}
+
+fn print_json(
+    items: &[JsonDiagnostic],
+    ok: bool,
+    errors: usize,
+    warnings: usize,
+    modules: usize,
+    cycles: usize,
+) {
+    let mut out = String::from("{\"protocolVersion\":1,\"tool\":\"rua\",\"version\":\"");
+    out.push_str(&json_escape(rua::VERSION));
+    out.push_str("\",\"ok\":");
+    out.push_str(if ok { "true" } else { "false" });
+    out.push_str(&format!(
+        ",\"errors\":{errors},\"warnings\":{warnings},\"modules\":{modules},\"cycles\":{cycles},\"diagnostics\":["
+    ));
+    for (i, d) in items.iter().enumerate() {
+        if i > 0 {
+            out.push(',');
+        }
+        out.push_str("{\"path\":\"");
+        out.push_str(&json_escape(&d.path));
+        out.push_str(&format!(
+            "\",\"line\":{},\"col\":{},\"endLine\":{},\"endCol\":{},\"severity\":\"{}\",\"message\":\"",
+            d.line, d.col, d.end_line, d.end_col, d.severity
+        ));
+        out.push_str(&json_escape(&d.message));
+        out.push_str("\",\"notes\":[");
+        for (j, note) in d.notes.iter().enumerate() {
+            if j > 0 {
+                out.push(',');
+            }
+            out.push('"');
+            out.push_str(&json_escape(note));
+            out.push('"');
+        }
+        out.push_str("],\"phase\":\"");
+        out.push_str(d.phase);
+        out.push_str("\"}");
+    }
+    out.push_str("]}");
+    println!("{out}");
+}
+
+fn json_escape(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for c in s.chars() {
+        match c {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            '\u{08}' => out.push_str("\\b"),
+            '\u{0c}' => out.push_str("\\f"),
+            c if (c as u32) < 0x20 => out.push_str(&format!("\\u{:04x}", c as u32)),
+            c => out.push(c),
+        }
+    }
+    out
 }
 
 // ---------------------------------------------------------------- run / disasm
@@ -782,6 +1059,7 @@ fn bench(args: &[String]) -> ExitCode {
         path: path.clone(),
         cache,
         no_check,
+        message_format: MessageFormat::Text,
         time,
         profile,
         jit,
@@ -960,6 +1238,41 @@ fn read(path: &str) -> Option<String> {
             eprintln!("rua: cannot read `{path}`: {e}");
             None
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn json_escape_handles_control_and_quotes() {
+        assert_eq!(json_escape("a\"b\\c\nd\te"), "a\\\"b\\\\c\\nd\\te");
+        assert_eq!(json_escape("\u{01}\u{08}\u{0c}"), "\\u0001\\b\\f");
+        assert_eq!(json_escape("中文 ok"), "中文 ok");
+    }
+
+    #[test]
+    fn end_position_counts_chars_not_utf8_bytes() {
+        let src = "let 名字 = 1;\n";
+        let span = rua::Span::new(4, 10, 1, 5);
+        assert_eq!(end_position(src, &span, 1, 5), (1, 7));
+    }
+
+    #[test]
+    fn end_position_handles_multiline_and_empty_spans() {
+        let src = "let a = 1;\nlet b = 2;\n";
+        let span = rua::Span::new(0, 21, 1, 1);
+        assert_eq!(end_position(src, &span, 1, 1), (2, 11));
+        let empty = rua::Span::new(5, 5, 1, 6);
+        assert_eq!(end_position(src, &empty, 1, 6), (1, 7));
+    }
+
+    #[test]
+    fn message_format_parser() {
+        assert!(parse_message_format("json") == Some(MessageFormat::Json));
+        assert!(parse_message_format("text") == Some(MessageFormat::Text));
+        assert!(parse_message_format("xml").is_none());
     }
 }
 
