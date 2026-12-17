@@ -62,6 +62,73 @@ fn inline_mod_and_file_mod_share_the_same_name() {
     assert_eq!(file, 1, "the two spellings should be equivalent");
 }
 
+#[test]
+fn const_is_visible_across_modules_with_use_and_qualified_path() {
+    let files = [
+        (
+            "main",
+            "use cfg::LIMIT;\nuse cfg::BONUS as B;\nfn main() -> int { LIMIT + B + cfg::EXTRA }\n",
+        ),
+        (
+            "cfg",
+            "pub const LIMIT: int = 30;\npub const BONUS: int = 10;\npub const EXTRA: int = 2;\n",
+        ),
+    ];
+    assert_eq!(run_int(&files), 42);
+}
+
+#[test]
+fn const_can_depend_on_other_modules_consts() {
+    let files = [
+        (
+            "main",
+            "use mid;\nconst TOTAL: int = mid::HALF + 1;\nfn main() -> int { TOTAL + mid::HALF }\n",
+        ),
+        (
+            "mid",
+            "use base::N;\npub const HALF: int = N * 2;\n",
+        ),
+        ("base", "pub const N: int = 10;\n"),
+    ];
+    assert_eq!(run_int(&files), 41);
+}
+
+#[test]
+fn inline_mod_const_is_visible_as_module_item() {
+    let src = "mod m { pub const K: int = 7; }\nfn main() -> int { m::K }\n";
+    assert_eq!(run_int(&main_only(src)), 7);
+}
+
+#[test]
+fn const_can_cross_inline_mod_boundary_both_ways() {
+    let src = "\
+const BASE: int = 40;
+mod m {
+    pub const FROM_PARENT: int = BASE + 2;
+    pub const OWN: int = 5;
+}
+const FROM_CHILD: int = m::OWN + 1;
+fn main() -> int { m::FROM_PARENT + FROM_CHILD }
+";
+    assert_eq!(run_int(&main_only(src)), 48);
+}
+
+#[test]
+fn private_const_is_not_visible_across_modules() {
+    let g = graph_of(
+        "main",
+        &[
+            ("main", "use cfg::SECRET;\nfn main() -> int { SECRET }\n"),
+            ("cfg", "const SECRET: int = 1;\n"),
+        ],
+    );
+    let errs = errors(&g);
+    assert!(
+        errs.iter().any(|e| e.contains("private")),
+        "a private const must not cross module boundary: {errs:?}"
+    );
+}
+
 /// 同名两处定义必须报错，不再"各叫各的"。
 #[test]
 fn inline_mod_and_file_with_same_name_conflict() {

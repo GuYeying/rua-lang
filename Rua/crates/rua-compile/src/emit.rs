@@ -2397,6 +2397,8 @@ impl<'a> FnCompiler<'a> {
             self.handle_ctors,
         );
         sub.fn_name = lname.clone();
+        // 闭包体内也可能引用模块常量：沿用外层的类型表才能查到 span 映射。
+        sub.types_table = self.types_table;
         // 闭包看得见外层的 `self`：把"我属于哪个类型"一起带过去，
         // 否则 `|x| self.total + x` 里的 `self.total` 找不到字段。
         sub.self_ty = self.self_ty.clone();
@@ -2679,6 +2681,33 @@ impl<'a> FnCompiler<'a> {
             }
 
             ExprKind::Path(p) => {
+                // 分析阶段已把常量引用解析到具体值（按表达式 span 记录在
+                // 类型表里）。这里直接发字面量，不再重复解析 `use` / 模块前缀。
+                if let Some(value) = self
+                    .types_table
+                    .and_then(|t| t.const_value(e.span))
+                    .cloned()
+                {
+                    match value {
+                        rua_analysis::ConstValue::None => {
+                            self.emit(Instr::unary(Op::LoadNone, dst, 0), e.span);
+                        }
+                        rua_analysis::ConstValue::Bool(b) => {
+                            self.emit(Instr::new(Op::LoadBool, dst, b as u8, 0, 0), e.span);
+                        }
+                        rua_analysis::ConstValue::Int(v) => {
+                            self.load_const(dst, Const::Int(v), e.span);
+                        }
+                        rua_analysis::ConstValue::Float(v) => {
+                            self.load_const(dst, Const::Float(v), e.span);
+                        }
+                        rua_analysis::ConstValue::Str(s) => {
+                            let idx = self.consts.intern_str(&s);
+                            self.load_const(dst, Const::Str(idx), e.span);
+                        }
+                    }
+                    return Ok(dst);
+                }
                 let name = p.last();
                 if p.segments.len() == 1 {
                     if let Some(slot) = self.lookup(name) {
@@ -4246,6 +4275,33 @@ impl<'a> FnCompiler<'a> {
 
             // 大写名字：struct 的类型模式，或 enum 的单元变体
             PatternKind::Path(path) => {
+                // `MAX_HP => ...`：常量模式等价于把常量值当字面量模式比较。
+                if let Some(value) = self
+                    .types_table
+                    .and_then(|t| t.const_value(sp))
+                    .cloned()
+                {
+                    let c = self.alloc()?;
+                    match value {
+                        rua_analysis::ConstValue::None => {
+                            self.emit(Instr::unary(Op::LoadNone, c, 0), sp);
+                        }
+                        rua_analysis::ConstValue::Bool(b) => {
+                            self.emit(Instr::new(Op::LoadBool, c, b as u8, 0, 0), sp);
+                        }
+                        rua_analysis::ConstValue::Int(v) => {
+                            self.load_const(c, Const::Int(v), sp);
+                        }
+                        rua_analysis::ConstValue::Float(v) => {
+                            self.load_const(c, Const::Float(v), sp);
+                        }
+                        rua_analysis::ConstValue::Str(s) => {
+                            let idx = self.consts.intern_str(&s);
+                            self.load_const(c, Const::Str(idx), sp);
+                        }
+                    }
+                    return self.emit_eq_miss(s, c, sp, misses);
+                }
                 // `Msg::Quit`：判 tag，不判"是不是这个类型" —— 整个 enum 的
                 // 类型是 `IsType` 能判的，但这里要的是"哪个变体"。
                 if let Some((ti, tag)) = self.enum_variant_of_path(path) {

@@ -31,6 +31,23 @@ pub enum Item {
     /// 与文件模块产出同一个东西：模块树上的一个节点。`items` 为空且
     /// `semicolon` 为真时表示"内容在文件里"（`mod a;`）。
     Mod(ModDecl),
+    /// `const NAME: T = expr;` —— 编译期常量。
+    ///
+    /// 只在分析阶段求值并按使用点内联；不产生运行期槽位、根表项或模块初始化代码。
+    Const(ConstDecl),
+}
+
+/// `pub const NAME: T = expr;`。
+///
+/// 类型标注是必填的：常量没有运行期赋值点，类型必须由声明处定死，
+/// 否则引用方拿到的静态类型会退化成 `any`。
+#[derive(Debug)]
+pub struct ConstDecl {
+    pub is_pub: bool,
+    pub name: String,
+    pub ty: TypeRef,
+    pub value: Expr,
+    pub span: Span,
 }
 
 /// `mod a { ... }` 或 `mod a;`。
@@ -119,6 +136,10 @@ fn flatten_items(items: Vec<Item>, prefix: &str) -> Vec<Item> {
                 t.name = format!("{prefix}::{}", t.name);
                 out.push(Item::TypeAlias(t));
             }
+            Item::Const(mut c) => {
+                c.name = format!("{prefix}::{}", c.name);
+                out.push(Item::Const(c));
+            }
             other => out.push(other),
         }
     }
@@ -132,6 +153,7 @@ fn unpub(it: &mut Item) {
         Item::Enum(e) => e.is_pub = false,
         Item::Trait(t) => t.is_pub = false,
         Item::TypeAlias(t) => t.is_pub = false,
+        Item::Const(c) => c.is_pub = false,
         _ => {}
     }
 }
@@ -147,6 +169,7 @@ impl Item {
             Self::Impl(i) => i.span,
             Self::TypeAlias(t) => t.span,
             Self::Mod(m) => m.span,
+            Self::Const(c) => c.span,
         }
     }
 }

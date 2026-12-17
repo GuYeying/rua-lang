@@ -218,11 +218,14 @@ impl<'a> Parser<'a> {
             TokenKind::Keyword(Kw::Type) => {
                 self.parse_type_alias(is_pub).map(|t| vec![Item::TypeAlias(t)])
             }
+            TokenKind::Keyword(Kw::Const) => {
+                self.parse_const(is_pub).map(|c| vec![Item::Const(c)])
+            }
             other => {
                 let sp = self.span();
                 let d = other.describe();
                 self.err(
-                    format!("expected an item (use / fn / struct / enum / trait / impl / mod / type), found {d}"),
+                    format!("expected an item (use / fn / struct / enum / trait / impl / mod / type / const), found {d}"),
                     sp,
                 );
                 None
@@ -308,6 +311,7 @@ impl<'a> Parser<'a> {
                     | TokenKind::Keyword(Kw::Impl)
                     | TokenKind::Keyword(Kw::Mod)
                     | TokenKind::Keyword(Kw::Type)
+                    | TokenKind::Keyword(Kw::Const)
             ) {
                 return;
             }
@@ -715,6 +719,61 @@ impl<'a> Parser<'a> {
             is_pub,
             name,
             ty,
+            span: start.to(self.prev_span()),
+        })
+    }
+
+    /// `const NAME: T = expr;` —— 编译期常量。
+    ///
+    /// 类型标注必填；初始化表达式在分析阶段按常量表达式求值，并内联到使用点。
+    fn parse_const(&mut self, is_pub: bool) -> Option<ConstDecl> {
+        let start = self.bump().span; // const
+        let (name, _) = self.expect_ident("constant name")?;
+        if !self.eat_punct(P::Colon) {
+            let sp = self.span();
+            self.err(
+                "a constant needs an explicit type: write `const NAME: Type = value;`",
+                sp,
+            );
+            self.skip_to(&[P::Semi]);
+            self.eat_punct(P::Semi);
+            return None;
+        }
+        let ty = match self.parse_type() {
+            Some(t) => t,
+            None => {
+                self.skip_to(&[P::Semi]);
+                self.eat_punct(P::Semi);
+                return None;
+            }
+        };
+        if !self.eat_punct(P::Eq) {
+            let sp = self.span();
+            self.err(
+                format!("constant `{name}` needs `= <constant expression>`"),
+                sp,
+            );
+            self.skip_to(&[P::Semi]);
+            self.eat_punct(P::Semi);
+            return None;
+        }
+        let value = match self.parse_expr() {
+            Some(e) => e,
+            None => {
+                self.skip_to(&[P::Semi]);
+                self.eat_punct(P::Semi);
+                return None;
+            }
+        };
+        if !self.eat_punct(P::Semi) {
+            let sp = self.span();
+            self.err("a constant declaration must end with `;`", sp);
+        }
+        Some(ConstDecl {
+            is_pub,
+            name,
+            ty,
+            value,
             span: start.to(self.prev_span()),
         })
     }

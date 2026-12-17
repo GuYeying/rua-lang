@@ -5698,3 +5698,169 @@ fn main() -> int {
 "#;
     assert_eq!(run_graph_int(src), 4321);
 }
+
+// ─────────────────────────────────────────── 编译期常量 const
+
+#[test]
+fn const_scalar_and_pure_operators_are_inlined() {
+    let src = r#"
+const BASE: int = 40;
+const ANSWER: int = BASE + 2 * 1;
+const NEG: int = -5;
+const RATIO: float = 3.0 / 2.0;
+const FLAG: bool = (1 < 2) && !(3 == 4);
+const WORD: string = "ru" + "a";
+const NOTHING: None = None;
+
+fn main() -> int {
+    let x = ANSWER;
+    let y = NEG + 7;
+    let z = RATIO;
+    let ok = FLAG && (WORD == "rua") && (NOTHING == None);
+    if ok && z > 1.0 {
+        return x + y;
+    }
+    return 0;
+}
+"#;
+    assert_eq!(run_int(src), 44);
+}
+
+#[test]
+fn const_can_reference_constants_declared_later() {
+    let src = r#"
+const A: int = B + 1;
+const B: int = C * 2;
+const C: int = 20;
+
+fn main() -> int { A }
+"#;
+    assert_eq!(run_int(src), 41);
+}
+
+#[test]
+fn const_is_usable_from_closures() {
+    let src = r#"
+const OFFSET: int = 40;
+
+fn main() -> int {
+    let add = |x: int| -> int { x + OFFSET };
+    return add(2);
+}
+"#;
+    assert_eq!(run_int(src), 42);
+    assert_eq!(run_graph_int(src), 42);
+}
+
+#[test]
+fn const_in_inline_mod_is_flattened_with_prefix() {
+    let src = r#"
+mod m {
+    pub const K: int = 7;
+}
+
+fn main() -> int { m::K }
+"#;
+    assert_eq!(run_int(src), 7);
+}
+
+#[test]
+fn local_variable_can_shadow_const() {
+    let src = r#"
+const X: int = 1;
+
+fn main() -> int {
+    let X: int = 2;
+    return X;
+}
+"#;
+    assert_eq!(run_int(src), 2);
+}
+
+#[test]
+fn const_cycles_are_rejected() {
+    let err = analyze_errors("const A: int = B;\nconst B: int = A;\nfn main() -> int { A }\n");
+    assert!(err.contains("cyclic constant dependency"), "{err}");
+}
+
+#[test]
+fn const_checked_arithmetic_errors_are_compile_time_errors() {
+    let div = analyze_errors("const X: int = 1 / 0;\nfn main() -> int { X }\n");
+    assert!(div.contains("division by zero"), "{div}");
+    let over = analyze_errors(
+        "const X: int = 9223372036854775807 + 1;\nfn main() -> int { X }\n",
+    );
+    assert!(over.contains("integer overflow"), "{over}");
+}
+
+#[test]
+fn const_type_mismatch_is_reported() {
+    let a = analyze_errors("const X: int = \"no\";\nfn main() -> int { 0 }\n");
+    assert!(a.contains("declared as `int`") && a.contains("`string`"), "{a}");
+    let b = analyze_errors("const X: int = 1.5;\nfn main() -> int { 0 }\n");
+    assert!(b.contains("declared as `int`") && b.contains("`float`"), "{b}");
+}
+
+#[test]
+fn const_initializer_rejects_runtime_constructs() {
+    let call = analyze_errors("fn f() -> int { 1 }\nconst X: int = f();\nfn main() -> int { 0 }\n");
+    assert!(call.contains("function call"), "{call}");
+    let arr = analyze_errors("const X: array = [1, 2];\nfn main() -> int { 0 }\n");
+    assert!(arr.contains("container literal"), "{arr}");
+    let mut_ref = analyze_errors("let X = 1;\nfn main() -> int { 0 }\n");
+    // 顶层 `let` 不是合法 item；常量只能引用常量，不引用变量。
+    assert!(!mut_ref.is_empty());
+    let call_var = analyze_errors("const X: int = Y;\nfn main() -> int { X }\n");
+    assert!(call_var.contains("is not a constant"), "{call_var}");
+}
+
+#[test]
+fn const_requires_explicit_type() {
+    let err = analyze_errors("const X = 1;\nfn main() -> int { 0 }\n");
+    assert!(err.contains("explicit type"), "{err}");
+}
+
+#[test]
+fn const_duplicate_and_function_conflict_are_rejected() {
+    let dup = analyze_errors("const X: int = 1;\nconst X: int = 2;\nfn main() -> int { X }\n");
+    assert!(dup.contains("defined twice"), "{dup}");
+    let clash = analyze_errors("fn X() -> int { 1 }\nconst X: int = 2;\nfn main() -> int { 0 }\n");
+    assert!(clash.contains("value namespace"), "{clash}");
+}
+
+#[test]
+fn const_works_in_match_patterns_and_nullable_declarations() {
+    let src = r#"
+const TWO: int = 2;
+const NOTHING: int? = None;
+
+fn main() -> int {
+    match 2 {
+        TWO => return match NOTHING {
+            None => 42,
+            _ => 0,
+        },
+        _ => return 0,
+    }
+}
+"#;
+    assert_eq!(run_int(src), 42);
+}
+
+#[test]
+fn const_works_inside_string_interpolation() {
+    let src = r#"
+const WHO: string = "rua";
+
+fn main() -> string {
+    return "hi {WHO}!";
+}
+"#;
+    let (vm, v) = run_src(src);
+    assert_eq!(vm.display_value(&v), "hi rua!");
+    let unit = graph_std_unit(src);
+    let mut vm = Vm::new();
+    rua::std::install(&mut vm);
+    let v = vm.call(&unit, "main::main").expect("the run should not fail");
+    assert_eq!(vm.display_value(&v), "hi rua!");
+}

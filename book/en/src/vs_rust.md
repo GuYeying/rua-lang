@@ -22,7 +22,7 @@ Coming from Rust, read this page first.
 | `async` | yes (trait + executor) | yes (built-in coroutines, driven by the VM) |
 | inheritance | no | no |
 | top-level statements | no (need `fn main`) | same |
-| constants | `const` / `static` | none, use a function |
+| constants | `const` / `static` | compile-time `const` only, no `static` |
 | integer overflow | panic in debug / wrap in release | always a runtime error |
 
 ## The ones most likely to trip you

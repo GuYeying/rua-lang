@@ -954,6 +954,141 @@ impl Loader<'_> {
         self.state.insert(logical.to_string(), State::Done);
         Dep::Resolved
     }
+    /// 构造某个模块分析时可见的外部符号表。
+    ///
+    /// 依赖、子树、祖先链和 `use` 通配都在这里合并；主分析循环和
+    /// `const` 预求值共用这一份，保证两处可见性规则不会漂移。
+    fn external_for(&self, idx: usize, globals: &ExternalSymbols) -> (ExternalSymbols, bool) {
+        let cur = self.modules[idx].logical.clone();
+        let deps: Vec<String> = self
+            .uses_of(idx)
+            .into_iter()
+            .map(|u| self.probe(&u, &cur))
+            .filter(|p| !self.is_loaderless_builtin(p))
+            .collect();
+
+        let mut ext = ExternalSymbols::default();
+        ext.absorb_globals(globals);
+        // 标准库 prelude：`Result` / `Ok` / `Err` 对所有模块可见。
+        //
+        // 走 `export_into` 而不是依赖某个模块 `use` 了它 —— 它们是语言级的
+        // 名字，不是"某个模块的导出"。`prelude` 里也登记 `Result`，让
+        // 「无需 use 即可见的类型名」这条判定认得它。
+        if let Some(&i) = self.index.get("std.result") {
+            export_into("std.result", &self.modules[i].symbols, &mut ext, true, true);
+        }
+        ext.prelude.insert("Result".to_string());
+        let mut complete = true;
+        for dep in &deps {
+            match self.index.get(dep).map(|i| *i) {
+                Some(dep_idx) => self.export_subtree(dep_idx, idx, &mut ext, true),
+                // 依赖没加载成功：不能断言"外部名字不存在"，退化为 warning 档
+                None => complete = false,
+            }
+        }
+        // `use super::*;` / `use self::*;` / `use crate::*;`：把那个模块的
+        // **整棵子树**（pub 的）并进来。祖先自己的项上面已经并过，这条补的是
+        // "祖先的子树"（`super::*` 之后 `c::f` 才能落到 `a::c::f`）。
+        for u in self.uses_of(idx) {
+            if !u.glob {
+                continue;
+            }
+            let m = self.probe(&u, &cur);
+            if let Some(&gi) = self.index.get(&m) {
+                self.export_subtree(gi, idx, &mut ext, true);
+            }
+        }
+        // 本模块**自己的子树**（`mod a { ... }`）天然在作用域里：
+        // 同一份文件里 `a::f()` 不该还要先 `use self::a;`。
+        self.export_children(idx, &mut ext);
+        // 祖先链：子模块能看见父模块的私有项（无 `pub` = 当前模块 + 后代可见）。
+        // 反过来不成立 —— 父看不见子私有的那一半由"只导出子树里带 `pub` 的"保证。
+        //
+        // 除了祖先自己的项，还要并**祖先的子树**（只 pub）：`a/b.rua` 里写
+        // `super::c::f` 指的是 `a.c::f`，c 从 b 看是可见的（声明处 `a` 是 b 的祖先）。
+        let mut p = self.modules[idx].parent;
+        while let Some(pi) = p {
+            export_into(
+                &self.modules[pi].logical,
+                &self.modules[pi].symbols,
+                &mut ext,
+                false,
+                true,
+            );
+            for c in self.children_of(pi) {
+                if c != idx {
+                    self.export_subtree(c, idx, &mut ext, false);
+                }
+            }
+            p = self.modules[pi].parent;
+        }
+        // `use` 的名字解析要知道"哪些是模块"：`use a::b;` 的 b 是模块还是项靠它判。
+        // 只放**可见**的模块：`mod b` 没写 `pub` 时 `a::b` 不算模块（ADR-078 补遗），
+        // 那些名字单独记一份，诊断才能说"是私有的"而不是"没有"。
+        ext.modules = self
+            .index
+            .iter()
+            .filter(|&(_, &i)| self.module_visible(i, idx))
+            .map(|(k, _)| k.clone())
+            .collect();
+        ext.private_modules = self
+            .index
+            .iter()
+            .filter(|&(_, &i)| !self.module_visible(i, idx))
+            .map(|(k, _)| k.clone())
+            .collect();
+        ext.root = self.root.clone();
+        ext.assume_complete = complete;
+        ext.impls = self
+            .modules
+            .iter()
+            .flat_map(|m| m.symbols.impls.iter())
+            .map(|i| (i.trait_name.clone(), i.target.clone()))
+            .collect();
+        (ext, complete)
+    }
+
+    /// 常量跨模块求值的不动点预计算。
+    ///
+    /// 模块之间通过 `use`、`mod` 子树和祖先链互相可见，所以"谁先求值"不能只靠
+    /// 线性拓扑序：内联子模块引用父常量、父模块引用子模块 `pub const` 都合法。
+    /// 这里先反复跑只取常量的分析遍，直到没有新的常量值产生；诊断丢弃，
+    /// 主分析阶段重新分析并只报一次错。没有常量的程序直接跳过，零额外开销。
+    fn pre_resolve_consts(&mut self, globals: &ExternalSymbols) {
+        let total: usize = self.modules.iter().map(|m| m.symbols.consts.len()).sum();
+        if total == 0 {
+            return;
+        }
+        for _ in 0..=total {
+            let mut changed = false;
+            for idx in 0..self.modules.len() {
+                if self.modules[idx].symbols.consts.is_empty() {
+                    continue;
+                }
+                let (ext, _) = self.external_for(idx, globals);
+                let (symbols, _types, _diags) = analyze_parts(
+                    &self.modules[idx].module,
+                    &ext,
+                    &self.modules[idx].logical,
+                );
+                for (name, info) in symbols.consts {
+                    if let Some(old) = self.modules[idx].symbols.consts.get_mut(&name) {
+                        // 含 `None` 的初始化表达式不能因为外部模块暂时没求出来
+                        // 就改动已有结果；只接收求值成功的新值。
+                        if info.value.is_some() && old.value != info.value {
+                            old.value = info.value;
+                            old.ty = info.ty;
+                            changed = true;
+                        }
+                    }
+                }
+            }
+            if !changed {
+                break;
+            }
+        }
+    }
+
     /// 依赖齐了之后再逐模块做语义检查。
     fn analyze_all(&mut self, globals: &ExternalSymbols) {
         let t_all = Clock::now();
@@ -966,87 +1101,13 @@ impl Loader<'_> {
             .map(|i| (i.trait_name.clone(), i.target.clone()))
             .collect();
 
-        for idx in 0..self.modules.len() {
-            let cur = self.modules[idx].logical.clone();
-            let deps: Vec<String> = self
-                .uses_of(idx)
-                .into_iter()
-                .map(|u| self.probe(&u, &cur))
-                .filter(|p| !self.is_loaderless_builtin(p))
-                .collect();
+        // 先把跨模块常量值求出来，后续分析才能在不同形状的模块依赖里
+        // （依赖 / 内联子模块 / 祖先）都直接看到已内联的值。
+        self.pre_resolve_consts(globals);
 
-            let mut ext = ExternalSymbols::default();
-            ext.absorb_globals(globals);
-            // 标准库 prelude：`Result` / `Ok` / `Err` 对所有模块可见。
-            //
-            // 走 `export_into` 而不是依赖某个模块 `use` 了它 —— 它们是语言级的
-            // 名字，不是"某个模块的导出"。`prelude` 里也登记 `Result`，让
-            // 「无需 use 即可见的类型名」这条判定认得它。
-            if let Some(&i) = self.index.get("std.result") {
-                export_into("std.result", &self.modules[i].symbols, &mut ext, true, true);
-            }
-            ext.prelude.insert("Result".to_string());
-            let mut complete = true;
-            for dep in &deps {
-                match self.index.get(dep).map(|i| *i) {
-                    Some(dep_idx) => self.export_subtree(dep_idx, idx, &mut ext, true),
-                    // 依赖没加载成功：不能断言"外部名字不存在"，退化为 warning 档
-                    None => complete = false,
-                }
-            }
-            // `use super::*;` / `use self::*;` / `use crate::*;`：把那个模块的
-            // **整棵子树**（pub 的）并进来。祖先自己的项上面已经并过，这条补的是
-            // "祖先的子树"（`super::*` 之后 `c::f` 才能落到 `a::c::f`）。
-            for u in self.uses_of(idx) {
-                if !u.glob {
-                    continue;
-                }
-                let m = self.probe(&u, &cur);
-                if let Some(&gi) = self.index.get(&m) {
-                    self.export_subtree(gi, idx, &mut ext, true);
-                }
-            }
-            // 本模块**自己的子树**（`mod a { ... }`）天然在作用域里：
-            // 同一份文件里 `a::f()` 不该还要先 `use self::a;`。
-            self.export_children(idx, &mut ext);
-            // 祖先链：子模块能看见父模块的私有项（无 `pub` = 当前模块 + 后代可见）。
-            // 反过来不成立 —— 父看不见子私有的那一半由"只导出子树里带 `pub` 的"保证。
-            //
-            // 除了祖先自己的项，还要并**祖先的子树**（只 pub）：`a/b.rua` 里写
-            // `super::c::f` 指的是 `a.c::f`，c 从 b 看是可见的（声明处 `a` 是 b 的祖先）。
-            let mut p = self.modules[idx].parent;
-            while let Some(pi) = p {
-                export_into(
-                    &self.modules[pi].logical,
-                    &self.modules[pi].symbols,
-                    &mut ext,
-                    false,
-                    true,
-                );
-                for c in self.children_of(pi) {
-                    if c != idx {
-                        self.export_subtree(c, idx, &mut ext, false);
-                    }
-                }
-                p = self.modules[pi].parent;
-            }
-            // `use` 的名字解析要知道"哪些是模块"：`use a::b;` 的 b 是模块还是项靠它判。
-            // 只放**可见**的模块：`mod b` 没写 `pub` 时 `a::b` 不算模块（ADR-078 补遗），
-            // 那些名字单独记一份，诊断才能说"是私有的"而不是"没有"。
-            ext.modules = self
-                .index
-                .iter()
-                .filter(|&(_, &i)| self.module_visible(i, idx))
-                .map(|(k, _)| k.clone())
-                .collect();
-            ext.private_modules = self
-                .index
-                .iter()
-                .filter(|&(_, &i)| !self.module_visible(i, idx))
-                .map(|(k, _)| k.clone())
-                .collect();
-            ext.root = self.root.clone();
-            ext.assume_complete = complete;
+        // 按拓扑序检查：被依赖的模块先分析，诊断归属和模块初始化顺序无关。
+        for idx in self.order.clone() {
+            let (mut ext, _complete) = self.external_for(idx, globals);
             ext.impls = program_impls.clone();
 
             let (symbols, types, diags) =
@@ -1152,7 +1213,8 @@ fn has_init_code(module: &Module) -> Option<Span> {
         | Item::Trait(_)
         | Item::Impl(_)
         | Item::Mod(_)
-        | Item::TypeAlias(_) => None,
+        | Item::TypeAlias(_)
+        | Item::Const(_) => None,
     })
 }
 
@@ -1233,7 +1295,8 @@ fn export_into(logical: &str, sym: &Symbols, into: &mut ExternalSymbols, only_pu
         .keys()
         .chain(sym.enums.keys())
         .chain(sym.traits.keys())
-        .chain(sym.functions.keys());
+        .chain(sym.functions.keys())
+        .chain(sym.consts.keys());
     for name in all_names {
         if is_pub(name) {
             face.names.insert(name.clone());
@@ -1295,6 +1358,14 @@ fn export_into(logical: &str, sym: &Symbols, into: &mut ExternalSymbols, only_pu
             }
             // 全名键：`geo::mk(1)` 的返回类型靠它
             into.fns.insert(format!("{q}::{name}"), sig.clone());
+        }
+    }
+    for (name, info) in &sym.consts {
+        if is_pub(name) && info.value.is_some() {
+            if bare {
+                into.consts.insert(name.clone(), info.clone());
+            }
+            into.consts.insert(format!("{q}::{name}"), info.clone());
         }
     }
 }

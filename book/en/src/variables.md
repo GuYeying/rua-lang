@@ -89,4 +89,4 @@ fn main() {
 }
 ```
 
-No `const`, no `static`. To share a constant across places, write a function (`fn max_retries() -> int { 3 }`) or just use the literal.
+There is no local `const` and no `static`. Use a top-level `const` for module-level constants; inside functions use `let`, and share cross-scene state through the host.

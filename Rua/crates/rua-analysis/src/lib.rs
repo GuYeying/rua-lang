@@ -196,6 +196,54 @@ pub struct Symbols {
     /// 默认私有。`impl` 不占名字，所以不在这里 —— impl 是类型的能力，
     /// 跨模块分派时要把所有模块的 impl 表合并（M3），不靠可见性过滤。
     pub pub_names: HashSet<String>,
+    /// 顶层 `const` 常量。分析阶段求值后按使用点内联，不占 VM 槽位。
+    pub consts: HashMap<String, ConstInfo>,
+}
+
+/// 编译期常量的值。
+///
+/// 只允许标量：变量、数组、字典、对象都可能在运行期被修改或需要堆分配，
+/// 不适合作为"编译期常量"在多个使用点共享。
+#[derive(Clone, Debug, PartialEq)]
+pub enum ConstValue {
+    None,
+    Bool(bool),
+    Int(i64),
+    Float(f64),
+    Str(String),
+}
+
+impl ConstValue {
+    pub fn ty(&self) -> Ty {
+        match self {
+            Self::None => Ty::None,
+            Self::Bool(_) => Ty::Bool,
+            Self::Int(_) => Ty::Int,
+            Self::Float(_) => Ty::Float,
+            Self::Str(_) => Ty::Str,
+        }
+    }
+
+    pub fn display(&self) -> String {
+        match self {
+            Self::None => "None".to_string(),
+            Self::Bool(v) => v.to_string(),
+            Self::Int(v) => v.to_string(),
+            Self::Float(v) => v.to_string(),
+            Self::Str(v) => format!("{v:?}"),
+        }
+    }
+}
+
+/// 一个常量的声明与（分析完成后）求值结果。
+///
+/// `value: None` 表示声明已收集但求值失败；导出面仍保留名字，
+/// 引用它时由分析器给出明确诊断，而不是伪装成"模块里没有这个名字"。
+#[derive(Clone, Debug)]
+pub struct ConstInfo {
+    pub ty: TyRef,
+    pub value: Option<ConstValue>,
+    pub span: Span,
 }
 
 #[derive(Debug, Clone)]
@@ -500,6 +548,8 @@ pub struct ExternalSymbols {
     pub traits: HashMap<String, TraitInfo>,
     pub structs: HashMap<String, Span>,
     pub fns: HashMap<String, FnSig>,
+    /// 跨模块可见的编译期常量（限定名与裸名各一份键）。
+    pub consts: HashMap<String, ConstInfo>,
     /// 宿主函数 / 方法签名里出现过的 `dyn Trait`：参数和返回值都算，容器里
     /// （`array<dyn X>`）也算。
     ///
@@ -833,6 +883,7 @@ impl ExternalSymbols {
             traits,
             structs,
             fns,
+            consts,
             fields,
             enums,
             methods,
@@ -876,6 +927,11 @@ impl ExternalSymbols {
         for (name, sig) in fns {
             self.fns.entry(name.clone()).or_insert_with(|| sig.clone());
         }
+        for (name, info) in consts {
+            self.consts
+                .entry(name.clone())
+                .or_insert_with(|| info.clone());
+        }
         // 宿主导出的句柄类型同样是"全局能力"：漏了这一句，`ExternalSymbols` 里
         // 明明登记了 `File`，分析期却当它是未知名字。
         self.handles.extend(handles.iter().cloned());
@@ -917,6 +973,7 @@ impl ExternalSymbols {
             .keys()
             .chain(self.structs.keys())
             .chain(self.fns.keys())
+            .chain(self.consts.keys())
         {
             if let Some(rest) = k.strip_prefix(&prefix) {
                 names.push(rest.to_string());
@@ -937,6 +994,7 @@ impl ExternalSymbols {
             .keys()
             .chain(self.structs.keys())
             .chain(self.fns.keys())
+            .chain(self.consts.keys())
             .any(|k| k.starts_with(&prefix))
     }
 
@@ -1442,9 +1500,12 @@ pub fn analyze_parts(
     // 类型名 / 函数名的全名用 `::` 连接（`a.b` → `a::b`），和源码写法一致；
     // 模块逻辑名本身仍是点分隔的（ADR-078）。
     let full = logical.replace('.', "::");
-    let (types, tdiags) = types::infer_module(
+    let (types, tdiags, consts) = types::infer_module(
         &full, module, &a.symbols, &impls, complete, &known, external,
     );
+    for (name, info) in consts {
+        a.symbols.consts.insert(name, info);
+    }
     a.diags.extend(tdiags);
     (a.symbols, types, a.diags)
 }
@@ -1744,6 +1805,8 @@ impl Analyzer<'_> {
             Some("a type alias")
         } else if self.symbols.functions.contains_key(name) {
             Some("a function")
+        } else if self.symbols.consts.contains_key(name) {
+            Some("a constant")
         } else {
             None
         }
@@ -1859,6 +1922,7 @@ impl Analyzer<'_> {
                 Item::Trait(t) => self.collect_trait(t),
                 Item::Impl(i) => self.collect_impl(i),
                 Item::TypeAlias(t) => self.collect_type_alias(t),
+                Item::Const(c) => self.collect_const(c),
                 // 子模块的项由它自己的模块节点收集（`Item::Mod` 这里只是空壳），
                 // 否则同一份源码会在父模块里再登记一遍（ADR-078）。
                 Item::Mod(_) => {}
@@ -1869,6 +1933,16 @@ impl Analyzer<'_> {
     fn collect_fn(&mut self, f: &FnDecl) {
         if self.symbols.functions.contains_key(&f.name) {
             self.error(format!("function `{}` is defined twice", f.name), f.span);
+            return;
+        }
+        if self.symbols.consts.contains_key(&f.name) {
+            self.error(
+                format!(
+                    "`{}` is already declared as a constant; functions and constants share the value namespace",
+                    f.name
+                ),
+                f.span,
+            );
             return;
         }
         let sig = FnSig {
@@ -1883,6 +1957,36 @@ impl Analyzer<'_> {
             self.symbols.pub_names.insert(f.name.clone());
         }
         self.check_fn_body(f);
+    }
+
+    /// 收集一条顶层 `const` 声明。值在类型推导阶段统一求值
+    /// （那时类型别名、外部常量和跨模块导入都齐了）。
+    fn collect_const(&mut self, c: &rua_syntax::ast::ConstDecl) {
+        if self.symbols.consts.contains_key(&c.name) {
+            self.error(format!("constant `{}` is defined twice", c.name), c.span);
+            return;
+        }
+        if self.symbols.functions.contains_key(&c.name) {
+            self.error(
+                format!(
+                    "`{}` is already declared as a function; functions and constants share the value namespace",
+                    c.name
+                ),
+                c.span,
+            );
+            return;
+        }
+        self.symbols.consts.insert(
+            c.name.clone(),
+            ConstInfo {
+                ty: TyRef::unannotated(),
+                value: None,
+                span: c.span,
+            },
+        );
+        if c.is_pub {
+            self.symbols.pub_names.insert(c.name.clone());
+        }
     }
 
     /// 类型名空间：`struct` / `enum` / `trait` / `type` 四者互斥。
@@ -2832,6 +2936,7 @@ impl Symbols {
     /// 只用来区分"`use x;` 里的 `x` 是本模块的项"与"`x` 是个没找到的模块"。
     pub fn has_item(&self, name: &str) -> bool {
         self.functions.contains_key(name)
+            || self.consts.contains_key(name)
             || self.structs.contains_key(name)
             || self.enums.contains_key(name)
             || self.traits.contains_key(name)

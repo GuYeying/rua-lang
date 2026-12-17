@@ -20,9 +20,9 @@ fn main(n: int) -> int {
 
 ## Only declarations at the top level
 
-`fn`, `struct`, `trait`, `impl`, `use` — that is the whole list. **Statements are not allowed**: there is no top-level code, all code lives in functions.
+`fn`, `struct`, `trait`, `impl`, `use`, `const` — that is the whole list (plus `mod` / `type`). **Statements are not allowed**: there is no top-level code, all code lives in functions.
 
-There is also **no `const` or `static`**. Write a constant as a function, or just use the literal:
+`const NAME: T = expr;` declares a compile-time constant with a required type annotation; it is evaluated at compile time and inlined at each use. Only scalars and pure operators are allowed (no function calls, container/object literals or control flow). `pub const` is visible across modules. There is **no `static`** (no mutable global state).
 
 ```rua
 fn max_retries() -> int { 3 }

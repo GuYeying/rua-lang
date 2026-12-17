@@ -22,13 +22,14 @@
 use std::collections::HashMap;
 
 use rua_syntax::ast::{
-    Block, Expr, ExprKind, FnDecl, Item, MatchArm, Module, PatternKind, Stmt, TypeRef,
+    BinOp, Block, ConstDecl, Expr, ExprKind, FnDecl, Item, MatchArm, Module, Path, PatternKind,
+    Stmt, TypeRef, UnOp,
 };
-use rua_syntax::{Diagnostic, Span};
+use rua_syntax::{Diagnostic, Lit, Span};
 
 use crate::{
-    EnumInfo, ExternalSymbols, FnSig, KnownTypes, MethodSig, Symbols, TypeAliasInfo, VariantInfo,
-    VariantShape, short_name,
+    ConstInfo, ConstValue, EnumInfo, ExternalSymbols, FnSig, KnownTypes, MethodSig, Symbols,
+    TypeAliasInfo, VariantInfo, VariantShape, short_name,
 };
 
 // ---------------------------------------------------------------- 类型
@@ -541,11 +542,25 @@ pub struct FnTypes {
 #[derive(Debug, Default)]
 pub struct TypeTable {
     fns: HashMap<String, FnTypes>,
+    /// 常量引用表达式的 span → 编译期内联值。
+    ///
+    /// 编译器只消费分析阶段已经解析好的结果，不重复做一遍名字解析 ——
+    /// 否则 `use` 别名、模块前缀等规则会在分析层和编译层各实现一次。
+    const_values: HashMap<(u32, u32), ConstValue>,
 }
 
 impl TypeTable {
     pub fn function(&self, name: &str) -> Option<&FnTypes> {
         self.fns.get(name)
+    }
+
+    /// 某个表达式位置上的 `const` 引用最终内联成什么值。
+    pub fn const_value(&self, span: Span) -> Option<&ConstValue> {
+        self.const_values.get(&(span.start, span.end))
+    }
+
+    fn record_const(&mut self, span: Span, value: ConstValue) {
+        self.const_values.insert((span.start, span.end), value);
     }
 
     pub fn functions(&self) -> impl Iterator<Item = &FnTypes> {
@@ -572,15 +587,21 @@ impl TypeTable {
 /// 需要符号表（struct 字段、函数签名）已经建好，所以必须在 `collect` 之后跑。
 /// `impls` 是**全程序**的 `(trait, 目标类型)` 表：`impl A for T` 写在别的模块里
 /// 也算数，只看本模块会假报（§3.6.1）。
-pub fn infer_module(
+pub fn infer_module<'a>(
     logical: &str,
-    module: &Module,
-    symbols: &Symbols,
-    impls: &[(Option<String>, String)],
+    module: &'a Module,
+    symbols: &'a Symbols,
+    impls: &'a [(Option<String>, String)],
     impls_complete: bool,
-    known: &KnownTypes,
-    external: &ExternalSymbols,
-) -> (TypeTable, Vec<Diagnostic>) {
+    known: &'a KnownTypes,
+    external: &'a ExternalSymbols,
+) -> (TypeTable, Vec<Diagnostic>, HashMap<String, ConstInfo>) {
+    let mut const_decls: HashMap<String, &'a ConstDecl> = HashMap::new();
+    for item in &module.items {
+        if let Item::Const(c) = item {
+            const_decls.insert(c.name.clone(), c);
+        }
+    }
     let mut inf = Infer {
         module: logical.to_string(),
         current: String::new(),
@@ -593,7 +614,15 @@ pub fn infer_module(
         external,
         table: TypeTable::default(),
         diags: Vec::new(),
+        const_decls,
+        local_consts: HashMap::new(),
+        const_stack: Vec::new(),
     };
+    // 先按声明顺序求值本模块的常量；常量之间可以互相引用（递归求值 + 环检测）。
+    let const_names: Vec<String> = inf.const_decls.keys().cloned().collect();
+    for name in const_names {
+        inf.ensure_const(&name, inf.const_decls[&name].span);
+    }
     for item in &module.items {
         match item {
             Item::Fn(f) => inf.function(f, f.name.clone(), None),
@@ -607,7 +636,8 @@ pub fn infer_module(
             _ => {}
         }
     }
-    (inf.table, inf.diags)
+    let consts = std::mem::take(&mut inf.local_consts);
+    (inf.table, inf.diags, consts)
 }
 
 /// 模块路径规则统一放在 `rua_core::path`：`rua-syntax` 要在解析后归一化
@@ -689,6 +719,19 @@ pub fn is_type_defined_in(
         || known.handles.contains(short_name(full))
 }
 
+enum ConstTarget {
+    Local(String),
+    Value(ConstInfo),
+}
+
+fn const_num(v: &ConstValue) -> f64 {
+    match v {
+        ConstValue::Int(i) => *i as f64,
+        ConstValue::Float(f) => *f,
+        _ => 0.0,
+    }
+}
+
 struct Infer<'a> {
     /// 本模块的逻辑名（`""` 表示单文件/脚本）。限定名 = `模块::名字`。
     module: String,
@@ -713,11 +756,443 @@ struct Infer<'a> {
     impls_complete: bool,
     table: TypeTable,
     diags: Vec<Diagnostic>,
+    const_decls: HashMap<String, &'a ConstDecl>,
+    /// 本模块已求值的常量（包括求值失败的占位，值为 `None`）。
+    local_consts: HashMap<String, ConstInfo>,
+    /// 正在求值的常量栈：用来报循环依赖而不是无限递归。
+    const_stack: Vec<String>,
 }
 
 impl<'a> Infer<'a> {
     fn error(&mut self, msg: impl Into<String>, span: Span) {
         self.diags.push(Diagnostic::error(msg, span));
+    }
+
+    /// 常量路径的全部候选全名：精确名、模块别名展开、`use` 项绑定、
+    /// 逐层 `mod` 前缀、本模块根。
+    fn const_candidates(&self, name: &str) -> Vec<String> {
+        let mut out = vec![name.to_string()];
+        if let Some((head, rest)) = name.split_once("::") {
+            for imp in &self.symbols.imports {
+                if imp.binds_module && imp.module.last().is_some_and(|s| s == head) {
+                    out.push(format!("{}::{rest}", imp.module.join("::")));
+                }
+            }
+        } else {
+            for imp in &self.symbols.imports {
+                if imp.binds_module || imp.glob {
+                    continue;
+                }
+                for (local, orig) in &imp.names {
+                    if local == name {
+                        let m = imp.module.join("::");
+                        out.push(if m.is_empty() {
+                            orig.clone()
+                        } else {
+                            format!("{m}::{orig}")
+                        });
+                    }
+                }
+            }
+        }
+        let mut cur = self.current.clone();
+        while let Some(pos) = cur.rfind("::") {
+            cur.truncate(pos);
+            out.push(format!("{cur}::{name}"));
+        }
+        if !self.module.is_empty() {
+            out.push(format!("{}::{name}", self.module));
+        }
+        out
+    }
+
+    fn const_target(&self, p: &Path) -> Option<ConstTarget> {
+        let name = p.segments.join("::");
+        for cand in self.const_candidates(&name) {
+            if let Some(info) = self.local_consts.get(&cand) {
+                return Some(ConstTarget::Value(info.clone()));
+            }
+            if self.const_decls.contains_key(&cand) {
+                return Some(ConstTarget::Local(cand));
+            }
+            if let Some(info) = self.external.consts.get(&cand) {
+                return Some(ConstTarget::Value(info.clone()));
+            }
+        }
+        None
+    }
+
+    /// 函数体内引用常量：返回已经求值的常量信息。
+    fn const_for_path(&self, p: &Path) -> Option<ConstInfo> {
+        match self.const_target(p)? {
+            ConstTarget::Value(info) => Some(info),
+            ConstTarget::Local(name) => self.local_consts.get(&name).cloned(),
+        }
+    }
+
+    /// 递归求值一个本模块常量并写入 `local_consts`。
+    ///
+    /// 结果（包括失败占位）只写一次：依赖它的后续常量不会重复报同一处错误。
+    fn ensure_const(&mut self, name: &str, use_span: Span) -> Option<ConstInfo> {
+        if let Some(info) = self.local_consts.get(name) {
+            return Some(info.clone());
+        }
+        if self.const_stack.iter().any(|n| n == name) {
+            let mut chain = self.const_stack.clone();
+            chain.push(name.to_string());
+            self.error(
+                format!("cyclic constant dependency: {}", chain.join(" -> ")),
+                use_span,
+            );
+            return None;
+        }
+        let Some(decl) = self.const_decls.get(name).copied() else {
+            return None;
+        };
+        self.const_stack.push(name.to_string());
+        let saved_current = std::mem::replace(&mut self.current, name.to_string());
+        let declared = self.resolve_ref(&decl.ty);
+        let value = self
+            .eval_const_expr(&decl.value)
+            .and_then(|v| self.check_const_type(name, &declared, v, decl.span));
+        self.current = saved_current;
+        self.const_stack.pop();
+        let info = ConstInfo {
+            ty: declared,
+            value,
+            span: decl.span,
+        };
+        self.local_consts.insert(name.to_string(), info.clone());
+        Some(info)
+    }
+
+    /// 把求值结果校验到声明的类型。
+    ///
+    /// 唯一允许的隐式转换是 `int → float`（常量字面量 `1` 作 `float` 用）；
+    /// 其他不匹配都在检查阶段报错，不把错误拖到运行期。
+    fn check_const_type(
+        &mut self,
+        name: &str,
+        declared: &TyRef,
+        value: ConstValue,
+        span: Span,
+    ) -> Option<ConstValue> {
+        let actual = value.ty();
+        let value = if declared.ty == Ty::Float && actual == Ty::Int {
+            match value {
+                ConstValue::Int(i) => ConstValue::Float(i as f64),
+                other => other,
+            }
+        } else {
+            value
+        };
+        let actual = value.ty();
+        if declared.ty == Ty::Int && actual == Ty::Float {
+            self.error(
+                format!(
+                    "constant `{name}` is declared as `{}`, but its initializer is `{}`",
+                    declared.ty.display(),
+                    actual.display()
+                ),
+                span,
+            );
+            return None;
+        }
+        let compatible = declared.ty.compatible(&actual)
+            || (actual == Ty::None && (declared.nullable || declared.ty == Ty::Dynamic));
+        if !compatible {
+            let shown = if declared.nullable {
+                format!("{}?", declared.ty.display())
+            } else {
+                declared.ty.display()
+            };
+            self.error(
+                format!(
+                    "constant `{name}` is declared as `{shown}`, but its initializer is `{}`",
+                    actual.display()
+                ),
+                span,
+            );
+            return None;
+        }
+        Some(value)
+    }
+
+    fn eval_const_path(&mut self, p: &Path) -> Option<ConstValue> {
+        let name = p.segments.join("::");
+        match self.const_target(p) {
+            Some(ConstTarget::Value(info)) => info.value,
+            Some(ConstTarget::Local(local)) => self.ensure_const(&local, p.span)?.value,
+            None => {
+                self.error(
+                    format!(
+                        "`{name}` is not a constant; a constant initializer can only use literals, other constants, and pure operators"
+                    ),
+                    p.span,
+                );
+                None
+            }
+        }
+    }
+
+    fn const_op_mismatch(
+        &mut self,
+        op: BinOp,
+        l: &ConstValue,
+        r: &ConstValue,
+        span: Span,
+    ) -> Option<ConstValue> {
+        self.error(
+            format!(
+                "operator `{}` cannot be applied to `{}` and `{}` in a constant expression",
+                op.as_str(),
+                l.ty().display(),
+                r.ty().display()
+            ),
+            span,
+        );
+        None
+    }
+
+    fn const_not_allowed(&mut self, what: &str, span: Span) -> Option<ConstValue> {
+        self.error(
+            format!(
+                "{what} is not allowed in a constant expression; constants support literals, other constants, and pure operators"
+            ),
+            span,
+        );
+        None
+    }
+
+    fn eval_const_expr(&mut self, e: &Expr) -> Option<ConstValue> {
+        match &e.kind {
+            ExprKind::Lit(Lit::Bool(b)) => Some(ConstValue::Bool(*b)),
+            ExprKind::Lit(Lit::None) => Some(ConstValue::None),
+            ExprKind::Int(v) => Some(ConstValue::Int(*v)),
+            ExprKind::Float(v) => Some(ConstValue::Float(*v)),
+            ExprKind::Str(s) => match s.as_text() {
+                Some(t) => Some(ConstValue::Str(t.to_string())),
+                None => self.const_not_allowed("a string interpolation", e.span),
+            },
+            ExprKind::Path(p) => self.eval_const_path(p),
+            ExprKind::Unary { op, rhs } => {
+                let v = self.eval_const_expr(rhs)?;
+                match (op, v) {
+                    (UnOp::Neg, ConstValue::Int(i)) => match i.checked_neg() {
+                        Some(v) => Some(ConstValue::Int(v)),
+                        None => {
+                            self.error("integer overflow in constant expression", e.span);
+                            None
+                        }
+                    },
+                    (UnOp::Neg, ConstValue::Float(f)) => Some(ConstValue::Float(-f)),
+                    (UnOp::Not, ConstValue::Bool(b)) => Some(ConstValue::Bool(!b)),
+                    (op, v) => {
+                        self.error(
+                            format!(
+                                "unary `{}` cannot be applied to `{}` in a constant expression",
+                                op.as_str(),
+                                v.ty().display()
+                            ),
+                            e.span,
+                        );
+                        None
+                    }
+                }
+            }
+            ExprKind::Binary { op, lhs, rhs } => self.eval_const_binary(*op, lhs, rhs, e.span),
+            other => {
+                let what = match other {
+                    ExprKind::Call { .. } | ExprKind::MethodCall { .. } => "a function call",
+                    ExprKind::Array(_) | ExprKind::Dict(_) => "a container literal",
+                    ExprKind::Interp(_) => "a string interpolation",
+                    ExprKind::Closure { .. } => "a closure",
+                    ExprKind::StructLit { .. } => "a struct literal",
+                    ExprKind::Block(_)
+                    | ExprKind::If { .. }
+                    | ExprKind::Match { .. }
+                    | ExprKind::While { .. }
+                    | ExprKind::Loop { .. }
+                    | ExprKind::For { .. } => "control flow",
+                    ExprKind::Assign { .. } => "an assignment",
+                    _ => "this expression",
+                };
+                self.const_not_allowed(what, e.span)
+            }
+        }
+    }
+
+    fn eval_const_binary(
+        &mut self,
+        op: BinOp,
+        lhs: &Expr,
+        rhs: &Expr,
+        span: Span,
+    ) -> Option<ConstValue> {
+        let l = self.eval_const_expr(lhs)?;
+        // `&&` / `||` 和运行期一样短路：`false && (1 / 0 == 0)` 不应报除零。
+        if matches!(op, BinOp::And | BinOp::Or) {
+            let ConstValue::Bool(lb) = l else {
+                self.error(
+                    format!(
+                        "`{}` requires bool operands, found `{}`",
+                        op.as_str(),
+                        l.ty().display()
+                    ),
+                    span,
+                );
+                return None;
+            };
+            if op == BinOp::And && !lb {
+                return Some(ConstValue::Bool(false));
+            }
+            if op == BinOp::Or && lb {
+                return Some(ConstValue::Bool(true));
+            }
+            let r = self.eval_const_expr(rhs)?;
+            return match r {
+                ConstValue::Bool(rb) => Some(ConstValue::Bool(rb)),
+                other => {
+                    self.error(
+                        format!(
+                            "`{}` requires bool operands, found `{}`",
+                            op.as_str(),
+                            other.ty().display()
+                        ),
+                        span,
+                    );
+                    None
+                }
+            };
+        }
+        let r = self.eval_const_expr(rhs)?;
+        match op {
+            BinOp::Add => match (l.clone(), r.clone()) {
+                (ConstValue::Int(a), ConstValue::Int(b)) => match a.checked_add(b) {
+                    Some(v) => Some(ConstValue::Int(v)),
+                    None => {
+                        self.error("integer overflow in constant expression", span);
+                        None
+                    }
+                },
+                (ConstValue::Str(mut a), ConstValue::Str(b)) => {
+                    a.push_str(&b);
+                    Some(ConstValue::Str(a))
+                }
+                (a, b) if a.ty().is_numeric() && b.ty().is_numeric() => {
+                    Some(ConstValue::Float(const_num(&a) + const_num(&b)))
+                }
+                _ => self.const_op_mismatch(op, &l, &r, span),
+            },
+            BinOp::Sub | BinOp::Mul | BinOp::Div | BinOp::Rem => {
+                let (a, b) = match (l.clone(), r.clone()) {
+                    (ConstValue::Int(a), ConstValue::Int(b)) => {
+                        let out = match op {
+                            BinOp::Sub => a.checked_sub(b),
+                            BinOp::Mul => a.checked_mul(b),
+                            BinOp::Div => {
+                                if b == 0 {
+                                    self.error("division by zero in constant expression", span);
+                                    return None;
+                                }
+                                a.checked_div(b)
+                            }
+                            BinOp::Rem => {
+                                if b == 0 {
+                                    self.error("remainder by zero in constant expression", span);
+                                    return None;
+                                }
+                                a.checked_rem(b)
+                            }
+                            _ => unreachable!(),
+                        };
+                        return match out {
+                            Some(v) => Some(ConstValue::Int(v)),
+                            None => {
+                                self.error("integer overflow in constant expression", span);
+                                None
+                            }
+                        };
+                    }
+                    (a, b) if a.ty().is_numeric() && b.ty().is_numeric() => {
+                        (const_num(&a), const_num(&b))
+                    }
+                    _ => return self.const_op_mismatch(op, &l, &r, span),
+                };
+                if matches!(op, BinOp::Div | BinOp::Rem) && b == 0.0 {
+                    self.error(
+                        if op == BinOp::Div {
+                            "division by zero in constant expression"
+                        } else {
+                            "remainder by zero in constant expression"
+                        },
+                        span,
+                    );
+                    return None;
+                }
+                let v = match op {
+                    BinOp::Sub => a - b,
+                    BinOp::Mul => a * b,
+                    BinOp::Div => a / b,
+                    BinOp::Rem => a % b,
+                    _ => unreachable!(),
+                };
+                Some(ConstValue::Float(v))
+            }
+            BinOp::Eq | BinOp::Ne => {
+                let eq = match (&l, &r) {
+                    (ConstValue::Int(a), ConstValue::Int(b)) => a == b,
+                    (ConstValue::Float(a), ConstValue::Float(b)) => a == b,
+                    (a, b) if a.ty().is_numeric() && b.ty().is_numeric() => {
+                        const_num(a) == const_num(b)
+                    }
+                    (ConstValue::Bool(a), ConstValue::Bool(b)) => a == b,
+                    (ConstValue::Str(a), ConstValue::Str(b)) => a == b,
+                    (ConstValue::None, ConstValue::None) => true,
+                    _ => return self.const_op_mismatch(op, &l, &r, span),
+                };
+                Some(ConstValue::Bool(if op == BinOp::Eq { eq } else { !eq }))
+            }
+            BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge => {
+                let ord = match (&l, &r) {
+                    (ConstValue::Str(a), ConstValue::Str(b)) => a.cmp(b),
+                    (a, b) if a.ty().is_numeric() && b.ty().is_numeric() => {
+                        let (a, b) = (const_num(a), const_num(b));
+                        a.partial_cmp(&b).unwrap_or(std::cmp::Ordering::Equal)
+                    }
+                    _ => return self.const_op_mismatch(op, &l, &r, span),
+                };
+                let out = match op {
+                    BinOp::Lt => ord.is_lt(),
+                    BinOp::Le => ord.is_le(),
+                    BinOp::Gt => ord.is_gt(),
+                    BinOp::Ge => ord.is_ge(),
+                    _ => unreachable!(),
+                };
+                Some(ConstValue::Bool(out))
+            }
+            BinOp::BitAnd | BinOp::BitOr | BinOp::BitXor | BinOp::Shl | BinOp::Shr => {
+                let (ConstValue::Int(a), ConstValue::Int(b)) = (l.clone(), r.clone()) else {
+                    return self.const_op_mismatch(op, &l, &r, span);
+                };
+                let out = match op {
+                    BinOp::BitAnd => Some(a & b),
+                    BinOp::BitOr => Some(a | b),
+                    BinOp::BitXor => Some(a ^ b),
+                    BinOp::Shl if (0..64).contains(&b) => a.checked_shl(b as u32),
+                    BinOp::Shr if (0..64).contains(&b) => a.checked_shr(b as u32),
+                    _ => None,
+                };
+                match out {
+                    Some(v) => Some(ConstValue::Int(v)),
+                    None => {
+                        self.error("invalid shift amount in constant expression", span);
+                        None
+                    }
+                }
+            }
+            BinOp::And | BinOp::Or => unreachable!(),
+        }
     }
 
     /// 这个名字是不是宿主导出的句柄类型（`#[rua::handle]`）。
@@ -2164,7 +2639,16 @@ impl FnScope<'_, '_> {
             ExprKind::Int(_) => TyRef::new(Ty::Int),
             ExprKind::Float(_) => TyRef::new(Ty::Float),
             ExprKind::Str(_) => TyRef::new(Ty::Str),
-            ExprKind::Interp(_) => TyRef::new(Ty::Str),
+            ExprKind::Interp(pieces) => {
+                // 插值里的子表达式也要走一遍类型推导：常量引用需要靠这里
+                // 把解析结果记进 span 表，编译器才能内联成字面量。
+                for piece in pieces {
+                    if let rua_syntax::ast::StrPiece::Expr(x) = piece {
+                        let _ = self.expr(x);
+                    }
+                }
+                TyRef::new(Ty::Str)
+            }
             ExprKind::Lit(lit) => match lit {
                 rua_syntax::lexer::Lit::Bool(_) => TyRef::new(Ty::Bool),
                 rua_syntax::lexer::Lit::None => TyRef::new(Ty::None),
@@ -2215,6 +2699,16 @@ impl FnScope<'_, '_> {
                         let ft = FnTy::from_sig(sig, self.owner.aliases);
                         return TyRef::new(Ty::Func(Some(Box::new(ft))));
                     }
+                }
+                // 编译期常量：静态类型取声明类型，值记录到类型表的 span 侧表，
+                // 供 emit 阶段直接内联，不需要再做一次名字解析。
+                if let Some(info) = self.owner.const_for_path(p) {
+                    if let Some(value) = info.value.clone() {
+                        self.owner.table.record_const(e.span, value);
+                        return info.ty;
+                    }
+                    // 常量本身已在声明处报错：这里不级联，按动态放行。
+                    return TyRef::new(Ty::Dynamic);
                 }
                 // `Suit::Hearts`：enum 变体的构造，静态类型就是那个 enum 本身。
                 //
@@ -2757,6 +3251,12 @@ impl FnScope<'_, '_> {
                             );
                         }
                         self.narrow(&TyRef::new(Ty::Named(en_full)), src, p.span);
+                        return;
+                    }
+                }
+                if let Some(info) = self.owner.const_for_path(path) {
+                    if let Some(value) = info.value.clone() {
+                        self.owner.table.record_const(p.span, value);
                         return;
                     }
                 }

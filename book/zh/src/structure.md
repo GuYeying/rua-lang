@@ -20,9 +20,9 @@ fn main(n: int) -> int {
 
 ## 顶层只能放声明
 
-`fn`、`struct`、`trait`、`impl`、`use`，就这些。**不能写语句**——没有"顶层代码"，所有代码都在函数里。
+`fn`、`struct`、`trait`、`impl`、`use`、`const`，就这些（另有 `mod` / `type`）。**不能写语句**——没有"顶层代码"，所有代码都在函数里。
 
-也**没有 `const` / `static`**。常量写成函数或者直接写字面量：
+`const NAME: T = 表达式;` 声明编译期常量，必须标类型；值在编译期求值并内联，只允许标量和纯运算（不能调函数、不能构造容器/对象）。`pub const` 可跨模块使用。**没有 `static`**（没有可变全局变量）。
 
 ```rua
 fn max_retries() -> int { 3 }

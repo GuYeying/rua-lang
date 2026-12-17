@@ -57,6 +57,10 @@ pub enum Keyword {
     /// 裸写 trait 名报错 —— `Shape` 和 `Sq` 在类型位置长得一样，
     /// 必须区分"接口约束"和"具体类型"（ADR-027）。
     Dyn,
+    /// `const`：编译期常量（`const MAX_HP: int = 100;`）。
+    ///
+    /// 只做只读、无运行期状态的编译期常量；没有可变全局 `static`。
+    Const,
 }
 
 impl Keyword {
@@ -91,6 +95,7 @@ impl Keyword {
             "as" => Self::As,
             "type" => Self::Type,
             "dyn" => Self::Dyn,
+            "const" => Self::Const,
             _ => return None,
         })
     }
@@ -126,6 +131,7 @@ impl Keyword {
             Self::As => "as",
             Self::Type => "type",
             Self::Dyn => "dyn",
+            Self::Const => "const",
         }
     }
 

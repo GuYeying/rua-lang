@@ -24,7 +24,7 @@ This page answers "can it do this?"
 | macros | debugging cost far outweighs the benefit |
 | `Drop` / destructors | the GC owns lifetimes and guarantees no timing |
 | associated types | without generics there is nothing to associate |
-| `const` / `static` | a function does the job |
+| `static` (mutable globals) | no runtime global state; use `const` for read-only constants |
 | files / network / processes | a script uses only what the host hands it |
 | random numbers | same, plus they hurt reproducibility |
 

@@ -22,7 +22,7 @@
 | `async` | 有（trait + executor） | 有（内建协程，VM 驱动） |
 | 继承 | 无 | 无 |
 | 顶层语句 | 无（要 `fn main`） | 同 |
-| 常量 | `const` / `static` | 无，用函数 |
+| 常量 | `const` / `static` | 只有编译期 `const`，没有 `static` |
 | 整数溢出 | debug panic / release 回绕 | 一律运行时错误 |
 
 ## 最容易踩的几个

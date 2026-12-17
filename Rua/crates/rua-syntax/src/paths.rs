@@ -83,6 +83,10 @@ fn item(it: &mut Item, logical: &str, root: &str) {
             }
         }
         Item::TypeAlias(t) => ty(&mut t.ty, logical, root),
+        Item::Const(c) => {
+            ty(&mut c.ty, logical, root);
+            expr(&mut c.value, logical, root);
+        }
         Item::Mod(m) => {
             // 子模块的路径按"声明处的目录"推：根的直接子模块不带前缀。
             let child = if logical == root {
