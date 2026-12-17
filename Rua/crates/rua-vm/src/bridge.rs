@@ -9,6 +9,8 @@
 //! 只活在一次 `process(...)` 里，满足这个前提。
 
 use std::cell::RefCell;
+use std::marker::PhantomData;
+use std::rc::Rc;
 use std::sync::Arc;
 
 use rua_bytecode::unit::Unit;
@@ -121,8 +123,269 @@ impl<T: RuaHandle> RuaTy for std::rc::Rc<RefCell<T>> {
     }
 }
 
-/// 一个脚本对象，包成 Rust 侧可调用的形状。
-pub struct RuaObj {
+/// 接口在 Rust 侧的名字：`#[rua::interface]` 为 `dyn Trait` 生成实现，
+/// 让 [`ScriptObject<T>`] / [`ScriptView<'_, T>`] 在挂载时能核对脚本对象
+/// 确实实现了对应接口，而不是等到第一次回调才发现。
+#[doc(hidden)]
+pub trait RuaInterface {
+    /// 脚本侧 trait 名（`#[rua::module]` 内的接口会带模块前缀）。
+    const SCRIPT_NAME: &'static str;
+}
+
+/// 不绑定具体接口的根化对象标记：只要保活并按名调用时使用。
+pub struct Untyped;
+
+impl RuaInterface for Untyped {
+    const SCRIPT_NAME: &'static str = "";
+}
+
+/// VM 根表里的内部凭证：记录槽位、generation、所属 VM 和产物代际。
+///
+/// 不公开给宿主；宿主拿到的是带 RAII 的 [`ScriptObject<T>`]，真正调用必须
+/// 通过 [`ScriptObject::bind`] 或 [`Vm::call_script`]。
+#[derive(Clone)]
+pub(crate) struct ScriptRef {
+    pub(crate) root: u32,
+    pub(crate) generation: u32,
+    pub(crate) vm_id: u64,
+    pub(crate) unit_epoch: u64,
+    pub(crate) unit: Arc<Unit>,
+}
+
+impl std::fmt::Debug for ScriptRef {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ScriptRef")
+            .field("root", &self.root)
+            .field("generation", &self.generation)
+            .field("vm_id", &self.vm_id)
+            .field("unit_epoch", &self.unit_epoch)
+            .finish()
+    }
+}
+
+impl PartialEq for ScriptRef {
+    fn eq(&self, other: &Self) -> bool {
+        self.root == other.root
+            && self.generation == other.generation
+            && self.vm_id == other.vm_id
+            && self.unit_epoch == other.unit_epoch
+            && Arc::ptr_eq(&self.unit, &other.unit)
+    }
+
+}
+
+impl Eq for ScriptRef {}
+
+/// 最后一个 `ScriptObject` 副本析构时交给 VM 的释放请求。
+///
+/// `Drop` 不能借用 `&mut Vm`，所以只把请求放进共享队列；VM 在下一次
+/// `collect` / `pin_object` 等安全点统一处理。
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct RootRelease {
+    pub(crate) root: u32,
+    pub(crate) generation: u32,
+    pub(crate) vm_id: u64,
+    pub(crate) unit_epoch: u64,
+}
+
+pub(crate) struct RootInner {
+    pub(crate) token: ScriptRef,
+    pending: Rc<RefCell<Vec<RootRelease>>>,
+}
+
+impl Drop for RootInner {
+    fn drop(&mut self) {
+        if let Ok(mut queue) = self.pending.try_borrow_mut() {
+            queue.push(RootRelease {
+                root: self.token.root,
+                generation: self.token.generation,
+                vm_id: self.token.vm_id,
+                unit_epoch: self.token.unit_epoch,
+            });
+        }
+    }
+}
+
+/// 长期持有的脚本对象句柄：VM 根表里的对象 + 编译期类型 `T`。
+///
+/// - `T` 通常是 `#[rua::interface]` 定义的 trait，例如
+///   `ScriptObject<dyn Interactable>`；
+/// - `Clone` 只是共享同一个根，最后一个副本 `Drop` 时自动把根交还 VM；
+/// - 句柄本身不存 `*mut Vm`，可以存进实体组件、场景表或任意 `'static` 结构；
+/// - 真正调用方法时要 [`ScriptObject::bind`] 出一次临时 [`ScriptView`]，
+///   或者走 [`Vm::call_script`] 按名调用。
+///
+/// 旧句柄不会误用同号槽：每次释放/复用都会递增 generation，`attach_unit`
+/// 会替换 `unit_epoch` 并清空根表，不同 VM 的 `vm_id` 也不相同。
+pub struct ScriptObject<T: ?Sized> {
+    pub(crate) inner: Rc<RootInner>,
+    _marker: PhantomData<*const T>,
+}
+
+impl<T: ?Sized> ScriptObject<T> {
+    pub(crate) fn from_ref(
+        token: ScriptRef,
+        pending: Rc<RefCell<Vec<RootRelease>>>,
+    ) -> Self {
+        Self {
+            inner: Rc::new(RootInner { token, pending }),
+            _marker: PhantomData,
+        }
+    }
+
+    pub(crate) fn token(&self) -> &ScriptRef {
+        &self.inner.token
+    }
+
+    /// 根表槽位下标；只用于诊断。
+    pub fn root_slot(&self) -> u32 {
+        self.inner.token.root
+    }
+
+    /// 槽位代数；释放或复用后会变化。
+    pub fn generation(&self) -> u32 {
+        self.inner.token.generation
+    }
+
+    /// 在当前 `&mut Vm` 借用内取得临时类型化视图。
+    ///
+    /// 视图的生命周期绑定在这次借用上，不能保存到别处；调用仍走现有
+    /// `call_nested`，所以宿主函数里的重入和以前一致。
+    pub fn bind<'a>(&self, vm: &'a mut Vm) -> Result<ScriptView<'a, T>, RuaError> {
+        let value = vm.resolve_script_ref(&self.inner.token)?;
+        let unit = Arc::clone(&self.inner.token.unit);
+        Ok(ScriptView::from_parts(vm, value, unit))
+    }
+
+    /// 丢掉接口类型标签，得到按方法名调用的 [`ScriptObject<Untyped>`]。
+    ///
+    /// 和原句柄共享同一个根；用于把已绑定的能力对象再交给事件订阅等
+    /// "按名调用任意方法"的通用通道。
+    pub fn untyped(&self) -> ScriptObject<Untyped> {
+        ScriptObject {
+            inner: Rc::clone(&self.inner),
+            _marker: PhantomData,
+        }
+    }
+}
+
+impl<T: ?Sized> Clone for ScriptObject<T> {
+    fn clone(&self) -> Self {
+        Self {
+            inner: Rc::clone(&self.inner),
+            _marker: PhantomData,
+        }
+    }
+}
+
+impl<T: ?Sized> std::fmt::Debug for ScriptObject<T> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ScriptObject")
+            .field("root", &self.inner.token.root)
+            .field("generation", &self.inner.token.generation)
+            .field("vm_id", &self.inner.token.vm_id)
+            .field("unit_epoch", &self.inner.token.unit_epoch)
+            .finish()
+    }
+}
+
+impl<T: ?Sized> PartialEq for ScriptObject<T> {
+    fn eq(&self, other: &Self) -> bool {
+        self.inner.token == other.inner.token
+    }
+}
+
+impl<T: ?Sized> Eq for ScriptObject<T> {}
+
+/// 长期持有的脚本函数/闭包句柄（`docs/97`）。
+///
+/// 和 [`ScriptObject<T>`] 共用 VM 根表，但只接受可调用值：普通函数值
+/// `Value::Func` 或带捕获环境的闭包 `Value::Closure`。句柄不存 `*mut Vm`，
+/// `Clone` 共享根、最后副本 `Drop` 自动释放；真正调用走
+/// `Vm::call_callable(&mut vm, &callable, args)`。
+pub struct ScriptCallable<A = Untyped, R = Untyped> {
+    pub(crate) inner: Rc<RootInner>,
+    _marker: PhantomData<fn(A) -> R>,
+}
+
+impl ScriptCallable<Untyped, Untyped> {
+    pub(crate) fn from_ref(
+        token: ScriptRef,
+        pending: Rc<RefCell<Vec<RootRelease>>>,
+    ) -> Self {
+        Self {
+            inner: Rc::new(RootInner { token, pending }),
+            _marker: PhantomData,
+        }
+    }
+
+    /// 给无类型句柄附上 Rust 侧的签名形状（由 `#[rua::func]` 生成）。
+    ///
+    /// 形状本身只用于脚本侧静态检查；实际参数个数在 pin 时由
+    /// `Vm::pin_callable_with_arity` 校验。
+    pub fn into_typed<A, R>(self) -> ScriptCallable<A, R> {
+        ScriptCallable {
+            inner: self.inner,
+            _marker: PhantomData,
+        }
+    }
+}
+
+impl<A, R> ScriptCallable<A, R> {
+    pub(crate) fn token(&self) -> &ScriptRef {
+        &self.inner.token
+    }
+
+    /// 丢掉签名标签，得到无类型 [`ScriptCallable`]（和原句柄共享根）。
+    pub fn untyped(&self) -> ScriptCallable<Untyped, Untyped> {
+        ScriptCallable {
+            inner: Rc::clone(&self.inner),
+            _marker: PhantomData,
+        }
+    }
+
+    /// 根表槽位下标；只用于诊断。
+    pub fn root_slot(&self) -> u32 {
+        self.inner.token.root
+    }
+
+    /// 槽位代数；释放或复用后会变化。
+    pub fn generation(&self) -> u32 {
+        self.inner.token.generation
+    }
+}
+
+impl<A, R> Clone for ScriptCallable<A, R> {
+    fn clone(&self) -> Self {
+        Self {
+            inner: Rc::clone(&self.inner),
+            _marker: PhantomData,
+        }
+    }
+}
+
+impl<A, R> std::fmt::Debug for ScriptCallable<A, R> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ScriptCallable")
+            .field("root", &self.inner.token.root)
+            .field("generation", &self.inner.token.generation)
+            .field("vm_id", &self.inner.token.vm_id)
+            .field("unit_epoch", &self.inner.token.unit_epoch)
+            .finish()
+    }
+}
+
+impl<A, R> PartialEq for ScriptCallable<A, R> {
+    fn eq(&self, other: &Self) -> bool {
+        self.inner.token == other.inner.token
+    }
+}
+
+impl<A, R> Eq for ScriptCallable<A, R> {}
+
+/// 临时视图的公共实现：`RuaObj` 与 `ScriptView<'a, T>` 共用同一套
+/// 方法解析 / 重入逻辑，避免两份实现悄悄分叉。
+struct ViewCore {
     obj: Value,
     vm: *mut Vm,
     unit: Arc<Unit>,
@@ -131,9 +394,8 @@ pub struct RuaObj {
     cache: RefCell<Vec<(String, usize)>>,
 }
 
-impl RuaObj {
-    /// 只接受对象。不是对象就是调用点类型错了，编译期该拦住。
-    pub fn new(vm: &mut Vm, obj: Value) -> Result<Self, RuaError> {
+impl ViewCore {
+    fn new(vm: &mut Vm, obj: Value) -> Result<Self, RuaError> {
         if !matches!(obj, Value::Object(_)) {
             return Err(RuaError::new(
                 ErrorKind::TypeMismatch,
@@ -158,7 +420,7 @@ impl RuaObj {
     }
 
     /// 调脚本方法。第一个实参自动补接收者。
-    pub fn call(&self, method: &str, args: Vec<Value>) -> Result<Value, RuaError> {
+    fn call(&self, method: &str, args: Vec<Value>) -> Result<Value, RuaError> {
         let idx = self.resolve(method)?;
         // SAFETY：`&self` 期间不会造出第二个 `&mut Vm` —— `call` 是同步的，
         // 重入由 VM 的 `run_nested` 负责（它保留外层栈与帧）。
@@ -170,14 +432,14 @@ impl RuaObj {
     }
 
     /// 造一个字符串值（生成的方法体里给参数装箱用）。
-    pub fn str_value(&self, s: &str) -> Value {
+    fn str_value(&self, s: &str) -> Value {
         // SAFETY：同上；只在构造实参时短暂借用。
         let vm = unsafe { &mut *self.vm };
         vm.host_string(s)
     }
 
     /// 取字符串实参（生成的方法体里给返回值拆箱用）。
-    pub fn expect_text(&self, v: &Value) -> Option<String> {
+    fn expect_text(&self, v: &Value) -> Option<String> {
         let vm = unsafe { &*self.vm };
         vm.host_text(v).map(str::to_string)
     }
@@ -186,7 +448,7 @@ impl RuaObj {
     ///
     /// `Result` 是 VM 启动时注册的内建 enum（`std.result`），拿不到就说明宿主没装
     /// 标准库 —— 那时调这个方法本身就没有意义，直接 panic 比返回个 `None` 好定位。
-    pub fn result_value(&self, ok: bool, payload: Value) -> Value {
+    fn result_value(&self, ok: bool, payload: Value) -> Value {
         // SAFETY：只在构造实参时短暂借用，同 `str_value`。
         let vm = unsafe { &mut *self.vm };
         vm.make_enum("Result", if ok { "Ok" } else { "Err" }, Some(payload))
@@ -194,23 +456,23 @@ impl RuaObj {
     }
 
     /// 读对象字段（生成的方法体里拆 `Result` 用）。
-    pub fn field_of(&self, v: &Value, name: &str) -> Option<Value> {
+    fn field_of(&self, v: &Value, name: &str) -> Option<Value> {
         let vm = unsafe { &*self.vm };
         vm.get_field(v, name)
     }
 
     /// 宿主类型装箱（生成的方法体里传 `Point` 这种实参用）。
     ///
-    /// `to_value` 要 `&mut Vm`，而 `impl` 里只有 `&self` —— 但 `RuaObj` 手里本来就
+    /// `to_value` 要 `&mut Vm`，而 `impl` 里只有 `&self` —— 但视图手里本来就
     /// 存着 `vm` 指针（`str_value` 同一条路），所以这层限制不存在。
-    pub fn pack_of<T: RuaTy>(&self, v: &T) -> Value {
+    fn pack_of<T: RuaTy>(&self, v: &T) -> Value {
         // SAFETY：构造实参时短暂借用，重入交给 VM 的 `run_nested`。
         let vm = unsafe { &mut *self.vm };
         T::to_value(v, vm).unwrap_or_else(|e| panic!("failed to box the host type: {e}"))
     }
 
     /// 宿主类型拆箱（生成的方法体里收 `Point` 这种返回值用）。
-    pub fn unpack_of<T: RuaTy>(&self, v: &Value) -> T {
+    fn unpack_of<T: RuaTy>(&self, v: &Value) -> T {
         // SAFETY：同上，只读借用。
         let vm = unsafe { &*self.vm };
         T::from_value(vm, v).unwrap_or_else(|e| panic!("failed to unbox the host type: {e}"))
@@ -250,6 +512,135 @@ impl RuaObj {
             .push((method.to_string(), idx));
         Ok(idx)
     }
+}
+
+/// 一个脚本对象，包成 Rust 侧可调用的临时形状。
+///
+/// **临时视图**：内部的 `*mut Vm` 只保证在创建它的那次宿主调用里有效，
+/// 不能存进全局、不能跨线程、不能跨两次 `vm.call`。需要长期保存时使用
+/// [`ScriptObject<T>`]，调用时用 [`ScriptObject::bind`] 取得 [`ScriptView`]。
+pub struct RuaObj {
+    core: ViewCore,
+}
+
+impl RuaObj {
+    /// 只接受对象。不是对象就是调用点类型错了，编译期该拦住。
+    ///
+    /// 这个构造器只供 `#[rua::func]` 宏和 [`Vm::call_script`] 造临时视图用；
+    /// 返回值不能越过创建它的宿主调用保存。
+    #[doc(hidden)]
+    pub fn new(vm: &mut Vm, obj: Value) -> Result<Self, RuaError> {
+        Ok(Self {
+            core: ViewCore::new(vm, obj)?,
+        })
+    }
+
+    /// 调脚本方法。第一个实参自动补接收者。
+    pub fn call(&self, method: &str, args: Vec<Value>) -> Result<Value, RuaError> {
+        self.core.call(method, args)
+    }
+
+    /// 造一个字符串值（生成的方法体里给参数装箱用）。
+    pub fn str_value(&self, s: &str) -> Value {
+        self.core.str_value(s)
+    }
+
+    /// 取字符串实参（生成的方法体里给返回值拆箱用）。
+    pub fn expect_text(&self, v: &Value) -> Option<String> {
+        self.core.expect_text(v)
+    }
+
+    /// 造一个脚本侧的 `Result`（生成的方法体里打包 `Result` 实参 / 返回值用）。
+    pub fn result_value(&self, ok: bool, payload: Value) -> Value {
+        self.core.result_value(ok, payload)
+    }
+
+    /// 读对象字段（生成的方法体里拆 `Result` 用）。
+    pub fn field_of(&self, v: &Value, name: &str) -> Option<Value> {
+        self.core.field_of(v, name)
+    }
+
+    /// 宿主类型装箱（生成的方法体里传 `Point` 这种实参用）。
+    pub fn pack_of<T: RuaTy>(&self, v: &T) -> Value {
+        self.core.pack_of(v)
+    }
+
+    /// 宿主类型拆箱（生成的方法体里收 `Point` 这种返回值用）。
+    pub fn unpack_of<T: RuaTy>(&self, v: &Value) -> T {
+        self.core.unpack_of(v)
+    }
+}
+
+/// 一次 `&mut Vm` 借用内的**类型化临时视图**。
+///
+/// `T` 是 `#[rua::interface]` 定义的 trait，例如 `ScriptView<'_, dyn Interactable>`。
+/// 视图通过 `Deref` 复用 [`RuaObj`] 上生成的 trait 实现，所以 `view.bump(..)`
+/// 是普通方法调用而不是字符串派发；生命周期 `'a` 把它钉在本次 `&mut Vm`
+/// 借用上，不能存进全局、不能跨调用。
+pub struct ScriptView<'a, T: ?Sized> {
+    view: RuaObj,
+    _marker: PhantomData<(&'a mut Vm, *const T)>,
+}
+
+impl<'a, T: ?Sized + RuaInterface> ScriptView<'a, T> {
+    /// 把一个脚本对象包装成类型化临时视图，并在入口处核对接口实现。
+    ///
+    /// 脚本侧静态检查已经拦过一次，这里再拦 `any` 绕过的情况。
+    #[doc(hidden)]
+    pub fn new(vm: &'a mut Vm, obj: Value) -> Result<Self, RuaError> {
+        vm.check_object_trait(&obj, T::SCRIPT_NAME)?;
+        Ok(Self {
+            view: RuaObj::new(vm, obj)?,
+            _marker: PhantomData,
+        })
+    }
+}
+
+impl<'a, T: ?Sized> ScriptView<'a, T> {
+    fn from_parts(vm: &'a mut Vm, obj: Value, unit: Arc<Unit>) -> Self {
+        Self {
+            view: RuaObj {
+                core: ViewCore {
+                    obj,
+                    vm: vm as *mut Vm,
+                    unit,
+                    cache: RefCell::new(Vec::new()),
+                },
+            },
+            _marker: PhantomData,
+        }
+    }
+}
+
+impl<'a, T: ?Sized> std::ops::Deref for ScriptView<'a, T> {
+    type Target = RuaObj;
+
+    fn deref(&self) -> &RuaObj {
+        &self.view
+    }
+}
+
+impl<'a, T: ?Sized> std::ops::DerefMut for ScriptView<'a, T> {
+    fn deref_mut(&mut self) -> &mut RuaObj {
+        &mut self.view
+    }
+}
+
+impl<'a, T: ?Sized> std::fmt::Debug for ScriptView<'a, T> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ScriptView")
+            .field("kind", &self.view.core.obj.kind())
+            .finish()
+    }
+}
+
+/// 给 `#[rua::func]` 宏拆 `ScriptObject<dyn Trait>` 实参用：
+/// 校验接口实现并把对象放进 VM 根表，返回带类型的长期句柄。
+pub fn pin_script_object<T: ?Sized + RuaInterface>(
+    vm: &mut Vm,
+    value: Value,
+) -> Result<ScriptObject<T>, RuaError> {
+    vm.pin_object_as::<T>(value)
 }
 
 // ---------------------------------------------------------------------------

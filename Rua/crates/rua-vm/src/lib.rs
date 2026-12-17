@@ -29,6 +29,33 @@ pub use rua_bytecode::fuse;
 /// 结果本来就是 `Wire`（`Send`）。主线程在 `await` 的轮询点把它收进来、
 /// 写进句柄状态 —— `await thread::spawn(...)` 因此不需要 `join` 也能醒。
 pub type Completions = Arc<std::sync::Mutex<Vec<(GcRef, Result<Wire, String>)>>>;
+/// 在当前单元的符号表里按全名或唯一末段名找 trait 符号。
+fn find_trait_symbol(unit: &Unit, name: &str) -> Option<SymbolId> {
+    if let Some(i) = unit.symbols.iter().position(|s| *s == name) {
+        return Some(SymbolId(i as u32));
+    }
+    let short = name.rsplit("::").next().unwrap_or(name);
+    let mut hit: Option<usize> = None;
+    for (i, s) in unit.symbols.iter().enumerate() {
+        if s.rsplit("::").next() == Some(short) {
+            if hit.is_some() {
+                return None; // 多个同名末段，不能用短名瞎猜
+            }
+            hit = Some(i);
+        }
+    }
+    hit.map(|i| SymbolId(i as u32))
+}
+
+/// 宿主长期对象根表的一个槽。
+///
+/// `generation` 在首次分配、释放和复用槽位时递增；`ScriptRef` 必须同时匹配
+/// 槽位下标和 generation，旧句柄才不会误指向同槽的新对象。
+struct PinSlot {
+    generation: u32,
+    value: Option<Value>,
+}
+
 /// 一个定时器（ADR-067 §13）：到点之后把哪个句柄标成完成。
 ///
 /// `Ord` 是**反着写**的：`BinaryHeap` 是大顶堆，而调度器每次要的是"最早到点
@@ -87,6 +114,20 @@ pub enum AwaitOut {
 enum Poll {
     Done(Value),
     Blocked,
+}
+
+/// 一次非阻塞泵送（[`Vm::pump`]）的汇总。
+///
+/// 宿主帧循环用：`polled` 是这次真正推进了几次协程，`finished` / `failed` 是这次
+/// 跑完 / 出错的条数，`pending` 是泵完之后还没完成的协程总数（New / Running /
+/// Suspended），`errors` 是这次失败的人话（`函数名: 错误`）。
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct PumpReport {
+    pub polled: usize,
+    pub finished: usize,
+    pub failed: usize,
+    pub pending: usize,
+    pub errors: Vec<String>,
 }
 
 pub use coroutine::{CoroState, Coroutine, Payload};
@@ -328,6 +369,21 @@ pub struct Vm {
     waiting: Vec<usize>,
     /// 定时器：`sleep` 的到点时刻，小顶堆。
     timers: BinaryHeap<Timer>,
+    /// 宿主 Future 的句柄：脚本栈上没有，只能从这里当根钉住（见 `pinned_jobs`）。
+    pinned_jobs: Vec<(u64, Value)>,
+
+    /// 宿主长期持有的脚本对象根表（见 [`Vm::pin_object_as`]）。
+    ///
+    /// 槽位下标 + generation 组成 [`bridge::ScriptObject`] 的可验证身份。释放只把
+    /// `value` 置空并递增 generation；真正回收对象要等下一次 GC。
+    pinned_objects: Vec<PinSlot>,
+
+    /// 宿主句柄析构时投递的释放请求。`Drop` 不能借用 `&mut Vm`，所以由 VM 在
+    /// 下一次安全点（GC / pin / 显式 `drain_pending_releases`）统一处理。
+    pending_root_releases: Rc<RefCell<Vec<bridge::RootRelease>>>,
+
+    /// 编译单元代际：每次 `attach_unit` 递增，旧根化句柄因此全部失效。
+    unit_epoch: u64,
 
     /// 挂起过多少次。**只给测试和诊断用** —— 它是"这真是协程而不是同步调用"
     /// 唯一能从外面看见的证据。
@@ -472,6 +528,10 @@ impl Vm {
             ready: VecDeque::new(),
             waiting: Vec::new(),
             timers: BinaryHeap::new(),
+            pinned_jobs: Vec::new(),
+            pinned_objects: Vec::new(),
+            pending_root_releases: Rc::new(RefCell::new(Vec::new())),
+            unit_epoch: 0,
             suspends: 0,
             fmt_depth: 0,
             out: None,
@@ -618,6 +678,12 @@ impl Vm {
             .map(|(i, s)| (*s, SymbolId(i as u32)))
             .collect();
         self.unit = Some(unit);
+        // 热重载/换产物：旧对象的方法下标与拓扑都不再可信，所有旧
+        // `ScriptObject` 必须失效，根表也一并清空（GC 随后可回收旧对象）。
+        self.unit_epoch = self.unit_epoch.wrapping_add(1);
+        self.pinned_objects.clear();
+        // 旧句柄还可能在未来析构并投递旧 epoch 的释放请求；这里不用清队列，
+        // drain 时按 `unit_epoch` 直接忽略，避免误伤新产物同号槽。
     }
 
     /// 本 `Vm` 的产物（宿主没交底就是 `None`）。
@@ -859,6 +925,7 @@ impl Vm {
     /// 多少钱"；标记-清除把成本集中在一次扫描里，摊还下来更便宜，而且**环
     /// 天然能回收**（不需要 CPython 那套减法算法）。
     pub fn collect(&mut self) {
+        self.drain_pending_releases();
         self.gc_runs += 1;
 
         let mut m_str = vec![false; self.strings.slots()];
@@ -893,6 +960,16 @@ impl Vm {
         // 正在跑协程时，被让位的那几条执行流的栈也在 `parked` 里。
         for s in &self.parked {
             work.extend(s.iter().cloned());
+        }
+        // 宿主 Future 的句柄：脚本栈上没有，只能从这里当根钉住（见 `pinned_jobs`）。
+        for (_, v) in &self.pinned_jobs {
+            work.push(v.clone());
+        }
+        // 宿主长期持有的脚本对象（`ScriptObject`）：同样是脚本栈上看不见的根。
+        for slot in &self.pinned_objects {
+            if let Some(v) = &slot.value {
+                work.push(v.clone());
+            }
         }
         for r in self.interned.values() {
             if let Some(b) = m_str.get_mut(r.index() as usize) {
@@ -1368,6 +1445,187 @@ impl Vm {
             let _ = self.set_job_state(&v, st);
         }
     }
+    /// 这个函数是不是 `async fn`（码里含 `await`；与 [`Vm::run`] 的入口判据一致）。
+    ///
+    /// 宿主用它决定"这个钩子该 `run` 还是该 `spawn_coro` + 每帧 `pump`"。
+    pub fn is_async_fn(unit: &Unit, func: usize) -> bool {
+        unit.functions
+            .get(func)
+            .is_some_and(|f| f.code.iter().any(|i| matches!(i.op, Op::Await)))
+    }
+
+    /// 宿主帧循环专用：提交一个协程任务但**不推进**（非阻塞）。
+    ///
+    /// 与脚本里调 `async fn` 的区别：
+    /// - 脚本里 `let h = f()` 是惰性建对象；这里直接排进就绪队列，表示"宿主提交了一个任务"。
+    /// - 返回的是 `coros` 下标而不是 `Future` 句柄：宿主不把句柄搬进脚本作用域，
+    ///   也不会因为句柄被 GC 收走而丢任务。状态用 [`Vm::coro_state`] / [`Vm::coro_failure`] 查。
+    ///
+    /// 普通同步函数也能提交（跑在协程里、返回即完成）；只有 `async fn` 才可能挂起。
+    /// 需要先 `attach_unit`（`run_coro` 要从产物取 `frame_slots` 与挂起点描述）。
+    pub fn spawn_coro(&mut self, func: usize, args: Vec<Value>) -> Result<usize, RuaError> {
+        let unit = self.unit.clone().ok_or_else(|| {
+            RuaError::new(
+                ErrorKind::HostError,
+                "spawn_coro requires the artifact: call Vm::attach_unit first",
+                Span::empty(),
+            )
+        })?;
+        let entry = unit.functions.get(func).ok_or_else(|| {
+            RuaError::new(
+                ErrorKind::Arity,
+                format!("function index {func} does not exist"),
+                Span::empty(),
+            )
+        })?;
+        if args.len() != entry.params as usize {
+            return Err(RuaError::new(
+                ErrorKind::Arity,
+                format!(
+                    "`{}` takes {} argument(s), got {}",
+                    entry.name,
+                    entry.params,
+                    args.len()
+                ),
+                Span::empty(),
+            ));
+        }
+        let idx = self.coros.len();
+        self.coros.push(Coroutine::new(func, args));
+        self.enqueue(idx);
+        Ok(idx)
+    }
+
+    /// 协程状态（下标来自 [`Vm::spawn_coro`]）。
+    pub fn coro_state(&self, idx: usize) -> Option<CoroState> {
+        self.coros.get(idx).map(|c| c.state)
+    }
+
+    /// 协程失败原因（没有失败 / 还在跑返回 `None`）。
+    pub fn coro_failure(&self, idx: usize) -> Option<&str> {
+        self.coros.get(idx).and_then(|c| c.fail.as_deref())
+    }
+
+    /// 还没跑完（New / Running / Suspended）的协程数。
+    pub fn pending_coros(&self) -> usize {
+        self.coros
+            .iter()
+            .filter(|c| c.resumable() || matches!(c.state, CoroState::Running))
+            .count()
+    }
+
+    /// **非阻塞**推进就绪协程，最多 poll `budget` 次（宿主帧循环用，ADR-067 §13）。
+    ///
+    /// 与 [`Vm::drive`] 的区别：**不睡、不等外部进展、不判死锁** —— 没活干就返回。
+    /// 就绪队列与挂起表**跨调用保留**，所以宿主必须每帧调（例如 `pump(64)`）；
+    /// 一次调用里被唤醒的父协程也会在本次预算内继续推进。
+    ///
+    /// `budget = 0` 只做清扫（收线程投递、让到点定时器完成、唤醒等到了的协程），
+    /// 一个协程也不推。
+    pub fn pump(&mut self, budget: usize) -> PumpReport {
+        let mut rep = PumpReport::default();
+        loop {
+            self.drain_completions();
+            self.expire_timers();
+            if let Err(e) = self.wake_waiters() {
+                rep.errors.push(e.message);
+                break;
+            }
+            if rep.polled >= budget {
+                break;
+            }
+            let Some(i) = self.ready.pop_front() else { break };
+            if i >= self.coros.len() {
+                continue;
+            }
+            self.coros[i].queued = false;
+            if !self.coros[i].resumable() {
+                continue;
+            }
+            rep.polled += 1;
+            match self.poll_coro(i) {
+                Ok(Poll::Done(_)) => rep.finished += 1,
+                Ok(Poll::Blocked) => {
+                    // 兜底：若等待对象此刻还没好（正常不会从就绪队列里出来），
+                    // 放回挂起表，别让任务静默丢失。
+                    if self.coros[i].waiting_on.is_some() && !self.waiting.contains(&i) {
+                        self.waiting.push(i);
+                    }
+                }
+                Err(e) => {
+                    rep.failed += 1;
+                    let name = self
+                        .unit
+                        .as_ref()
+                        .and_then(|u| u.functions.get(self.coros[i].func))
+                        .map(|f| f.name.as_str())
+                        .unwrap_or("?");
+                    rep.errors.push(format!("{name}: {}", e.message));
+                }
+            }
+        }
+        rep.pending = self.pending_coros();
+        rep
+    }
+
+    /// 宿主创建一个跨帧挂起的 Future（`task::sleep` / 资产 / 网络请求桥用）。
+    ///
+    /// 返回 `(宿主句柄 id, 脚本可见的 Future 值)`：脚本侧照常 `await`，宿主拿着 `id`
+    /// 在条件满足时调 [`Vm::resolve_host_job`] / [`Vm::fail_host_job`]。
+    /// 句柄由 `pinned_jobs` 作为 GC 根钉住，直到 resolve/fail 才释放——
+    /// 宿主只存 `id` 不存 `Value`，句柄也不会因为脚本栈上暂时没有引用被收走。
+    pub fn new_host_job(&mut self) -> (u64, Value) {
+        // 进程内全局唯一（`docs/89`）：宿主可能跨 `Vm` 重建（热重载/切场景）异步持有旧 job id，
+        // 若每个 Vm 都从 1 起编号，旧结局落到新 Vm 上会误结算一个碰巧同号的新 Future。
+        static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+        let v = self.new_job(JobState::Pending);
+        let id = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        self.pinned_jobs.push((id, v.clone()));
+        (id, v)
+    }
+
+    /// 完成一个宿主 Future：结果按 `Wire` 存进句柄，等它的协程在下一次洗牌时被唤醒。
+    ///
+    /// 重复 resolve / 不存在的 id 返回 `HostError`（不 panic）。
+    pub fn resolve_host_job(&mut self, id: u64, value: Value) -> Result<(), RuaError> {
+        let pos = self
+            .pinned_jobs
+            .iter()
+            .position(|(i, _)| *i == id)
+            .ok_or_else(|| {
+                RuaError::new(
+                    ErrorKind::HostError,
+                    format!("host job {id} is not pending (already resolved or unknown)"),
+                    Span::empty(),
+                )
+            })?;
+        let (_, handle) = self.pinned_jobs.remove(pos);
+        let w = self.to_wire(&value)?;
+        self.set_job_state(&handle, JobState::Done(w))
+    }
+
+    /// 让宿主 Future 以失败结束：`await` 它时抛出 `task failed: {msg}`。
+    pub fn fail_host_job(&mut self, id: u64, msg: impl Into<String>) -> Result<(), RuaError> {
+        let pos = self
+            .pinned_jobs
+            .iter()
+            .position(|(i, _)| *i == id)
+            .ok_or_else(|| {
+                RuaError::new(
+                    ErrorKind::HostError,
+                    format!("host job {id} is not pending (already resolved or unknown)"),
+                    Span::empty(),
+                )
+            })?;
+        let (_, handle) = self.pinned_jobs.remove(pos);
+        self.set_job_state(&handle, JobState::Failed(msg.into()))
+    }
+
+    /// 还没完成的宿主 Future 数。
+    pub fn pending_host_jobs(&self) -> usize {
+        self.pinned_jobs.len()
+    }
+
     /// 推一次协程：让它跑到"返回"或"挂起"，然后把现场原样收回去。
     ///
     /// 换入换出的不是优化，是必需：协程有自己的值栈和帧栈，跑它的时候
@@ -1865,6 +2123,377 @@ impl Vm {
                 Span::empty(),
             )),
         }
+    }
+
+    // ── 宿主长期持有的脚本对象（ScriptObject / ScriptView 协议）──────
+
+    fn stale_ref(&self, msg: impl Into<String>) -> RuaError {
+        RuaError::new(ErrorKind::StaleObject, msg.into(), Span::empty())
+    }
+
+    /// 处理最后一个 `ScriptObject` 副本析构时投递的释放请求。
+    ///
+    /// `Drop` 不能借用 `&mut Vm`，所以这里只消费共享队列；VM 在
+    /// `collect` / `pin_object` / `call_script` 等入口调用。旧 epoch 或
+    /// VM id 不匹配的请求直接丢弃，绝不释放新产物复用出来的同号槽。
+    fn drain_pending_releases(&mut self) {
+        let mut queue = self.pending_root_releases.borrow_mut();
+        if queue.is_empty() {
+            return;
+        }
+        let releases = std::mem::take(&mut *queue);
+        for req in releases {
+            if req.vm_id != self.owner || req.unit_epoch != self.unit_epoch {
+                continue;
+            }
+            if let Some(slot) = self.pinned_objects.get_mut(req.root as usize) {
+                if slot.generation == req.generation && slot.value.is_some() {
+                    slot.value = None;
+                    slot.generation = slot.generation.wrapping_add(1);
+                }
+            }
+        }
+    }
+
+    /// 检查句柄仍属于本 VM、当前产物代际，且根表槽位未被释放/复用。
+    pub(crate) fn resolve_script_ref(&self, r: &bridge::ScriptRef) -> Result<Value, RuaError> {
+        if r.vm_id != self.owner {
+            return Err(self.stale_ref(
+                "script reference belongs to another VM (VM ids differ)",
+            ));
+        }
+        if r.unit_epoch != self.unit_epoch {
+            return Err(self.stale_ref(
+                "script reference is stale: the VM was reattached to another unit",
+            ));
+        }
+        let unit = self.unit.as_ref().ok_or_else(|| {
+            RuaError::new(
+                ErrorKind::HostError,
+                "the VM has no attached unit (`attach_unit` was never called)".to_string(),
+                Span::empty(),
+            )
+        })?;
+        if !Arc::ptr_eq(&r.unit, unit) {
+            return Err(self.stale_ref(
+                "script reference is stale: it belongs to a different unit",
+            ));
+        }
+        let slot = self.pinned_objects.get(r.root as usize).ok_or_else(|| {
+            self.stale_ref("script reference slot does not exist")
+        })?;
+        if slot.generation != r.generation {
+            return Err(self.stale_ref(
+                "script reference is stale: the root slot was released or reused",
+            ));
+        }
+        slot.value.as_ref().cloned().ok_or_else(|| {
+            self.stale_ref("script reference is stale: the rooted object was released")
+        })
+    }
+
+    /// 运行时核对对象实现了指定 trait。
+    ///
+    /// `trait_name` 一般由 `#[rua::interface]` 生成的 `RuaInterface::SCRIPT_NAME`
+    /// 提供；按全名优先、唯一末段名兜底在当前产物里查找 trait 符号。
+    pub(crate) fn check_object_trait(
+        &self,
+        value: &Value,
+        trait_name: &str,
+    ) -> Result<(), RuaError> {
+        if trait_name.is_empty() {
+            return Ok(());
+        }
+        if !matches!(value, Value::Object(_)) {
+            return Err(RuaError::new(
+                ErrorKind::TypeMismatch,
+                format!("a trait argument must be an object, found {:?}", value.kind()),
+                Span::empty(),
+            ));
+        }
+        let unit = self.unit.as_ref().ok_or_else(|| {
+            RuaError::new(
+                ErrorKind::HostError,
+                "the host never handed the artifact to the VM (`vm.attach_unit`), so traits cannot be checked"
+                    .to_string(),
+                Span::empty(),
+            )
+        })?;
+        let desc = self.object_descriptor(value).ok_or_else(|| {
+            self.stale_ref("cannot check a stale or foreign script object")
+        })?;
+        let trait_sym = find_trait_symbol(unit, trait_name).ok_or_else(|| {
+            RuaError::new(
+                ErrorKind::TraitNotImplemented,
+                format!("trait `{trait_name}` is not declared in the current unit"),
+                Span::empty(),
+            )
+        })?;
+        if !desc.implements(trait_sym) {
+            return Err(RuaError::new(
+                ErrorKind::TraitNotImplemented,
+                format!(
+                    "`{}` does not implement trait `{}`",
+                    unit.symbol(desc.name),
+                    trait_name
+                ),
+                Span::empty(),
+            ));
+        }
+        Ok(())
+    }
+
+    /// 把值放进根表并生成内部凭证；调用方负责校验值类型并包成公开句柄。
+    fn alloc_pin_token(&mut self, value: Value, unit: Arc<Unit>) -> bridge::ScriptRef {
+        let idx = if let Some(i) = self.pinned_objects.iter().position(|s| s.value.is_none()) {
+            let slot = &mut self.pinned_objects[i];
+            slot.generation = slot.generation.wrapping_add(1);
+            slot.value = Some(value);
+            i
+        } else {
+            self.pinned_objects.push(PinSlot {
+                generation: 1,
+                value: Some(value),
+            });
+            self.pinned_objects.len() - 1
+        };
+        let generation = self.pinned_objects[idx].generation;
+        bridge::ScriptRef {
+            root: idx as u32,
+            generation,
+            vm_id: self.owner,
+            unit_epoch: self.unit_epoch,
+            unit,
+        }
+    }
+
+    /// 把对象放进根表并生成内部凭证；调用方负责包成 [`bridge::ScriptObject`]。
+    fn pin_token(&mut self, value: Value) -> Result<bridge::ScriptRef, RuaError> {
+        self.drain_pending_releases();
+        let unit = self.unit_arc().ok_or_else(|| {
+            RuaError::new(
+                ErrorKind::HostError,
+                "the host never handed the artifact to the VM (`vm.attach_unit`), so objects cannot be pinned"
+                    .to_string(),
+                Span::empty(),
+            )
+        })?;
+        if !matches!(value, Value::Object(_)) {
+            return Err(RuaError::new(
+                ErrorKind::TypeMismatch,
+                format!("only script objects can be pinned, found {:?}", value.kind()),
+                Span::empty(),
+            ));
+        }
+        if self.object_descriptor(&value).is_none() {
+            return Err(self.stale_ref("cannot pin a stale or foreign script object"));
+        }
+        Ok(self.alloc_pin_token(value, unit))
+    }
+
+    /// 把一个脚本对象放进 VM 的通用根表，返回不绑定接口的长期句柄。
+    ///
+    /// 只需要保活并按名调用时用这个；有接口类型时优先 [`Vm::pin_object_as`]，
+    /// 在挂载阶段就核对 `impl Trait`。
+    pub fn pin_object(
+        &mut self,
+        value: Value,
+    ) -> Result<bridge::ScriptObject<bridge::Untyped>, RuaError> {
+        let token = self.pin_token(value)?;
+        Ok(bridge::ScriptObject::from_ref(
+            token,
+            Rc::clone(&self.pending_root_releases),
+        ))
+    }
+
+    /// 把一个脚本对象放进 VM 的根表，并要求它实现 `T::SCRIPT_NAME` 对应的脚本 trait。
+    ///
+    /// 返回的 [`bridge::ScriptObject<T>`] 可长期保存；`Clone` 共享同一个根，
+    /// 最后一个副本析构时自动释放。校验发生在挂载阶段，而不是等第一次回调
+    /// 才发现 `any` 绕过了静态检查。
+    pub fn pin_object_as<T: ?Sized + bridge::RuaInterface>(
+        &mut self,
+        value: Value,
+    ) -> Result<bridge::ScriptObject<T>, RuaError> {
+        self.check_object_trait(&value, T::SCRIPT_NAME)?;
+        let token = self.pin_token(value)?;
+        Ok(bridge::ScriptObject::from_ref(
+            token,
+            Rc::clone(&self.pending_root_releases),
+        ))
+    }
+
+    /// 把一个脚本函数值或闭包放进 VM 根表，返回可长期保存的 [`bridge::ScriptCallable`]。
+    ///
+    /// 根表和 `ScriptObject` 共用：GC 会把闭包（及其捕获环境）当根扫描；`Clone` 共享根，
+    /// 最后副本 `Drop` 后由 VM 在下一个安全点释放；`attach_unit` 热重载后旧句柄报
+    /// `StaleObject`。
+    pub fn pin_callable(
+        &mut self,
+        value: Value,
+    ) -> Result<bridge::ScriptCallable, RuaError> {
+        self.drain_pending_releases();
+        let unit = self.unit_arc().ok_or_else(|| {
+            RuaError::new(
+                ErrorKind::HostError,
+                "the host never handed the artifact to the VM (`vm.attach_unit`), so callables cannot be pinned"
+                    .to_string(),
+                Span::empty(),
+            )
+        })?;
+        match &value {
+            Value::Func(FuncRef(i)) => {
+                if (*i as usize) >= unit.functions.len() {
+                    return Err(self.stale_ref(format!(
+                        "cannot pin function #{i}: it is outside the current unit"
+                    )));
+                }
+            }
+            Value::Closure(g) => {
+                if self.closures.get(*g).is_none() {
+                    return Err(self.stale_ref("cannot pin a stale or foreign closure"));
+                }
+            }
+            other => {
+                return Err(RuaError::new(
+                    ErrorKind::TypeMismatch,
+                    format!(
+                        "only script functions or closures can be pinned as callables, found {:?}",
+                        other.kind()
+                    ),
+                    Span::empty(),
+                ));
+            }
+        }
+        let token = self.alloc_pin_token(value, unit);
+        Ok(bridge::ScriptCallable::from_ref(
+            token,
+            Rc::clone(&self.pending_root_releases),
+        ))
+    }
+
+    /// 同 [`Vm::pin_callable`]，但额外校验脚本函数/闭包的**声明参数个数**。
+    ///
+    /// `#[rua::func]` 对带签名的 `ScriptCallable<(i64, f64), ()>` 生成这条路径：
+    /// 脚本侧静态检查已经拦了普通写法，运行期这一层兜住 `any` 绕过检查的情况，
+    /// 让签名不匹配在绑定阶段就返回 `TypeMismatch`，而不是拖到第一次事件派发。
+    pub fn pin_callable_with_arity(
+        &mut self,
+        value: Value,
+        expected: usize,
+    ) -> Result<bridge::ScriptCallable, RuaError> {
+        let unit = self.unit_arc().ok_or_else(|| {
+            RuaError::new(
+                ErrorKind::HostError,
+                "the host never handed the artifact to the VM (`vm.attach_unit`), so callables cannot be pinned"
+                    .to_string(),
+                Span::empty(),
+            )
+        })?;
+        let found = match &value {
+            Value::Func(FuncRef(i)) => unit
+                .functions
+                .get(*i as usize)
+                .map(|f| f.params as usize),
+            Value::Closure(g) => self
+                .closures
+                .get(*g)
+                .and_then(|cl| unit.functions.get(cl.func as usize))
+                .map(|f| f.params as usize),
+            _ => None,
+        };
+        if let Some(found) = found {
+            if found != expected {
+                return Err(RuaError::new(
+                    ErrorKind::TypeMismatch,
+                    format!(
+                        "callable signature mismatch: expected a function with {expected} parameter(s), found {found}"
+                    ),
+                    Span::empty(),
+                ));
+            }
+        }
+        self.pin_callable(value)
+    }
+
+    /// 从长期 Callable 句柄重新进入脚本：每次调用显式借当前 `&mut Vm`。
+    ///
+    /// 失效句柄（跨 VM / 热重载 / 已释放）返回 `StaleObject`；参数个数或运行期错误
+    /// 由脚本执行本身返回。调用的是普通函数值时不带捕获环境，闭包时铺回捕获环境。
+    pub fn call_callable<A, R>(
+        &mut self,
+        callable: &bridge::ScriptCallable<A, R>,
+        args: &[Value],
+    ) -> Result<Value, RuaError> {
+        self.drain_pending_releases();
+        let value = self.resolve_script_ref(callable.token())?;
+        let unit = Arc::clone(&callable.token().unit);
+        match value {
+            Value::Func(FuncRef(i)) => self.run_nested(&unit, i as usize, &[], args),
+            Value::Closure(g) => {
+                let (func, ups) = match self.closures.get(g) {
+                    Some(cl) => (cl.func as usize, cl.ups.clone()),
+                    None => return Err(self.stale_ref("the closure reference is stale")),
+                };
+                self.run_nested(&unit, func, &ups, args)
+            }
+            other => Err(RuaError::new(
+                ErrorKind::TypeMismatch,
+                format!(
+                    "the pinned callable is not callable anymore, found {:?}",
+                    other.kind()
+                ),
+                Span::empty(),
+            )),
+        }
+    }
+
+    /// 从长期句柄重新进入脚本：每次调用都显式借当前 `&mut Vm`。
+    ///
+    /// 先检查 VM id / 产物代际 / 槽位 generation；失效句柄统一返回
+    /// [`ErrorKind::StaleObject`]，不会调到同槽的新对象。调用期间临时构造
+    /// 一个 [`bridge::RuaObj`] 视图，方法派发仍走现有 `call_nested`。
+    pub fn call_script<T: ?Sized>(
+        &mut self,
+        object: &bridge::ScriptObject<T>,
+        method: &str,
+        args: &[Value],
+    ) -> Result<Value, RuaError> {
+        self.drain_pending_releases();
+        let value = self.resolve_script_ref(object.token())?;
+        let view = bridge::RuaObj::new(self, value)?;
+        view.call(method, args.to_vec())
+    }
+
+    /// 检查一个长期脚本对象句柄是否声明了带 `self` 的方法 `method`。
+    ///
+    /// 供宿主在 connect / subscribe 阶段做配置校验，把"方法名写错"提前到
+    /// 订阅时返回失败，而不是等下一次事件派发才报错。
+    pub fn script_object_has_method<T: ?Sized>(
+        &self,
+        object: &bridge::ScriptObject<T>,
+        method: &str,
+    ) -> bool {
+        let Ok(value) = self.resolve_script_ref(object.token()) else {
+            return false;
+        };
+        let Some(desc) = self.object_descriptor(&value) else {
+            return false;
+        };
+        let unit = &object.token().unit;
+        desc.methods
+            .iter()
+            .any(|m| m.has_self && unit.symbol(m.name) == method)
+    }
+
+    /// 当前根表里还活着的对象数；诊断与测试用。
+    ///
+    /// 析构后的释放请求在下一个 VM 安全点处理（例如 [`Vm::collect`]）。
+    pub fn pinned_object_count(&self) -> usize {
+        self.pinned_objects
+            .iter()
+            .filter(|s| s.value.is_some())
+            .count()
     }
 
     /// 宿主回调脚本函数（绑定宏的 trait 桥）：在当前执行流之上跑一个函数。

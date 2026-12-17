@@ -601,3 +601,123 @@ fn plain(n: int) -> int {
     let out = call(&mut vm, &run_unit, "main::main", Vec::new());
     assert_eq!(int_of(&out.expect("the run failed")), 45, "4*10 + (4+1)");
 }
+
+/// 14. 宿主帧驱动的非阻塞泵：`spawn_coro` 提交、`pump` 不睡不等、跨调用保留挂起现场。
+///
+/// `pump` 和 `drive` 的差别是这一条的全部：后者睡觉等到完成，前者没活干就返回，
+/// 宿主可以每帧调一次（`budget` 是这一帧最多推几次）。
+#[test]
+fn pump_is_non_blocking_and_resumes_later() {
+    let src = r#"
+use std::time;
+
+async fn job(tag: string) {
+    print(tag);
+    await time::sleep(40);
+    print(tag);
+    return;
+}
+
+fn plain(n: int) -> int {
+    return n * 2;
+}
+"#;
+    let unit = unit_of(src);
+    let mut vm = vm_for(&unit);
+    let buf = capture(&mut vm);
+
+    let job = Vm::find(&unit, "main::job").expect("job");
+    let plain = Vm::find(&unit, "main::plain").expect("plain");
+    assert!(Vm::is_async_fn(&unit, job));
+    assert!(!Vm::is_async_fn(&unit, plain));
+
+    let tag = vm.host_string("job");
+    let coro = vm.spawn_coro(job, vec![tag]).expect("spawn");
+    assert_eq!(vm.coro_state(coro), Some(rua::CoroState::New));
+    assert_eq!(vm.pending_coros(), 1);
+
+    // 第一次泵：跑到 sleep 就挂起，立刻返回（远小于 40ms）
+    let t0 = std::time::Instant::now();
+    let rep = vm.pump(16);
+    assert!(
+        t0.elapsed() < std::time::Duration::from_millis(30),
+        "pump must not wait for the timer: took {:?}",
+        t0.elapsed()
+    );
+    assert_eq!(rep.polled, 1);
+    assert_eq!(rep.finished, 0);
+    assert_eq!(rep.pending, 1);
+    assert!(rep.errors.is_empty());
+    assert_eq!(buf.lock().unwrap().clone(), "job\n");
+    assert_eq!(vm.coro_state(coro), Some(rua::CoroState::Suspended));
+
+    // 没到点的空泵不推任何东西
+    let rep = vm.pump(16);
+    assert_eq!(rep.polled, 0);
+    assert_eq!(rep.pending, 1);
+
+    // 等定时器过去，逐帧泵直到完成
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+    let mut done = false;
+    while std::time::Instant::now() < deadline {
+        let rep = vm.pump(16);
+        if rep.finished == 1 {
+            done = true;
+            assert_eq!(rep.pending, 0);
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(2));
+    }
+    assert!(done, "the timer-backed coroutine should finish");
+    assert_eq!(buf.lock().unwrap().clone(), "job\njob\n");
+    assert_eq!(vm.coro_state(coro), Some(rua::CoroState::Done));
+}
+
+/// 15. 预算 + 父子唤醒：`pump(1)` 只推一步；父协程在 `await` 子协程时，
+/// 子完成后的下一次泵会在同一预算内唤醒父协程并跑完。
+#[test]
+fn pump_budget_and_parent_wakeup() {
+    let src = r#"
+async fn child(x: int) -> int {
+    return x + 1;
+}
+
+async fn parent() -> int {
+    return await child(40);
+}
+
+async fn bad() {
+    let x = 1 / 0;
+    return;
+}
+"#;
+    let unit = unit_of(src);
+    let mut vm = vm_for(&unit);
+
+    let parent = Vm::find(&unit, "main::parent").expect("parent");
+    let p = vm.spawn_coro(parent, Vec::new()).expect("spawn parent");
+    let rep = vm.pump(1);
+    assert_eq!(rep.polled, 1, "budget=1 polls exactly one coroutine");
+    assert_eq!(rep.finished, 0);
+    assert_eq!(rep.pending, 2, "parent suspended + child queued");
+
+    let mut guard = 0;
+    while vm.coro_state(p) != Some(rua::CoroState::Done) && guard < 10 {
+        let rep = vm.pump(1);
+        assert!(rep.polled <= 1);
+        guard += 1;
+    }
+    assert_eq!(vm.coro_state(p), Some(rua::CoroState::Done));
+    assert_eq!(vm.pending_coros(), 0);
+
+    // 失败不 panic：记在报告与 coro_failure 里
+    let bad = Vm::find(&unit, "main::bad").expect("bad");
+    let b = vm.spawn_coro(bad, Vec::new()).expect("spawn bad");
+    let rep = vm.pump(16);
+    assert_eq!(rep.failed, 1);
+    assert_eq!(rep.finished, 0);
+    assert!(rep.errors.iter().any(|e| e.contains("bad")), "errors: {:?}", rep.errors);
+    assert!(vm.coro_failure(b).is_some());
+    assert_eq!(vm.coro_state(b), Some(rua::CoroState::Failed));
+    assert_eq!(vm.pending_coros(), 0);
+}

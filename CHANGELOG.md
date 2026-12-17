@@ -4,6 +4,43 @@
 
 三批：补标准库（写一个真工具会先碰到的东西，不是凑数）、wasm 落地、字段读的第一层。
 
+### 闭包支持 `return` 与 `void` 返回标注
+
+- 闭包体里的 `return` 现在按闭包自己的返回类型检查，不再误用外层函数的返回
+  类型；未标注闭包会合并尾表达式和所有 `return` 的值类型推导返回类型。
+- 以 `return` / `panic` 等 diverging 表达式结尾的块在静态推导里保留 `Never`，
+  修复 `|x| -> int { return 0; }` 被误报为 “body inferred as `None`”。
+- `void` 作为 `None` 的别名加入内建类型：`-> void`、`-> None` 与省略返回
+  标注等价；`return;` 可以合法退出无返回值闭包 / 函数。
+- 编译器为闭包注入自己的 `ret_ty` / `?` 契约，`return` 分支的数值提升与
+  具名函数一致。
+
+### 跨 Rust 对象协议：`ScriptObject<T>` + `ScriptView<'a, T>`（ADR-095）
+
+宿主以前只能拿单次调用内有效的临时适配器 `RuaObj`；脚本对象要挂到实体 /
+组件上跨调用保存，只能手写 `ScriptRef` + `release_object`。现在正式协议是：
+
+- **`ScriptObject<dyn Trait>`**：长期根化句柄。`Clone` 共享同一个根，最后
+  一个副本 `Drop` 时把释放请求投递给 VM，下一次 `collect` / pin 安全点回收；
+  句柄不存 `*mut Vm`，可放进组件 / 场景表。宿主函数参数写成
+  `ScriptObject<dyn Trait>` 时宏自动 pin 并校验接口，`any` 绕过静态检查的
+  非对象 / 缺接口对象分别在挂载时报 `TypeMismatch` / `TraitNotImplemented`。
+- **`ScriptView<'a, T>`**：一次 `&mut Vm` 借用内的临时类型化视图，
+  `ScriptObject::bind(&mut vm)` 取得；通过 `Deref` 复用 `RuaObj` 的 trait
+  实现，超 trait 也能闭合，方法调用仍走既有 `call_nested`。
+- 根表槽位带 generation、VM `owner` 与 unit epoch：热重载 `attach_unit` 后
+  旧句柄统一报 `StaleObject`；旧 epoch 的释放请求不会误释放新产物复用的槽；
+  跨 VM 使用同样报 `StaleObject`。`ScriptRef` 降为 `pub(crate)` 内部凭证，
+  不再要求宿主手动释放。
+- 兼容性：`impl Trait` / `Box<dyn Trait>` / `&dyn Trait` 宿主参数仍走临时
+  `RuaObj`，脚本侧类型串与静态检查不变；新增 `#[rua::interface]` 的
+  `RuaInterface::SCRIPT_NAME` 与 `ScriptObject<dyn Trait>` 参数映射。
+- 边界：宿主函数返回值暂不自动映射成 `ScriptObject`（需脚本传参或宿主
+  `pin_object_as`）；`ScriptObject` 不是 `Send`/`Sync`；释放是延迟到安全点的。
+- 验证：`rua/tests/bind_persist.rs` 6 条协议测试；全量 workspace 测试通过。
+- 给 StarfishEngine 的第 3 层接入说明见
+  `others/Rua-跨Rust对象协议-Starfish接入测试.md`。
+
 ### 闭包体融合：`map` 不再按元素付调用开销
 
 `hs.map(|h: Counter| -> int { h.get() })` 以前每个元素开一次帧、进一次解释器。

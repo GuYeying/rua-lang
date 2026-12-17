@@ -201,6 +201,7 @@ fn expand_interface(tr: &ItemTrait, module: Option<&str>) -> syn::Result<Ts> {
     }
 
     let name_s = script_type_name(module, &name.to_string());
+    let name_lit = syn::LitStr::new(&name_s, name.span());
 
     Ok(quote! {
         #tr
@@ -210,6 +211,10 @@ fn expand_interface(tr: &ItemTrait, module: Option<&str>) -> syn::Result<Ts> {
         #[allow(non_snake_case)]
         pub fn #reg_name(ext: &mut ::rua::ExternalSymbols) {
             ext.declare_trait_with_supers(#name_s, &[#(#super_lits),*], &[#(#decl_entries),*]);
+        }
+
+        impl ::rua::bridge::RuaInterface for dyn #name {
+            const SCRIPT_NAME: &'static str = #name_lit;
         }
 
         impl #name for ::rua::bridge::RuaObj {
@@ -599,7 +604,7 @@ fn collect_host_entries(items: &[syn::Item], entries: &mut Vec<Ts>) {
                     (None, Some(m)) => format!("{m}::{base}"),
                     (None, None) => format!("__host_{base}"),
                 };
-                let arity = f.sig.inputs.len();
+                let arity = script_arity(&f.sig.inputs);
                 entries.push(quote! { (#host, #arity) });
             }
             syn::Item::Impl(i) if has_rua_attr(&i.attrs, "impls") => {
@@ -621,7 +626,7 @@ fn collect_host_entries(items: &[syn::Item], entries: &mut Vec<Ts>) {
                         continue;
                     }
                     let full = format!("{ty_name}::{}", m.sig.ident);
-                    let arity = m.sig.inputs.len();
+                    let arity = script_arity(&m.sig.inputs);
                     entries.push(quote! { (#full, #arity) });
                 }
             }
@@ -922,15 +927,17 @@ fn collect_method_entries(items: &[syn::Item], entries: &mut Vec<Ts>) {
 // func：函数导出
 // ---------------------------------------------------------------------------
 
-/// trait object 参数在宿主侧的三种形态。
+/// 四种宿主侧 trait 参数形态，脚本侧类型串都是 `dyn Trait`。
 #[derive(Clone, Copy)]
 enum TraitWrap {
-    /// `impl Trait` / 泛型 `C: Trait`：单态化，`RuaObj` 直接绑定
+    /// `impl Trait` / 泛型 `C: Trait`：本次调用的临时视图
     Direct,
     /// `Box<dyn Trait>`
     Boxed,
     /// `&dyn Trait`
     Ref,
+    /// `ScriptObject<dyn Trait>`：长期根化句柄（RAII），可存进宿主状态
+    ScriptObject,
 }
 
 /// 从 `impl Trait` / `dyn Trait` 的约束列表里取 trait 名。
@@ -956,6 +963,173 @@ fn boxed_trait_object(p: &syn::TypePath) -> Option<&syn::TypeTraitObject> {
         syn::GenericArgument::Type(syn::Type::TraitObject(to)) => Some(to),
         _ => None,
     })
+}
+
+/// 宿主函数签名里的 `vm: &mut Vm`：只给宿主用，不进脚本签名，也不算脚本参数。
+fn is_vm_param(ty: &Type) -> bool {
+    let Type::Reference(r) = ty else {
+        return false;
+    };
+    if r.mutability.is_none() {
+        return false;
+    }
+    let Type::Path(p) = &*r.elem else {
+        return false;
+    };
+    p.path
+        .segments
+        .last()
+        .map(|s| s.ident == "Vm")
+        .unwrap_or(false)
+}
+
+/// `ScriptObject<dyn Trait>` / `ScriptObject<impl Trait>` / 泛型参数 → trait 名。
+fn script_object_trait_name(
+    ty: &Type,
+    bounds: &[(syn::Ident, syn::Ident)],
+) -> Option<syn::Ident> {
+    let Type::Path(p) = ty else {
+        return None;
+    };
+    let seg = p.path.segments.last()?;
+    if seg.ident != "ScriptObject" {
+        return None;
+    }
+    let syn::PathArguments::AngleBracketed(args) = &seg.arguments else {
+        return None;
+    };
+    for a in &args.args {
+        let syn::GenericArgument::Type(inner) = a else {
+            continue;
+        };
+        match inner {
+            Type::ImplTrait(it) => return trait_bound_ident(it.bounds.iter()),
+            Type::TraitObject(to) => return trait_bound_ident(to.bounds.iter()),
+            Type::Path(ip) => {
+                let n = ip.path.segments.last()?.ident.clone();
+                return bounds
+                    .iter()
+                    .find(|(g, _)| *g == n)
+                    .map(|(_, tr)| tr.clone());
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
+/// `ScriptCallable`：长期根化的脚本函数/闭包句柄。
+///
+/// - 裸 `ScriptCallable`：脚本侧声明成 `function`（只要求是函数，不查形状）；
+/// - `ScriptCallable<(i64, f64), ()>`：脚本侧声明成
+///   `function(int, float) -> void`，参数/返回形状进入静态检查，
+///   绑定时还校验实际参数个数。
+fn is_script_callable(ty: &Type) -> bool {
+    let Type::Path(p) = ty else { return false };
+    p.path
+        .segments
+        .last()
+        .map(|s| s.ident == "ScriptCallable")
+        .unwrap_or(false)
+}
+
+/// 把 Rust 侧签名里的单个类型映射成 Rua 类型名。
+fn rua_type_from_rust(ty: &Type) -> syn::Result<String> {
+    match ty {
+        Type::Reference(r) => rua_type_from_rust(&r.elem),
+        Type::Tuple(t) if t.elems.is_empty() => Ok("void".to_string()),
+        Type::Path(p) => {
+            let Some(seg) = p.path.segments.last() else {
+                return Err(syn::Error::new(ty.span(), "unsupported ScriptCallable type"));
+            };
+            let name = seg.ident.to_string();
+            let mapped = match name.as_str() {
+                "i8" | "i16" | "i32" | "i64" | "isize" | "u8" | "u16" | "u32" | "u64" | "usize" => {
+                    "int"
+                }
+                "f32" | "f64" => "float",
+                "bool" => "bool",
+                "String" | "str" => "string",
+                "Value" => "any",
+                _ => {
+                    return Err(syn::Error::new(
+                        ty.span(),
+                        format!(
+                            "unsupported ScriptCallable type `{name}`; use i64/u32 (int), f64/f32 (float), bool, String/&str, () or Value"
+                        ),
+                    ));
+                }
+            };
+            Ok(mapped.to_string())
+        }
+        _ => Err(syn::Error::new(
+            ty.span(),
+            "unsupported ScriptCallable type; write a tuple of primitive types, e.g. ScriptCallable<(i64, f64), ()>",
+        )),
+    }
+}
+
+/// 解析 `ScriptCallable` 的签名泛型。
+///
+/// 返回 `None` 表示裸 `ScriptCallable`（无形状）；`Some((脚本类型串, 参数个数))`
+/// 表示带形状。参数部分可以是元组 `(i64, f64)`、空元组 `()` 或单个类型。
+fn script_callable_sig(ty: &Type) -> syn::Result<Option<(String, usize)>> {
+    let Type::Path(p) = ty else {
+        return Ok(None);
+    };
+    let Some(seg) = p.path.segments.last() else {
+        return Ok(None);
+    };
+    let syn::PathArguments::AngleBracketed(ab) = &seg.arguments else {
+        return Ok(None);
+    };
+    let generic_types: Vec<&Type> = ab
+        .args
+        .iter()
+        .filter_map(|a| match a {
+            syn::GenericArgument::Type(t) => Some(t),
+            _ => None,
+        })
+        .collect();
+    if generic_types.is_empty() {
+        return Ok(None);
+    }
+    if generic_types.len() != 2 {
+        return Err(syn::Error::new(
+            ty.span(),
+            "ScriptCallable needs two generics when typed: ScriptCallable<Args, Ret>, e.g. ScriptCallable<(i64, f64), ()>",
+        ));
+    }
+    let mut params = Vec::new();
+    let args_ty = generic_types[0];
+    match args_ty {
+        Type::Tuple(t) => {
+            for e in &t.elems {
+                params.push(rua_type_from_rust(e)?);
+            }
+        }
+        other => params.push(rua_type_from_rust(other)?),
+    }
+    let ret = rua_type_from_rust(generic_types[1])?;
+    let mut shape = format!("function({})", params.join(", "));
+    if ret == "void" {
+        shape.push_str(" -> void");
+    } else {
+        shape.push_str(" -> ");
+        shape.push_str(&ret);
+    }
+    Ok(Some((shape, params.len())))
+}
+
+/// 脚本侧真正收到的参数个数：`vm: &mut Vm` 这类宿主专用形参不计入。
+fn script_arity(inputs: &syn::punctuated::Punctuated<FnArg, syn::token::Comma>) -> usize {
+    inputs
+        .iter()
+        .filter(|a| match a {
+            FnArg::Typed(t) => !is_vm_param(&t.ty),
+            FnArg::Receiver(_) => false,
+        })
+        .count()
 }
 
 #[proc_macro_attribute]
@@ -1050,6 +1224,7 @@ fn expand_func(
     let mut rua_params: Vec<String> = Vec::new();
     let mut unpack: Vec<Ts> = Vec::new();
     let mut call_args: Vec<Ts> = Vec::new();
+    let mut script_slot: usize = 0;
 
     for (i, arg) in f.sig.inputs.iter().enumerate() {
         let FnArg::Typed(t) = arg else {
@@ -1061,38 +1236,76 @@ fn expand_func(
         let id = &pi.ident;
         // 原函数的 `mut x: T` 要带过来：`&mut self` 的方法要在 by-value 参数上调。
         let pmut = pi.mutability;
-        let slot = syn::Index::from(i);
+
+        // `vm: &mut Vm`：宿主侧专用通道，不进脚本签名，也不吃脚本实参。
+        if is_vm_param(&t.ty) {
+            call_args.push(quote!(&mut *vm));
+            continue;
+        }
+
+        let slot = syn::Index::from(script_slot);
+        script_slot += 1;
         let at = quote!(&args[#slot]);
 
-        // `impl Trait` / 泛型 `C: Trait` / `Box<dyn Trait>` / `&dyn Trait` → RuaObj
-        //
-        // 三种写法的脚本侧类型都是 `dyn Trait`，区别只在宿主拿到手的样子：
-        // 单态化、装箱、借一层。`RuaObj` 已经 `impl Trait`（见 `#[rua::interface]`），
-        // 所以后两种只是把同一个值换个壳，不需要额外实现。
+        // `ScriptCallable`：脚本函数值/闭包 → 长期根化句柄（GC 根 + RAII 释放）。
+        // 裸类型只声明 `function`；带两个泛型时把签名形状写进声明并校验参数个数。
+        if is_script_callable(&t.ty) {
+            match script_callable_sig(&t.ty)? {
+                None => {
+                    rua_params.push("function".to_string());
+                    unpack.push(quote! {
+                        let #pmut #id: ::rua::bridge::ScriptCallable =
+                            vm.pin_callable(args[#slot].clone())?;
+                    });
+                }
+                Some((shape, arity)) => {
+                    rua_params.push(shape);
+                    let arity = proc_macro2::Literal::usize_unsuffixed(arity);
+                    let param_ty = &t.ty;
+                    unpack.push(quote! {
+                        let #pmut #id: #param_ty = vm
+                            .pin_callable_with_arity(args[#slot].clone(), #arity)?
+                            .into_typed();
+                    });
+                }
+            }
+            call_args.push(quote!(#id));
+            continue;
+        }
+
+        // `impl Trait` / 泛型 `C: Trait` / `Box<dyn Trait>` / `&dyn Trait`
+        // 在本次宿主调用里拿到的是临时适配器 `RuaObj`（已实现对应 trait）；
+        // `ScriptObject<dyn Trait>` 则是 pin 后的长期根化句柄，可存进宿主状态。
+        // 四种写法的脚本侧类型串都是 `dyn Trait`，静态检查规则不变。
         let mut wrap = TraitWrap::Direct;
-        let trait_name = match &*t.ty {
-            Type::ImplTrait(it) => trait_bound_ident(it.bounds.iter()),
-            Type::Reference(r) => {
-                if let Type::TraitObject(to) = &*r.elem {
-                    wrap = TraitWrap::Ref;
-                    trait_bound_ident(to.bounds.iter())
-                } else {
-                    None
+        let trait_name = if let Some(tr) = script_object_trait_name(&t.ty, &bounds) {
+            wrap = TraitWrap::ScriptObject;
+            Some(tr)
+        } else {
+            match &*t.ty {
+                Type::ImplTrait(it) => trait_bound_ident(it.bounds.iter()),
+                Type::Reference(r) => {
+                    if let Type::TraitObject(to) = &*r.elem {
+                        wrap = TraitWrap::Ref;
+                        trait_bound_ident(to.bounds.iter())
+                    } else {
+                        None
+                    }
                 }
-            }
-            Type::Path(p) => {
-                if let Some(to) = boxed_trait_object(p) {
-                    wrap = TraitWrap::Boxed;
-                    trait_bound_ident(to.bounds.iter())
-                } else {
-                    p.path
-                        .segments
-                        .last()
-                        .map(|s| s.ident.clone())
-                        .and_then(|n| bounds.iter().find(|(g, _)| *g == n).map(|(_, tr)| tr.clone()))
+                Type::Path(p) => {
+                    if let Some(to) = boxed_trait_object(p) {
+                        wrap = TraitWrap::Boxed;
+                        trait_bound_ident(to.bounds.iter())
+                    } else {
+                        p.path
+                            .segments
+                            .last()
+                            .map(|s| s.ident.clone())
+                            .and_then(|n| bounds.iter().find(|(g, _)| *g == n).map(|(_, tr)| tr.clone()))
+                    }
                 }
+                _ => None,
             }
-            _ => None,
         };
         if let Some(tr) = trait_name {
             rua_params.push(format!("dyn {tr}"));
@@ -1113,6 +1326,12 @@ fn expand_func(
                         let #pmut #id: &dyn #tr = &#holder;
                     });
                 }
+                TraitWrap::ScriptObject => unpack.push(quote! {
+                    let #pmut #id = ::rua::bridge::pin_script_object::<dyn #tr>(
+                        vm,
+                        args[#slot].clone(),
+                    )?;
+                }),
                 TraitWrap::Direct => unpack.push(quote! {
                     let #pmut #id = ::rua::bridge::RuaObj::new(vm, args[#slot].clone())?;
                 }),
@@ -2518,4 +2737,5 @@ fn unpack_field(m: &Map, got: &Ts, tyname: &syn::Ident, ty: &Type) -> syn::Resul
         }
     })
 }
+
 

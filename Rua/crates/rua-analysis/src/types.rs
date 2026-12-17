@@ -147,6 +147,9 @@ impl Ty {
             // "编译器没推出来"，拿 `annotated` + 源码名判定即可。
             "any" => Ty::Dynamic,
             "None" => Ty::None,
+            // `void` 是 `None` 的别名：脚本里写回调签名时可以使用更熟悉的
+            // `-> void` / `-> None` / 省略返回类型，三者语义相同。
+            "void" => Ty::None,
             "bool" => Ty::Bool,
             "int" => Ty::Int,
             "float" => Ty::Float,
@@ -861,6 +864,7 @@ impl<'a> Infer<'a> {
             scopes: vec![HashMap::new()],
             locals: Vec::new(),
             ret: ret.clone(),
+            return_tys: Vec::new(),
         };
         for p in &params {
             fns.define(p.name.clone(), p.ty.clone(), p.annotated, p.span);
@@ -1274,6 +1278,9 @@ struct FnScope<'a, 'b> {
     scopes: Vec<HashMap<String, (TyRef, bool)>>,
     locals: Vec<LocalTy>,
     ret: TyRef,
+    /// 当前函数 / 闭包里显式 `return` 的值类型（按出现顺序收集，供未标注
+    /// 闭包推导返回类型；嵌套闭包会 swap 掉外层的这一份）。
+    return_tys: Vec<TyRef>,
 }
 
 /// 两个类型合并成一个更宽的类型（ADR-030 的"赋值即变宽"）。
@@ -1513,7 +1520,10 @@ impl FnScope<'_, '_> {
                 }
                 Stmt::Value { expr, semi } => {
                     let ty = self.expr(expr);
-                    last = if is_last && !*semi {
+                    // `return` / `break` / `panic` 这种 never 表达式即使后面有
+                    // 分号，也说明块走不到末尾；保留 `Never`，否则闭包
+                    // `{ ...; return 0; }` 会被推成 `None` 并与 `-> int` 假冲突。
+                    last = if is_last && (!*semi || ty.ty == Ty::Never) {
                         ty
                     } else {
                         TyRef::new(Ty::None)
@@ -2408,6 +2418,17 @@ impl FnScope<'_, '_> {
                     Some(e) => self.expr(e),
                     None => TyRef::new(Ty::None),
                 };
+                // `never` 分支不参与值的合流：`if c { return 1; } else { 2 }`
+                // 的结果类型是 `int`，不是 `never`；两边都 never 才是 never。
+                if t.ty == Ty::Never && ety.ty == Ty::Never {
+                    return TyRef::new(Ty::Never);
+                }
+                if t.ty == Ty::Never {
+                    return ety;
+                }
+                if ety.ty == Ty::Never {
+                    return t;
+                }
                 // 一边是 `None`：合出来是另一边的可空形态 —— `if c { p } else { None }` 是 `Point?`。
                 // 两条都 `None` 就还是 `None`。
                 if t.ty == Ty::None || ety.ty == Ty::None {
@@ -2511,6 +2532,7 @@ impl FnScope<'_, '_> {
                     Some(v) => self.adopt_empty_literal(&ty, v, &want),
                     None => ty,
                 };
+                self.return_tys.push(ty.clone());
                 self.check_value(&ty, &want, e.span, "return value");
                 // `return` 的值类型是 **never**，不是 `None`。
                 //
@@ -2561,36 +2583,64 @@ impl FnScope<'_, '_> {
             }
 
             ExprKind::Closure { params, ret, body } => {
-                // 匿名函数自成作用域，返回类型按函数体推（推不出才是动态）
+                // 匿名函数自成作用域，返回类型按函数体推（推不出才是动态）。
+                // `return` 必须按**闭包自己的**返回契约检查，而不是沿用外层
+                // 函数的返回类型 —— 否则 `fn main() -> int { let f = |x| -> None {
+                // return; }; }` 会把 `return;` 错报成 main 的 int 返回不匹配。
                 self.push();
                 for p in params {
                     let ty = self.resolve_opt(&p.ty);
                     self.define(p.name.clone(), ty, p.ty.is_some(), p.span);
                 }
+                let annotated = ret
+                    .as_ref()
+                    .map(|t| self.resolve_opt(&Some(t.clone())));
+                let closure_ret = annotated
+                    .clone()
+                    .unwrap_or_else(|| TyRef::new(Ty::Dynamic));
+                let saved_ret = std::mem::replace(&mut self.ret, closure_ret);
+                let saved_returns = std::mem::take(&mut self.return_tys);
                 let body_ty = self.expr(body);
+                let return_tys = std::mem::replace(&mut self.return_tys, saved_returns);
+                self.ret = saved_ret;
                 self.pop();
                 // 写了 `-> T` 就以标注为准：这正是"推不出来"时唯一能钉住的地方
-                let ret_ty = match ret {
-                    Some(t) => {
-                        let want = self.resolve_opt(&Some(t.clone())).ty;
+                let ret_ty = match annotated {
+                    Some(want) => {
                         // 标注和函数体都具体、又对不上，就是**说错了** —— 当场报，
                         // 别等到调用方拿到一个和签名不符的值。
                         if !want.is_dynamic()
                             && !body_ty.ty.is_dynamic()
-                            && !want.compatible(&body_ty.ty)
+                            && !want.ty.compatible(&body_ty.ty)
                         {
                             self.owner.error(
                                 format!(
                                     "the closure is annotated to return `{}`, but its body is inferred as `{}`",
-                                    want.display(),
+                                    want.ty.display(),
                                     body_ty.ty.display()
                                 ),
                                 body.span,
                             );
                         }
-                        want
+                        want.ty
                     }
-                    None => body_ty.ty.clone(),
+                    None => {
+                        // 未标注：合并尾表达式与所有 `return` 的值类型。
+                        // 只有 `return` 的闭包（末尾是 `return x;`）不能把整体
+                        // 推成 `Never` / `None`，否则函数类型会丢返回值类型。
+                        let mut acc: Option<TyRef> = if body_ty.ty == Ty::Never {
+                            None
+                        } else {
+                            Some(body_ty.clone())
+                        };
+                        for ty in return_tys {
+                            acc = Some(match acc {
+                                Some(prev) => join_ty(&prev, &ty),
+                                None => ty,
+                            });
+                        }
+                        acc.map(|t| t.ty).unwrap_or(Ty::None)
+                    }
                 };
                 // 形状能给出参数，返回类型取标注或函数体的推导结果
                 let ft = FnTy {
@@ -3446,7 +3496,7 @@ impl FnScope<'_, '_> {
         //
         // 这一条对 `any` 同样成立 —— `any` 是"任意**非空**值"，写它就是承诺
         // 不会给 `None`；未标注的类型是 `Dynamic + nullable`，所以不在这儿报。
-        if !want.nullable && got.may_be_none() {
+        if !want.nullable && got.may_be_none() && want.ty != Ty::None {
             self.owner.error(
                 format!(
                     "{what} type mismatch: expected {} (non-null), found something possibly None",

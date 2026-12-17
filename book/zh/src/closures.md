@@ -29,6 +29,20 @@
 let f = |x: int| { x + 1 };      // 推成 int
 ```
 
+闭包体里可以用 `return` 提前返回，`return` 按闭包自己的返回类型检查。不返回值
+可以写 `-> void` / `-> None`，也可以直接省略：
+
+```rua
+let find = |xs: array<int>, target: int| -> int {
+    let i = 0;
+    while i < xs.len() {
+        if xs[i] == target { return i; }
+        i = i + 1;
+    }
+    return -1;
+};
+```
+
 参数类型**不能省**。省了就不知道 `x` 是什么，`x + 1` 也定不下来。
 
 ## 捕获

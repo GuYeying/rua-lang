@@ -2670,6 +2670,7 @@ pub fn is_builtin_type(name: &str) -> bool {
     matches!(
         name,
         "None"
+            | "void"
             | "bool"
             | "int"
             | "float"

@@ -1241,6 +1241,63 @@ fn lambda_return_annotation_is_checked() {
     assert!(e.contains("inferred as `int`"), "{e}");
 }
 
+#[test]
+fn lambda_body_return_and_return_type_inference() {
+    // 闭包里的 `return` 按闭包自身返回类型检查，并且参与未标注闭包的返回类型推导。
+    let src = "\
+fn outer() -> string {
+    let f = |x: int| -> int {
+        if x > 0 { return x * 2; }
+        return 0;
+    };
+    let g = |x: int| {
+        if x > 0 { return 1; }
+        return 0;
+    };
+    let _ = f(1) + g(1);
+    return \"ok\";
+}
+fn main() -> int {
+    let f = |x: int| -> int {
+        if x > 0 { return 1; }
+        return 0;
+    };
+    return f(2) + f(-1);
+}
+";
+    assert!(analyze_errors(src).is_empty(), "{}", analyze_errors(src));
+    assert_eq!(run_int(src), 1);
+}
+
+#[test]
+fn lambda_bare_return_with_void_or_none_annotation() {
+    let src = "\
+fn main() -> int {
+    let a = |x: int| -> void {
+        if x > 0 { return; }
+        print(x);
+    };
+    let b = |x: int| -> None {
+        if x > 0 { return; }
+        print(x);
+    };
+    a(1);
+    b(1);
+    return 0;
+}
+";
+    assert!(analyze_errors(src).is_empty(), "{}", analyze_errors(src));
+    assert_eq!(run_int(src), 0);
+}
+
+#[test]
+fn lambda_void_annotation_rejects_value_return() {
+    let e = analyze_errors(
+        "fn main() -> int { let f = |x: int| -> void { if x > 0 { return 1; } }; f(0); 0 }",
+    );
+    assert!(e.contains("expected None, found int"), "{e}");
+}
+
 // ---------------------------------------------------------------- 可调用对象（ADR-008 替代捕获）
 
 #[test]
@@ -5584,4 +5641,60 @@ fn main() -> int {
     rua::std::install(&mut bare);
     let v = bare.call(&unit, "main::main").expect("the run should not fail");
     assert!(matches!(v, Value::Int(1)), "without attach it gives None: {v:?}");
+}
+
+// ─────────────────────────────────────────── 嵌套匿名函数（捕获传递）
+
+#[test]
+fn nested_closure_captures_outer_param_and_capture() {
+    let src = r#"
+fn make(a: int) -> function(int) -> function(int) -> int {
+    return |b: int| -> function(int) -> int {
+        return |c: int| -> int { a + b + c };
+    };
+}
+
+fn main() -> int {
+    let mid = make(10);
+    let inner = mid(20);
+    return inner(3);
+}
+"#;
+    assert_eq!(run_int(src), 33);
+}
+
+#[test]
+fn nested_closure_siblings_each_get_own_env() {
+    let src = r#"
+fn main() -> int {
+    let a = 4;
+    let make_pair = |b: int| -> array<int> {
+        let x = |c: int| -> int { a * 10 + b + c };
+        let y = |c: int| -> int { a * 100 + b * 10 + c };
+        return [x(1), y(2)];
+    };
+    let pair = make_pair(3);
+    return pair[0] * 1000 + pair[1];
+}
+"#;
+    // x(1)=4*10+3+1=44，y(2)=400+30+2=432 → 44432
+    assert_eq!(run_int(src), 44432);
+}
+
+#[test]
+fn nested_closure_three_levels_in_module_graph() {
+    let src = r#"
+fn main() -> int {
+    let a = 1;
+    let l1 = |b: int| -> function(int) -> function(int) -> int {
+        return |c: int| -> function(int) -> int {
+            return |d: int| -> int { a + b * 10 + c * 100 + d * 1000 };
+        };
+    };
+    let l2 = l1(2);
+    let l3 = l2(3);
+    return l3(4);
+}
+"#;
+    assert_eq!(run_graph_int(src), 4321);
 }

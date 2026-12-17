@@ -210,7 +210,7 @@ pub fn compile_program_with(
     let mut functions = Vec::with_capacity(decls.len());
     let mut lambda_buffer: Vec<Function> = Vec::new();
     for (name, decl, has_self) in &decls {
-        let (mut f, lambdas, fixups) = compile_fn(
+        let (mut f, mut lambdas, fixups) = compile_fn(
             name,
             decl,
             *has_self,
@@ -230,7 +230,8 @@ pub fn compile_program_with(
             f.consts
                 .set(cidx, rua_bytecode::Const::Func((base + k) as u32));
         }
-        lambda_buffer.extend(lambdas);
+        patch_nested_lambdas(&mut lambdas, base);
+        lambda_buffer.extend(lambdas.into_iter().map(|l| l.func));
         functions.push(Arc::new(f));
     }
     for l in lambda_buffer {
@@ -632,8 +633,8 @@ fn capture_names(e: &Expr, out: &mut std::collections::BTreeSet<String>) {
                 capture_names(v, out);
             }
         }
-        // 嵌套匿名函数：它的自由名字也是我们的候选（过近似），而且真写嵌套时
-        // emit 本来就会报"暂不支持再嵌套"，这里多收几个不影响错误信息。
+        // 嵌套匿名函数：内层体里用到的外层名字也要由外层闭包捕获（自由名字取并集，
+        // 内层在创建时再从外层已捕获的槽里快照一份）。
         ExprKind::Closure { body, .. } => capture_names(body, out),
         ExprKind::Try(x) => capture_names(x, out),
         ExprKind::Cast { expr, .. } => capture_names(expr, out),
@@ -846,7 +847,7 @@ pub fn compile_graph_with_externals(
         // 关联函数（`P::new`）没有接收者，动态分派调不到它（`CallMethodDyn`
         // 只认带 self 的方法），所以和普通函数同一套规则。
         let entry_checks = job.has_self || escaped.iter().any(|e| e == &job.decl.name);
-        let (mut f, lambdas, fixups) = compile_fn(
+        let (mut f, mut lambdas, fixups) = compile_fn(
             &job.qualified,
             job.decl,
             job.has_self,
@@ -867,7 +868,8 @@ pub fn compile_graph_with_externals(
             f.consts
                 .set(cidx, rua_bytecode::Const::Func((base + k) as u32));
         }
-        lambda_buffer.extend(lambdas);
+        patch_nested_lambdas(&mut lambdas, base);
+        lambda_buffer.extend(lambdas.into_iter().map(|l| l.func));
         functions.push(Arc::new(f));
     }
 
@@ -882,6 +884,28 @@ pub fn compile_graph_with_externals(
         types: types.descs,
         hosts,
     })
+}
+
+/// 回填嵌套匿名函数里的函数下标。
+///
+/// `lambdas` 里每个匿名函数自己的常量池也可能含 `Const::Func(u32::MAX)`
+/// （它在体内又建了闭包）。`fixups` 里的目标序号都是**本函数匿名函数列表**
+/// 内的局部下标，`base` 是这个列表在全局函数表里的起点。
+fn patch_nested_lambdas(lambdas: &mut [LambdaFn], base: usize) {
+    for lam in lambdas.iter_mut() {
+        for &(cidx, k) in &lam.fixups {
+            lam.func
+                .consts
+                .set(cidx, rua_bytecode::Const::Func((base + k) as u32));
+        }
+    }
+}
+
+/// 一个匿名函数及其内部嵌套匿名函数的回填表。
+struct LambdaFn {
+    func: Function,
+    /// `(本函数 consts 下标, 目标匿名函数在本函数列表里的下标)`。
+    fixups: Vec<(u32, usize)>,
 }
 
 #[allow(clippy::too_many_arguments)] // the compile context is a set of read-only refs; a struct would only move them around
@@ -899,7 +923,7 @@ fn compile_fn<'a>(
     host_sigs: &'a [HostSig],
     type_methods: &'a [(&'static str, &'static str)],
     handle_ctors: &'a HashMap<String, rua_analysis::HandleCtor>,
-) -> Result<(Function, Vec<Function>, Vec<(u32, usize)>), CompileError> {
+) -> Result<(Function, Vec<LambdaFn>, Vec<(u32, usize)>), CompileError> {
     let mut c = FnCompiler::new(
         index,
         types,
@@ -1125,7 +1149,7 @@ struct FnCompiler<'a> {
     type_methods: &'a [(&'static str, &'static str)],
     /// 本函数里出现的匿名函数编译结果（ADR-008）。由 `compile_fn` 收集，
     /// 统一 append 到函数表尾部。
-    lambdas: Vec<Function>,
+    lambdas: Vec<LambdaFn>,
     /// 占位常量回填表：`(consts 下标, 该 lambda 的全局序号)`。
     lambda_fixups: Vec<(u32, usize)>,
     /// 本函数里哪些槽是**匿名函数捕获进来的**（ADR-082）。
@@ -2403,20 +2427,40 @@ impl<'a> FnCompiler<'a> {
                 sub.expr_tys.insert(slot, t.clone());
             }
         }
-        let r = sub.expr(body)?;
+        // 闭包自己的返回契约：`return` 分支的数值提升 / `?` 能力都要按它来，
+        // 不能沿用 `FnCompiler::new` 留下的 `Dynamic`（那是无契约时的默认值）。
+        let closure_ret = sub.resolve_opt(ret);
+        sub.ret_ty = closure_ret.clone();
+        sub.ret_try_ok = ret.as_ref().is_none_or(|t| t.nullable);
+        let mut r = sub.expr(body)?;
         // 写了 `-> T` 就和具名函数一样在返回前核一次：标注是契约，
         // 说错了该在编译期被抓，而不是等到调用方拿到错类型的值。
         if let Some(t) = ret {
             let want = sub.resolve_opt(&Some(t.clone()));
             let vty = sub.slot_ty(r).or_else(|| sub.proven_ty(body));
+            r = sub.coerce_numeric(r, vty.as_ref(), &want, body.span)?;
             sub.emit_check(r, &want, vty, body.span);
         }
         sub.emit(Instr::unary(Op::Return, r, 0), body.span);
-        if !sub.lambdas.is_empty() {
-            return Err(CompileError::new("nested closures are not supported yet"));
-        }
         let f = sub.finish(&lname, params.len() as u8);
-        self.lambdas.push(f);
+        // 外层闭包占下标 k；它体内创建的匿名函数紧随其后，占 k+1 ..。
+        // 外层闭包常量池里的哨兵（sub.lambda_fixups）和内层各匿名函数自己的
+        // 哨兵表，都要把目标序号整体平移到 self.lambdas 的坐标系。
+        let child_base = k + 1;
+        let mut outer_fixups = sub.lambda_fixups;
+        for (_, target) in &mut outer_fixups {
+            *target += child_base;
+        }
+        self.lambdas.push(LambdaFn {
+            func: f,
+            fixups: outer_fixups,
+        });
+        for mut inner in sub.lambdas {
+            for (_, target) in &mut inner.fixups {
+                *target += child_base;
+            }
+            self.lambdas.push(inner);
+        }
         // 函数下标要等所有具名函数排定才知道，先放哨兵，由 `compile_graph` 回填
         let c = self.consts.push_raw(Const::Func(u32::MAX));
         self.lambda_fixups.push((c, k));

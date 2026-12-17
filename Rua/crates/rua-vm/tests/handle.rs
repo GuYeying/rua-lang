@@ -53,6 +53,36 @@ fn handle_belongs_to_one_vm() {
 }
 
 #[test]
+fn host_job_is_pinned_until_resolved() {
+    let mut vm = Vm::new();
+    let (id, h) = vm.new_host_job();
+    assert_eq!(vm.pending_host_jobs(), 1);
+    assert!(matches!(vm.job_state(&h).unwrap(), JobState::Pending));
+    // 宿主句柄只存在于宿主手里（脚本栈上没有），GC 必须钉住它
+    vm.collect();
+    assert_eq!(vm.handle_count(), 1, "a host job handle must stay rooted while pending");
+
+    vm.resolve_host_job(id, Value::Int(41)).expect("resolve");
+    assert_eq!(vm.pending_host_jobs(), 0);
+    assert_eq!(vm.job_take(&h).unwrap(), Wire::Int(41));
+    assert!(vm.resolve_host_job(id, Value::None).is_err(), "double resolve must error");
+
+    vm.collect();
+    assert_eq!(vm.handle_count(), 0, "after resolve the handle is no longer pinned");
+}
+
+#[test]
+fn host_job_can_fail() {
+    let mut vm = Vm::new();
+    let (id, h) = vm.new_host_job();
+    vm.fail_host_job(id, "boom").expect("fail");
+    let err = vm.job_take(&h).expect_err("failed host job must report");
+    assert!(err.message.contains("task failed: boom"), "actual: {}", err.message);
+    assert_eq!(vm.pending_host_jobs(), 0);
+    assert!(vm.fail_host_job(id, "again").is_err(), "failing twice must error");
+}
+
+#[test]
 fn collected_handle_is_stale_not_wrong() {
     let mut vm = Vm::new();
     let h = vm.new_job(done_int(1));
